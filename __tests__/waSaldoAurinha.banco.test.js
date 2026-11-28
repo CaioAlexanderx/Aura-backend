@@ -78,7 +78,7 @@ beforeAll(async () => {
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture Aurinha')`,
     [ID.dono, `fixture-${ID.dono}@example.test`]);
   for (const [id, nome] of [[ID.loja, 'Aurinha Loja'], [ID.cheia, 'Aurinha Cheia'], [ID.hub, 'Aurinha Hub'], [ID.aura, 'Aurinha Aura']]) {
-    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan) VALUES ($1, $2, $3, $3, 'negocio')`,
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status) VALUES ($1, $2, $3, $3, 'negocio', 'active')`,
       [id, ID.dono, nome]);
   }
   // as 80 conversas do mes ja foram atendidas

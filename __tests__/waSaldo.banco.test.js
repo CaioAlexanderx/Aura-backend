@@ -82,15 +82,15 @@ beforeAll(async () => {
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture Saldo')`,
     [ID.dono, `fixture-${ID.dono}@example.test`]);
   const loja = (id, nome, plan) =>
-    q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan) VALUES ($1, $2, $3, $3, $4)`,
+    q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status) VALUES ($1, $2, $3, $3, $4, 'active')`,
       [id, ID.dono, nome, plan]);
   await loja(ID.negocio, 'Saldo Negocio', 'negocio');
   // Teste (trial) com a 1a venda feita: 20 avisos e 5 novidades, uma vez so.
   await loja(ID.essencial, 'Saldo Teste', 'negocio');
-  await q(`UPDATE companies SET trial_ends_at = '2100-01-01', trial_started_by_sale_at = NOW() WHERE id = $1`, [ID.essencial]);
+  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01', trial_started_by_sale_at = NOW() WHERE id = $1`, [ID.essencial]);
   // Teste ainda sem venda: o WhatsApp nao esta liberado.
   await loja(ID.semVenda, 'Saldo Teste Sem Venda', 'negocio');
-  await q(`UPDATE companies SET trial_ends_at = '2100-01-01' WHERE id = $1`, [ID.semVenda]);
+  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01' WHERE id = $1`, [ID.semVenda]);
   // Essencial pago, sem teste: nenhum saldo (os 14 dias entram na B2).
   await loja(ID.puro, 'Saldo Essencial', 'essencial');
   // Teste vencido, sem assinatura, billing trial: fecha. Com billing active: segue como hoje.
