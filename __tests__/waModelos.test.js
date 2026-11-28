@@ -19,7 +19,6 @@ const COMPANY = '11111111-1111-1111-1111-111111111111';
 const antes = catalogo.obter('cred_antes');
 const oferta = catalogo.obter('cred_oferta');
 const checkDe = (r, id) => r.checks.find((c) => c.id === id);
-const PENDENTES_DE_TEXTO = ['aniv_direto_sem', 'venda_sumindo_com', 'venda_sumiu_com'];
 
 describe('catálogo', () => {
   test('são 15 modelos, cada um com template_base único e categoria certa', () => {
@@ -34,13 +33,11 @@ describe('catálogo', () => {
     expect(catalogo.obter('aniv_depois')).toBeNull();
   });
 
-  // Os 3 textos que terminam num campo seguido só de ponto ("{Validade}.")
-  // esperam texto novo aprovado pela Nina (28/11). Até lá falham SÓ nesta regra.
-  test('todo texto padrão passa na própria validação (menos os 3 que esperam texto novo)', () => {
+  test('todo texto padrão passa na própria validação', () => {
     for (const m of catalogo.MODELOS) {
       const r = catalogo.validar(m, m.texto_padrao);
       const falhas = r.checks.filter((c) => !c.ok).map((c) => c.id);
-      expect({ key: m.key, falhas }).toEqual({ key: m.key, falhas: PENDENTES_DE_TEXTO.includes(m.key) ? ['termina'] : [] });
+      expect({ key: m.key, falhas }).toEqual({ key: m.key, falhas: [] });
     }
   });
 });
