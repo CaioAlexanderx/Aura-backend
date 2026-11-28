@@ -39,7 +39,7 @@ async function tick(saude = require('../services/waTokenSaude')) {
 
 function initWaTokenSaudeJob() {
   if (_interval) return;
-  if (String(process.env.WA_TOKEN_SAUDE_ENABLED || 'true') === 'false') {
+  if (process.env.WA_TOKEN_SAUDE_ENABLED === 'false') {
     console.log('[waTokenSaude] desabilitado por WA_TOKEN_SAUDE_ENABLED=false');
     return;
   }
