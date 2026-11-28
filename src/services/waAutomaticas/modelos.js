@@ -123,6 +123,11 @@ function renderizar(texto, valores = EXEMPLOS) {
   });
 }
 
+// Campo no começo ou no fim, ignorando espaço e pontuação em volta.
+// Pontuação, aspas e travessão em volta não contam como palavra.
+const COMECA_EM_CAMPO_RE = /^[\s.,;:!?…"'()\-–—]*\{[^{}]+\}/;
+const TERMINA_EM_CAMPO_RE = /\{[^{}]+\}[\s.,;:!?…"'()\-–—]*$/;
+
 // Palavras que fazem a Meta tratar o texto como propaganda.
 const OFERTA_RE = /(desconto|promo[cç][aã]o|promocional|oferta|cupom|gr[aá]tis|brinde|ganhe|aproveite|liquida[cç][aã]o|black friday|\d+\s*%|%\s*off|\boff\b)/i;
 
@@ -144,7 +149,7 @@ function validar(modelo, texto) {
   const limpo = t.trim();
 
   if (!limpo) {
-    add('vazio', false, '', 'Escreva a mensagem antes de mandar para aprovação.');
+    add('vazio', false, '', 'Escreva a mensagem antes de salvar.');
     return { ok: false, checks, previa: '' };
   }
 
@@ -158,12 +163,16 @@ function validar(modelo, texto) {
   const soltas = /[{}]/.test(semTokens);
   if (soltas) add('chaves', false, '', 'Há uma chave { ou } sem par. Use só os campos da lista.');
 
-  const comeca = /^\{[^{}]+\}/.test(limpo);
-  const termina = /\{[^{}]+\}$/.test(limpo);
+  // Pontuação não conta como palavra: "{Nome da loja}." ainda termina num
+  // campo para a Meta (foi o que recusou o aura_aniv_direto_sem em 28/11,
+  // logo depois de aceitar os três modelos anteriores, que terminam em palavra).
+  const comeca = COMECA_EM_CAMPO_RE.test(limpo);
+  const termina = TERMINA_EM_CAMPO_RE.test(limpo);
   add('comeca', !comeca, 'Começa com palavras suas.', 'O texto não pode começar num campo roxo.');
-  add('termina', !termina, 'Termina com palavras suas.', 'O texto não pode terminar num campo roxo.',
-    termina ? { correcao: 'PONTO_FINAL' } : {});
-  const colados = /\}\{/.test(t);
+  add('termina', !termina, 'Termina com palavras suas.',
+    'O texto não pode terminar num campo roxo, nem só com um ponto depois dele. Termine com palavras suas.');
+  // Só espaço entre dois campos também é "colado".
+  const colados = /\}\s*\{/.test(t);
   add('colados', !colados, 'Campos separados por palavras.', 'Dois campos roxos estão colados.',
     colados ? { correcao: 'SEPARAR' } : {});
 
@@ -225,7 +234,71 @@ function componenteBotoes(modelo) {
   return { type: 'BUTTONS', buttons: modelo.botoes.map((b) => ({ type: b.tipo, text: b.texto })) };
 }
 
+// ── Regras da Meta para CRIAR o template (POST /{waba}/message_templates) ──
+// Confere o payload exato que vai para a Meta, sem chamar a Meta. Cada
+// item é uma regra que a Meta recusa com code 100 "Invalid parameter" e um
+// error_subcode (doc "Error codes" › template creation):
+//   2388299 Leading or trailing parameters not allowed
+//   2388072 Message body format is incorrect (variáveis coladas, numeração)
+//   2388073 Message footer format is incorrect
+//   2388040 Character limit exceeded
+// Quem chama decide o que fazer com a lista; vazia = pode mandar.
+const NOME_TEMPLATE_RE = /^[a-z0-9_]{1,512}$/;
+const CATEGORIAS = new Set(['UTILITY', 'MARKETING', 'AUTHENTICATION']);
+const VAR_RE = /\{\{\s*(\d+)\s*\}\}/g;
+const VAR_COMECO_RE = /^[\s.,;:!?…"'()\-–—]*\{\{\s*\d+\s*\}\}/;
+const VAR_FIM_RE = /\{\{\s*\d+\s*\}\}[\s.,;:!?…"'()\-–—]*$/;
+
+function problemasNaMeta(tpl) {
+  const out = [];
+  const p = (regra, detalhe) => out.push({ regra, detalhe });
+  if (!tpl || typeof tpl !== 'object') { p('payload', 'payload vazio'); return out; }
+  if (!NOME_TEMPLATE_RE.test(String(tpl.name || ''))) p('nome', 'só letras minúsculas, números e _ (até 512)');
+  if (!/^[a-z]{2,3}(_[A-Z]{2})?$/.test(String(tpl.language || ''))) p('idioma', `idioma inválido: ${tpl.language}`);
+  if (!CATEGORIAS.has(tpl.category)) p('categoria', `categoria inválida: ${tpl.category}`);
+  const comps = Array.isArray(tpl.components) ? tpl.components : [];
+  const body = comps.find((c) => c && c.type === 'BODY');
+  if (!body || !String(body.text || '').trim()) { p('corpo', 'sem BODY'); return out; }
+  const texto = String(body.text);
+  if (texto.length > LIMITE_CARACTERES) p('tamanho', `${texto.length} de ${LIMITE_CARACTERES} caracteres`);
+  const nums = [];
+  texto.replace(VAR_RE, (_, n) => { nums.push(Number(n)); return ''; });
+  const distintos = [...new Set(nums)];
+  const esperado = distintos.map((_, i) => i + 1);
+  if (distintos.join(',') !== esperado.join(',')) p('numeracao', `variáveis fora de ordem: ${distintos.join(',')}`);
+  if (/[{}]/.test(texto.replace(VAR_RE, ''))) p('chaves', 'chave { ou } solta');
+  if (VAR_COMECO_RE.test(texto.trim())) p('variavel_no_comeco', 'o texto começa numa variável');
+  if (VAR_FIM_RE.test(texto.trim())) p('variavel_no_fim', 'o texto termina numa variável (pontuação depois não conta)');
+  if (/\}\}\s*\{\{/.test(texto)) p('variaveis_coladas', 'duas variáveis sem texto entre elas');
+  if (distintos.length) {
+    const ex = body.example && Array.isArray(body.example.body_text) ? body.example.body_text[0] : null;
+    if (!Array.isArray(ex) || ex.length !== distintos.length) {
+      p('exemplo', `example.body_text precisa de ${distintos.length} exemplo(s)`);
+    } else if (ex.some((v) => !String(v == null ? '' : v).trim())) {
+      p('exemplo_vazio', 'exemplo vazio');
+    }
+  }
+  const footer = comps.find((c) => c && c.type === 'FOOTER');
+  if (footer) {
+    const f = String(footer.text || '');
+    if (!f.trim() || f.length > 60) p('rodape', `rodapé com ${f.length} de 60 caracteres`);
+    if (/\{\{/.test(f)) p('rodape', 'rodapé não aceita variável');
+  }
+  const bt = comps.find((c) => c && c.type === 'BUTTONS');
+  if (bt) {
+    const bs = Array.isArray(bt.buttons) ? bt.buttons : [];
+    if (!bs.length || bs.length > 10) p('botoes', `${bs.length} botões`);
+    for (const b of bs) {
+      if (b.type !== 'QUICK_REPLY') p('botoes', `tipo de botão não usado aqui: ${b.type}`);
+      const tx = String(b.text || '');
+      if (!tx.trim() || tx.length > 25) p('botoes', `botão "${tx}" com ${tx.length} de 25 caracteres`);
+    }
+  }
+  return out;
+}
+
 module.exports = {
+  problemasNaMeta,
   componenteBotoes,
   LIMITE_CARACTERES, RODAPE, PREFIXO_TEMPLATE, EXEMPLOS, MODELOS,
   obter, listar, tokensDe, renderizar, validar, trechoDeOferta,

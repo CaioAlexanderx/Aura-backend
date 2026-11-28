@@ -29,6 +29,8 @@ const job = require('../src/jobs/waModelosPreparoJob');
 
 const COMPANY = 'company-uuid-wa-modelos';
 const TOTAL = catalogo.listar().length;
+// Os 3 padrões fora da regra da Meta (texto termina em variável) não vão para a Meta.
+const VALIDOS = store.padroesQueAMetaAceita().length;
 const token = jwt.sign({ id: 'user-admin', role: 'admin', plan: 'essencial' }, 'aura-test-secret-2026', { expiresIn: '1h' });
 const flush = () => new Promise((r) => setImmediate(r));
 
@@ -40,7 +42,7 @@ function simular({ conectadas = [COMPANY], templates = {} } = {}) {
     const s = String(sql);
     if (s.includes('wa_outbox')) outbox.push(s);
     if (s.includes('-- wa:modelos-faltando')) {
-      const ids = conectadas.filter((id) => (estado[id] ? estado[id].size : 0) < TOTAL);
+      const ids = conectadas.filter((id) => (estado[id] ? estado[id].size : 0) < params[1]);
       return Promise.resolve({ rows: ids.map((id) => ({ id })) });
     }
     if (s.includes('-- wa:modelos-cred')) return Promise.resolve({ rows: [{ wa_waba_id: 'W1', wa_access_token: 'EAAsegredoLongoDoTokenDaMeta12345' }] });
@@ -121,8 +123,10 @@ describe('conexão do número', () => {
     await flush(); await flush();
     expect(wa.createTemplate).toHaveBeenCalled();
     const log = console.error.mock.calls.map((c) => c.join(' ')).join('\n');
-    expect(log).toMatch(/preparo \(conexao\) falhou/);
+    expect(log).toMatch(/preparo \(conexao\) modelo recusado/);
     expect(log).toMatch(/META_RECUSOU/);
+    // Um modelo recusado não para os outros: tentou todos os que a Meta aceita.
+    expect(wa.createTemplate).toHaveBeenCalledTimes(VALIDOS);
     expect(log).not.toMatch(/EAAtokenNovo/);
     expect(log).not.toMatch(/EAAsegredo/);
   });
@@ -139,8 +143,8 @@ describe('rede de segurança', () => {
 
     const r1 = await store.prepararPendentes();
     expect(r1).toEqual({ lojas: 1, ok: 1, falhas: 0 });
-    expect(wa.createTemplate).toHaveBeenCalledTimes(TOTAL - 3);
-    expect(estado[COMPANY].size).toBe(TOTAL);
+    expect(wa.createTemplate).toHaveBeenCalledTimes(VALIDOS - 3);
+    expect(estado[COMPANY].size).toBe(VALIDOS);
 
     wa.createTemplate.mockClear();
     const r2 = await store.prepararPendentes();
@@ -156,10 +160,12 @@ describe('rede de segurança', () => {
     wa.createTemplate.mockRejectedValueOnce(new Error('Meta fora')).mockResolvedValue({ id: '1', status: 'PENDING' });
     const r1 = await store.prepararPendentes();
     expect(r1).toEqual({ lojas: 2, ok: 1, falhas: 1 });
+    // A recusa do 1º modelo não impediu os outros da mesma loja.
+    expect(estado[COMPANY].size).toBe(VALIDOS - 1);
     const r2 = await store.prepararPendentes();
     expect(r2).toEqual({ lojas: 1, ok: 1, falhas: 0 });
-    expect(estado[COMPANY].size).toBe(TOTAL);
-    expect(estado[OUTRA].size).toBe(TOTAL);
+    expect(estado[COMPANY].size).toBe(VALIDOS);
+    expect(estado[OUTRA].size).toBe(VALIDOS);
   });
 
   test('duas chamadas ao mesmo tempo para a mesma loja: a Meta é chamada uma vez por modelo', async () => {
@@ -170,7 +176,7 @@ describe('rede de segurança', () => {
       store.prepararPadroesSeguro(COMPANY), store.prepararPadroesSeguro(COMPANY),
     ]);
     expect([a.ok, b.ok].sort()).toEqual([false, true]);
-    expect(wa.createTemplate).toHaveBeenCalledTimes(TOTAL);
+    expect(wa.createTemplate).toHaveBeenCalledTimes(VALIDOS);
   });
 
   test('o job só chama o preparo de pendentes e não repete enquanto roda', async () => {
@@ -182,5 +188,76 @@ describe('rede de segurança', () => {
   test('tabela ausente (42P01): nenhuma loja, sem erro', async () => {
     db.query.mockRejectedValue(Object.assign(new Error('x'), { code: '42P01' }));
     await expect(store.prepararPendentes()).resolves.toEqual({ lojas: 0, ok: 0, falhas: 0 });
+  });
+});
+
+describe('recusa da Meta, modelo a modelo (28/11)', () => {
+  const metaErro = (msg, meta) => Object.assign(new Error(msg), { meta, httpStatus: 400 });
+
+  test('o log diz qual modelo, o subcode e a mensagem da Meta, sem token', async () => {
+    const { estado } = simular({ templates: { [COMPANY]: new Map() } });
+    applySpy.mockImplementation(async (cid, { name, status }) => { estado[cid].set(name, status); });
+    wa.createTemplate.mockImplementation(async (_w, _t, tpl) => {
+      if (tpl.name === 'aura_aniv_animado_sem') {
+        throw metaErro('Invalid parameter', {
+          code: 100, error_subcode: 2388299, fbtrace_id: 'ABCtrace',
+          error_user_title: 'Leading or trailing parameters not allowed',
+          error_user_msg: 'Variables cannot be at the start or end. token EAAsegredoLongoDoTokenDaMeta12345',
+        });
+      }
+      return { id: '1', status: 'PENDING' };
+    });
+    const r = await store.prepararPadroesSeguro(COMPANY, { origem: 'rede-de-seguranca' });
+    expect(r.ok).toBe(false);
+    expect(r.criados).toBe(VALIDOS - 1);
+    expect(r.falhas).toEqual([expect.objectContaining({
+      modelo: 'aniv_animado_sem', template: 'aura_aniv_animado_sem', code: 'META_RECUSOU',
+      meta_code: 100, meta_subcode: 2388299, meta_titulo: 'Leading or trailing parameters not allowed',
+    })]);
+    const log = console.error.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(log).toMatch(/template=aura_aniv_animado_sem/);
+    expect(log).toMatch(/subcode=2388299/);
+    expect(log).toMatch(/Leading or trailing parameters not allowed/);
+    expect(log).not.toMatch(/EAAsegredo/);
+  });
+
+  test('os 3 fora da regra nunca vão para a Meta e aparecem no aviso do log', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const { estado } = simular({ templates: { [COMPANY]: new Map() } });
+    applySpy.mockImplementation(async (cid, { name, status }) => { estado[cid].set(name, status); });
+    wa.createTemplate.mockResolvedValue({ id: '1', status: 'PENDING' });
+    const r = await store.prepararPadroesSeguro(COMPANY);
+    expect(r.ok).toBe(true);
+    const enviados = wa.createTemplate.mock.calls.map((c) => c[2].name);
+    ['aura_aniv_direto_sem', 'aura_venda_sumindo_com', 'aura_venda_sumiu_com'].forEach((n) => expect(enviados).not.toContain(n));
+    expect(r.fora_da_regra.map((x) => x.template).sort()).toEqual(['aura_aniv_direto_sem', 'aura_venda_sumindo_com', 'aura_venda_sumiu_com']);
+    expect(console.warn.mock.calls.map((c) => c.join(' ')).join('\n')).toMatch(/fora da regra da Meta/);
+  });
+
+  test('token expirado: para na primeira recusa, marca "precisa reconectar" e não tenta os outros', async () => {
+    const { estado } = simular({ templates: { [COMPANY]: new Map() } });
+    const marcas = [];
+    const base = db.query.getMockImplementation();
+    db.query.mockImplementation((sql, params) => {
+      if (String(sql).includes('-- wa:token-invalido')) { marcas.push(params); return Promise.resolve({ rows: [{ novo: true }] }); }
+      return base(sql, params);
+    });
+    applySpy.mockImplementation(async (cid, { name, status }) => { estado[cid].set(name, status); });
+    wa.createTemplate.mockRejectedValue(metaErro('Error validating access token: Session has expired on Monday, 14-Sep-26 11:00:00 PDT.', { code: 190, error_subcode: 463 }));
+    const r = await store.prepararPadroesSeguro(COMPANY, { origem: 'rede-de-seguranca' });
+    expect(r).toEqual({ ok: false, erro: 'PRECISA_RECONECTAR' });
+    expect(wa.createTemplate).toHaveBeenCalledTimes(1);
+    expect(marcas).toHaveLength(1);
+    expect(marcas[0][0]).toBe(COMPANY);
+  });
+
+  test('a rede de segurança não procura loja marcada "precisa reconectar"', async () => {
+    let sqlFaltando = '';
+    db.query.mockImplementation((sql) => {
+      if (String(sql).includes('-- wa:modelos-faltando')) sqlFaltando = String(sql);
+      return Promise.resolve({ rows: [] });
+    });
+    await store.prepararPendentes();
+    expect(sqlFaltando).toMatch(/wa_token_invalid_at IS NULL/);
   });
 });

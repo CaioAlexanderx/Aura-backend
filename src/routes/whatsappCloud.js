@@ -426,6 +426,10 @@ router.post('/whatsapp/connect', ...guard, async (req, res) => {
     );
     // Reconectou: a recusa anterior (309) não vale mais.
     await clearTokenInvalid(req.params.id);
+    // Que token a Meta deu (debug_token): grava wa_token_expires_at e avisa
+    // se ele expira (configuração do Embedded Signup pedindo token de usuário).
+    const validade = await require('../services/waTokenSaude').registrarNaConexao(req.params.id, accessToken);
+    if (validade.aviso) warnings.push(validade.aviso);
     // Colunas da 328 — em UPDATE separado, 42703-safe: migration pendente
     // não pode impedir a conexão de acontecer.
     await saveConnExtras(req.params.id, { encryptedPin, subscribed, registered, quality });
@@ -617,6 +621,11 @@ router.get('/whatsapp/status', ...guard, async (req, res) => {
       connected: !!(conn && conn.wa_phone_number_id && conn.has_token && !tokenExpired),
       token_expired: tokenExpired,
       token_expired_at: (conn && conn.wa_token_invalid_at) || null,
+      // Mesmo fato, no nome que a tela nova lê (28/11): a loja tem de refazer
+      // a conexão. Sai sozinho quando reconecta (clearTokenInvalid no connect).
+      precisa_reconectar: tokenExpired,
+      // Quando o token atual expira; null = não expira (token de sistema) ou não sabemos.
+      token_expira_em: await require('../services/waTokenSaude').validadeDoToken(req.params.id),
       phone_display: (conn && conn.wa_phone_display) || null,
       waba_id: (conn && conn.wa_waba_id) || null,
       phone_number_id: (conn && conn.wa_phone_number_id) || null,

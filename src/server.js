@@ -162,6 +162,12 @@ function startServer() {
     const { initWaModelosPreparoJob } = require('./jobs/waModelosPreparoJob');
     initWaModelosPreparoJob();
 
+    // Saúde do token do WhatsApp: uma vez por dia marca a loja cujo token a
+    // Meta recusa como "precisa reconectar" (sino uma vez, fila parada).
+    // Kill switch WA_TOKEN_SAUDE_ENABLED=false.
+    const { initWaTokenSaudeJob } = require('./jobs/waTokenSaudeJob');
+    initWaTokenSaudeJob();
+
     // AURINHA (312): dispatcher da fila Instagram (ig_outbox) — tick 15s,
     // kill switch IG_DISPATCH_ENABLED=false.
     const { initIgDispatcher } = require('./jobs/igDispatcherJob');

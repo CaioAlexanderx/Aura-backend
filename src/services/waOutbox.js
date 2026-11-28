@@ -142,6 +142,31 @@ async function isTemplateApproved(companyId, name, language) {
 
 // Motivo de pausa da fila (328) — 42703/42P01-safe: migration pendente
 // nunca pode travar quem já está enviando sem pausa nenhuma.
+// Guarda da fila: pausa OU "precisa reconectar" (token recusado pela
+// Meta, migration 309). Com a marca, nada é enfileirado como pendente e o
+// saldo não é reservado (28/11/2026). Mesma consulta da pausa (mesma
+// âncora) para não somar uma ida ao banco por item.
+async function loadGuardaDaConexao(companyId) {
+  try {
+    const { rows } = await db.query(
+      `-- wa:guard-paused
+       SELECT wa_paused_reason, wa_token_invalid_at FROM companies WHERE id = $1 LIMIT 1`,
+      [companyId]
+    );
+    const r = rows[0] || {};
+    if (r.wa_token_invalid_at) return 'PRECISA_RECONECTAR';
+    return r.wa_paused_reason || null;
+  } catch (e) {
+    if (e.code === '42703' || e.code === '42P01') return loadPauseReason(companyId);
+    throw e;
+  }
+}
+
+function motivoDaGuarda(g) {
+  if (g === 'PRECISA_RECONECTAR' || g === 'QUALIDADE_BAIXA') return g;
+  return 'PAUSADO';
+}
+
 async function loadPauseReason(companyId) {
   try {
     const { rows } = await db.query(
@@ -529,10 +554,10 @@ async function enqueue({
     if (!approved) { status = 'skipped'; skipReason = 'TEMPLATE_NAO_APROVADO'; }
   }
   if (status === 'pending') {
-    const pauseReason = await loadPauseReason(companyId);
-    if (pauseReason) {
+    const guarda = await loadGuardaDaConexao(companyId);
+    if (guarda) {
       status = 'skipped';
-      skipReason = pauseReason === 'QUALIDADE_BAIXA' ? 'QUALIDADE_BAIXA' : 'PAUSADO';
+      skipReason = motivoDaGuarda(guarda);
     }
   }
   // ── Guardas de MARKETING (Fases 7/8) — antes dos tetos gerais porque
@@ -949,10 +974,8 @@ async function simulate({ companyId, toPhone, templateName = null, templateLangu
     if (!approved) return { ok: false, reason: 'TEMPLATE_NAO_APROVADO' };
   }
 
-  const pauseReason = await loadPauseReason(companyId);
-  if (pauseReason) {
-    return { ok: false, reason: pauseReason === 'QUALIDADE_BAIXA' ? 'QUALIDADE_BAIXA' : 'PAUSADO' };
-  }
+  const guarda = await loadGuardaDaConexao(companyId);
+  if (guarda) return { ok: false, reason: motivoDaGuarda(guarda) };
 
   // Marketing (Fases 7/8): consentimento, bloqueio por 131049, qualidade
   // e frequência de 7 dias são todos consultas de ESTADO — cabem na
@@ -1003,14 +1026,39 @@ function isTokenError(err) {
 
 // Silencioso com a 309 pendente: registrar o problema não pode virar
 // um segundo problema.
+//
+// "Precisa reconectar" (28/11/2026): na PASSAGEM de não marcada para
+// marcada, a lojista recebe UM aviso no sino (dedupe pelo dia da
+// detecção). Marcar de novo uma loja já marcada só atualiza o motivo e a
+// hora, sem novo aviso. Devolve true quando a marca é nova.
 async function markTokenInvalid(companyId, reason) {
+  let novo = false;
   try {
-    await db.query(
-      `UPDATE companies SET wa_token_invalid_at = NOW(), wa_token_invalid_reason = $2 WHERE id = $1`,
+    const { rows } = await db.query(
+      `-- wa:token-invalido
+       WITH antes AS (SELECT id, wa_token_invalid_at AS ja FROM companies WHERE id = $1 FOR UPDATE)
+       UPDATE companies c SET wa_token_invalid_at = NOW(), wa_token_invalid_reason = $2
+         FROM antes WHERE c.id = antes.id
+       RETURNING (antes.ja IS NULL) AS novo`,
       [companyId, reason ? String(reason).slice(0, 500) : null]
     );
+    novo = !!(rows && rows[0] && rows[0].novo === true);
   } catch (e) {
     if (e.code !== '42703') throw e;
+    return undefined;
+  }
+  if (novo) await avisarPrecisaReconectar(companyId);
+  return novo;
+}
+
+// Sino da lojista: uma vez por dia de detecção. Nunca lança.
+async function avisarPrecisaReconectar(companyId) {
+  try {
+    const dia = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+    await require('./lojaEvents').emitLojaEvent('loja_wa_precisa_reconectar', { company_id: companyId },
+      { dedupeSuffix: `${companyId}:${dia}` });
+  } catch (e) {
+    console.error('[waOutbox] aviso de reconectar falhou:', String((e && e.message) || e).slice(0, 120));
   }
 }
 
@@ -1386,7 +1434,7 @@ module.exports = {
   windowOpenAt,
   // Guardas de custo (Fase 2) — expostas para o GET /whatsapp/preview e
   // para os testes de guarda.
-  dailyCap, perPhoneDailyCap, countToday, isTemplateApproved, loadPauseReason,
+  dailyCap, perPhoneDailyCap, countToday, isTemplateApproved, loadPauseReason, loadGuardaDaConexao,
   markContactInvalid, markCompanyPaused, clearRegisteredFlag,
   TEST_DAILY_CAP,
   MAX_ATTEMPTS,
