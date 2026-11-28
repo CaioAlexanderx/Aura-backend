@@ -92,6 +92,11 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
   const saleCompanyId = sale.company_id;
   const customerId = sale.customer_id;
 
+  // Mesma trava por cliente da juncao e da renegociacao (ver cancelCreditSale).
+  if (customerId) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [saleCompanyId + ':' + customerId]);
+  }
+
   // 2. A venda e do crediario? (precisa do debit no ledger) + resolve account_id
   //    INC-2026-11-17-03: o debito do credito da cliente usado na venda
   //    ('credito_cliente') nao faz da venda uma venda no crediario.

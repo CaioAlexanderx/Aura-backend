@@ -1040,6 +1040,13 @@ async function cancelCreditSale(client, { companyId, saleId }) {
   );
   const customerId = saleRows[0]?.customer_id;
 
+  // Mesma trava por cliente da juncao e da renegociacao (creditMerge.js,
+  // creditReschedule.js): sem ela, cancelar e juntar travam as linhas em
+  // ordem invertida (deadlock 40P01).
+  if (customerId) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
+  }
+
   // 10/10/2026: RETURNING * (e nao "RETURNING account_id") de proposito -- a
   // coluna pode faltar em deploy parcial e o cancelamento nao pode quebrar por
   // isso. Serve para saber de qual carne a venda saiu (ver o fim da funcao).

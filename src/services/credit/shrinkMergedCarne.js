@@ -37,18 +37,23 @@ async function shrinkMergedCarne(client, {
   let remaining = round2(amount);
   if (!accountId || !customerId || remaining <= EPS) return null;
 
-  const done = await withSavepoint(client, 'carne_encolhe', async () => {
-    const { rows: open } = await client.query(
+  // SAVEPOINT so para o schema antigo (42P01/42703). Qualquer outro erro
+  // (deadlock, timeout) sobe e desfaz o cancelamento: engolir reabriria o
+  // defeito original em silencio.
+  await client.query('SAVEPOINT carne_encolhe');
+  let done;
+  try {
+    const sel = await client.query(
       `SELECT id, installment_number, amount_due, covered_amount, status
          FROM credit_installments
         WHERE company_id = $1 AND account_id = $2 AND sale_id IS NULL
+          AND transaction_id IS NULL
           AND status IN ('pending', 'overdue')
         ORDER BY due_date DESC, installment_number DESC
         FOR UPDATE`,
       [companyId, accountId]
     );
-    if (!open.length) return null;
-
+    const open = (sel && sel.rows) || [];
     const changed = [];
     for (const inst of open) {
       if (remaining <= EPS) break;
@@ -89,10 +94,17 @@ async function shrinkMergedCarne(client, {
         remaining = 0;
       }
     }
-    return changed;
-  }, null);
+    done = changed;
+    await client.query('RELEASE SAVEPOINT carne_encolhe');
+  } catch (e) {
+    if (e && (e.code === '42P01' || e.code === '42703')) {
+      await client.query('ROLLBACK TO SAVEPOINT carne_encolhe');
+      return null;
+    }
+    throw e;
+  }
 
-  if (!done) return null;
+  if (!done.length) return null;
 
   const requested = round2(amount);
   const shrunk = round2(requested - remaining);

@@ -237,50 +237,52 @@ function resolveOrigins(ctx, rawIds) {
 }
 
 /**
- * Confere o razao: as parcelas vivas de um carne de origem nao podem passar do
- * que o razao dele reconhece (debitos - estornos, por conta). Se passam, o
- * carne tem parcela orfa (venda cancelada ou devolvida depois de uma juncao ou
- * renegociacao antiga) e juntar espalharia o erro para o carne novo.
- * O grupo sem carne nao entra (nao ha razao por conta para comparar).
- * Usado por preview e apply -- as mesmas recusas nos dois.
+ * Confere o razao pelo CLIENTE (nao por carne): as parcelas abertas dele nao
+ * podem passar do saldo do razao alem do que se explica por
+ *   - juros: parcelas da venda que somam mais que o debito dela (a venda com
+ *     juros parcela o total com juros e o razao guarda o principal);
+ *   - credito de devolucao: devolucao de venda ja paga vira credito no razao
+ *     sem baixar parcela.
+ * "Parcelar saldo" (cronograma num carne, debito em outro ou sem conta) fecha
+ * por cliente e por isso passa. Passar disso e parcela orfa (venda cancelada
+ * ou devolvida depois de uma juncao/renegociacao antiga): juntar espalharia o
+ * erro para o carne novo. Usado por preview e apply -- as mesmas recusas.
  */
 async function assertOriginsMatchLedger(q, { companyId, customerId, origins }) {
-  const ids = (origins || []).filter(o => o.key !== NO_ACCOUNT_KEY).map(o => o.account_id);
-  if (!ids.length) return;
-  const { rows: inst } = await q.query(
-    `SELECT account_id, COALESCE(SUM(amount_due), 0) AS total
-       FROM credit_installments
-      WHERE company_id = $1 AND customer_id = $2 AND account_id = ANY($3::uuid[])
-        AND status <> 'cancelled'
-      GROUP BY account_id`,
-    [companyId, customerId, ids]
+  if (!(origins || []).some(o => o.key !== NO_ACCOUNT_KEY)) return;
+  const excess = await installmentExcess(q, companyId, customerId);
+  if (excess <= CENT_TOLERANCE) return;
+
+  const { rows: juros } = await q.query(
+    `SELECT COALESCE(SUM(GREATEST(i.total - d.total, 0)), 0) AS juros
+       FROM (SELECT sale_id, SUM(amount_due) AS total
+               FROM credit_installments
+              WHERE company_id = $1 AND customer_id = $2 AND sale_id IS NOT NULL
+                AND status <> 'cancelled'
+              GROUP BY sale_id) i
+       JOIN (SELECT sale_id, SUM(amount) AS total
+               FROM customer_credit_transactions
+              WHERE company_id = $1 AND customer_id = $2 AND type = 'debit'
+                AND sale_id IS NOT NULL
+              GROUP BY sale_id) d ON d.sale_id = i.sale_id`,
+    [companyId, customerId]
   );
-  if (!inst || !inst.length) return;
-  const { rows: led } = await q.query(
-    `SELECT account_id,
-            COALESCE(SUM(CASE WHEN type = 'debit' THEN amount
-                              WHEN type = 'refund' THEN -amount ELSE 0 END), 0) AS total
+  const { rows: cred } = await q.query(
+    `SELECT COALESCE(SUM(amount), 0) AS credito
        FROM customer_credit_transactions
-      WHERE company_id = $1 AND customer_id = $2 AND account_id = ANY($3::uuid[])
-      GROUP BY account_id`,
-    [companyId, customerId, ids]
+      WHERE company_id = $1 AND customer_id = $2 AND type = 'refund'
+        AND payment_method = 'crediario_credito'`,
+    [companyId, customerId]
   );
-  const razao = {};
-  for (const r of led || []) razao[String(r.account_id)] = round2(parseFloat(r.total) || 0);
-  for (const o of origins) {
-    if (o.key === NO_ACCOUNT_KEY) continue;
-    const row = inst.find(r => String(r.account_id) === String(o.account_id));
-    if (!row) continue;
-    const parcelas = round2(parseFloat(row.total) || 0);
-    const noRazao = razao[String(o.account_id)] || 0;
-    if (parcelas - noRazao > CENT_TOLERANCE) {
-      throw mergeError(409, 'CARNE_DIVERGENTE',
-        `O carne "${o.name}" tem parcelas que somam mais do que a divida dele no sistema `
-        + `(parcelas R$ ${parcelas.toFixed(2)}, divida R$ ${noRazao.toFixed(2)}). `
-        + 'Isso costuma vir de uma venda cancelada depois de juntar ou renegociar. '
-        + 'Fale com o suporte da Aura antes de juntar este carne.',
-        { account_id: o.account_id, installments_total: parcelas, ledger_total: noRazao });
-    }
+  const permitido = round2((parseFloat(juros && juros[0] && juros[0].juros) || 0)
+    + (parseFloat(cred && cred[0] && cred[0].credito) || 0));
+  if (excess - permitido > CENT_TOLERANCE) {
+    throw mergeError(409, 'CARNE_DIVERGENTE',
+      'As parcelas em aberto deste cliente somam mais do que a divida dele no sistema '
+      + `(R$ ${round2(excess - permitido).toFixed(2)} a mais). `
+      + 'Isso costuma vir de uma venda cancelada depois de juntar ou renegociar. '
+      + 'Fale com o suporte da Aura antes de juntar estes carnes.',
+      { excess: round2(excess), explained: permitido });
   }
 }
 

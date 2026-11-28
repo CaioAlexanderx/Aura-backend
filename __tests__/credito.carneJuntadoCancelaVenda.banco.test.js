@@ -16,6 +16,9 @@
 //   4. parcela ja coberta nao e tocada
 //   5. juncao com carne divergente (parcela orfa) e recusada
 //   6. venda simples cancelada segue igual (sem recibo de ajuste)
+//   7. pagamento absorvido por renegociacao e depois cancelamento
+//   8-10. juncao que TEM de passar: com juros, "Parcelar saldo", carne quitado
+//        com devolucao que gerou credito
 //
 // Uma transacao revertida no afterAll -- zero residuo. NUMERIC chega como
 // string neste Pool cru: toda leitura passa por Number().
@@ -80,14 +83,14 @@ async function cliente(nome) {
 }
 
 // Venda no crediario com carne proprio (um carne por compra), como o PDV grava.
-async function venda(customerId, nome, parcelas) {
+async function venda(customerId, nome, parcelas, debito = null) {
   const accountId = uuid();
   await client.query(
     `INSERT INTO credit_accounts (id, company_id, customer_id, name, status) VALUES ($1, $2, $3, $4, 'open')`,
     [accountId, companyId, customerId, nome]
   );
   const saleId = uuid();
-  const amount = parcelas.reduce((a, b) => a + b, 0);
+  const amount = debito != null ? debito : parcelas.reduce((a, b) => a + b, 0);
   await client.query(
     `INSERT INTO sales (id, company_id, customer_id, total_amount, payment_method, status, type)
      VALUES ($1, $2, $3, $4, 'crediario', 'completed', 'sale')`,
@@ -285,5 +288,62 @@ describe('cancelar/devolver venda de carne juntado ou renegociado', () => {
     expect(r2(await abertas(c))).toBe(0);
     expect(await recibos(v.saleId)).toHaveLength(0);
     expect(r.cancelled_account_ids).toContain(v.accountId);
+  });
+
+  test('7. pagamento absorvido pela renegociacao e depois cancelamento: nada fica aberto', async () => {
+    const c = await cliente('Absorvido');
+    const v = await venda(c, 'Compra A', [100, 100]);
+    await pagar(c, 100);
+    await reschedule.applyReschedule(client, {
+      companyId, customerId: c, accountId: v.accountId, total: 100,
+      installments: 2, firstDueDate: '2027-02-10', createdBy: userId,
+    });
+    await cancelar(v.saleId);
+    expect(r2(await abertas(c))).toBe(0);
+    expect(r2(await saldo(c))).toBe(-100); // o pagamento segue no razao: credito da cliente
+  });
+
+  test('8. juncao com juros passa (parcelas somam mais que o debito)', async () => {
+    const c = await cliente('Com juros');
+    const v1 = await venda(c, 'Compra J1', [55, 55], 100); // 10 de juros
+    const v2 = await venda(c, 'Compra J2', [100]);
+    const j = await juntar(c, [v1.accountId, v2.accountId], 2);
+    expect(j.account.id).toBeTruthy();
+  });
+
+  test('9. juncao de carne do "Parcelar saldo" passa (cronograma num carne, debito sem conta)', async () => {
+    const c = await cliente('Parcelar saldo');
+    const v2 = await venda(c, 'Compra P2', [100]);
+    const accA = uuid();
+    await client.query(
+      `INSERT INTO credit_accounts (id, company_id, customer_id, name, status) VALUES ($1, $2, $3, 'Saldo', 'open')`,
+      [accA, companyId, c]);
+    await client.query(
+      `INSERT INTO customer_credit_transactions (company_id, customer_id, type, amount, source, created_by)
+       VALUES ($1, $2, 'debit', 100, 'manual', $3)`, [companyId, c, userId]);
+    for (let n = 1; n <= 2; n++) {
+      await client.query(
+        `INSERT INTO credit_installments
+           (company_id, customer_id, installment_number, total_installments, amount_due,
+            due_date, status, covered_amount, account_id)
+         VALUES ($1, $2, $3, 2, 50, CURRENT_DATE + ($3::int * 30), 'pending', 0, $4)`,
+        [companyId, c, n, accA]);
+    }
+    const j = await juntar(c, [accA, v2.accountId], 2);
+    expect(j.account.id).toBeTruthy();
+  });
+
+  test('10. juncao com carne quitado e devolucao que gerou credito passa', async () => {
+    const c = await cliente('Quitado com credito');
+    const v1 = await venda(c, 'Compra Q1', [100]);
+    const v2 = await venda(c, 'Compra Q2', [100]);
+    await client.query(`UPDATE credit_installments SET due_date = CURRENT_DATE - 5 WHERE sale_id = $1`, [v1.saleId]);
+    await pagar(c, 100); // quita a 1a parcela (a mais antiga)
+    const dev = await refund.refundCreditSale(client, {
+      companyId, saleId: v1.saleId, items: [{ sale_item_id: v1.itemId, quantity: 1 }], createdBy: userId,
+    });
+    expect(dev.credit_generated).toBe(100);
+    const j = await juntar(c, [v1.accountId, v2.accountId], 1);
+    expect(j.account.id).toBeTruthy();
   });
 });
