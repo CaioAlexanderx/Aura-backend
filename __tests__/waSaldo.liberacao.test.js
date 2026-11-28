@@ -15,6 +15,13 @@ describe('emTeste', () => {
   test('trial no futuro, sem assinatura e sem cobranca ativa', () => {
     expect(waSaldo.emTeste({ trial_ends_at: futuro }, AGORA)).toBe(true);
   });
+  test('sandbox (Aura QA) e equipe nao sao teste: seguem pelo plano', async () => {
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, is_sandbox: true }, AGORA)).toBe(false);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, dono_staff: true }, AGORA)).toBe(false);
+    const q = (extra) => ({ query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce({ rows: [{ plan: 'expansao', trial_ends_at: futuro, tem_venda: true, ...extra }] }) });
+    expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({ is_sandbox: true }) })).toMatchObject({ liberado: true, fase: 'plano' });
+    expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({ dono_staff: true }) })).toMatchObject({ liberado: true, fase: 'plano' });
+  });
   test('trial vencido, assinado ou com cobranca ativa nao e teste', () => {
     expect(waSaldo.emTeste({ trial_ends_at: passado }, AGORA)).toBe(false);
     expect(waSaldo.emTeste({ trial_ends_at: futuro, asaas_subscription_id: 'sub_1' }, AGORA)).toBe(false);

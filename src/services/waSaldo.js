@@ -73,6 +73,11 @@ function foraDoSaldo(sourceType) {
   return FORA_DO_SALDO.has(String(sourceType || ''));
 }
 
+// Decisao pendente (Nina): dojo (vertical karate) com plano Negocio e teste
+// vencido. false = como hoje (o teste vencido fecha). Mudar para true avalia a
+// vertical ANTES do teste vencido: o dojo segue com a franquia.
+const VERTICAL_ANTES_DO_TESTE_VENCIDO = false;
+
 const PLANOS_COM_FRANQUIA = new Set(['negocio', 'expansao']);
 const VERTICAIS_COM_FRANQUIA = new Set(['karate_dojo', 'karate_federation']);
 
@@ -113,6 +118,8 @@ function emTeste(r, agora = new Date()) {
   if (!r || !r.trial_ends_at) return false;
   if (!(new Date(r.trial_ends_at) > agora)) return false;
   if (r.asaas_subscription_id) return false;
+  // Sandbox (Aura QA) e equipe nao entram no saldo do teste: seguem pelo plano.
+  if (r.is_sandbox === true || r.dono_staff === true) return false;
   return String(r.billing_status || '').toLowerCase() !== 'active';
 }
 
@@ -159,6 +166,7 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   if (r.addon) origem = 'addon';
   else if (verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v)) && !(plan && PLANOS_COM_FRANQUIA.has(plan))) origem = 'vertical';
   else if (teste) origem = 'teste';
+  else if (VERTICAL_ANTES_DO_TESTE_VENCIDO && verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v))) origem = 'vertical';
   else if (testeVencido(r, agora)) origem = 'essencial';
   else if (plan && PLANOS_COM_FRANQUIA.has(plan)) origem = 'plano';
   else if (verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v))) origem = 'vertical';
