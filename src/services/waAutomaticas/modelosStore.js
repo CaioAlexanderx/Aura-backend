@@ -177,15 +177,36 @@ function montarTemplateMeta({ name, categoria, texto, botoes = null }) {
   return { name, language: 'pt_BR', category: categoria, components };
 }
 
+// O que a Meta disse, sem token: "Invalid parameter" sozinho não diz qual
+// regra; o error_subcode e o error_user_msg dizem (doc "Error codes").
+function resumoDoErroMeta(e) {
+  const m = (e && e.meta) || {};
+  return {
+    detalhe: String((e && e.message) || '').slice(0, 200),
+    meta_code: m.code != null ? m.code : null,
+    meta_subcode: m.error_subcode != null ? m.error_subcode : null,
+    meta_titulo: m.error_user_title ? String(m.error_user_title).slice(0, 200) : null,
+    meta_msg: m.error_user_msg ? String(m.error_user_msg).slice(0, 300) : null,
+    fbtrace_id: m.fbtrace_id || null,
+  };
+}
+
 async function criarNaMeta(companyId, { name, categoria, texto, botoes = null }) {
   const cred = await credenciais(companyId);
-  if (!cred) throw new ErroModelo(409, 'NAO_CONECTADO', 'Conecte o WhatsApp da loja antes de mandar texto para aprovação.');
+  if (!cred) throw new ErroModelo(409, 'NAO_CONECTADO', 'Conecte o WhatsApp da loja antes de mudar a mensagem.');
   const wa = require('../whatsapp');
   try {
     return await wa.createTemplate(cred.wabaId, cred.token, montarTemplateMeta({ name, categoria, texto, botoes }));
   } catch (e) {
-    throw new ErroModelo(502, 'META_RECUSOU',
-      'O WhatsApp não aceitou o pedido agora. Tente de novo em alguns minutos.', { detalhe: String(e.message || '').slice(0, 200) });
+    const waOutbox = require('../waOutbox');
+    const tokenMorto = waOutbox.isTokenError(e);
+    // Token recusado: a loja precisa reconectar. Marca (e avisa no sino uma vez).
+    if (tokenMorto) await waOutbox.markTokenInvalid(companyId, String(e.message || '').slice(0, 300));
+    throw new ErroModelo(502, tokenMorto ? 'PRECISA_RECONECTAR' : 'META_RECUSOU',
+      tokenMorto
+        ? 'O WhatsApp da loja precisa ser reconectado. Leva um minuto.'
+        : 'O WhatsApp não aceitou o pedido agora. Tente de novo em alguns minutos.',
+      { ...resumoDoErroMeta(e), template: name });
   }
 }
 
@@ -225,7 +246,7 @@ async function enviarTextoNovo(companyId, key, texto, { agora = Date.now() } = {
     const versoes = await carregarVersoes(companyId, [key]);
     if (versoes.some((x) => x.estado === 'PENDING')) {
       throw new ErroModelo(409, 'EM_APROVACAO',
-        'Já existe um texto desse modelo esperando a aprovação do WhatsApp. Espere a resposta para mandar outro.');
+        'Sua versão anterior ainda está ficando pronta. Dá para mudar de novo em algumas horas.');
     }
     const lim = limiteDeEdicao(versoes, agora);
     if (!lim.pode) {
@@ -306,18 +327,51 @@ async function restaurarPadrao(companyId, key) {
   return obter(companyId, key);
 }
 
-// Cria na Meta os 15 templates padrão que ainda não existem. Idempotente.
+// Os padrões cujo payload passa nas regras da Meta (modelos.problemasNaMeta).
+// Um padrão fora da regra NÃO vai para a Meta: seria recusado de novo a
+// cada rodada. Fica de fora até o texto ser corrigido no catálogo.
+function padroesForaDaRegra() {
+  const out = [];
+  for (const mod of modelosCatalogo.listar()) {
+    const tpl = montarTemplateMeta({ name: mod.template_base, categoria: mod.categoria, texto: mod.texto_padrao, botoes: mod.botoes });
+    const probs = modelosCatalogo.problemasNaMeta(tpl);
+    if (probs.length) out.push({ modelo: mod.key, template: mod.template_base, regras: probs.map((p) => p.regra) });
+  }
+  return out;
+}
+function padroesQueAMetaAceita() {
+  const fora = new Set(padroesForaDaRegra().map((x) => x.modelo));
+  return modelosCatalogo.listar().filter((m) => !fora.has(m.key));
+}
+
+// Cria na Meta os templates padrão que ainda não existem. Idempotente.
+// Um modelo recusado NÃO para os outros (antes, a primeira recusa deixava
+// os seguintes sem tentar: foi o que aconteceu com a Aura em 28/11). Só
+// para tudo quando o problema é da conexão (sem credencial ou token morto):
+// aí nenhum outro passaria.
 async function prepararPadroes(companyId) {
   const todos = modelosCatalogo.listar();
+  const foraDaRegra = padroesForaDaRegra();
+  const fora = new Set(foraDaRegra.map((x) => x.modelo));
   const existentes = await carregarEstadosDosPadroes(companyId, todos.map((x) => x.template_base));
   let criados = 0; let jaExistiam = 0;
+  const falhas = [];
   for (const mod of todos) {
     if (existentes.has(mod.template_base)) { jaExistiam++; continue; }
-    const criado = await criarNaMeta(companyId, { name: mod.template_base, categoria: mod.categoria, texto: mod.texto_padrao, botoes: mod.botoes });
-    await registrarTemplateLocal(companyId, { name: mod.template_base, categoria: mod.categoria, texto: mod.texto_padrao, criado });
-    criados++;
+    if (fora.has(mod.key)) continue;
+    try {
+      const criado = await criarNaMeta(companyId, { name: mod.template_base, categoria: mod.categoria, texto: mod.texto_padrao, botoes: mod.botoes });
+      await registrarTemplateLocal(companyId, { name: mod.template_base, categoria: mod.categoria, texto: mod.texto_padrao, criado });
+      criados++;
+    } catch (e) {
+      if (e && (e.code === 'NAO_CONECTADO' || e.code === 'PRECISA_RECONECTAR')) throw e;
+      falhas.push({ modelo: mod.key, template: mod.template_base, code: (e && e.code) || 'ERRO', ...((e && e.extra) || { detalhe: String((e && e.message) || '').slice(0, 200) }) });
+    }
   }
-  return { criados, ja_existiam: jaExistiam };
+  return {
+    criados, ja_existiam: jaExistiam, falhas,
+    fora_da_regra: foraDaRegra.filter((x) => !existentes.has(x.template)),
+  };
 }
 
 // Tira qualquer cara de token do texto antes de ir para o log.
@@ -328,39 +382,60 @@ function redigir(msg) {
     .slice(0, 200);
 }
 
+function linhaDoErroMeta(x) {
+  const partes = [];
+  if (x.meta_code != null) partes.push(`meta_code=${x.meta_code}`);
+  if (x.meta_subcode != null) partes.push(`subcode=${x.meta_subcode}`);
+  if (x.meta_titulo) partes.push(`titulo="${redigir(x.meta_titulo)}"`);
+  if (x.meta_msg) partes.push(`msg="${redigir(x.meta_msg)}"`);
+  if (x.fbtrace_id) partes.push(`fbtrace=${redigir(x.fbtrace_id)}`);
+  if (x.detalhe) partes.push(`detalhe=${redigir(x.detalhe)}`);
+  return partes.join(' ');
+}
+
 // Uma preparação por loja por vez neste processo (a conexão e a rede de
 // segurança podem cair na mesma loja ao mesmo tempo).
 const preparando = new Set();
 
 // Versão que NUNCA lança: serve à conexão do número (que não pode falhar
-// por causa disto) e à rede de segurança. Falhou? Registra sem token e
-// segue; a rede de segurança tenta de novo. Só cria modelo na Meta: não
-// toca em saldo nem em wa_outbox.
+// por causa disto) e à rede de segurança. Falhou? Registra sem token,
+// modelo a modelo, e segue; a rede de segurança tenta de novo. Só cria
+// modelo na Meta: não toca em saldo nem em wa_outbox.
 async function prepararPadroesSeguro(companyId, { origem = 'manual' } = {}) {
   if (preparando.has(companyId)) return { ok: false, pulado: true };
   preparando.add(companyId);
   try {
     const r = await prepararPadroes(companyId);
-    return { ok: true, ...r };
+    for (const f of r.falhas) {
+      console.error(`[waModelos] preparo (${origem}) modelo recusado company=${companyId} template=${f.template} code=${f.code} ${linhaDoErroMeta(f)}`);
+    }
+    if (r.fora_da_regra.length) {
+      console.warn(`[waModelos] preparo (${origem}) company=${companyId} fora da regra da Meta (texto a corrigir): `
+        + r.fora_da_regra.map((x) => `${x.template}[${x.regras.join(',')}]`).join(' '));
+    }
+    return { ok: r.falhas.length === 0, ...r };
   } catch (e) {
-    const det = e && e.extra && e.extra.detalhe ? ` detalhe=${redigir(e.extra.detalhe)}` : '';
-    console.error(`[waModelos] preparo (${origem}) falhou company=${companyId} code=${(e && e.code) || '-'}: ${redigir(e && e.message)}${det}`);
+    const extra = (e && e.extra) || {};
+    console.error(`[waModelos] preparo (${origem}) falhou company=${companyId} code=${(e && e.code) || '-'}: ${redigir(e && e.message)} ${linhaDoErroMeta(extra)}`.trim());
     return { ok: false, erro: (e && e.code) || 'ERRO' };
   } finally {
     preparando.delete(companyId);
   }
 }
 
-// Lojas conectadas a que ainda falta criar algum dos 15 modelos padrão
-// (sem linha em wa_templates). Modelo PENDING na Meta já tem linha, então
-// não entra aqui: não adianta recriar enquanto a Meta decide.
+// Lojas conectadas a que ainda falta criar algum dos modelos padrão que a
+// Meta aceita (sem linha em wa_templates). Modelo PENDING na Meta já tem
+// linha, então não entra aqui: não adianta recriar enquanto a Meta decide.
+// Loja marcada "precisa reconectar" também fica de fora: com o token
+// morto, toda tentativa seria recusada.
 async function empresasComPadroesFaltando(limite = 20) {
-  const nomes = modelosCatalogo.listar().map((x) => x.template_base);
+  const nomes = padroesQueAMetaAceita().map((x) => x.template_base);
   try {
     const { rows } = await db.query(
       `-- wa:modelos-faltando
        SELECT c.id FROM companies c
         WHERE c.wa_waba_id IS NOT NULL AND c.wa_access_token IS NOT NULL
+          AND c.wa_token_invalid_at IS NULL
           AND (SELECT COUNT(DISTINCT t.name) FROM wa_templates t
                 WHERE t.company_id = c.id AND t.language = 'pt_BR' AND t.name = ANY($1::text[])) < $2
         ORDER BY c.wa_connected_at NULLS LAST
@@ -387,15 +462,16 @@ async function prepararPendentes({ limite = 20 } = {}) {
 }
 
 // ── Aprovação (webhook / sync) ───────────────────────────────
+// Motivo em português simples para a lojista: sem Meta, template ou aprovação.
 const MOTIVOS = {
-  TAG_CONTENT_MISMATCH: 'o texto parece propaganda',
-  INVALID_FORMAT: 'o formato do texto não foi aceito (campo roxo no começo ou no fim do texto)',
-  ABUSIVE_CONTENT: 'o texto foi considerado ofensivo',
-  SCAM: 'o texto foi considerado suspeito',
+  TAG_CONTENT_MISMATCH: 'o texto ficou com cara de propaganda',
+  INVALID_FORMAT: 'um campo roxo ficou no começo ou no fim do texto',
+  ABUSIVE_CONTENT: 'o WhatsApp achou o texto ofensivo',
+  SCAM: 'o WhatsApp achou o texto suspeito',
 };
 function frasePorMotivo(reason) {
   const k = String(reason || '').toUpperCase();
-  return MOTIVOS[k] || 'o texto não passou na revisão';
+  return MOTIVOS[k] || 'o WhatsApp pediu um ajuste no texto';
 }
 
 // Chamado por waOutbox.applyTemplateStatus a cada mudança de status.
@@ -423,22 +499,28 @@ async function onTemplateStatus(companyId, { name, status, reason = null }, { no
   return { ...linha, estado: st };
 }
 
+// Nome da automática como a lojista vê na tela (sino: 'Sua mensagem do Aniversário...').
+const NOME_DA_AUTOMATICA = Object.freeze({ aniversario: 'Aniversário', venda_mais: 'Venda+', crediario: 'Crediário' });
+
 async function avisarNoSino(companyId, linha, st, reason) {
   const mod = modelosCatalogo.obter(linha.modelo);
   const titulo = mod ? mod.titulo : 'mensagem';
+  const automaticaNome = (mod && NOME_DA_AUTOMATICA[mod.automatica]) || 'WhatsApp';
   const lojaEvents = require('../lojaEvents');
   if (st === 'APPROVED') {
-    return lojaEvents.emitLojaEvent('loja_wa_modelo_aprovado', { company_id: companyId, modelo_titulo: titulo },
+    return lojaEvents.emitLojaEvent('loja_wa_modelo_aprovado',
+      { company_id: companyId, modelo_titulo: titulo, automatica_nome: automaticaNome },
       { dedupeSuffix: linha.id });
   }
-  return lojaEvents.emitLojaEvent('loja_wa_modelo_reprovado', { company_id: companyId, modelo_titulo: titulo, motivo: frasePorMotivo(reason) },
+  return lojaEvents.emitLojaEvent('loja_wa_modelo_reprovado',
+    { company_id: companyId, modelo_titulo: titulo, automatica_nome: automaticaNome, motivo: frasePorMotivo(reason) },
     { dedupeSuffix: linha.id });
 }
 
 module.exports = {
   ErroModelo, LIMITE_24H, LIMITE_30D,
   carregarVersoes, limiteDeEdicao, montarEstado, listar, obter, resolverParaEnvio,
-  montarTemplateMeta, enviarTextoNovo, restaurarPadrao, prepararPadroes,
+  montarTemplateMeta, enviarTextoNovo, restaurarPadrao, prepararPadroes, padroesForaDaRegra, padroesQueAMetaAceita,
   prepararPadroesSeguro, empresasComPadroesFaltando, prepararPendentes,
   onTemplateStatus, frasePorMotivo,
 };

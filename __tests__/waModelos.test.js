@@ -19,6 +19,7 @@ const COMPANY = '11111111-1111-1111-1111-111111111111';
 const antes = catalogo.obter('cred_antes');
 const oferta = catalogo.obter('cred_oferta');
 const checkDe = (r, id) => r.checks.find((c) => c.id === id);
+const PENDENTES_DE_TEXTO = ['aniv_direto_sem', 'venda_sumindo_com', 'venda_sumiu_com'];
 
 describe('catálogo', () => {
   test('são 15 modelos, cada um com template_base único e categoria certa', () => {
@@ -33,19 +34,35 @@ describe('catálogo', () => {
     expect(catalogo.obter('aniv_depois')).toBeNull();
   });
 
-  test('todo texto padrão passa na própria validação', () => {
+  // Os 3 textos que terminam num campo seguido só de ponto ("{Validade}.")
+  // esperam texto novo aprovado pela Nina (28/11). Até lá falham SÓ nesta regra.
+  test('todo texto padrão passa na própria validação (menos os 3 que esperam texto novo)', () => {
     for (const m of catalogo.MODELOS) {
       const r = catalogo.validar(m, m.texto_padrao);
-      expect({ key: m.key, ok: r.ok, falhas: r.checks.filter((c) => !c.ok) }).toEqual({ key: m.key, ok: true, falhas: [] });
+      const falhas = r.checks.filter((c) => !c.ok).map((c) => c.id);
+      expect({ key: m.key, falhas }).toEqual({ key: m.key, falhas: PENDENTES_DE_TEXTO.includes(m.key) ? ['termina'] : [] });
     }
   });
 });
 
 describe('validação do Editor', () => {
-  test('termina em campo: barra e sugere ponto final', () => {
+  test('termina em campo: barra, mesmo com ponto depois (a Meta recusou "{{2}}." em 28/11)', () => {
     const r = catalogo.validar(antes, 'Oi, {Nome}. Sua parcela vence {Vencimento}: {Valor}');
     expect(r.ok).toBe(false);
-    expect(checkDe(r, 'termina')).toMatchObject({ ok: false, correcao: 'PONTO_FINAL' });
+    expect(checkDe(r, 'termina').ok).toBe(false);
+    // Pôr um ponto final não resolve: não há mais essa correção.
+    expect(checkDe(r, 'termina').correcao).toBeUndefined();
+    expect(checkDe(catalogo.validar(antes, 'Oi, {Nome}. Sua parcela vence {Vencimento}: {Valor}.'), 'termina').ok).toBe(false);
+    expect(checkDe(catalogo.validar(antes, 'Oi, {Nome}. Vence {Valor}!  '), 'termina').ok).toBe(false);
+    expect(checkDe(catalogo.validar(antes, 'Oi, {Nome}. Vence {Valor} hoje.'), 'termina').ok).toBe(true);
+  });
+
+  test('começa em campo depois de pontuação também barra', () => {
+    expect(checkDe(catalogo.validar(antes, '"{Nome}", sua parcela vence hoje.'), 'comeca').ok).toBe(false);
+  });
+
+  test('dois campos só com espaço entre eles também são colados', () => {
+    expect(checkDe(catalogo.validar(antes, 'Oi, {Nome}. Parcela {Parcela} {Valor} vence hoje.'), 'colados').ok).toBe(false);
   });
 
   test('começa em campo: barra', () => {
@@ -165,7 +182,7 @@ describe('texto novo só vale depois de aprovado', () => {
     await store.onTemplateStatus(COMPANY, { name: 'aura_cred_antes_pix_v1', status: 'APPROVED' });
     expect(lojaEvents.emitLojaEvent).toHaveBeenCalledWith(
       'loja_wa_modelo_aprovado',
-      expect.objectContaining({ company_id: COMPANY, modelo_titulo: 'Antes do vencimento' }),
+      expect.objectContaining({ company_id: COMPANY, modelo_titulo: 'Antes do vencimento', automatica_nome: 'Crediário' }),
       { dedupeSuffix: 'v-1' }
     );
     expect((await store.resolverParaEnvio(COMPANY, 'cred_antes')).templateName).toBe('aura_cred_antes_pix_v1');
@@ -175,7 +192,7 @@ describe('texto novo só vale depois de aprovado', () => {
     await store.onTemplateStatus(COMPANY, { name: 'aura_cred_antes_pix_v1', status: 'REJECTED', reason: 'TAG_CONTENT_MISMATCH' });
     expect(lojaEvents.emitLojaEvent).toHaveBeenCalledWith(
       'loja_wa_modelo_reprovado',
-      expect.objectContaining({ motivo: expect.stringMatching(/propaganda/) }),
+      expect.objectContaining({ motivo: expect.stringMatching(/propaganda/), automatica_nome: 'Crediário' }),
       { dedupeSuffix: 'v-1' }
     );
     const item = await store.obter(COMPANY, 'cred_antes');

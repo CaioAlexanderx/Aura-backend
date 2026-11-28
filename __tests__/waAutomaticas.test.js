@@ -18,6 +18,7 @@ jest.mock('../src/services/waOutbox', () => ({
   },
   simulate: jest.fn(),
   enqueue: jest.fn(),
+  loadGuardaDaConexao: jest.fn().mockResolvedValue(null),
   decryptToken: (t) => t,
   applyTemplateStatus: jest.fn(),
 }));
@@ -360,6 +361,15 @@ describe('envio da automática (Venda+)', () => {
     prepararEnvio({ candidatos, usadasVenda: 3 });
     const r = await executor.rodar(COMPANY, 'venda_mais', { hoje: '2026-12-01' });
     expect(r.enfileiradas).toBe(1);
+  });
+
+  test('conexão marcada "precisa reconectar": nada é enfileirado nem simulado (sem saldo)', async () => {
+    prepararEnvio({ candidatos: [cli(1, { dias_sem_comprar: 40 })] });
+    waOutbox.loadGuardaDaConexao.mockResolvedValueOnce('PRECISA_RECONECTAR');
+    const r = await executor.rodar(COMPANY, 'venda_mais', { hoje: '2026-12-01' });
+    expect(r).toEqual({ enfileiradas: 0, guardadas: 0, puladas: {}, parou_por: 'PRECISA_RECONECTAR' });
+    expect(waOutbox.enqueue).not.toHaveBeenCalled();
+    expect(waOutbox.simulate).not.toHaveBeenCalled();
   });
 
   test('parte esgotada: nada é enfileirado', async () => {

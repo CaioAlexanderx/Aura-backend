@@ -358,6 +358,11 @@ async function rodar(companyId, key, { hoje = publico.hojeBRT(), segmento = null
   const linhas = await auto.lerLinhas(companyId);
   const linha = linhas.get(key);
   if (!ignorarLigada && !(linha && linha.ligada)) return { enfileiradas: 0, guardadas: 0, puladas: {}, parou_por: 'DESLIGADA' };
+  // Conexão marcada "precisa reconectar" (token recusado pela Meta): nada
+  // entra na fila e nenhum saldo é reservado até a loja reconectar.
+  if (await waOutbox.loadGuardaDaConexao(companyId) === 'PRECISA_RECONECTAR') {
+    return { enfileiradas: 0, guardadas: 0, puladas: {}, parou_por: 'PRECISA_RECONECTAR' };
+  }
   const config = auto.normalizarConfig(key, linha && linha.config, segmento ? { segmento } : null);
   const loja = await mkt.loadStoreName(companyId);
   let out;
