@@ -195,7 +195,9 @@ test('loja sem promocao: GET /products e variantes iguais, so com os campos novo
   const NOTA = ['nota_fiscal'];
   // 14/11/2026 (CP6 da revisao de cores): os nomes de cor das variantes, para a busca
   const CORES = ['variant_color_names'];
-  expect(Object.keys(p).sort()).toEqual([...ANTES, ...NOVOS, ...NFSE, ...NOTA, ...CORES].sort());
+  // 28/11/2026 (Condicional): a peca sob encomenda nao sai em condicional.
+  const COND = ['sob_encomenda'];
+  expect(Object.keys(p).sort()).toEqual([...ANTES, ...NOVOS, ...NFSE, ...NOTA, ...CORES, ...COND].sort());
   expect(p.nota_fiscal).toBeNull();
   expect(p).toMatchObject({ price: 59.9, promo_price: null, promo_starts_at: null, promo_ends_at: null, em_promocao: false, preco_efetivo: 59.9 });
 
