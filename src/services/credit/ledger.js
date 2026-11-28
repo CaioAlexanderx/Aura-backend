@@ -1040,13 +1040,6 @@ async function cancelCreditSale(client, { companyId, saleId }) {
   );
   const customerId = saleRows[0]?.customer_id;
 
-  // Mesma trava por cliente da juncao e da renegociacao (creditMerge.js,
-  // creditReschedule.js): sem ela, cancelar e juntar travam as linhas em
-  // ordem invertida (deadlock 40P01).
-  if (customerId) {
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
-  }
-
   // 10/10/2026: RETURNING * (e nao "RETURNING account_id") de proposito -- a
   // coluna pode faltar em deploy parcial e o cancelamento nao pode quebrar por
   // isso. Serve para saber de qual carne a venda saiu (ver o fim da funcao).
@@ -1143,6 +1136,13 @@ async function _shrinkMergedCarnes(client, { companyId, customerId, saleId, debi
     porConta[d.account_id] = (porConta[d.account_id] || 0) + (parseFloat(d.amount) || 0);
   }
   const out = [];
+  // Mesma trava por cliente da juncao e da renegociacao (creditMerge.js,
+  // creditReschedule.js): evita travar as parcelas em ordem invertida
+  // (deadlock 40P01). So quando ha carne com debito desta venda; venda sem
+  // carne nao ganha query nova.
+  if (Object.keys(porConta).length) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
+  }
   for (const accountId of Object.keys(porConta)) {
     let amount = porConta[accountId];
     if (!(amount > 0.005)) continue;
