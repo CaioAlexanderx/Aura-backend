@@ -73,11 +73,6 @@ function foraDoSaldo(sourceType) {
   return FORA_DO_SALDO.has(String(sourceType || ''));
 }
 
-// Decisao pendente (Nina): dojo (vertical karate) com plano Negocio e teste
-// vencido. false = como hoje (o teste vencido fecha). Mudar para true avalia a
-// vertical ANTES do teste vencido: o dojo segue com a franquia.
-const VERTICAL_ANTES_DO_TESTE_VENCIDO = false;
-
 const PLANOS_COM_FRANQUIA = new Set(['negocio', 'expansao']);
 const VERTICAIS_COM_FRANQUIA = new Set(['karate_dojo', 'karate_federation']);
 
@@ -114,9 +109,22 @@ function schemaMissing(e) {
 // Em teste (trial): data de fim no futuro, sem assinatura e sem cobranca
 // ativa (mesma conta do trialRegra.SQL_INICIAR). Quem assina sai do teste
 // na hora e cai na franquia do plano.
+// Fim do teste: trial_ends_at; sem data, billing_status 'trial' termina em
+// created_at + TETO_DIAS do cadastro (services/trialRegra, 15 dias). 'active'
+// ou 'overdue' sem data sao pagantes (null).
+function fimDoTeste(r) {
+  if (!r) return null;
+  if (r.trial_ends_at) return new Date(r.trial_ends_at);
+  if (String(r.billing_status || '').toLowerCase() !== 'trial' || !r.created_at) return null;
+  const t = new Date(r.created_at).getTime();
+  if (!Number.isFinite(t)) return null;
+  return new Date(t + require('./trialRegra').TETO_DIAS * 86400000);
+}
+
 function emTeste(r, agora = new Date()) {
-  if (!r || !r.trial_ends_at) return false;
-  if (!(new Date(r.trial_ends_at) > agora)) return false;
+  const fim = fimDoTeste(r);
+  if (!fim) return false;
+  if (!(fim > agora)) return false;
   if (r.asaas_subscription_id) return false;
   // Sandbox (Aura QA) e equipe nao entram no saldo do teste: seguem pelo plano.
   if (r.is_sandbox === true || r.dono_staff === true) return false;
@@ -129,7 +137,8 @@ function emTeste(r, agora = new Date()) {
 // O Caixa segue vendendo (Caixa vivo apos o trial); so o WhatsApp para.
 function testeVencido(r, agora = new Date()) {
   if (!r || String(r.billing_status || '').toLowerCase() !== 'trial') return false;
-  if (!r.trial_ends_at || !(new Date(r.trial_ends_at) < agora)) return false;
+  const fim = fimDoTeste(r);
+  if (!fim || !(fim < agora)) return false;
   if (r.asaas_subscription_id) return false;
   if (r.custom_subscription_value !== null && r.custom_subscription_value !== undefined) return false;
   if (r.is_sandbox === true || r.dono_staff === true) return false;
@@ -140,10 +149,28 @@ function testeVencido(r, agora = new Date()) {
 // diferente de 'trial'); add-on de teste segue a regra do teste (Nina, 28/11).
 // Empresa: plano/vertical/add-on (quem tem franquia que renova), cota
 // excepcional e qualidade do numero — uma consulta so, pelo runner.
+async function lerLinhaDaMatriz(runner, matrizId) {
+  const { rows } = await runner.query(
+    `-- wa:saldo-matriz
+     SELECT c.plan, c.trial_ends_at, c.billing_status, c.asaas_subscription_id,
+            c.custom_subscription_value, c.created_at, c.is_sandbox, c.trial_started_by_sale_at,
+            COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false) AS dono_staff,
+            EXISTS (SELECT 1 FROM sales sv WHERE sv.company_id = c.id) AS tem_venda,
+            EXISTS (SELECT 1 FROM company_addons a
+                     WHERE a.company_id = c.id AND a.addon_key = 'whatsapp_auto'
+                       AND a.status = 'active'
+                       AND COALESCE(a.price_cents, 0) > 0
+                       AND COALESCE(a.source, '') <> 'trial') AS addon
+       FROM companies c WHERE c.id = $1 LIMIT 1`,
+    [matrizId]
+  );
+  return rows[0] || null;
+}
+
 async function lerEmpresa(runner, companyId, agora = new Date()) {
   const { rows } = await runner.query(
     `-- wa:saldo-empresa
-     SELECT c.plan, c.vertical_active, c.vertical,
+     SELECT c.billing_owner_company_id, c.created_at, c.plan, c.vertical_active, c.vertical,
             c.wa_marketing_quota, c.wa_quality_rating, c.wa_paused_reason,
             c.trial_ends_at, c.billing_status, c.asaas_subscription_id,
             c.trial_started_by_sale_at, c.custom_subscription_value, c.is_sandbox,
@@ -157,19 +184,38 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
        FROM companies c WHERE c.id = $1 LIMIT 1`,
     [companyId]
   );
-  const r = rows[0];
+  let r = rows[0];
   if (!r) throw Object.assign(new Error('empresa nao encontrada'), { code: 'EMPRESA_AUSENTE' });
+  // Filial cobrada pela matriz (billing_owner_company_id, ex.: segundo CNPJ
+  // com 50%): herda a SITUACAO da matriz (plano, teste, assinatura, add-on);
+  // numero, qualidade, cota e vendas continuam os da propria loja.
+  if (r.billing_owner_company_id && String(r.billing_owner_company_id) !== String(companyId)) {
+    const m = await lerLinhaDaMatriz(runner, r.billing_owner_company_id);
+    if (m) {
+      r = {
+        ...r,
+        plan: m.plan, trial_ends_at: m.trial_ends_at, billing_status: m.billing_status,
+        asaas_subscription_id: m.asaas_subscription_id, custom_subscription_value: m.custom_subscription_value,
+        created_at: m.created_at,
+        is_sandbox: r.is_sandbox === true || m.is_sandbox === true,
+        dono_staff: r.dono_staff === true || m.dono_staff === true,
+        addon: r.addon || m.addon,
+        tem_venda: r.tem_venda || m.tem_venda,
+        trial_started_by_sale_at: r.trial_started_by_sale_at || m.trial_started_by_sale_at,
+      };
+    }
+  }
   const plan = r.plan ? String(r.plan).toLowerCase() : null;
   const verticais = [r.vertical_active, r.vertical].map((v) => (v ? String(v).toLowerCase() : null));
   const teste = emTeste(r, agora);
   let origem = 'essencial';
   if (r.addon) origem = 'addon';
-  else if (verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v)) && !(plan && PLANOS_COM_FRANQUIA.has(plan))) origem = 'vertical';
+  // Dojo/federacao (vertical karate): avaliado ANTES do teste e do teste
+  // vencido; fica como hoje, inclusive Dojo com plano Negocio e teste vencido.
+  else if (verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v))) origem = 'vertical';
   else if (teste) origem = 'teste';
-  else if (VERTICAL_ANTES_DO_TESTE_VENCIDO && verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v))) origem = 'vertical';
   else if (testeVencido(r, agora)) origem = 'essencial';
   else if (plan && PLANOS_COM_FRANQUIA.has(plan)) origem = 'plano';
-  else if (verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v))) origem = 'vertical';
   const primeiraVenda = !!(r.tem_venda || r.trial_started_by_sale_at);
   const cota = r.wa_marketing_quota === null || r.wa_marketing_quota === undefined
     ? null : Number(r.wa_marketing_quota);
@@ -179,7 +225,7 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
     origem,
     // Teste: o saldo so existe depois da 1a venda concluida no Caixa.
     primeiraVenda,
-    testeAte: teste && r.trial_ends_at ? new Date(r.trial_ends_at).toISOString() : null,
+    testeAte: teste && fimDoTeste(r) ? fimDoTeste(r).toISOString() : null,
     cotaNovidades: Number.isInteger(cota) && cota >= 0 ? cota : null,
     emAtencao: rating === 'YELLOW' || rating === 'RED' || !!r.wa_paused_reason,
     motivoAtencao: rating === 'YELLOW' || rating === 'RED' ? 'QUALIDADE'
@@ -483,6 +529,6 @@ async function devolver({ outboxId = null, companyId = null, refKey = null } = {
 
 module.exports = {
   BUCKETS, FRANQUIA_MENSAL, BOAS_VINDAS, SALDO_TESTE, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
-  ativo, isento, emTeste, testeVencido, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
-  getSaldos, restante, reservar, reservarAvulso, devolver,
+  ativo, isento, emTeste, testeVencido, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
+  getSaldos, lerEmpresa, restante, reservar, reservarAvulso, devolver,
 };

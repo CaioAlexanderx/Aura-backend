@@ -102,3 +102,52 @@ describe('lerLiberacao', () => {
     expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner })).toBeNull();
   });
 });
+
+describe('dojo, teste sem data e filial da matriz (decisoes da Nina)', () => {
+  const q = (linha, matriz) => {
+    const m = jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce({ rows: [linha] });
+    if (matriz) m.mockResolvedValueOnce({ rows: [matriz] });
+    return { query: m };
+  };
+
+  test('dojo Negocio com teste vencido fica na vertical (franquia, nao fecha)', async () => {
+    const run = q({ plan: 'negocio', vertical: 'karate_dojo', billing_status: 'trial', trial_ends_at: passado });
+    expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: run })).toMatchObject({ liberado: true, fase: 'plano' });
+    const e = await waSaldo.lerEmpresa(q({ plan: 'negocio', vertical: 'karate_dojo', billing_status: 'trial', trial_ends_at: passado }), 'c', AGORA);
+    expect(e.origem).toBe('vertical');
+  });
+
+  test('trial sem data: fim = created_at + 15 dias do cadastro (trialRegra.TETO_DIAS)', () => {
+    const TETO = require('../src/services/trialRegra').TETO_DIAS;
+    const criada = new Date(AGORA.getTime() - 20 * 86400000).toISOString();
+    expect(waSaldo.fimDoTeste({ billing_status: 'trial', created_at: criada }).getTime())
+      .toBe(new Date(criada).getTime() + TETO * 86400000);
+    expect(waSaldo.testeVencido({ billing_status: 'trial', created_at: criada }, AGORA)).toBe(true);
+    const recente = new Date(AGORA.getTime() - 3 * 86400000).toISOString();
+    expect(waSaldo.emTeste({ billing_status: 'trial', created_at: recente }, AGORA)).toBe(true);
+  });
+
+  test('active ou overdue sem data sao pagantes', () => {
+    const criada = new Date(AGORA.getTime() - 90 * 86400000).toISOString();
+    for (const billing_status of ['active', 'overdue']) {
+      expect(waSaldo.fimDoTeste({ billing_status, created_at: criada })).toBeNull();
+      expect(waSaldo.testeVencido({ billing_status, created_at: criada }, AGORA)).toBe(false);
+      expect(waSaldo.emTeste({ billing_status, created_at: criada }, AGORA)).toBe(false);
+    }
+  });
+
+  test('filial de matriz pagante herda a matriz: franquia cheia, nao saldo 0', async () => {
+    const filial = { billing_owner_company_id: 'matriz', plan: 'essencial', billing_status: 'trial', trial_ends_at: passado };
+    const matriz = { plan: 'negocio', billing_status: 'active', asaas_subscription_id: 'sub_m', trial_ends_at: null };
+    const e = await waSaldo.lerEmpresa(q(filial, matriz), 'filial', AGORA);
+    expect(e.origem).toBe('plano');
+    expect(e.renova).toBe(true);
+    expect(await waSaldo.lerLiberacao('filial', { agora: AGORA, runner: q(filial, matriz) })).toMatchObject({ liberado: true, fase: 'plano' });
+  });
+
+  test('filial de matriz com teste vencido sem assinatura fecha junto com a matriz', async () => {
+    const filial = { billing_owner_company_id: 'matriz', plan: 'negocio', billing_status: 'active' };
+    const matriz = { plan: 'negocio', billing_status: 'trial', trial_ends_at: passado };
+    expect(await waSaldo.lerLiberacao('filial', { agora: AGORA, runner: q(filial, matriz) })).toMatchObject({ liberado: false, fase: 'fechado' });
+  });
+});
