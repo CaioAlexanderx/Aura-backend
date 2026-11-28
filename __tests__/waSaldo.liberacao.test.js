@@ -117,8 +117,8 @@ describe('dojo, teste sem data e filial da matriz (decisoes da Nina)', () => {
     expect(e.origem).toBe('vertical');
   });
 
-  test('trial sem data: fim = created_at + 15 dias do cadastro (trialRegra.TETO_DIAS)', () => {
-    const TETO = require('../src/services/trialRegra').TETO_DIAS;
+  test('trial sem data: fim = created_at + 14 dias', () => {
+    const TETO = 14;
     const criada = new Date(AGORA.getTime() - 20 * 86400000).toISOString();
     expect(waSaldo.fimDoTeste({ billing_status: 'trial', created_at: criada }).getTime())
       .toBe(new Date(criada).getTime() + TETO * 86400000);

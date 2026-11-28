@@ -110,15 +110,18 @@ function schemaMissing(e) {
 // ativa (mesma conta do trialRegra.SQL_INICIAR). Quem assina sai do teste
 // na hora e cai na franquia do plano.
 // Fim do teste: trial_ends_at; sem data, billing_status 'trial' termina em
-// created_at + TETO_DIAS do cadastro (services/trialRegra, 15 dias). 'active'
+// created_at + 14 dias (decisao da Nina, 28/11; o teto do cadastro self-service
+// em services/trialRegra e 15). 'active'
 // ou 'overdue' sem data sao pagantes (null).
+const DIAS_TESTE_SEM_DATA = 14;
+
 function fimDoTeste(r) {
   if (!r) return null;
   if (r.trial_ends_at) return new Date(r.trial_ends_at);
   if (String(r.billing_status || '').toLowerCase() !== 'trial' || !r.created_at) return null;
   const t = new Date(r.created_at).getTime();
   if (!Number.isFinite(t)) return null;
-  return new Date(t + require('./trialRegra').TETO_DIAS * 86400000);
+  return new Date(t + DIAS_TESTE_SEM_DATA * 86400000);
 }
 
 function emTeste(r, agora = new Date()) {
