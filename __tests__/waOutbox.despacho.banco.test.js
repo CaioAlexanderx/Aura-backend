@@ -71,8 +71,8 @@ beforeAll(async () => {
   await limpar();
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture Despacho')`,
     [ID.dono, `fixture-${ID.dono}@example.test`]);
-  await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan)
-           VALUES ($1, $2, 'Despacho Loja', 'Despacho Loja', 'negocio')`, [ID.loja, ID.dono]);
+  await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status)
+           VALUES ($1, $2, 'Despacho Loja', 'Despacho Loja', 'negocio', 'active')`, [ID.loja, ID.dono]);
   await q(`INSERT INTO wa_templates (company_id, name, language, status) VALUES ($1, 'parcela_lembrete', 'pt_BR', 'APPROVED')`, [ID.loja]);
 });
 

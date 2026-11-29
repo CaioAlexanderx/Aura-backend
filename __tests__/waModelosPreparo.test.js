@@ -29,7 +29,7 @@ const job = require('../src/jobs/waModelosPreparoJob');
 
 const COMPANY = 'company-uuid-wa-modelos';
 const TOTAL = catalogo.listar().length;
-// Os 3 padrões fora da regra da Meta (texto termina em variável) não vão para a Meta.
+// Padrão fora da regra da Meta não vai para a Meta (desde 28/11 nenhum está fora).
 const VALIDOS = store.padroesQueAMetaAceita().length;
 const token = jwt.sign({ id: 'user-admin', role: 'admin', plan: 'essencial' }, 'aura-test-secret-2026', { expiresIn: '1h' });
 const flush = () => new Promise((r) => setImmediate(r));
@@ -221,16 +221,34 @@ describe('recusa da Meta, modelo a modelo (28/11)', () => {
     expect(log).not.toMatch(/EAAsegredo/);
   });
 
-  test('os 3 fora da regra nunca vão para a Meta e aparecem no aviso do log', async () => {
+  test('com os textos de 28/11 os 15 vão para a Meta e nenhum fica fora da regra', async () => {
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     const { estado } = simular({ templates: { [COMPANY]: new Map() } });
     applySpy.mockImplementation(async (cid, { name, status }) => { estado[cid].set(name, status); });
     wa.createTemplate.mockResolvedValue({ id: '1', status: 'PENDING' });
     const r = await store.prepararPadroesSeguro(COMPANY);
     expect(r.ok).toBe(true);
-    const enviados = wa.createTemplate.mock.calls.map((c) => c[2].name);
-    ['aura_aniv_direto_sem', 'aura_venda_sumindo_com', 'aura_venda_sumiu_com'].forEach((n) => expect(enviados).not.toContain(n));
-    expect(r.fora_da_regra.map((x) => x.template).sort()).toEqual(['aura_aniv_direto_sem', 'aura_venda_sumindo_com', 'aura_venda_sumiu_com']);
+    expect(r.fora_da_regra).toEqual([]);
+    expect(wa.createTemplate).toHaveBeenCalledTimes(TOTAL);
+    ['aura_aniv_direto_sem', 'aura_venda_sumindo_com', 'aura_venda_sumiu_com']
+      .forEach((n) => expect(wa.createTemplate.mock.calls.map((c) => c[2].name)).toContain(n));
+    expect(console.warn).not.toHaveBeenCalled();
+  });
+
+  test('um padrão fora da regra nunca vai para a Meta e aparece no aviso do log', async () => {
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const real = catalogo.problemasNaMeta;
+    jest.spyOn(catalogo, 'problemasNaMeta').mockImplementation((tpl) => (
+      tpl.name === 'aura_aniv_direto_sem' ? [{ regra: 'variavel_no_fim', detalhe: 'teste' }] : real(tpl)
+    ));
+    const { estado } = simular({ templates: { [COMPANY]: new Map() } });
+    applySpy.mockImplementation(async (cid, { name, status }) => { estado[cid].set(name, status); });
+    wa.createTemplate.mockResolvedValue({ id: '1', status: 'PENDING' });
+    const r = await store.prepararPadroesSeguro(COMPANY);
+    expect(r.ok).toBe(true);
+    expect(wa.createTemplate.mock.calls.map((c) => c[2].name)).not.toContain('aura_aniv_direto_sem');
+    expect(wa.createTemplate).toHaveBeenCalledTimes(TOTAL - 1);
+    expect(r.fora_da_regra).toEqual([{ modelo: 'aniv_direto_sem', template: 'aura_aniv_direto_sem', regras: ['variavel_no_fim'] }]);
     expect(console.warn.mock.calls.map((c) => c.join(' ')).join('\n')).toMatch(/fora da regra da Meta/);
   });
 

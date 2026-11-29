@@ -87,7 +87,7 @@ Essas quatro decidem para onde vai dinheiro ou parcela numa escrita. Trocar qual
   - `reschedule.js:325`;
   - `undoManualEntry.js:235`;
   - `undoPayment.js:308`.
-- ⏸ `refund.js:409` e `mergeCarnes.js:465`: são arquivos do Aura-backend#1164, aberto noutro agente. Trocar uma linha em cada um depois do merge dele.
+- ✅ `refund.js:437` (devolução) e `mergeCarnes.js:586` (junção), trocados depois do merge do Aura-backend#1164 (bd4f99fe).
 
 ### Alarme
 - `src/services/credit/integrity.js:43`: alarme antigo, "parcela aberta acima do razão". Fica.
@@ -119,7 +119,7 @@ Essas quatro decidem para onde vai dinheiro ou parcela numa escrita. Trocar qual
 
 ## 4. A função única
 
-Ela fica na view `customer_credit_conta` (migration 478) e em `src/services/credit/conta.js` (`contaDoCliente`, `saldo`), por (empresa, cliente). A view tem as mesmas colunas da `customer_credit_balances`, então quem lê troca só o nome.
+Ela fica na view `customer_credit_conta` (migration 479) e em `src/services/credit/conta.js` (`contaDoCliente`, `saldo`), por (empresa, cliente). A view tem as mesmas colunas da `customer_credit_balances`, então quem lê troca só o nome.
 
 ```
 dívida inserida = o MAIOR entre

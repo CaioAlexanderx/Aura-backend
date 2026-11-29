@@ -92,7 +92,7 @@ beforeAll(async () => {
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture Pacotes')`,
     [ID.dono, `fixture-${ID.dono}@example.test`]);
   for (const [id, nome] of [[ID.loja, 'Pacotes Loja'], [ID.semAsaas, 'Pacotes Sem Asaas'], [ID.webhook, 'Pacotes Webhook']]) {
-    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan) VALUES ($1, $2, $3, $3, 'negocio')`,
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status) VALUES ($1, $2, $3, $3, 'negocio', 'active')`,
       [id, ID.dono, nome]);
   }
   await q(`UPDATE companies SET asaas_customer_id = 'cus_pacotes_1' WHERE id = ANY($1)`, [[ID.loja, ID.webhook]]);

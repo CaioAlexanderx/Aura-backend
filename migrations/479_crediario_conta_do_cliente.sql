@@ -1,5 +1,5 @@
 -- ============================================================
--- 478 — Crediario: a conta do cliente sai de UMA conta so · 28/11/2026
+-- 479 — Crediario: a conta do cliente sai de UMA conta so · 28/11/2026
 --
 -- Decisao do Caio: "Nao precisamos mexer nas parcelas dos clientes, apenas
 -- consertar o calculo dos carnes+conta do cliente. O numero 'a bater' e o

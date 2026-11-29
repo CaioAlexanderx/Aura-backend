@@ -3,14 +3,15 @@
 //
 // Decisão do Caio: "o número 'a bater' é o que foi inserido pelo lojista; se
 // não está batendo é erro de cálculo da engine". A conta sai da view
-// customer_credit_conta (migration 478, services/credit/conta.js):
+// customer_credit_conta (migration 479, services/credit/conta.js):
 //
 //   conta = razão + encargos pagos + o que os carnês cobram acima do razão
 //
 // Casos reconstruídos de produção (formas de 28/11/2026, valores reais, sem
 // nome de cliente), cada um num cliente próprio:
 //   Layali    1. junção + devolução: a venda devolvida tinha ido para o
-//                cronograma do carnê junto; a conta fica no razão
+//                cronograma do carnê junto; a conta fica no razão (e, com o
+//                #1164, as parcelas encolhem junto)
 //             2. cancelamento com recebimento: o crédito da cliente fica
 //             3. venda sem débito no razão juntada no carnê: a conta segue
 //                as parcelas
@@ -201,8 +202,11 @@ describe('conta do cliente (customer_credit_conta)', () => {
     expect(c.razao).toBe(630);
     expect(c.saldo).toBe(630);           // a devolução vale; o carnê junto não
     expect(c.ajuste_calculo).toBe(0);
-    expect(c.parcelas_abertas).toBe(1210);
-    expect(c.sem_parcela).toBe(-580);    // parcelas acima da conta: o alarme vê
+    // Desde o Aura-backend#1164 a devolução também encolhe o carnê junto, e as
+    // parcelas batem com a conta. Antes dele ficavam 1.210 em parcelas
+    // (580 acima da conta, o caso Layali de produção).
+    expect(c.parcelas_abertas).toBe(630);
+    expect(c.sem_parcela).toBe(0);
   });
 
   test('Layali 2. cancelamento de venda com recebimento: o crédito da cliente fica', async () => {

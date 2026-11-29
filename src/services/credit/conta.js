@@ -3,7 +3,7 @@
 //
 // Decisao do Caio: "o numero 'a bater' e o que foi inserido pelo lojista; se
 // nao esta batendo e erro de calculo da engine". A conta sai da view
-// customer_credit_conta (migration 478):
+// customer_credit_conta (migration 479):
 //
 //   conta = saldo do razao + encargos pagos
 //           + o que os carnes cobram acima do que o razao lancou
