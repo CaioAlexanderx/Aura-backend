@@ -274,7 +274,8 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
       ? `<div class="meta">Parcela de R$ ${formatBRL(inst.amount_due)} &middot; já pago R$ ${formatBRL(num(inst.amount_due) - inst.remaining)}</div>`
       : '';
 
-    let s = `<div class="slip${comPix ? '' : ' sem-pix'}">`;
+    const comWa = !!(comPix && inst.wa_qr && inst.wa_qr.svg);
+    let s = `<div class="slip${comPix ? '' : ' sem-pix'}${comWa ? ' wa' : ''}">`;
     s += '<div class="stub">';
     s += '<div class="lbl">Via da loja</div>';
     s += `<div class="big">${rotulo}</div>`;
@@ -283,9 +284,10 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
     s += `<div>${escapeHtml(customer.name || '')}</div>`;
     s += '<div class="sign">Recebido em ___/___/___ &nbsp; Visto</div>';
     s += '</div>';
-    if (comPix && inst.wa_qr && inst.wa_qr.svg) {
-      // E5 (so com ?wa_qr=1): QR do WhatsApp na coluna do meio, a direita e abaixo do valor, longe do QR do Pix; o resto
-      // do cupom fica a esquerda (mais estreito) e a frase vai embaixo do copia e cola. A altura da parcela nao cresce.
+    if (comWa) {
+      // E5 (so com ?wa_qr=1): QR do WhatsApp na coluna do meio, a direita e abaixo do valor, longe do QR do Pix, com o
+      // rotulo "Pelo WhatsApp" embaixo (no estilo de "Pague com Pix"); o resto do cupom fica a esquerda (mais estreito).
+      // A altura da parcela nao cresce.
       s += '<div class="main wa"><div class="wl">';
       s += `<div class="num">${rotulo}${selo}</div>`;
       s += `<div class="due">Vencimento <b>${venc}</b></div>`;
@@ -293,10 +295,9 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
       s += parcial;
       s += '<div class="lbl" style="margin-top:2mm">Pix copia e cola</div>';
       s += `<div class="emv">${escapeHtml(payload)}</div>`;
-      s += `<div class="fr">${escapeHtml(inst.wa_qr.frase || '')}</div>`;
       s += '</div><div class="wr">';
       s += `<div class="val">${valor}</div>`;
-      s += `<div class="wq" data-wa-qr="1">${inst.wa_qr.svg}</div>`;
+      s += `<div class="wq" data-wa-qr="1">${inst.wa_qr.svg}<span>Pelo WhatsApp</span></div>`;
       s += '</div></div>';
     } else {
       s += '<div class="main">';
@@ -435,6 +436,7 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
   if (temWa) {
     // E5: coluna do meio em duas (texto | valor + QR do WhatsApp). A zona de silencio do QR avanca sobre o padding vazio.
     h += '.slip>.main.wa{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:2mm;padding-top:2.2mm;padding-bottom:2.2mm}';
+    h += '.slip.wa{min-height:42.85mm}'; // a parcela com o QR do WhatsApp tem a altura da sem ele: a paginacao nao muda
     h += '.main.wa .wl{min-width:0}';
     h += '.main.wa .num{font-size:13pt;font-weight:800;line-height:1.2}';
     h += '.main.wa .due{font-size:9pt;margin-top:0}';
@@ -443,8 +445,9 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
     h += '.main.wa .emv{font-size:6pt;line-height:1.2;padding:.6mm 1.2mm}';
     h += '.main.wa .wr{display:flex;flex-direction:column;align-items:flex-end}';
     h += '.main.wa .val{font-size:15pt;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.2}';
-    h += '.main.wa .wq{margin:0 -1.2mm -2.2mm 0;line-height:0}';
-    h += '.main.wa .fr{font-size:7pt;font-weight:700;margin-top:1mm;line-height:1.2}';
+    h += '.main.wa .wq{margin:0 -1.2mm 0 0;display:flex;flex-direction:column;align-items:center}';
+    h += '.main.wa .wq svg{display:block}';
+    h += '.main.wa .wq span{font-size:7pt;font-weight:700;text-transform:uppercase;letter-spacing:.05em;line-height:1;margin-top:-1.1mm}';
   }
   h += '.qr svg{width:28mm;height:28mm;display:block;margin:0 auto}';
   h += '.qr span{font-size:7pt;font-weight:700;text-transform:uppercase;letter-spacing:.05em}';

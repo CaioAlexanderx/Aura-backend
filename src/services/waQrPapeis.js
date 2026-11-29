@@ -35,7 +35,6 @@ const SILENCIO_MODULOS = 4;        // zona de silencio do QR (4 modulos)
 const MIN_MM = 22;
 const MAX_TERMICA_MM = 46;         // cabe nos ~48 mm uteis da bobina de 58 mm
 const FRASE_CUPOM = 'Aponte a câmera e receba este comprovante no seu WhatsApp';
-const FRASE_CARNE = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix desta parcela';
 const FRASE_CARNE_BOBINA = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto';
 // Bobina: um QR so, sem codigo; a E4 responde (intencao pix) com a parcela mais antiga em aberto, so ao telefone do cadastro.
 const MENSAGEM_PIX_BOBINA = 'Me manda o Pix da minha parcela';
@@ -273,7 +272,7 @@ async function blocosDasParcelas(companyId, parcelas) {
       if (!codigo) continue;
       const url = urlDoWhatsapp(ok.numero, mensagemDaParcela(p.installment_number, p.total_installments, codigo));
       const qr = qrSvg(url, { moduloMm: MODULO_A4_MM, maxMm: 60, versao: VERSAO_TERMICA });
-      if (qr) out.set(String(p.id), { svg: qr.svg, frase: FRASE_CARNE });
+      if (qr) out.set(String(p.id), { svg: qr.svg });
     }
     return out.size ? out : null;
   });
@@ -346,7 +345,7 @@ async function salvar(companyId, corpo) {
 }
 
 module.exports = {
-  ALFABETO, TAMANHO_CODIGO, FRASE_CUPOM, FRASE_CARNE, FRASE_CARNE_BOBINA, MENSAGEM_PIX_BOBINA, MODULO_TERMICA_MM, MODULO_CUPOM_A4_MM, MODULO_A4_MM, MIN_MM,
+  ALFABETO, TAMANHO_CODIGO, FRASE_CUPOM, FRASE_CARNE_BOBINA, MENSAGEM_PIX_BOBINA, MODULO_TERMICA_MM, MODULO_CUPOM_A4_MM, MODULO_A4_MM, MIN_MM,
   ErroPapeis, definirTeto, gerarCodigo, garantirCodigos, mensagemDoCupom, mensagemDaParcela,
   numeroDoWhatsapp, urlDoWhatsapp, qrSvg, lerConfig, lerLigacao, podeImprimir,
   blocoDoCupom, blocoDoCarneBobina, blocosDasParcelas, estado, salvar,

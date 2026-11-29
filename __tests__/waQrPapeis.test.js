@@ -233,7 +233,8 @@ describe('com wa_qr=1 e tudo ligado', () => {
     const textos = [];
     for (const sv of lista) textos.push(urlDe(await decodificar(sv)).texto);
     expect(textos.map((t) => t.replace(/ · .*/, ''))).toEqual(['Quero pagar a parcela 2 de 5', 'Quero pagar a parcela 3 de 5', 'Quero pagar a parcela 4 de 5']);
-    expect(html).toContain('Pague pelo WhatsApp: aponte a câmera e receba o Pix desta parcela');
+    expect((html.match(/<span>Pelo WhatsApp<\/span>/g) || []).length).toBe(3); // rotulo embaixo do QR, no estilo de "Pague com Pix"
+    expect(html).not.toContain('Pague pelo WhatsApp');
     expect(est.codigos.map((c) => c.ref_id).sort()).toEqual([pid(2), pid(3), pid(4)]);
     expect(est.codigos.every((c) => c.tipo === 'parcela')).toBe(true);
     expect(est.codigos.some((c) => c.ref_id === pid(1))).toBe(false); // a paga nao tem codigo
@@ -241,10 +242,11 @@ describe('com wa_qr=1 e tudo ligado', () => {
 
   test('carne A4: QR na coluna do meio (direita, abaixo do valor), longe do Pix; modulo de 13 pontos a 600 dpi, simbolo >= 22 mm', async () => {
     const html = await pegar(com(ROTAS['carne-a4']));
-    const slip = html.match(/<div class="slip">[\s\S]*?<div class="qr">/)[0];
+    const slip = html.match(/<div class="slip wa">[\s\S]*?<div class="qr">/)[0];
     expect(slip).toContain('class="main wa"');
     expect(slip.indexOf('class="val"')).toBeLessThan(slip.indexOf('data-wa-qr="1"')); // o valor vem antes do QR
-    expect(slip.indexOf('class="emv"')).toBeLessThan(slip.indexOf('class="fr"'));      // a frase vem embaixo do copia e cola
+    expect(slip.indexOf('data-wa-qr="1"')).toBeLessThan(slip.indexOf('Pelo WhatsApp'));  // o rotulo vem embaixo do QR
+    expect(slip).not.toContain('class="fr"');                                           // sem a frase longa embaixo do copia e cola
     expect((html.match(/class="main"/g) || []).length).toBe(0);
     const [sv] = svgs(html);
     const dim = Number(sv.match(/viewBox="0 0 (\d+) \d+"/)[1]);
