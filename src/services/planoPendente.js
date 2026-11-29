@@ -618,6 +618,8 @@ async function encerrarPendenteDaEmpresa(companyId, motivo, deps = {}) {
     const { db } = resolver(deps);
     try {
       await db.query(`UPDATE plano_pendencias SET recriar_pendente = FALSE, updated_at = NOW() WHERE company_id = $1 AND recriar_pendente = TRUE`, [companyId]);
+      // Liberacao ainda na fila do job nao pode reativar quem acabou de cancelar.
+      await db.query(`UPDATE plano_pendencias SET promocao_pendente_em = NULL, updated_at = NOW() WHERE company_id = $1 AND status = 'aplicada' AND promocao_pendente_em IS NOT NULL`, [companyId]);
     } catch (err) {
       if (!err || err.code !== '42P01') console.error('[planoPendente] recriacao nao desligada no cancelamento: ' + (err && err.message));
     }
@@ -996,9 +998,9 @@ async function recriarRecorrencia(row, company, pagoEm, deps = {}) {
       throw new Error('a assinatura da loja mudou durante a recriacao');
     }
     await db.query(
-      `UPDATE plano_pendencias SET recriar_pendente = FALSE, antiga_subscription_id = $2, ultimo_erro = NULL,
+      `UPDATE plano_pendencias SET recriar_pendente = FALSE, antiga_subscription_id = COALESCE($2::text, NULLIF(antiga_subscription_id, $4::text)), ultimo_erro = NULL,
               dados = dados || $3::jsonb, updated_at = NOW() WHERE id = $1`,
-      [row.id, antiga, JSON.stringify({ recriada_como: nova.id })]
+      [row.id, antiga, JSON.stringify({ recriada_como: nova.id }), nova.id]
     );
     if (company && typeof company === 'object') company.asaas_subscription_id = nova.id;
     if (antiga) await cancelarAntigaDaLinha({ ...row, antiga_subscription_id: antiga }, antiga, deps);
