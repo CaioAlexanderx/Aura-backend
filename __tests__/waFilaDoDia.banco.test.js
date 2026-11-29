@@ -151,6 +151,7 @@ beforeAll(async () => {
   await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_phone_display VARCHAR(20)');
   await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_access_token TEXT');
   await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_connected_at TIMESTAMPTZ');
+  await q('ALTER TABLE digital_channel_config ADD COLUMN IF NOT EXISTS slug text'); // existe em producao, nao no schema do CI
   await q(`CREATE TABLE IF NOT EXISTS wa_messages (
     id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
     company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
