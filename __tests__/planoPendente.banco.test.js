@@ -33,6 +33,9 @@ beforeAll(async () => {
   await client.query('BEGIN');
   db = require('../src/config/database');
   db.query.mockImplementation((sql, params) => client.query(sql, params));
+  // billing_cycle nasce em src/migrations/ (o CI nao aplica): criada dentro da
+  // transacao revertida, como em acessosPendentesLive.
+  await client.query(`ALTER TABLE companies ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR(20) DEFAULT 'monthly'`);
   dono = uuid();
   await client.query(
     `INSERT INTO users (id, email, password_hash, full_name, email_verified) VALUES ($1, $2, 'x', 'Fixture E3', true)`,
