@@ -298,7 +298,20 @@ function alreadyRegistered(err) {
 // conexão (o token já é válido e o dojô pode terminar pelo suporte),
 // mas o carimbo (wa_subscribed_at/wa_registered_at) só existe em caso
 // de sucesso — o status precisa contar a verdade.
+// Loja sem o WhatsApp (teste fechado, Essencial fechado/encerrado): nao conecta. So com WA_SALDO_ATIVO
+// ligado; Negocio, dojo, add-on, equipe e sandbox seguem como antes (liberacao 'plano'). Desconectar
+// nunca passa por aqui. Erro de leitura da liberacao nao bloqueia ninguem.
+async function recusarSeIndisponivel(req, res) {
+  if (await require('../services/waSaldo').indisponivel(req.params.id)) {
+    const w = require('../services/waSaldo');
+    res.status(403).json({ error: w.MSG_INDISPONIVEL, code: w.CODE_INDISPONIVEL });
+    return true;
+  }
+  return false;
+}
+
 router.post('/whatsapp/connect', ...guard, async (req, res) => {
+  if (await recusarSeIndisponivel(req, res)) return;
   const { code, waba_id, mode: modeRaw } = req.body || {};
   if (!code) return res.status(400).json({ error: 'Authorization code obrigatorio', code: 'VALIDATION_ERROR' });
 
@@ -503,6 +516,7 @@ router.post('/whatsapp/connect/funil', ...guard, async (req, res) => {
 // POST /whatsapp/connect/link-por-email: no celular a janela do Facebook
 // não abre; manda o link da tela para o e-mail de quem está logado.
 router.post('/whatsapp/connect/link-por-email', ...guard, async (req, res) => {
+  if (await recusarSeIndisponivel(req, res)) return;
   try {
     const r = await require('../services/waConexao/linkPorEmail').enviar(req.params.id, req.user && req.user.id);
     await waConexaoProgresso.registrarPasso(req.params.id, req.user && req.user.id, 'celular_link_pedido', { origem: 'app' });

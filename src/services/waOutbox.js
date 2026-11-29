@@ -640,8 +640,9 @@ async function enqueue({
     }
   }
   // Teste fechado (a equipe nao liberou): nem a origem FORA_DO_SALDO sai, ela nao passa pelo reservar.
-  if (status === 'pending' && saldoLigado && !bucket && kind === 'template' && await waSaldo.testeFechado(companyId)) {
-    status = 'skipped'; skipReason = 'SALDO_ESGOTADO';
+  if (status === 'pending' && saldoLigado && !bucket && kind === 'template') {
+    const estado = await waSaldo.estadoTeste(companyId);
+    if (estado !== 'aberto') { status = 'skipped'; skipReason = estado === 'erro' ? 'SALDO_INDISPONIVEL' : 'SALDO_ESGOTADO'; }
   }
   if (saldoLigado && dedupeKey) await liberarDedupeRecusada(dedupeKey);
   if (status === 'pending' && bucket) {
@@ -815,10 +816,15 @@ async function garantirReservaNoDespacho(row) {
     if (e.code !== 'SALDO_INDISPONIVEL') throw e;
     return { ok: false, transitorio: true, code: 'SALDO_INDISPONIVEL', motivo: e.motivo };
   }
-  if (!bucket) {
-    if (await waSaldo.testeFechado(row.company_id)) return { ok: false, code: 'SALDO_ESGOTADO' };
-    return { ok: true, foraDoSaldo: true };
+  // Teste fechado (a equipe nao liberou, ou liberacao retirada depois de reservar): nada sai e a
+  // reserva ja feita volta. Erro de leitura: volta para a fila (nada sai, nada se perde).
+  const estado = await waSaldo.estadoTeste(row.company_id);
+  if (estado === 'erro') return { ok: false, transitorio: true, code: 'SALDO_INDISPONIVEL', motivo: 'ERRO' };
+  if (estado === 'fechado') {
+    if (bucket) await waSaldo.devolver({ outboxId: row.id });
+    return { ok: false, code: 'SALDO_ESGOTADO' };
   }
+  if (!bucket) return { ok: true, foraDoSaldo: true };
   try {
     const { rows } = await db.query(
       `-- wa:saldo-despacho-reserva

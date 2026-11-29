@@ -25,7 +25,7 @@ jest.mock('../src/services/waOutbox', () => ({
   dailyCap: jest.fn(() => 200),
 }));
 const mockSaldo = { reservar: jest.fn(), getSaldos: jest.fn() };
-jest.mock('../src/services/waSaldo', () => mockSaldo, { virtual: true });
+jest.mock('../src/services/waSaldo', () => mockSaldo);
 
 const express = require('express');
 const request = require('supertest');

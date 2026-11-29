@@ -132,6 +132,7 @@ const SQL_TESTE = `
   SELECT c.id,
          ${ef('trial_ends_at')} AS trial_ends_at, ${ef('billing_status')} AS billing_status,
          ${ef('asaas_subscription_id')} AS asaas_subscription_id, ${ef('created_at')} AS created_at,
+         ${ef('last_payment_date')} AS last_payment_date,
          ${SANDBOX_EF} AS is_sandbox,
          (COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false)
           OR COALESCE((SELECT u.is_staff FROM users u WHERE u.id = m.owner_id), false)) AS dono_staff,
@@ -148,8 +149,7 @@ const SQL_TESTE = `
                              AND COALESCE(o.source_type, '') <> 'teste'))) AS usou
     FROM companies c
     ${JOIN_MATRIZ}
-   WHERE ${ef('asaas_subscription_id')} IS NULL
-     AND COALESCE(${ef('billing_status')}, 'trial') <> 'active'
+   WHERE COALESCE(${ef('billing_status')}, 'trial') <> 'active'
      AND c.is_active IS NOT FALSE
      AND NOT ${SANDBOX_EF}`;
 

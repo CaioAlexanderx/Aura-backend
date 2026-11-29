@@ -101,6 +101,12 @@ router.post('/whatsapp/saldo/pacotes', ...guard, async (req, res) => {
   if (!base) {
     return res.status(422).json({ error: 'bucket deve ser novidades, avisos ou aurinha', code: 'VALIDATION_ERROR' });
   }
+  // Sem o WhatsApp na fase atual (teste fechado etc.): nao vende pacote que nao poderia gastar.
+  try {
+    if (await waSaldo.indisponivel(req.params.id)) {
+      return res.status(403).json({ error: waSaldo.MSG_INDISPONIVEL, code: waSaldo.CODE_INDISPONIVEL });
+    }
+  } catch (_) { /* erro de leitura nao bloqueia a compra */ }
   try {
     // Preco e quantidade saem do servidor, nunca do corpo da requisicao.
     const pack = await waSaldoPacotes.criarPacote(req.params.id, {

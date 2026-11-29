@@ -22,11 +22,17 @@ describe('emTeste', () => {
     expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({ is_sandbox: true }) })).toMatchObject({ liberado: true, fase: 'plano' });
     expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({ dono_staff: true }) })).toMatchObject({ liberado: true, fase: 'plano' });
   });
-  test('trial vencido, assinado ou com cobranca ativa nao e teste', () => {
+  test('trial vencido ou com cobranca paga nao e teste', () => {
     expect(waSaldo.emTeste({ trial_ends_at: passado }, AGORA)).toBe(false);
-    expect(waSaldo.emTeste({ trial_ends_at: futuro, asaas_subscription_id: 'sub_1' }, AGORA)).toBe(false);
     expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'active' }, AGORA)).toBe(false);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'overdue', last_payment_date: '2026-11-01' }, AGORA)).toBe(false);
     expect(waSaldo.emTeste({}, AGORA)).toBe(false);
+  });
+  test('gerar o Pix (pending), cupom de dias gratis (trial com assinatura) ou overdue de quem nunca pagou NAO tira do teste', () => {
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'pending', asaas_subscription_id: 'sub_1' }, AGORA)).toBe(true);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'trial', asaas_subscription_id: 'sub_1' }, AGORA)).toBe(true);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'overdue', asaas_subscription_id: 'sub_1' }, AGORA)).toBe(true);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, asaas_subscription_id: 'sub_1' }, AGORA)).toBe(true);
   });
 });
 
@@ -39,10 +45,15 @@ describe('testeVencido (50 lojas reais)', () => {
     expect(waSaldo.testeVencido({ ...base, billing_status: 'active' }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, billing_status: 'overdue' }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, custom_subscription_value: 99 }, AGORA)).toBe(false);
-    expect(waSaldo.testeVencido({ ...base, asaas_subscription_id: 'sub' }, AGORA)).toBe(false);
+    expect(waSaldo.testeVencido({ ...base, last_payment_date: '2026-11-01' }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, dono_staff: true }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, is_sandbox: true }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, trial_ends_at: futuro }, AGORA)).toBe(false);
+  });
+  test('pending (Pix nunca pago) e trial com assinatura de cupom vencidos tambem fecham; assinatura nao prova pagamento', () => {
+    expect(waSaldo.testeVencido({ ...base, billing_status: 'pending' }, AGORA)).toBe(true);
+    expect(waSaldo.testeVencido({ ...base, asaas_subscription_id: 'sub' }, AGORA)).toBe(true);
+    expect(waSaldo.testeVencido({ ...base, billing_status: 'pending', last_payment_date: '2026-11-01' }, AGORA)).toBe(false);
   });
   test('lerLiberacao: plan=negocio vencido fica fechado; as demais seguem o plano', async () => {
     const q = (extra) => ({ query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce({ rows: [{ plan: 'negocio', ...base, ...extra }] }) });
@@ -92,7 +103,7 @@ describe('lerLiberacao', () => {
   test('Negocio em teste liberado pela equipe: liberado; assinando, passa para o plano', async () => {
     const runner = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ module_overrides: { whatsapp: true } })) };
     expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner })).toMatchObject({ liberado: true, fase: 'teste' });
-    const r2 = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ asaas_subscription_id: 'sub' })) };
+    const r2 = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ billing_status: 'active' })) };
     expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner: r2 })).toMatchObject({ liberado: true, fase: 'plano' });
   });
   test('teste sem liberacao (com ou sem venda), com false, ou valor que nao e true booleano: fechado', async () => {
