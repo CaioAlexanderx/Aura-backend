@@ -96,7 +96,7 @@ function summarizeByCompany(mismatches) {
 // A conta do cliente passou a sair de uma fonte so (customer_credit_conta).
 // O razao e as parcelas continuam sendo gravados cada um por conta propria,
 // e as duas diferencas que importam para a equipe sao:
-//   ajuste           conta - razao > 0: o razao lancou menos do que os carnes
+//   ajuste           conta - razao - encargos pagos > 0: o razao lancou menos do que os carnes
 //                    cobram (juros fora do debito, debito apagado com a parcela
 //                    viva, renegociacao sem o acrescimo). A conta ja corrige;
 //                    o alarme diz onde o razao esta atras.
@@ -111,12 +111,12 @@ const CONTA_DIVERGENCE_SQL = `
          COALESCE(co.trade_name, co.legal_name) AS company_name,
          v.customer_id,
          v.ledger_balance, v.balance, v.open_installments,
-         v.balance - v.ledger_balance        AS ajuste,
+         v.balance - v.ledger_balance - v.late_charges AS ajuste,
          v.open_installments - v.balance     AS parcelas_acima
     FROM ${CONTA_VIEW} v
     JOIN companies co ON co.id = v.company_id
    WHERE co.is_active = true
-     AND (v.balance - v.ledger_balance > ${TOLERANCE}
+     AND (v.balance - v.ledger_balance - v.late_charges > ${TOLERANCE}
           OR v.open_installments - v.balance > ${TOLERANCE})
    ORDER BY co.id, v.customer_id
    LIMIT $1`;

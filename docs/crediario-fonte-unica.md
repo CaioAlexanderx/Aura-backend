@@ -56,6 +56,8 @@ Os números de linha são deste PR. ✅ marca o que passa a ler a conta (`custom
 - `src/services/painelBlocos/crediario.js:15` (painel interno) usa `amount_due - amount_paid`. Nada grava `amount_paid`, então ali "vencido" é o valor cheio. É um defeito anotado, fora deste PR.
 
 ### Régua de cobrança e WhatsApp (decisão do Caio, à parte)
+Só o que é **automático** fica no razão. A cobrança que a lojista aciona (botão Cobrar e carnê térmico) usa a conta; ver a seção 6.
+
 - ⏸ `src/services/credit/overdue.js:93-105`, `ledgerDebtSql` (condição 5 da regra de atraso: "o cliente deve no razão?"). Usam essa condição:
   - a ficha: `credit.js:412` e `classifyInstallment` (`credit.js:602`, `creditInstallments.js:296`);
   - a lista: `creditBalances.js:66` e `GET /credit/installments` (`creditInstallments.js:719`);
@@ -102,7 +104,7 @@ Essas quatro decidem para onde vai dinheiro ou parcela numa escrita. Trocar qual
 | Cancelar venda: `ledger.cancelCreditSale` | DELETE do débito (`:1046`) | Cancela todas as parcelas da venda e devolve a cobertura (`:1078`, `releasedCoverage.js:143`); o carnê vazio sai (`carneAuto.js:153`) |
 | Devolução: `refund.refundCreditSale` e `cancelDevolucao` | INSERT de refund (`refund.js:275`); DELETE ao cancelar (`:508`) | Abate as últimas parcelas abertas da venda (`:325`, `:337`); restaura ao cancelar (`:521`) |
 | Lançamento manual e importação: `POST /credit/manual-entry` | INSERT débito (`credit.js:1911/1936`) | Cria o carnê (`:1852`) e as parcelas com `transaction_id` (`:1669-1688`) |
-| Excluir lançamento: `undoManualEntry` | DELETE do débito (`undoManualEntry.js:218`) | Cancela as parcelas dele e devolve a cobertura (`:153`, `:210`) |
+| Excluir lançamento: `undoManualEntry` | DELETE do débito | Cancela as parcelas dele, encolhe o cronograma renegociado ou junto (`shrinkMergedCarne`) e devolve a cobertura |
 | Desfazer recebimento: `undoPayment` | DELETE do pagamento (`undoPayment.js:297`) | Reabre a cobertura (`:89`, `:105`, `:123`) |
 | Editar recebimento: `editPayment` | `undoPayment` + `applyPayment` | idem |
 | Renegociação e "Parcelar saldo": `reschedule.applyReschedule` | INSERT do delta como débito ou refund, `source='reschedule'` (`reschedule.js:344`) | Cancela as parcelas abertas e grava o cronograma novo (`:243`, `:255`) |
@@ -148,15 +150,18 @@ Cada peça é o que a lojista inseriu:
 Propriedades:
 
 - A conta nunca fica abaixo do razão; o ajuste de cálculo é ≥ 0.
-- Nada é gravado. A view é só leitura.
+- Nada é gravado. A view é só leitura e fechada para `anon` e `authenticated` (só o backend lê).
 - Venda cancelada sai inteira: o débito já sai, e as parcelas dela também saem do cronograma. O que a cliente pagou vira crédito, como hoje.
 - Em produção, a lista inteira leva 120 ms, uma loja 48 ms e um cliente 5 ms.
 
 **Limites conhecidos (documentados, não resolvidos aqui):**
 
 1. **Cronograma duplicado ou parcela órfã.** Um cronograma que ficou vivo ao lado de outro da mesma dívida, ou a parcela de um lançamento que a lojista já excluiu. A conta segue o carnê, que cobra a mais. O alarme não acusa isso como "parcelas acima da conta", porque a conta subiu junto; aparece como "razão abaixo dos carnês".
-2. **Fiado sem carnê e juros fora do débito no mesmo cliente.** O fiado esconde os juros, e a conta fica no razão. Erra para menos, nunca cobra a mais do que hoje.
+2. **Débito sem cronograma esconde o que falta no razão.** Todo débito que nenhum carnê cobre reduz o ajuste do cliente inteiro: fiado 1x, mesmo já quitado, e também o crédito usado na venda (`creditoDaCliente.js:215` grava um débito). Com juros fora do débito ou parcela órfã no mesmo cliente, a conta fica abaixo do certo. Erra para menos, nunca cobra a mais do que hoje.
 3. **Venda cancelada dentro de carnê juntado, antes do #1164.** A conta segue o cronograma junto. O #1164 corrige daqui para a frente.
+4. **Renegociar parcela paga em parte, quando o carnê está acima do razão.** A renegociação e a unificação (`reschedule.js`, `applyUnify`) zeram a cobertura e montam o cronograma em cima do resto. O cronograma perde o que já foi pago, e o razão desconta o mesmo valor outra vez: a conta fica abaixo do carnê por esse valor. O alarme acusa ("parcelas acima da conta"). Não se soma `credit_payment_allocations` das canceladas: a mesma distribuição fica em parcela de carnê excluído ou venda cancelada, e a soma cobraria o que a cliente já pagou. Há teste que registra o comportamento. Conta em que razão e carnê batem não é afetada.
+5. **Excluir lançamento antigo renegociado ou juntado.** A correção do `undoManualEntry` vale para lançamento com `transaction_id` nas parcelas e carnê próprio. Lançamento anterior à migration 324, ou na "Conta geral", segue como era: o débito sai e a parcela pode ficar. Consertar esses exige adivinhar qual parcela é de qual lançamento, então não se mexe.
+6. **Encargo pago dentro do motor.** O desconto da renegociação e da junção já soma o encargo de volta (`installmentExcess`). O "spill" do `applyPayment` e a cobertura liberada (`releasedCoverage.js`) ainda não: com encargo pago, o teto deles fica maior pelo valor do encargo. Em produção não há nenhuma parcela com encargo em 29/11/2026.
 
 ## 5. O razão
 
@@ -180,18 +185,22 @@ O que o Caio decide antes do merge:
 1. Se a conta dos clientes afetados sobe como na tabela. Os marcados "Atenção" são cronogramas sem lançamento no razão que podem ser sobra ou duplicata, e não dívida.
 2. Se a régua automática e o WhatsApp passam a ler a conta (condição 5, seção 2). Fica fora deste PR.
 
+Mesmo sem a régua, o número novo **chega ao cliente final** por duas portas que a lojista aciona: o botão Cobrar do app (`app/(tabs)/crediario.tsx:491`, `:518` e `:530`: o `{saldo}` da mensagem e, quando não há parcela, o valor e o Pix) e o carnê térmico (`print.js:922`: saldo total e Pix "pagar tudo").
+
 ## 7. O que muda para a lojista
 
 - **"Em aberto" na ficha, na lista, no painel e no relatório.** Passa a ser a conta. Nos clientes da tabela o número sobe; nos outros, nada muda.
 - **Limite do Caixa.** O "em uso" passa a ser a conta e é recalculado na hora em que a ficha ou o Caixa abre.
-- **Excluir carnê.** Não trava mais com `CARNE_DIVERGENTE` quando o razão do carnê está abaixo das parcelas por erro de cálculo. A exclusão confere na própria conta que ela cai exatamente o aberto do carnê; se não cair (o "Parcelar saldo" de outras compras), recusa como antes, e nada muda.
+- **Excluir carnê.** Não trava mais com `CARNE_DIVERGENTE` quando o razão do carnê está abaixo das parcelas por erro de cálculo. A exclusão confere na própria conta que ela cai exatamente o aberto do carnê; se não cair (o "Parcelar saldo" de outras compras), recusa como antes, e nada muda. Também recusa quando o cronograma do carnê pode ser de uma compra fora dele: parcelas sem lançamento próprio, a cliente ainda devendo no razão e um débito de outro lugar sem parcela viva. Carnê órfão puro continua podendo sair.
+- **Excluir lançamento renegociado ou juntado.** O valor do lançamento sai das parcelas em aberto do carnê, das últimas para as primeiras, como no cancelamento de venda (#1164). Parcela paga ou coberta não é tocada. Antes o lançamento saía e as parcelas ficavam cobrando. É mudança visível, daqui para a frente.
+- **Cancelar devolução.** O limite em uso volta certo (antes saía inflado pelo valor da devolução neste PR).
 - **Junção, renegociação e "Parcelar saldo".** Continuam usando o razão por dentro (`installmentExcess`, `getUnscheduledBalance`). Não travam a lojista por divergência: o desconto que passa do razão só encolhe o cronograma, como já era.
 
 ## 8. O alarme diário
 
 Ele fica em `src/jobs/creditIntegrityJob.js` (`triggerCreditContaCheck`) e roda às 08:00 BRT, logo depois do alarme antigo. Mede por loja:
 
-- **razão abaixo dos carnês** (`conta - razão > 0`): a conta já corrige; o alarme diz onde o razão está atrás.
+- **razão abaixo dos carnês** (`conta - razão - encargos pagos > 0`): a conta já corrige; o alarme diz onde o razão está atrás.
 - **parcelas acima da conta** (`parcelas abertas - conta > 0`): os carnês cobram mais do que o cliente deve.
 
 O alarme vai só para o log da equipe (`[creditConta]`) e não grava em `alert_history`, porque a lojista lê essa tabela. Fica em silêncio quando está tudo certo.
@@ -205,3 +214,5 @@ O alarme vai só para o log da equipe (`[creditConta]`) e não grava em `alert_h
 - **Recebimento livre:** recebimento livre FIFO, parcela empurrada pelo lápis, devolução parcial.
 - **Venda com juros:** de hoje e de antes do tq-22.
 - **Outros:** fiado sem carnê, encargos, parcelas acima da conta, crédito falso de renegociação, excluir carnê divergente (exclui) e "Parcelar saldo" (continua travado), alarme e `credit_used`.
+
+`__tests__/credito.contaUnicaEscritores.banco.test.js` passa pelas rotas e funções de verdade (lançamento manual, recebimento, renegociação, junção, excluir lançamento e carnê, venda, devolução): privilégios da view, cancelar devolução, excluir carnê com outro órfão, encargo pago e renegociação, excluir lançamento renegociado ou juntado, e os limites 2 e 4. A única linha feita à mão é a parcela órfã, que nenhum escritor de hoje cria.

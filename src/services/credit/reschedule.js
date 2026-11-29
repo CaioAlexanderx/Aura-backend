@@ -166,6 +166,11 @@ async function getUnscheduledBalance(db, companyId, customerId) {
 // debito; Valen: -R$1.580). O desconto so pode sair do razao na parte que o
 // razao reconhece; o resto apenas encolhe o cronograma de volta ao saldo.
 // Leitura simples, dentro da transacao do chamador.
+//
+// 29/11/2026: o encargo pago (multa/mora) entra no razao como pagamento mas
+// nao abate parcela. Sem soma-lo de volta, ele parecia parcela orfa e um
+// desconto do mesmo tamanho ficava fora do razao (conta acima do carne).
+// Sem encargo pago nada muda.
 // -------------------------------------------------------------
 async function installmentExcess(db, companyId, customerId) {
   const { rows } = await db.query(
@@ -174,6 +179,9 @@ async function installmentExcess(db, companyId, customerId) {
                        WHERE company_id = $1 AND customer_id = $2
                          AND status IN ('pending', 'overdue')), 0)
           - COALESCE((SELECT balance FROM customer_credit_balances
+                       WHERE company_id = $1 AND customer_id = $2), 0)
+          - COALESCE((SELECT SUM(COALESCE(late_fee, 0) + COALESCE(late_interest, 0))
+                        FROM credit_installments
                        WHERE company_id = $1 AND customer_id = $2), 0) AS excess`,
     [companyId, customerId]
   );

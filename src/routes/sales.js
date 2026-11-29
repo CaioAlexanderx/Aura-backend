@@ -840,6 +840,12 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
       [req.user && req.user.id ? req.user.id : null, reason, saleId]
     );
 
+    // Devolucao cancelada: o limite em uso so fica certo DEPOIS do status (a
+    // conta conta as devolucoes ativas; ver cancelDevolucao em refund.js).
+    if (devolucaoUndo && devolucaoUndo.customer_id) {
+      await creditLedger._updateCreditUsed(client, companyId, devolucaoUndo.customer_id);
+    }
+
     // Transacao da venda normal
     const txRes = await client.query(
       'SELECT id, amount FROM transactions WHERE idempotency_key = $1 AND company_id = $2',

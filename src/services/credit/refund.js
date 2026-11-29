@@ -596,11 +596,12 @@ async function cancelDevolucao(client, { companyId, devolucaoSaleId }) {
     receivableRestored = round2(receivableRestored + cut);
   }
 
-  if (dev.customer_id) {
-    try { await creditLedger._updateCreditUsed(client, companyId, dev.customer_id); } catch (_) {}
-  }
-
+  // O credit_used NAO e recalculado aqui: a conta soma de volta o que as
+  // devolucoes ATIVAS tiraram das parcelas, e esta so deixa de ser ativa
+  // quando o chamador marca a linha como cancelada (sales.js). Recalcular
+  // antes gravava o limite em uso inflado pelo valor da devolucao.
   return {
+    customer_id: dev.customer_id || null,
     stock_removed: stockRemoved,
     credit_removed: creditRemoved,
     installments_restored: restored,

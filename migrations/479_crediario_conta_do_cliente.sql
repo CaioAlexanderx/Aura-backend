@@ -105,3 +105,18 @@ LEFT JOIN LATERAL (
 
 COMMENT ON VIEW customer_credit_conta IS
   'Conta do crediario por (customer_id, company_id): saldo do razao + encargos + o que os carnes cobram acima do razao. balance>0 = cliente em aberto. Desenho em docs/crediario-fonte-unica.md.';
+
+-- Fechada para os papeis do PostgREST. Os privilegios padrao de public dao
+-- tudo a anon e authenticated em tabela/view nova, e view do dono postgres
+-- ignora o RLS das tabelas. So o backend (dono) le esta view. No CI os papeis
+-- nao existem: o bloco pula o que faltar.
+REVOKE ALL ON customer_credit_conta FROM PUBLIC;
+DO $$
+DECLARE papel TEXT;
+BEGIN
+  FOREACH papel IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = papel) THEN
+      EXECUTE format('REVOKE ALL ON customer_credit_conta FROM %I', papel);
+    END IF;
+  END LOOP;
+END $$;
