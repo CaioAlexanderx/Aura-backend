@@ -1,9 +1,11 @@
 // ============================================================
 // AURA — WhatsApp: PAPEIS DA LOJA com QR (E5, 29/11/2026). Montado em /companies/:id. Contrato: contrato-e4-e5.md.
 //
-//   GET /whatsapp/papeis -> { cupom:{ligado,sai,motivo}, carne:{ligado,sai,motivo},
+//   GET /whatsapp/papeis -> { cupom:{ligado,sai,motivo,texto,texto_padrao,personalizado}, carne:{...},
 //                             cartaz:{disponivel,motivo,url,telefone,loja,cor,crediario} }
-//   PUT /whatsapp/papeis { cupom?:bool, carne?:bool } -> o mesmo corpo do GET
+//   PUT /whatsapp/papeis { cupom?:bool, carne?:bool, texto_cupom?:string|null, texto_carne?:string|null } -> o mesmo corpo
+//     do GET. Grava so o que veio; null restaura o texto padrao; texto invalido = 422 TEXTO_INVALIDO com `campo`.
+//   Os papeis nascem DESLIGADOS (sem linha = desligado, migration 487).
 //
 // Mesmos guards da E4: login + acesso a loja; dojo 403 RESPOSTAS_INDISPONIVEL; sem WhatsApp no plano 403; schema 409.
 // O QR em si e impresso pelo servidor (routes/print.js, ?wa_qr=1): aqui so os interruptores e o cartaz.
@@ -19,7 +21,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const guard = [requireAuth, requireCompanyAccess({})];
 
 function responderErro(res, e, rotulo) {
-  if (e instanceof respostas.ErroRespostas || e instanceof papeis.ErroPapeis) return res.status(e.status).json({ error: e.message, code: e.code });
+  if (e instanceof respostas.ErroRespostas || e instanceof papeis.ErroPapeis) return res.status(e.status).json(e.campo ? { error: e.message, code: e.code, campo: e.campo } : { error: e.message, code: e.code });
   if (e && (e.code === '42P01' || e.code === '42703')) {
     return res.status(409).json({ error: 'Esta função ainda está sendo preparada.', code: 'SCHEMA_PENDENTE' });
   }

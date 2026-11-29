@@ -62,7 +62,7 @@ function reiniciar() {
     inst(pid(2), 2, { due_date_br: '29/11/2026' }), inst(pid(3), 3), inst(pid(4), 4),
   ];
   est = {
-    codigos: [], papeis: null, conectado: true, display: '(11) 98765-0000', lento: false, falha: false,
+    codigos: [], papeis: { cupom: true, carne: true, texto_cupom: null, texto_carne: null }, conectado: true, display: '(11) 98765-0000', lento: false, falha: false,
     resp: { parcelas: false, pix: true, comprovante: true, horario: false }, motivo: null, nUnnest: 0,
   };
 }
@@ -89,7 +89,13 @@ function sqlDoPapel(s, p) {
     const [c, toks] = p;
     return { rows: est.codigos.filter((x) => x.company_id === c && toks.includes(x.codigo)) };
   }
-  if (/-- waqr:salva/.test(s)) { est.papeis = { cupom: p[1], carne: p[2] }; return { rows: [] }; }
+  if (/-- waqr:salva/.test(s)) {
+    const cols = s.match(/INSERT INTO wa_papeis_config \(company_id, ([^)]*)\)/)[1].split(',').map((x) => x.trim());
+    est.papeis = { cupom: false, carne: false, texto_cupom: null, texto_carne: null, ...(est.papeis || {}) };
+    cols.forEach((c, i) => { est.papeis[c] = p[i + 1]; });
+    est.salvou = cols;
+    return { rows: [] };
+  }
   if (/-- waqr:loja/.test(s)) return { rows: [{ trade_name: 'Lume Moda', legal_name: 'Lume Moda LTDA', primary_color: '#7c3aed' }] };
   if (/-- waqr:crediario/.test(s)) return { rows: [{ usa: true }] };
   return null;
@@ -462,36 +468,153 @@ describe('reconhecer o codigo na mensagem (passo 5 da E4)', () => {
   });
 });
 
+describe('papeis opcionais: sem linha = desligado, texto da loja', () => {
+  const todos = [...CUPONS, ...CARNES];
+  test.each(todos)('sem linha, com wa_qr=1: %s e identico ao ouro e nada e gravado', async (n) => {
+    est.papeis = null;
+    expect(await pegar(com(ROTAS[n]))).toBe(ouro(n));
+    expect(est.codigos).toHaveLength(0);
+  });
+  test.each(todos)('linha desligada (false/false), com wa_qr=1: %s e identico ao ouro', async (n) => {
+    est.papeis = { cupom: false, carne: false, texto_cupom: 'Frase da loja', texto_carne: 'Frase da loja' };
+    expect(await pegar(com(ROTAS[n]))).toBe(ouro(n));
+  });
+  test('tabela ausente (42P01) = desligado', async () => {
+    const orig = db.query.getMockImplementation();
+    db.query.mockImplementation((sql, p) => (/-- waqr:config/.test(String(sql)) ? Promise.reject(Object.assign(new Error('x'), { code: '42P01' })) : orig(sql, p)));
+    expect(await pegar(com(ROTAS['cupom-80']))).toBe(ouro('cupom-80'));
+  });
+  test('linha antiga da 485 (true/true, sem texto) continua ligada, com o texto padrao', async () => {
+    est.papeis = { cupom: true, carne: true };
+    for (const n of ['cupom-80', 'cupom-a4']) expect(await pegar(com(ROTAS[n]))).toContain('Aponte a câmera e receba este comprovante no seu WhatsApp');
+    expect(await pegar(com(ROTAS['carne-bobina']))).toContain('Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto');
+  });
+  test.each(CUPONS)('texto da loja no cupom (%s), o QR decodificado nao muda', async (n) => {
+    const padrao = await pegar(com(ROTAS[n]));
+    est.papeis = { cupom: true, carne: true, texto_cupom: 'Peça seu comprovante pelo Zap', texto_carne: null };
+    const html = await pegar(com(ROTAS[n]));
+    expect(html).toContain('Peça seu comprovante pelo Zap');
+    expect(html).not.toContain('Aponte a câmera');
+    expect(html.replace('Peça seu comprovante pelo Zap', 'Aponte a câmera e receba este comprovante no seu WhatsApp')).toBe(padrao);
+    expect(urlDe(await decodificar(svgs(html)[0])).texto).toMatch(/^Quero o comprovante da compra de 30\/11 · /);
+  });
+  test('texto da loja na bobina do carne; no carne A4 o rotulo nao muda', async () => {
+    est.papeis = { cupom: true, carne: true, texto_cupom: null, texto_carne: 'Pague a parcela pelo Zap' };
+    const b = await pegar(com(ROTAS['carne-bobina']));
+    expect(b).toContain('Pague a parcela pelo Zap');
+    expect(b).not.toContain('Pague pelo WhatsApp: aponte');
+    expect(urlDe(await decodificar(svgs(b)[0])).texto).toBe('Me manda o Pix da minha parcela');
+    const a4 = await pegar(com(ROTAS['carne-a4']));
+    expect(a4).not.toContain('Pague a parcela pelo Zap');
+    expect((a4.match(/<span>Pelo WhatsApp<\/span>/g) || []).length).toBe(3);
+  });
+  test('o texto da loja e escapado no papel (<, &, aspas)', async () => {
+    est.papeis = { cupom: true, carne: true, texto_cupom: 'Joao & "Maria" <b>x</b> d\'ouro', texto_carne: 'a < b & c' };
+    const c = await pegar(com(ROTAS['cupom-80']));
+    expect(c).toContain('Joao &amp; &quot;Maria&quot; &lt;b&gt;x&lt;/b&gt; d&#39;ouro');
+    expect(c).not.toContain('<b>x</b>');
+    expect(await pegar(com(ROTAS['carne-bobina']))).toContain('a &lt; b &amp; c');
+  });
+  test('texto so com espacos ou vazio no banco cai no padrao', async () => {
+    est.papeis = { cupom: true, carne: true, texto_cupom: '   ', texto_carne: '' };
+    expect(await pegar(com(ROTAS['cupom-80']))).toContain('Aponte a câmera e receba este comprovante no seu WhatsApp');
+  });
+});
+
 describe('GET/PUT /whatsapp/papeis', () => {
   const url = `/companies/${LOJA}/whatsapp/papeis`;
-  test('estado padrao: dois ligados e saindo; cartaz com o numero conectado', async () => {
+  const PAD_CUPOM = 'Aponte a câmera e receba este comprovante no seu WhatsApp';
+  const PAD_CARNE = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto';
+  test('sem linha: os dois desligados, com motivo, texto padrao e personalizado=false; cartaz com o numero', async () => {
+    est.papeis = null;
     const r = await request(app).get(url);
     expect(r.status).toBe(200);
-    expect(r.body.cupom).toEqual({ ligado: true, sai: true, motivo: null });
-    expect(r.body.carne).toEqual({ ligado: true, sai: true, motivo: null });
+    const off = (pad) => ({ ligado: false, sai: false, motivo: 'Desligado: o papel sai como hoje.', texto: pad, texto_padrao: pad, personalizado: false });
+    expect(r.body.cupom).toEqual(off(PAD_CUPOM));
+    expect(r.body.carne).toEqual(off(PAD_CARNE));
     expect(r.body.cartaz).toEqual({
       disponivel: true, motivo: null, telefone: '(11) 98765-0000', loja: 'Lume Moda', cor: '#7c3aed', crediario: true,
       url: 'https://wa.me/5511987650000?text=Oi!%20Vim%20pelo%20cartaz%20da%20loja.',
     });
   });
+  test('ligado: sai, texto padrao; com texto da loja: texto, personalizado', async () => {
+    let r = await request(app).get(url);
+    expect(r.body.cupom).toEqual({ ligado: true, sai: true, motivo: null, texto: PAD_CUPOM, texto_padrao: PAD_CUPOM, personalizado: false });
+    est.papeis = { cupom: true, carne: true, texto_cupom: 'Zap da loja', texto_carne: null };
+    r = await request(app).get(url);
+    expect(r.body.cupom).toEqual({ ligado: true, sai: true, motivo: null, texto: 'Zap da loja', texto_padrao: PAD_CUPOM, personalizado: true });
+    expect(r.body.carne.personalizado).toBe(false);
+  });
   test('motivos: resposta desligada e sem numero', async () => {
     est.resp = { parcelas: false, pix: false, comprovante: false, horario: false };
     let r = await request(app).get(url);
-    expect(r.body.cupom).toEqual({ ligado: true, sai: false, motivo: 'Sai quando a resposta de comprovante estiver ligada.' });
-    expect(r.body.carne).toEqual({ ligado: true, sai: false, motivo: 'Sai quando a resposta de Pix da parcela estiver ligada.' });
+    expect(r.body.cupom).toMatchObject({ ligado: true, sai: false, motivo: 'Sai quando a resposta de comprovante estiver ligada.' });
+    expect(r.body.carne).toMatchObject({ ligado: true, sai: false, motivo: 'Sai quando a resposta de Pix da parcela estiver ligada.' });
     est.conectado = false;
     r = await request(app).get(url);
     expect(r.body.cupom.motivo).toBe('Conecte o número da loja.');
     expect(r.body.cartaz).toMatchObject({ disponivel: false, url: null, motivo: 'Conecte o número da loja.' });
   });
   test('PUT liga/desliga um de cada vez e valida', async () => {
-    let r = await request(app).put(url).send({ cupom: false });
+    const r = await request(app).put(url).send({ cupom: false });
     expect(r.status).toBe(200);
     expect(r.body.cupom.ligado).toBe(false);
     expect(r.body.carne.ligado).toBe(true);
-    expect(est.papeis).toEqual({ cupom: false, carne: true });
+    expect(est.papeis).toMatchObject({ cupom: false, carne: true });
     expect((await request(app).put(url).send({ carne: 'sim' })).status).toBe(400);
     expect((await request(app).put(url).send({})).status).toBe(400);
+  });
+  test('PUT parcial grava so o que veio e nao mexe no resto', async () => {
+    est.papeis = { cupom: true, carne: false, texto_cupom: 'Zap da loja', texto_carne: 'Outro texto' };
+    await request(app).put(url).send({ carne: true });
+    expect(est.salvou).toEqual(['carne']);
+    expect(est.papeis).toEqual({ cupom: true, carne: true, texto_cupom: 'Zap da loja', texto_carne: 'Outro texto' });
+    const r = await request(app).put(url).send({ texto_cupom: '  Novo texto  ' });
+    expect(est.salvou).toEqual(['texto_cupom']);
+    expect(est.papeis).toEqual({ cupom: true, carne: true, texto_cupom: 'Novo texto', texto_carne: 'Outro texto' });
+    expect(r.body.cupom).toMatchObject({ texto: 'Novo texto', personalizado: true });
+  });
+  test('PUT em loja sem linha: so o pedido sai do padrao (o outro continua desligado)', async () => {
+    est.papeis = null;
+    const r = await request(app).put(url).send({ texto_carne: 'Zap' });
+    expect(est.papeis).toEqual({ cupom: false, carne: false, texto_cupom: null, texto_carne: 'Zap' });
+    expect(r.body.cupom.ligado).toBe(false);
+    expect(r.body.carne).toMatchObject({ ligado: false, texto: 'Zap', personalizado: true });
+  });
+  test('null restaura o texto padrao', async () => {
+    est.papeis = { cupom: true, carne: true, texto_cupom: 'Zap da loja', texto_carne: null };
+    const r = await request(app).put(url).send({ texto_cupom: null });
+    expect(est.papeis.texto_cupom).toBeNull();
+    expect(r.body.cupom).toMatchObject({ texto: PAD_CUPOM, personalizado: false });
+  });
+  test('texto de 70 letras passa, de 71 nao (conta letras, nao bytes)', async () => {
+    const t70 = 'ã'.repeat(70);
+    let r = await request(app).put(url).send({ texto_cupom: t70 });
+    expect(r.status).toBe(200);
+    expect(est.papeis.texto_cupom).toBe(t70);
+    est.salvou = null;
+    r = await request(app).put(url).send({ texto_cupom: 'ã'.repeat(71) });
+    expect(r.status).toBe(422);
+    expect(r.body).toMatchObject({ code: 'TEXTO_INVALIDO', campo: 'texto_cupom' });
+    expect(est.salvou).toBeNull();
+  });
+  test.each([
+    ['quebra de linha', 'linha 1\nlinha 2'],
+    ['retorno de carro', 'linha 1\rlinha 2'],
+    ['HTML', 'oi <b>x</b>'],
+    ['vazio', ''],
+    ['so espacos', '   '],
+    ['numero', 42],
+  ])('texto invalido (%s) = 422 TEXTO_INVALIDO com o campo, sem gravar', async (_n, valor) => {
+    est.salvou = null;
+    const r = await request(app).put(url).send({ cupom: true, texto_carne: valor });
+    expect(r.status).toBe(422);
+    expect(r.body).toMatchObject({ code: 'TEXTO_INVALIDO', campo: 'texto_carne' });
+    expect(est.salvou).toBeNull();
+  });
+  test('aceita < e & soltos (sao escapados no papel)', async () => {
+    const r = await request(app).put(url).send({ texto_cupom: 'Joao & "Maria" 2 < 3' });
+    expect(r.status).toBe(200);
   });
   test('dojo 403, sem WhatsApp 403, schema pendente 409, loja que nao e uuid 404', async () => {
     est.motivo = 'DOJO';
