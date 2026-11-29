@@ -203,6 +203,25 @@ async function lerLinhaDaMatriz(runner, matrizId) {
 
 // module_overrides vem por to_jsonb(c): a coluna nasce fora de migrations/ (o CI
 // nao a tem); sem ela o valor e nulo em vez de erro 42703 dentro da transacao.
+// Assinatura "em dia" para o bonus dos 15 dias (29/11/2026): billing_status 'active', ou
+// 'overdue' ainda ANTES do dia da pausa das telas (cobrancaAssinatura: vencimento da cobranca
+// OVERDUE mais antiga + 7 dias). Sem a data (falha de leitura), na duvida vale em dia: nao
+// punimos a loja por erro nosso. Qualquer outro status (pending, cancelled, refunded...) = nao.
+async function assinaturaEmDia(runner, companyId, billingStatus, agora = new Date()) {
+  const st = String(billingStatus || '').toLowerCase();
+  if (st === 'active') return true;
+  if (st !== 'overdue') return false;
+  try {
+    const C = require('./cobrancaAssinatura');
+    const d = await C.datasDoAtraso({ db: runner, companyId, billingStatus: 'overdue', now: agora.getTime() });
+    const pausa = d && d.billing_pause_screens_on;
+    if (!pausa) return true;
+    return C.hojeBrt(agora.getTime()) < pausa;
+  } catch (_) {
+    return true;
+  }
+}
+
 async function lerEmpresa(runner, companyId, agora = new Date()) {
   const { rows } = await runner.query(
     `-- wa:saldo-empresa
@@ -263,6 +282,11 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
     if (ess && ess.bonus_fim) {
       // `false` da equipe fecha tambem os dias de bonus.
       origemFinal = new Date(ess.bonus_fim) > agora && waOverride !== false ? 'bonus' : 'essencial';
+      // Conta pausada por falta de pagamento (ou cancelada/estornada): o WhatsApp para junto, sem
+      // perder os dias ja concedidos nem adormecer; regularizou dentro do prazo, volta.
+      if (origemFinal === 'bonus' && !(await assinaturaEmDia(runner, companyId, r.billing_status, agora))) {
+        origemFinal = 'essencial';
+      }
     }
   }
   const cota = r.wa_marketing_quota === null || r.wa_marketing_quota === undefined
@@ -606,6 +630,6 @@ async function devolver({ outboxId = null, companyId = null, refKey = null } = {
 
 module.exports = {
   BUCKETS, FRANQUIA_MENSAL, BOAS_VINDAS, SALDO_TESTE, SALDO_BONUS, GRUPO_BONUS, lerEssencial, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
-  ativo, isento, testeFechado, overrideWhatsapp, emTeste, testeVencido, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
+  ativo, isento, assinaturaEmDia, testeFechado, overrideWhatsapp, emTeste, testeVencido, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
   getSaldos, lerEmpresa, restante, reservar, reservarAvulso, devolver,
 };

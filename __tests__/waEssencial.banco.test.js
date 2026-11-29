@@ -22,6 +22,8 @@ const ID = {
   addonPago: uuid(), semNumero: uuid(), dojo: uuid(), donoGetaura: uuid(), donoStaff: uuid(), overFalse: uuid(), reassina: uuid(), desceu: uuid(),
   real: uuid(), sandbox: uuid(), realTeste: uuid(), matrizSbx: uuid(), filialSbx: uuid(),
 };
+for (const st of ['overdue', 'pending', 'trial', 'cancelled', 'refunded', 'chargeback', 'ok']) ID[`st_${st}`] = uuid();
+ID.pausa = uuid(); ID.negocioAtraso = uuid(); ID.negocioAtrasoLongo = uuid(); ID.desconectou = uuid(); ID.concorrente = uuid();
 const EMPRESAS = Object.keys(ID).filter((k) => !/^dono$|UserU?$|donoGetauraUser|donoStaffUser/.test(k)).map((k) => ID[k]);
 
 let pool; let waSaldo; let waEssencial; let waOutbox;
@@ -316,6 +318,86 @@ describe('15 dias', () => {
     expect(l.rows[0].n).toBe(2);
   });
 
+  test('A2: so billing_status active (efetivo) ganha: overdue, pending, trial com cupom, cancelled, refunded e chargeback nao', async () => {
+    const mk = (id, status, sub) => q(
+      `INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, wa_phone_number_id)
+       VALUES ($1, $2, $3, $3, 'essencial', $4, $5, $6)`, [id, ID.dono, `St ${status}`, status, sub, `pn_${id}`]);
+    for (const st of ['overdue', 'pending', 'trial', 'cancelled', 'refunded', 'chargeback']) await mk(ID[`st_${st}`], st, `sub_${st}`);
+    await mk(ID.st_ok, 'active', null); // active sem assinatura Asaas tambem ganha
+    await waEssencial.conceder(pool);
+    for (const st of ['overdue', 'pending', 'trial', 'cancelled', 'refunded', 'chargeback']) {
+      expect(await statusDe(ID[`st_${st}`])).toBeUndefined();
+    }
+    expect((await statusDe(ID.st_ok)).bonus_fim).not.toBeNull();
+    // filial: o status efetivo e o da matriz (matriz overdue = filial nao ganha)
+    const m = uuid(); const f = uuid();
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id) VALUES ($1, $2, 'Mx', 'Mx', 'essencial', 'overdue', 'sub_mx')`, [m, ID.dono]);
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, billing_owner_company_id) VALUES ($1, $2, 'Fx', 'Fx', 'essencial', 'active', $3)`, [f, ID.dono, m]);
+    try {
+      await waEssencial.conceder(pool);
+      expect(await statusDe(f)).toBeUndefined();
+    } finally {
+      await q('UPDATE companies SET billing_owner_company_id = NULL WHERE id = $1', [f]);
+      await q('DELETE FROM wa_saldo_lancamentos WHERE company_id = ANY($1)', [[m, f]]);
+      await q('DELETE FROM wa_essencial WHERE company_id = ANY($1)', [[m, f]]);
+      await q('DELETE FROM audit_log WHERE company_id = ANY($1)', [[m, f]]);
+      await q('DELETE FROM companies WHERE id = ANY($1)', [[m, f]]);
+    }
+  });
+
+  test('B1: concederUma nao regrava quem ja ganhou e duas instancias juntas concedem uma vez', async () => {
+    await waEssencial.conceder(pool);
+    const antes = await statusDe(ID.usou);
+    const de = await waEssencial.concederUma(pool, ID.usou, new Date(Date.now() + 90 * 86400000));
+    expect(de).toBe(false);
+    expect(new Date((await statusDe(ID.usou)).bonus_fim).getTime()).toBe(new Date(antes.bonus_fim).getTime());
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, wa_phone_number_id) VALUES ($1, $2, 'Concorrente', 'Concorrente', 'essencial', 'active', 'pn_c')`, [ID.concorrente, ID.dono]);
+    const agora = new Date();
+    const r = await Promise.all([waEssencial.concederUma(pool, ID.concorrente, agora), waEssencial.concederUma(pool, ID.concorrente, agora)]);
+    expect(r.filter(Boolean)).toHaveLength(1);
+    const l = await q(`SELECT COUNT(*)::int AS n FROM wa_saldo_lancamentos WHERE company_id = $1 AND kind = 'boas_vindas'`, [ID.concorrente]);
+    expect(l.rows[0].n).toBe(2);
+  });
+
+  test('pausa por falta de pagamento: para saldo e envio sem perder os dias; regularizou dentro do prazo, volta; cancelada para', async () => {
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, wa_phone_number_id) VALUES ($1, $2, 'Pausa', 'Pausa', 'essencial', 'active', 'sub_p', 'pn_p')`, [ID.pausa, ID.dono]);
+    await waEssencial.conceder(pool);
+    expect(await reservar(ID.pausa, 'avisos')).toMatchObject({ ok: true });
+    const dia = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+    await q(`UPDATE companies SET billing_status = 'overdue', next_billing_date = $2 WHERE id = $1`, [ID.pausa, dia(3)]);
+    expect((await waSaldo.getSaldos(ID.pausa)).liberacao).toMatchObject({ liberado: true, fase: 'bonus' });
+    await q(`UPDATE companies SET next_billing_date = $2 WHERE id = $1`, [ID.pausa, dia(10)]);
+    const p = await waSaldo.getSaldos(ID.pausa);
+    expect(p.liberacao).toMatchObject({ liberado: false, fase: 'fechado' });
+    expect(p.saldos.avisos.restante).toBe(0);
+    expect(await reservar(ID.pausa, 'avisos')).toMatchObject({ ok: false, code: 'SALDO_ESGOTADO' });
+    const guardado = await statusDe(ID.pausa);
+    expect(guardado.adormecida_em).toBeNull();
+    expect(guardado.bonus_fim).not.toBeNull();
+    for (const st of ['cancelled', 'pending']) {
+      await q(`UPDATE companies SET billing_status = $2 WHERE id = $1`, [ID.pausa, st]);
+      expect((await waSaldo.getSaldos(ID.pausa)).liberacao).toMatchObject({ liberado: false, fase: 'fechado' });
+    }
+    await q(`UPDATE companies SET billing_status = 'active' WHERE id = $1`, [ID.pausa]);
+    const v = await waSaldo.getSaldos(ID.pausa);
+    expect(v.liberacao).toMatchObject({ liberado: true, fase: 'bonus' });
+    expect(v.saldos.avisos.restante).toBe(49);
+  });
+
+  test('acordar: Negocio em atraso DENTRO da carencia acorda; passou do dia 7, continua adormecido ate regularizar', async () => {
+    const dia = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+    for (const [id, atraso] of [[ID.negocioAtraso, 3], [ID.negocioAtrasoLongo, 10]]) {
+      await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, next_billing_date, wa_phone_number_id) VALUES ($1, $2, 'NegAtraso', 'NegAtraso', 'negocio', 'overdue', 'sub_n', $3, 'pn_n')`, [id, ID.dono, dia(atraso)]);
+      await q(`INSERT INTO wa_essencial (company_id, bonus_inicio, bonus_fim, adormecida_em) VALUES ($1, NOW() - INTERVAL '30 days', NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days')`, [id]);
+    }
+    await waEssencial.acordar(pool);
+    expect((await statusDe(ID.negocioAtraso)).adormecida_em).toBeNull();
+    expect((await statusDe(ID.negocioAtrasoLongo)).adormecida_em).not.toBeNull();
+    await q(`UPDATE companies SET billing_status = 'active' WHERE id = $1`, [ID.negocioAtrasoLongo]);
+    await waEssencial.acordar(pool);
+    expect((await statusDe(ID.negocioAtrasoLongo)).adormecida_em).toBeNull();
+  });
+
   test('o fim e as 23:59:59 de Sao Paulo do 15o dia depois da concessao', async () => {
     const fim = await fimDe(ID.usou);
     const p = waEssencial.partesSP(fim);
@@ -431,6 +513,15 @@ describe('fim dos 15 dias: e-mail no ultimo dia, adormece depois', () => {
     expect((await waSaldo.getSaldos(ID.semNumero, { agora: depois })).liberacao).toMatchObject({ liberado: false, fase: 'encerrado' });
     const ev = await q(`SELECT COUNT(*)::int AS n FROM audit_log WHERE company_id = $1 AND action = 'wa.essencial.email_fora_do_dia'`, [ID.semNumero]);
     expect(ev.rows[0].n).toBe(0);
+  });
+
+  test('B4: desconectou (tem historico) nao e nunca_conectou', async () => {
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id) VALUES ($1, $2, 'Desconectou', 'Desconectou', 'essencial', 'active', 'sub_d')`, [ID.desconectou, ID.dono]);
+    await q(`INSERT INTO wa_essencial (company_id, bonus_inicio, bonus_fim) VALUES ($1, NOW() - INTERVAL '16 days', NOW() - INTERVAL '1 hour')`, [ID.desconectou]);
+    await conversa(ID.desconectou, '5511966660001', { entrada: 1 });
+    await waEssencial.encerrar(pool, { agora: new Date(), enviar: jest.fn().mockResolvedValue({ id: 'x' }) });
+    expect((await statusDe(ID.desconectou)).email_fim_status).toBe('desconectou');
+    expect((await statusDe(ID.semNumero)).email_fim_status).toBe('nunca_conectou');
   });
 
   test('multi-CNPJ: filial de matriz que subiu para o Negocio nao adormece; de matriz Essencial adormece', async () => {

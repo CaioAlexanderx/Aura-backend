@@ -82,6 +82,14 @@ const ef = (col) => `(CASE WHEN m.id IS NOT NULL THEN m.${col} ELSE c.${col} END
 const SANDBOX_EF = '(COALESCE(c.is_sandbox, false) OR COALESCE(m.is_sandbox, false))';
 
 // Add-on do WhatsApp PAGO (preco > 0 e fora de trial), da loja ou da matriz.
+// "Assinante ativo" (helper unico, 29/11/2026): billing_status 'active' EFETIVO (o da matriz,
+// na filial). Assinatura Asaas sozinha nao basta: overdue, pending (Pix nunca pago), trial com
+// cupom (tem assinatura mas ainda nao pagou), cancelled, refunded e chargeback nao contam.
+// Vale para conceder os 15 dias e para acordar quem subiu para o Negocio.
+const SQL_ASSINANTE_ATIVO = `${ef('billing_status')} = 'active'`;
+// Candidatos a "em dia" no acordar: active, ou overdue (a carencia e conferida em JS, waSaldo.assinaturaEmDia).
+const SQL_ASSINANTE_OU_ATRASO = `${ef('billing_status')} IN ('active', 'overdue')`;
+
 const SQL_ADDON_PAGO = `EXISTS (SELECT 1 FROM company_addons a
           WHERE a.company_id IN (c.id, m.id) AND a.addon_key = 'whatsapp_auto' AND a.status = 'active'
             AND COALESCE(a.price_cents, 0) > 0 AND COALESCE(a.source, '') <> 'trial')`;
@@ -206,7 +214,7 @@ function sqlElegiveis(env = process.env) {
     LEFT JOIN wa_essencial e ON e.company_id = c.id
    WHERE e.bonus_inicio IS NULL
      AND ${ef('plan')}::text = 'essencial'
-     AND (${ef('asaas_subscription_id')} IS NOT NULL OR ${ef('billing_status')} = 'active')
+     AND ${SQL_ASSINANTE_ATIVO}
      AND c.is_active IS NOT FALSE
      AND COALESCE(c.vertical::text, '') NOT IN ('karate_dojo', 'karate_federation')
      AND COALESCE(c.vertical_active::text, '') NOT IN ('karate_dojo', 'karate_federation')
@@ -420,14 +428,18 @@ async function enviarPendentes(db, { enviar, agora = new Date() } = {}) {
 
 // 2. Adormece quando o bonus acaba (23:59:59 do ultimo dia). Quem ainda estava com
 //    o e-mail por mandar NAO recebe um "hoje" fora do dia: status proprio
-//    'fora_do_dia' + log. Loja sem numero conectado: status 'nunca_conectou', sem e-mail. Nunca adormece quem ja subiu para o Negocio, tem add-on
+//    'fora_do_dia' + log. Sem numero conectado: sem e-mail; status 'nunca_conectou' so para quem nunca
+//    teve conversa nem fila, 'desconectou' para quem conectou e saiu. Nunca adormece quem ja subiu para o Negocio, tem add-on
 //    pago ou e dojo.
 function sqlAdormecer(env = process.env) {
   return `
   UPDATE wa_essencial e
      SET adormecida_em = $1,
          email_fim_status = CASE WHEN e.email_fim_em IS NULL AND (e.email_fim_status IS NULL OR e.email_fim_status = 'pendente')
-                                 THEN (CASE WHEN c.wa_phone_number_id IS NULL THEN 'nunca_conectou' ELSE 'fora_do_dia' END)
+                                 THEN (CASE WHEN c.wa_phone_number_id IS NOT NULL THEN 'fora_do_dia'
+                                            WHEN EXISTS (SELECT 1 FROM hub_messages hm WHERE hm.company_id = c.id AND hm.channel = 'whatsapp')
+                                              OR EXISTS (SELECT 1 FROM wa_outbox o WHERE o.company_id = c.id) THEN 'desconectou'
+                                            ELSE 'nunca_conectou' END)
                                  ELSE e.email_fim_status END,
          updated_at = NOW()
     FROM companies c
@@ -465,19 +477,25 @@ async function encerrar(db, { agora = new Date(), enviar } = {}) {
 async function acordar(db, { agora = new Date() } = {}) {
   const { rows } = await db.query(
     `SELECT e.company_id, e.bonus_fim, e.adormecida_em, c.wa_waba_id,
-            (${ef('plan')}::text IN ('negocio', 'expansao')
-             AND (${ef('asaas_subscription_id')} IS NOT NULL OR ${ef('billing_status')} = 'active')) AS subiu,
+            ${ef('plan')}::text IN ('negocio', 'expansao') AND ${SQL_ASSINANTE_OU_ATRASO} AS subiu,
+            ${ef('billing_status')} AS billing_status_ef,
             ${SQL_ADDON_PAGO} AS addon_pago
        FROM wa_essencial e JOIN companies c ON c.id = e.company_id
        ${JOIN_MATRIZ}
       WHERE e.bonus_inicio IS NOT NULL
-        AND ((${ef('plan')}::text IN ('negocio', 'expansao')
-              AND (${ef('asaas_subscription_id')} IS NOT NULL OR ${ef('billing_status')} = 'active'))
+        AND ((${ef('plan')}::text IN ('negocio', 'expansao') AND ${SQL_ASSINANTE_OU_ATRASO})
              OR ${SQL_ADDON_PAGO})
         `
   );
   let n = 0;
-  for (const r of rows) {
+  for (let r of rows) {
+    // Negocio em atraso: so conta como "subiu" dentro da carencia (antes do dia 7 do atraso);
+    // depois, fica como esta (adormecida) ate regularizar.
+    if (r.subiu && r.billing_status_ef === 'overdue'
+      && !(await saldo().assinaturaEmDia(db, r.company_id, 'overdue', agora))) {
+      r = { ...r, subiu: false };
+    }
+    if (!r.subiu && !r.addon_pago) continue;
     if (r.subiu) {
       const diasDepois = r.bonus_fim ? (agora.getTime() - new Date(r.bonus_fim).getTime()) / 86400000 : 0;
       if (diasDepois <= DIAS_SUBIDA) {

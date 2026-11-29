@@ -195,11 +195,11 @@ describe('quem ganha os 15 dias (SQL de elegiveis)', () => {
     expect(q).not.toMatch(/wa_phone_number_id/);
     expect(q).toMatch(/e\.bonus_inicio IS NULL/);
   });
-  test('assinante Essencial (assinatura Asaas ou billing active), filial pela matriz', () => {
+  test('assinante ativo = billing_status active efetivo (filial pela matriz); assinatura Asaas sozinha nao basta', () => {
     const q = waEssencial.sqlElegiveis(on);
     expect(q).toMatch(/CASE WHEN m\.id IS NOT NULL THEN m\.plan ELSE c\.plan END\)::text = 'essencial'/);
-    expect(q).toMatch(/asaas_subscription_id ELSE c\.asaas_subscription_id END\) IS NOT NULL OR/);
     expect(q).toMatch(/billing_status ELSE c\.billing_status END\) = 'active'/);
+    expect(q).not.toMatch(/asaas_subscription_id ELSE/);
   });
   test('fora: dojo/federacao, add-on pago e whatsapp = false (loja ou matriz)', () => {
     const q = waEssencial.sqlElegiveis(on);
