@@ -86,6 +86,12 @@ beforeAll(async () => {
   waSaldo = require('../src/services/waSaldo');
   waEssencial = require('../src/services/waEssencial');
   waOutbox = require('../src/services/waOutbox');
+  // As colunas wa_* de companies nascem em src/migrations/039 (fora do schema de teste do CI,
+  // que so aplica migrations/*.sql). Mesmo caminho do whatsapp.ecoCelular.banco.test.js.
+  await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_waba_id VARCHAR(50)');
+  await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_phone_number_id VARCHAR(50)');
+  await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_phone_display VARCHAR(20)');
+  await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_access_token TEXT');
   await limpar();
   await q(`INSERT INTO users (id, email, password_hash, full_name, email_verified) VALUES ($1, $2, 'x', 'Lorena Teste', true)`,
     [ID.dono, `fixture-${ID.dono}@example.test`]);

@@ -377,8 +377,10 @@ async function enviarPendentes(db, { enviar, agora = new Date() } = {}) {
       console.error('[waEssencial] e-mail do fim falhou (tenta de novo hoje):', r.company_id, e.code || '', e.message);
       status = 'pendente';
     }
-    if (status === 'pendente') { out.pendentes++; continue; }
-    if (status === 'enviado') out.emails++; else out.semEmail++;
+    // 'pendente' tambem e gravado (a linha mostra que tentou e vai retentar dentro do dia).
+    if (status === 'pendente') out.pendentes++;
+    else if (status === 'enviado') out.emails++;
+    else out.semEmail++;
     await db.query(
       `UPDATE wa_essencial SET email_fim_em = CASE WHEN $2 = 'enviado' THEN NOW() ELSE email_fim_em END,
               email_fim_status = $2, updated_at = NOW() WHERE company_id = $1`,
