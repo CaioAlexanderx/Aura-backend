@@ -36,6 +36,15 @@ router.get('/conversations/:convId/convites', async (req, res) => {
   }
 });
 
+// Os 4 textos da conversa fechada para a lojista mandar pelo WhatsApp dela (sem saldo nem 'pronto').
+router.get('/conversations/:convId/textos', async (req, res) => {
+  try {
+    res.json(await convites.textosDaConversa({ companyId: req.params.id, conversationId: req.params.convId }));
+  } catch (e) {
+    responderErro(res, e, 'textos');
+  }
+});
+
 router.post('/conversations/:convId/convites', async (req, res) => {
   const { key, campos } = req.body || {};
   if (!key) return res.status(400).json({ error: 'key obrigatório' });

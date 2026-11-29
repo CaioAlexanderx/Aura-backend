@@ -392,5 +392,5 @@ async function rodar(companyId, key, { hoje = publico.hojeBRT(), segmento = null
 }
 
 module.exports = {
-  ORDEM, MESES, textoDeVencimento, modeloDoAniversario, primeiroNome, previa, rodar, enfileirar,
+  ORDEM, MESES, textoDeVencimento, modeloDoAniversario, primeiroNome, previa, rodar, enfileirar, cupomVigenteDoAniversario,
 };

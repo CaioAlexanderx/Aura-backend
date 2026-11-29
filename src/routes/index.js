@@ -70,6 +70,8 @@ router.use('/companies/:id', require('./whatsappSaldo'));
 // Tela nova do WhatsApp (26/11/2026): modelos editáveis e automáticas.
 router.use('/companies/:id', require('./waModelos'));
 router.use('/companies/:id', require('./waAutomaticas'));
+// Fila do dia (29/11/2026): quem chamar hoje, com o texto pronto.
+router.use('/companies/:id', require('./waFilaDoDia'));
 
 router.use('/admin', require('./admin'));
 router.use('/admin', require('./adminAccessCodes'));
