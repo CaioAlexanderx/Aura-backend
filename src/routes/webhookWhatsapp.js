@@ -262,8 +262,8 @@ router.post('/', async (req, res) => {
                 // Eco reentregue: o índice único (477) + WHERE NOT EXISTS evitam a linha repetida.
                 await db.query(
                   `INSERT INTO wa_messages (company_id, direction, wa_message_id, to_phone, content, status, metadata)
-                   SELECT $1,'outbound',$2,$3,$4,'sent',$5
-                   WHERE NOT EXISTS (SELECT 1 FROM wa_messages WHERE company_id = $1 AND wa_message_id = $2)
+                   SELECT $1::uuid,'outbound',$2::varchar,$3::varchar,$4::text,'sent',$5::jsonb
+                   WHERE NOT EXISTS (SELECT 1 FROM wa_messages WHERE company_id = $1::uuid AND wa_message_id = $2::varchar)
                    ON CONFLICT DO NOTHING`,
                   [companyId, echo.id, toPhone, content, JSON.stringify({ source: 'smb_app' })]
                 );
