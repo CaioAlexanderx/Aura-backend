@@ -549,7 +549,8 @@ describe('fim dos 15 dias: e-mail no ultimo dia, adormece depois', () => {
 
   test('numero novo (so API): o e-mail sai SEMPRE, com assunto proprio e o numero formatado', async () => {
     expect((await statusDe(ID.novo)).email_fim_status).toBe('enviado');
-    const novo = enviar1.mock.calls.map((c) => c[0]).find((m) => m.subject === 'O WhatsApp da loja na Aura termina hoje');
+    // (o banco e compartilhado entre suites: acha o e-mail desta loja pelo numero dela)
+    const novo = enviar1.mock.calls.map((c) => c[0]).find((m) => m.subject === 'O WhatsApp da loja na Aura termina hoje' && /99614-5447/.test(m.text));
     expect(novo).toBeDefined();
     expect(novo.text).toContain('O número (12) 99614-5447 foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.');
   });
