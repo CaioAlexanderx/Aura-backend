@@ -96,6 +96,12 @@ const ALLOWED_BOOL_KEYS = [
   // pode dizer "neste aparelho nao" (guardado no navegador, no app). A nota
   // fiscal continua sempre manual. Sem migration: pdv_settings e jsonb.
   'auto_print_receipt',
+  // 29/11/2026 — Venda condicional no Caixa (pedido do Caio). Desligado por
+  // padrao: a loja liga em Configuracoes > Politicas do Caixa, depois que a
+  // Aura liberar (CONDICIONAL_LIBERADA). Ligado, o Caixa ganha Opcoes >
+  // Condicional. Desligar nao apaga nada: as condicionais abertas continuam
+  // em Vendas > Condicionais. Sem migration: pdv_settings e jsonb.
+  'condicional_enabled',
 ];
 
 // 22/09/2026 — Matcon: lista de unidades habilitadas ("Minha loja vende
@@ -428,6 +434,8 @@ const DEFAULT_SETTINGS = {
   // e devolucao em 3 dias, ate a loja escolher.
   condicional_termos:        null,
   condicional_prazo_padrao:  3,
+  // 29/11/2026 — desligado = so Orcamento no menu Opcoes do Caixa, como hoje.
+  condicional_enabled:       false,
 };
 
 function validateSettings(settings) {
