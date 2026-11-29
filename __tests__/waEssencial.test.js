@@ -49,6 +49,37 @@ describe('e-mail do fim dos 14 dias', () => {
   });
 });
 
+describe('numero novo: assunto proprio e o numero na abertura', () => {
+  test('assuntos: numero de hoje o de sempre; numero novo "termina hoje"', () => {
+    expect(waEssencial.emailDoFim({ nome: 'Ana', clientes: 2, avisos: 1, coexistencia: true }).assunto).toBe('Seus 14 dias de WhatsApp na Aura, em números');
+    expect(waEssencial.emailDoFim({ nome: 'Ana', coexistencia: false }).assunto).toBe('O WhatsApp da loja na Aura termina hoje');
+  });
+  test('formatacao: (DD) 9XXXX-XXXX, com ou sem 55 na frente e qualquer pontuacao', () => {
+    for (const bruto of ['12996145447', '(12) 99614-5447', '5512996145447', '+55 12 99614-5447', '55 (12) 99614-5447']) {
+      expect(waEssencial.formatarTelefone(bruto)).toBe('(12) 99614-5447');
+    }
+    expect(waEssencial.formatarTelefone('551233334444')).toBe('(12) 3333-4444');
+    expect(waEssencial.formatarTelefone('55996145447')).toBe('(55) 99614-5447'); // DDD 55 (RS) nao e confundido com o codigo do pais
+  });
+  test('sem telefone (ou torto): cai no texto sem o numero', () => {
+    for (const bruto of [null, undefined, '', '996145447', 'abc']) {
+      expect(waEssencial.formatarTelefone(bruto)).toBeNull();
+      const t = waEssencial.emailDoFim({ nome: 'Ana', coexistencia: false, telefone: bruto }).text;
+      expect(t).toContain('Esse número foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.');
+      expect(t).not.toMatch(/O número \(/);
+    }
+  });
+  test('com telefone: abre dizendo o numero; o resto do e-mail e igual', () => {
+    const com = waEssencial.emailDoFim({ nome: 'Ana', coexistencia: false, telefone: '5512996145447' }).text;
+    expect(com).toContain('O número (12) 99614-5447 foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular. A partir de hoje, as mensagens que as clientes mandarem para ele deixam de chegar até você.');
+    const sem = waEssencial.emailDoFim({ nome: 'Ana', coexistencia: false }).text;
+    expect(com.replace('O número (12) 99614-5447', 'Esse número')).toBe(sem);
+  });
+  test('o telefone nao entra no e-mail do numero de hoje', () => {
+    expect(waEssencial.emailDoFim({ nome: 'Ana', clientes: 1, avisos: 0, coexistencia: true, telefone: '5512996145447' }).text).not.toContain('99614');
+  });
+});
+
 describe('estaAdormecida', () => {
   beforeEach(() => { waEssencial._limparCache(); process.env.WA_SALDO_ATIVO = '1'; });
   afterEach(() => { delete process.env.WA_SALDO_ATIVO; });

@@ -58,7 +58,7 @@ async function conversa(companyId, telefone, { entrada = 1, pelaAura = 0, eco = 
 const reservar = (companyId, bucket) =>
   waSaldo.reservarAvulso({ companyId, bucket, refKey: `t:${uuid()}` });
 
-const assuntoDoFim = (c) => /Seus 14 dias/.test(c[0].subject);
+const assuntoDoFim = (c) => /Seus 14 dias|termina hoje/.test(c[0].subject);
 const emailsDoFim = (enviar) => enviar.mock.calls.filter(assuntoDoFim).map((c) => c[0]);
 
 beforeAll(async () => {
@@ -83,6 +83,7 @@ beforeAll(async () => {
   await loja(ID.zero, 'Essencial Zero');
   await loja(ID.sobe, 'Essencial Sobe');
   await loja(ID.novo, 'Essencial Numero Novo', { coex: false });
+  await q(`UPDATE companies SET wa_phone_display = '5512996145447' WHERE id = $1`, [ID.novo]);
   await loja(ID.subiu, 'Essencial Ja Subiu');
   await loja(ID.addon, 'Essencial Addon Pago');
   await loja(ID.retry, 'Essencial Retry');
@@ -185,6 +186,12 @@ describe('fim dos 14 dias', () => {
     expect(msg.text).toContain('Caio, da Aura');
     expect(msg.text).not.toMatch(/sem conectar de novo|volta na hora|todas as conversas|conversou com 0/i);
     expect(await waEssencial.estaAdormecida(ID.usou, { db: pool, agora: Date.now() + 120000 })).toBe(true);
+    // Numero novo: assunto proprio e o numero da conexao formatado na abertura.
+    const novo = enviar.mock.calls.map((c) => c[0]).find((m) => m.subject === 'O WhatsApp da loja na Aura termina hoje');
+    expect(novo).toBeDefined();
+    expect(novo.text).toContain('O número (12) 99614-5447 foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.');
+    // O de numero de hoje continua com o assunto de sempre.
+    expect(emailsDoFim(enviar).filter((m) => m.subject === 'Seus 14 dias de WhatsApp na Aura, em números').length).toBeGreaterThanOrEqual(1);
   });
 
   test('coexistencia sem conversa e sem aviso: adormece e NAO manda e-mail', async () => {

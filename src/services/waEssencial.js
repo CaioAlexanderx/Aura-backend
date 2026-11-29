@@ -194,6 +194,19 @@ async function numerosDoPeriodo(db, companyId, inicio, fim) {
   return { clientes: c.rows[0].n, avisos: Math.max(0, a.rows[0].n) };
 }
 
+/**
+ * Telefone da conexao no padrao (DD) 9XXXX-XXXX. Aceita com ou sem 55 na frente e
+ * com qualquer pontuacao; celular de 11 digitos ou fixo de 10. Fora disso, null
+ * (o e-mail cai no texto sem o numero).
+ */
+function formatarTelefone(bruto) {
+  let d = String(bruto || '').replace(/\D/g, '');
+  if ((d.length === 12 || d.length === 13) && d.startsWith('55')) d = d.slice(2);
+  if (d.length === 11) return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`;
+  if (d.length === 10) return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6)}`;
+  return null;
+}
+
 function plural(n, um, varios) { return `${n} ${n === 1 ? um : varios}`; }
 
 /** A frase dos numeros. Zero some; os dois zeros, a frase inteira some. */
@@ -210,8 +223,9 @@ function fraseDosNumeros({ clientes, avisos }) {
  * celular) ou numero novo (so API, as mensagens deixam de chegar). Sem promessa
  * de "voltar sem conectar de novo".
  */
-function emailDoFim({ nome, clientes = 0, avisos = 0, coexistencia = true }) {
-  const assunto = 'Seus 14 dias de WhatsApp na Aura, em números';
+function emailDoFim({ nome, clientes = 0, avisos = 0, coexistencia = true, telefone = null }) {
+  // Numero novo tem assunto proprio: e o aviso de que as mensagens vao parar.
+  const assunto = coexistencia ? 'Seus 14 dias de WhatsApp na Aura, em números' : 'O WhatsApp da loja na Aura termina hoje';
   const oi = `Oi, ${nome}.`;
   const numeros = fraseDosNumeros({ clientes, avisos });
   const blocos = [oi];
@@ -220,7 +234,11 @@ function emailDoFim({ nome, clientes = 0, avisos = 0, coexistencia = true }) {
     blocos.push('A partir de hoje, o WhatsApp da loja fica só no seu celular, como era antes.');
     blocos.push('Se quiser as conversas e as mensagens automáticas na Aura, o WhatsApp da loja faz parte do plano Negócio. A troca é na página de Planos.');
   } else {
-    blocos.push('Esse número foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular. A partir de hoje, as mensagens que as clientes mandarem para ele deixam de chegar até você. Para voltar a receber e responder, é só passar para o plano Negócio na página de Planos.');
+    const fone = formatarTelefone(telefone);
+    const abertura = fone
+      ? `O número ${fone} foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.`
+      : 'Esse número foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.';
+    blocos.push(abertura + ' A partir de hoje, as mensagens que as clientes mandarem para ele deixam de chegar até você. Para voltar a receber e responder, é só passar para o plano Negócio na página de Planos.');
   }
   blocos.push('Qualquer dúvida, é só responder este e-mail.');
   blocos.push('Caio, da Aura');
@@ -265,7 +283,8 @@ async function adormecer(db, agora) {
 // 2. Manda os e-mails pendentes (e retenta os que falharam).
 async function enviarPendentes(db, { enviar } = {}) {
   const { rows } = await db.query(
-    `SELECT e.company_id, e.bonus_inicio, e.bonus_fim, COALESCE(c.wa_coexistence, false) AS coexistencia
+    `SELECT e.company_id, e.bonus_inicio, e.bonus_fim, COALESCE(c.wa_coexistence, false) AS coexistencia,
+            c.wa_phone_display
        FROM wa_essencial e JOIN companies c ON c.id = e.company_id
       WHERE e.adormecida_em IS NOT NULL AND e.email_fim_status = 'pendente' AND e.email_fim_em IS NULL`
   );
@@ -284,7 +303,7 @@ async function enviarPendentes(db, { enviar } = {}) {
         if (!destino || !destino.email) {
           status = 'sem_destino';
         } else {
-          const c = emailDoFim({ nome: destino.nome, clientes: n.clientes, avisos: n.avisos, coexistencia: r.coexistencia });
+          const c = emailDoFim({ nome: destino.nome, clientes: n.clientes, avisos: n.avisos, coexistencia: r.coexistencia, telefone: r.wa_phone_display });
           const env = await enviarEmailRegistrado({
             db, enviar, chave: `wa-essencial-fim:${r.company_id}`, tipo: 'wa_essencial_fim',
             companyId: r.company_id, userId: destino.userId, metadata: { ...n, coexistencia: r.coexistencia },
@@ -396,5 +415,5 @@ function _limparCache() { cache.clear(); }
 module.exports = {
   DIAS_BONUS, DIAS_SUBIDA, BONUS, GRUPO,
   registrarEvento, marcosDoTeste, conceder, concederUma, encerrar, adormecer, enviarPendentes, acordar, numerosDoPeriodo,
-  fraseDosNumeros, emailDoFim, estaAdormecida, tick, _limparCache,
+  fraseDosNumeros, formatarTelefone, emailDoFim, estaAdormecida, tick, _limparCache,
 };
