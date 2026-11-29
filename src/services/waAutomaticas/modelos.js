@@ -1,6 +1,8 @@
 // ============================================================
 // AURA — WhatsApp: os 15 MODELOS das automáticas (aprovados pelo Caio
-// em 26/11/2026) e a validação do Editor da lojista.
+// em 26/11/2026; aniv_direto_sem, venda_sumindo_com e venda_sumiu_com
+// reescritos pela Nina em 28/11 para não terminar num campo, regra 2388299
+// da Meta) e a validação do Editor da lojista.
 //
 // Parte PURA (sem banco, sem Meta): catálogo, validação, prévia e a
 // conversão do texto da lojista ("{Nome}") para o corpo que a Meta
@@ -62,7 +64,7 @@ const MODELOS = Object.freeze([
   m('aniv_direto_com', 'aniversario', 'Direto, com presente', 'MARKETING', C_ANIV,
     'Parabéns pelo seu dia, {Nome}. Seu presente: {Presente} em qualquer peça da {Nome da loja} até {Validade}. Código {Código} no site, ou seu nome no caixa da loja.'),
   m('aniv_direto_sem', 'aniversario', 'Direto, sem presente', 'MARKETING', C_ANIV_SEM,
-    'Parabéns pelo seu dia, {Nome}. Um abraço da equipe da {Nome da loja}.'),
+    'Parabéns pelo seu dia, {Nome}. A {Nome da loja} manda um abraço.'),
   m('aniv_animado_com', 'aniversario', 'Animado, com presente', 'MARKETING', C_ANIV,
     'Parabéns, {Nome}! Aniversário pede roupa nova: {Presente} em qualquer peça da {Nome da loja} até {Validade}. Código {Código} no site, ou seu nome no caixa.'),
   m('aniv_animado_sem', 'aniversario', 'Animado, sem presente', 'MARKETING', C_ANIV_SEM,
@@ -74,13 +76,13 @@ const MODELOS = Object.freeze([
   // ── Venda+ (2 grupos x com/sem presente) ────────────────────
   m('venda_sumindo_com', 'venda_mais', 'Sumindo (31 a 60 dias), com presente', 'MARKETING',
     ['Nome', 'Nome da loja', 'Última compra', 'Presente', 'Validade'],
-    'Oi, {Nome}. Faz pouco mais de um mês da sua última compra na {Nome da loja}: {Última compra}. Chegou novidade por aqui, e separei {Presente} para você usar até {Validade}.'),
+    'Oi, {Nome}. Faz pouco mais de um mês da sua última compra na {Nome da loja}: {Última compra}. Chegou novidade por aqui, e separei {Presente} para você usar até {Validade}. Quer que eu mande fotos?'),
   m('venda_sumindo_sem', 'venda_mais', 'Sumindo (31 a 60 dias), sem presente', 'MARKETING',
     ['Nome', 'Nome da loja', 'Última compra'],
     'Oi, {Nome}. Faz pouco mais de um mês da sua última compra na {Nome da loja}: {Última compra}. Chegou novidade por aqui. Quer que eu mande fotos?'),
   m('venda_sumiu_com', 'venda_mais', 'Sumiu (mais de 60 dias), com presente', 'MARKETING',
     ['Nome', 'Nome da loja', 'Última compra', 'Mês da última compra', 'Presente', 'Validade'],
-    'Oi, {Nome}. Sua última compra na {Nome da loja} foi em {Mês da última compra}: {Última compra}. Muita coisa chegou desde então, e eu queria te dar {Presente} para voltar, até {Validade}.'),
+    'Oi, {Nome}. Sua última compra na {Nome da loja} foi em {Mês da última compra}: {Última compra}. Muita coisa chegou desde então, e eu queria te dar {Presente} para voltar, até {Validade}. Quer que eu mande fotos?'),
   m('venda_sumiu_sem', 'venda_mais', 'Sumiu (mais de 60 dias), sem presente', 'MARKETING',
     ['Nome', 'Nome da loja', 'Última compra', 'Mês da última compra'],
     'Oi, {Nome}. Sua última compra na {Nome da loja} foi em {Mês da última compra}: {Última compra}. Muita coisa chegou desde então. Quer que eu mande fotos?'),

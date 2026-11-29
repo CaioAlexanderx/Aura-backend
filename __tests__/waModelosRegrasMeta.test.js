@@ -9,8 +9,8 @@
 // parameters not allowed" (doc "Error codes" › template creation).
 //
 // Aqui o payload EXATO de cada modelo (montarTemplateMeta) passa pelas
-// regras sem chamar a Meta. Os 3 que terminam em variável esperam texto
-// novo aprovado pela Nina; os outros 12 têm de passar limpos.
+// regras sem chamar a Meta. Os 3 que terminavam em variável ganharam texto
+// novo da Nina (28/11): agora os 15 têm de passar limpos.
 // ============================================================
 'use strict';
 
@@ -19,7 +19,6 @@ jest.mock('../src/config/database');
 const catalogo = require('../src/services/waAutomaticas/modelos');
 const store = require('../src/services/waAutomaticas/modelosStore');
 
-const PENDENTES_DE_TEXTO = ['aniv_direto_sem', 'venda_sumindo_com', 'venda_sumiu_com'];
 
 function payloadDe(m) {
   return store.montarTemplateMeta({ name: m.template_base, categoria: m.categoria, texto: m.texto_padrao, botoes: m.botoes });
@@ -29,7 +28,7 @@ describe('payload de cada um dos 15 modelos', () => {
   test.each(catalogo.MODELOS.map((m) => [m.key, m]))('%s', (key, m) => {
     const tpl = payloadDe(m);
     const regras = catalogo.problemasNaMeta(tpl).map((p) => p.regra);
-    expect(regras).toEqual(PENDENTES_DE_TEXTO.includes(key) ? ['variavel_no_fim'] : []);
+    expect(regras).toEqual([]);
 
     // Estrutura que vai para POST /{waba_id}/message_templates
     expect(tpl.name).toMatch(/^aura_[a-z0-9_]+$/);
@@ -50,16 +49,29 @@ describe('payload de cada um dos 15 modelos', () => {
     expect(footer.text.length).toBeLessThanOrEqual(60);
   });
 
-  test('o payload exato do aura_aniv_direto_sem (o recusado em 28/11)', () => {
+  test('o aura_aniv_direto_sem: o texto recusado em 28/11 cai na regra; o texto novo passa', () => {
+    const recusado = store.montarTemplateMeta({
+      name: 'aura_aniv_direto_sem', categoria: 'MARKETING',
+      texto: 'Parabéns pelo seu dia, {Nome}. Um abraço da equipe da {Nome da loja}.',
+    });
+    expect(catalogo.problemasNaMeta(recusado)).toEqual([expect.objectContaining({ regra: 'variavel_no_fim' })]);
+
     const tpl = payloadDe(catalogo.obter('aniv_direto_sem'));
     expect(tpl).toEqual({
       name: 'aura_aniv_direto_sem', language: 'pt_BR', category: 'MARKETING',
       components: [
-        { type: 'BODY', text: 'Parabéns pelo seu dia, {{1}}. Um abraço da equipe da {{2}}.', example: { body_text: [['Marta', 'Lume Moda']] } },
+        { type: 'BODY', text: 'Parabéns pelo seu dia, {{1}}. A {{2}} manda um abraço.', example: { body_text: [['Marta', 'Lume Moda']] } },
         { type: 'FOOTER', text: 'Para não receber mais, responda SAIR.' },
       ],
     });
-    expect(catalogo.problemasNaMeta(tpl)).toEqual([expect.objectContaining({ regra: 'variavel_no_fim' })]);
+    expect(catalogo.problemasNaMeta(tpl)).toEqual([]);
+  });
+
+  test('os dois de Venda+ com presente terminam na pergunta das fotos', () => {
+    for (const key of ['venda_sumindo_com', 'venda_sumiu_com']) {
+      const body = payloadDe(catalogo.obter(key)).components[0].text;
+      expect(body).toMatch(/até \{\{\d+\}\}\. Quer que eu mande fotos\?$/);
+    }
   });
 
   test('os 3 de cobrança levam o botão QUICK_REPLY "Quero o Pix" e são UTILITY', () => {
@@ -76,9 +88,9 @@ describe('payload de cada um dos 15 modelos', () => {
     outros.forEach((m) => expect(payloadDe(m).components.find((c) => c.type === 'BUTTONS')).toBeUndefined());
   });
 
-  test('o preparo deixa de fora só os 3 fora da regra', () => {
-    expect(store.padroesForaDaRegra().map((x) => x.modelo).sort()).toEqual([...PENDENTES_DE_TEXTO].sort());
-    expect(store.padroesQueAMetaAceita()).toHaveLength(12);
+  test('o preparo não deixa nenhum de fora: os 15 vão para a Meta', () => {
+    expect(store.padroesForaDaRegra()).toEqual([]);
+    expect(store.padroesQueAMetaAceita()).toHaveLength(15);
   });
 });
 
