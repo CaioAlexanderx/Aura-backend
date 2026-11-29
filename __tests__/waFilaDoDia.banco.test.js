@@ -36,7 +36,7 @@ const R = require('../src/services/waFilaRegras');
 const HOJE = R.hojeBRT(new Date());
 
 const NOMES = ['a', 'b', 'teto', 'corrida', 'aniv', 'aniv2', 'semana', 'faz', 'eco', 'webhook', 'webhookHub', 'resp', 'comprou', 'pix', 'semPix',
-  'dojo', 'staff', 'fechada', 'antes', 'amanha', 'cinco', 'textos'];
+  'dojo', 'staff', 'fechada', 'antes', 'amanha', 'cinco', 'textos', 'presenteCupom', 'optDepois'];
 const ID = { dono: uuid(), donoStaff: uuid() };
 for (const n of NOMES) ID[n] = uuid();
 const EMPRESAS = NOMES.map((n) => ID[n]);
@@ -166,7 +166,7 @@ beforeAll(async () => {
   await q(`INSERT INTO users (id, email, password_hash, full_name, is_staff) VALUES ($1, $2, 'x', 'Fixture Fila', false), ($3, $4, 'x', 'Staff Fila', true)`,
     [ID.dono, `fixture-${ID.dono}@example.test`, ID.donoStaff, `fixture-${ID.donoStaff}@example.test`]);
 
-  for (const n of ['a', 'b', 'teto', 'corrida', 'aniv', 'aniv2', 'semana', 'faz', 'eco', 'webhook', 'webhookHub', 'resp', 'comprou', 'pix', 'semPix', 'antes', 'amanha', 'cinco', 'textos']) {
+  for (const n of ['a', 'b', 'teto', 'corrida', 'aniv', 'aniv2', 'semana', 'faz', 'eco', 'webhook', 'webhookHub', 'resp', 'comprou', 'pix', 'semPix', 'antes', 'amanha', 'cinco', 'textos', 'presenteCupom', 'optDepois']) {
     await loja(n);
   }
   await loja('dojo', { plan: 'essencial', billing: 'trial', sub: null, vertical: 'karate_dojo' });
@@ -810,5 +810,71 @@ describe('eco do celular marca "enviada"', () => {
     await enviarEco('webhook', FONE_SEM_9(1300), 'wamid.WEBPROPRIA');
     await new Promise((r) => setTimeout(r, 400));
     expect((await item(it.id)).enviada_em).toBeNull();
+  });
+});
+
+// ── 10. ajustes da revisao ──────────────────────────────────
+describe('eco: tolerancia de 60 s para o toque posterior ao timestamp', () => {
+  it('toque ate 60 s depois do eco marca; 2 min depois nao', async () => {
+    const mk = async (nome, n, seg) => {
+      const id = await cliente('eco', { nome, fone: FONE(n) });
+      return um(`INSERT INTO wa_fila_itens (company_id, dia, tipo, customer_id, phone, tocada_em)
+                 VALUES ($1, $2, 'faz_tempo', $3, $4, NOW() + ($5 || ' seconds')::interval) RETURNING id`, [ID.eco, HOJE, id, FONE(n), String(seg)]);
+    };
+    const dentro = await mk('TolDentro', 2100, 30); const fora = await mk('TolFora', 2101, 120);
+    const quando = new Date();
+    expect(await fila.marcarPorEco(ID.eco, FONE(2101), quando, 'wamid.TOL2')).toBe(false);
+    expect(await fila.marcarPorEco(ID.eco, FONE(2100), quando, 'wamid.TOL1')).toBe(true);
+    expect((await um('SELECT enviada_por FROM wa_fila_itens WHERE id = $1', [dentro.id])).enviada_por).toBe('eco');
+    expect((await um('SELECT enviada_em FROM wa_fila_itens WHERE id = $1', [fora.id])).enviada_em).toBeNull();
+  });
+
+  it('sem item tocado candidato, sai com UMA consulta (nao olha o envio proprio)', async () => {
+    const db = require('../src/config/database');
+    const antes = db.query.mock.calls.length;
+    expect(await fila.marcarPorEco(ID.eco, FONE(2999), new Date(), 'wamid.NADA')).toBe(false);
+    expect(db.query.mock.calls.length - antes).toBe(1);
+  });
+});
+
+describe('presente: vale o desconto do cupom, nao o da configuracao de agora', () => {
+  it('cupom ja criado mantem o desconto; item sem cupom segue a config nova', async () => {
+    expect((await api('put', ID.presenteCupom, '/textos', { presente: { tipo: 'percent', valor: 10 } })).status).toBe(200);
+    await cliente('presenteCupom', { nome: 'Com Cupom', nasc: `1980-${HOJE.slice(5)}`, gasto: 2 });
+    await cliente('presenteCupom', { nome: 'Sem Cupom', nasc: `1981-${HOJE.slice(5)}`, gasto: 1 });
+    const d = await ler(ID.presenteCupom);
+    expect((await api('post', ID.presenteCupom, `/itens/${d.itens[0].id}/abrir`)).status).toBe(200);
+    expect((await api('put', ID.presenteCupom, '/textos', { presente: { tipo: 'fixed', valor: 25 } })).status).toBe(200);
+    const depois = await ler(ID.presenteCupom);
+    const com = depois.itens.find((i) => i.nome === 'Com Cupom'); const sem = depois.itens.find((i) => i.nome === 'Sem Cupom');
+    expect(com.texto).toContain('10% de desconto');
+    expect(com.texto).not.toContain('R$ 25,00');
+    expect(sem.texto).toContain('R$ 25,00 de desconto');
+    expect(sem.texto_pronto).toBe(false);
+  });
+});
+
+describe('opt-out depois da montagem', () => {
+  it('sai da lista quem entrou em opt-out (wa_contacts; marketing_opt_out so nos nao-parcela)', async () => {
+    const p = await cliente('optDepois', { nome: 'Fica', fone: FONE(3001) }); await parcela('optDepois', p, { dias: 0, valor: 90 });
+    const w = await cliente('optDepois', { nome: 'SaiContato', fone: FONE(3002) }); await parcela('optDepois', w, { dias: 0, valor: 80 });
+    const pm = await cliente('optDepois', { nome: 'ParcelaMkt', fone: FONE(3003) }); await parcela('optDepois', pm, { dias: 0, valor: 70 });
+    const m = await cliente('optDepois', { nome: 'SaiMkt', fone: FONE(3004), nasc: `1990-${HOJE.slice(5)}` });
+    expect(nomes(await ler(ID.optDepois))).toEqual(['Fica', 'SaiContato', 'ParcelaMkt', 'SaiMkt']);
+    await q('UPDATE customers SET marketing_opt_out = true WHERE id = ANY($1)', [[pm, m]]);
+    await q('INSERT INTO wa_contacts (company_id, phone, opted_out_at) VALUES ($1, $2, NOW())', [ID.optDepois, FONE_SEM_9(3002)]);
+    const d = await ler(ID.optDepois);
+    expect(nomes(d)).toEqual(['Fica', 'ParcelaMkt']);
+    expect(d.totais.tudo).toBe(2);
+  });
+});
+
+describe('conta da equipe com numero (AURA_COMPANY_ID) tem a fila; dojo segue 403', () => {
+  it('o isento nao e recusado', async () => {
+    process.env.AURA_COMPANY_ID = ID.staff;
+    try {
+      expect((await api('get', ID.staff, '')).status).toBe(200);
+      expect((await api('get', ID.dojo, '')).status).toBe(403);
+    } finally { delete process.env.AURA_COMPANY_ID; }
   });
 });

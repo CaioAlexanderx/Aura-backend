@@ -17,6 +17,7 @@ const VALIDADE_PRESENTE_DIAS = 15;
 const REPETICAO_FAZ_TEMPO_DIAS = 30;
 const SEM_CONVERSA_DIAS = 7;
 const JANELA_ECO_MS = 2 * 3600000;
+const TOLERANCIA_ECO_S = 60;
 const TIPOS = Object.freeze(['parcela', 'aniversario', 'faz_tempo', 'avulso']);
 const ESTADOS_FEITOS = Object.freeze(['enviada', 'respondeu', 'paga', 'comprou']);
 
@@ -277,12 +278,12 @@ function ecoMarca(tocadaEm, quando) {
   if (!tocadaEm) return false;
   const t = new Date(tocadaEm).getTime(); const q = new Date(quando).getTime();
   if (Number.isNaN(t) || Number.isNaN(q)) return false;
-  return t <= q && t >= q - JANELA_ECO_MS;
+  return t <= q + TOLERANCIA_ECO_S * 1000 && t >= q - JANELA_ECO_MS;
 }
 
 module.exports = {
   TETO_DIA, HORA_MONTAGEM, DIAS_PARCELA_ATRASO, DIAS_SEMANA_ANIV, MAX_TEXTO_FILA, MAX_TEXTO_AVULSO, MAX_RESPOSTA,
-  VALIDADE_PRESENTE_DIAS, REPETICAO_FAZ_TEMPO_DIAS, SEM_CONVERSA_DIAS, JANELA_ECO_MS, TIPOS, ESTADOS_FEITOS, TEXTOS, TEXTO_POR_CHAVE,
+  VALIDADE_PRESENTE_DIAS, REPETICAO_FAZ_TEMPO_DIAS, SEM_CONVERSA_DIAS, JANELA_ECO_MS, TOLERANCIA_ECO_S, TIPOS, ESTADOS_FEITOS, TEXTOS, TEXTO_POR_CHAVE,
   isoValido, somarDias, diasEntre, bissexto, dataCurta, dataBRT, hojeBRT, horaBRT, oitoDaManha, jaPodeMontar, proximaEm,
   chaveFone, sqlChaveFone, codigosDoAniversario, diasDesdeAniversario, entraFazTempo, tempoDesde, aplicarTeto,
   limparTexto, validarTexto, preencher, semPecaDaUltimaCompra, vencimentoDoTexto, seloDaParcela, seloDoAniversario,

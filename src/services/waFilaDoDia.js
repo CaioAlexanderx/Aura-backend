@@ -44,7 +44,6 @@ async function tolerante(fn, vazio) {
 async function exigirFila(companyId) {
   if (await waSaldo.indisponivel(companyId)) throw new ErroFila(403, waSaldo.CODE_INDISPONIVEL, waSaldo.MSG_INDISPONIVEL);
   const naoTem = () => new ErroFila(403, 'FILA_INDISPONIVEL', 'A fila do dia não está disponível para esta conta.');
-  if (waSaldo.isento(companyId)) throw naoTem();
   try {
     const e = await waSaldo.lerEmpresa(db, companyId, agora());
     // Dojo/federacao: nao tem a fila. Conta da equipe (dono is_staff, fora do sandbox) tem.
@@ -268,6 +267,10 @@ async function montarSeFaltar(companyId, hoje, agoraDt) {
   const ja = await diaMontado(companyId, hoje);
   if (ja) return ja;
   if (!R.jaPodeMontar(agoraDt)) return null;
+  // Tudo que le o banco sai ANTES da transacao: la dentro so trava, relê o dia e grava.
+  const config = await lerConfig(companyId);
+  const cand = await candidatosDoDia(companyId, hoje, config, agoraDt);
+  const { itens, excedente } = R.aplicarTeto(cand);
   const client = await db.connect();
   try {
     await client.query('BEGIN');
@@ -276,10 +279,6 @@ async function montarSeFaltar(companyId, hoje, agoraDt) {
     // Quem esperou a trava ve a fila que o outro acabou de montar.
     const feita = await client.query('SELECT montada_em, excedente FROM wa_fila_dias WHERE company_id = $1 AND dia = $2', [companyId, hoje]);
     if (feita.rows.length) { await client.query('COMMIT'); return feita.rows[0]; }
-
-    const config = await lerConfig(companyId);
-    const cand = await candidatosDoDia(companyId, hoje, config, agoraDt);
-    const { itens, excedente } = R.aplicarTeto(cand);
     if (itens.length) {
       await client.query(
         `-- wafila:grava-itens
@@ -314,14 +313,14 @@ async function montarSeFaltar(companyId, hoje, agoraDt) {
 const SQL_ITENS = (filtroIds) => `-- wafila:itens
   SELECT i.id, i.dia::text AS dia, i.tipo, i.customer_id, i.ref_id, i.phone, i.ordem, i.texto, i.coupon_id,
          i.tocada_em, i.enviada_em, i.enviada_por, i.created_at,
-         cu.name AS cliente_nome, cu.birth_date::text AS nascimento, cu.last_purchase_at,
+         cu.name AS cliente_nome, cu.marketing_opt_out, cu.birth_date::text AS nascimento, cu.last_purchase_at,
          COALESCE(cu.first_purchase_at, cu.created_at) AS cliente_desde,
          hc.customer_name AS conversa_nome,
          ci.installment_number, ci.total_installments, ci.status AS parcela_status, ci.due_date::text AS due_iso,
          (ci.amount_due - COALESCE(ci.covered_amount, 0)) AS saldo,
          COALESCE(ci.paid_at, ci.updated_at) AS parcela_resolvida_em,
          (${overdueRule.ledgerDebtSql({ alias: 'ci', companyParam: '$1' })}) AS em_divida,
-         cp.code AS cupom_codigo, cp.expires_at AS cupom_expira
+         cp.code AS cupom_codigo, cp.expires_at AS cupom_expira, cp.discount_type AS cupom_tipo, cp.discount_value AS cupom_valor
     FROM wa_fila_itens i
     LEFT JOIN customers cu ON cu.id = i.customer_id AND cu.company_id = i.company_id
     LEFT JOIN credit_installments ci ON i.tipo = 'parcela' AND ci.id = i.ref_id AND ci.company_id = i.company_id
@@ -421,7 +420,7 @@ async function cuponsVigentes(companyId, itens, presente) {
   if (!ids.length) return new Map();
   const rows = await tolerante(async () => (await db.query(
     `-- wafila:cupons-vigentes
-     SELECT DISTINCT ON (customer_id) id, customer_id, code, expires_at FROM coupons
+     SELECT DISTINCT ON (customer_id) id, customer_id, code, expires_at, discount_type, discount_value FROM coupons
       WHERE company_id = $1 AND customer_id = ANY($2::uuid[]) AND source = 'birthday'
         AND expires_at > NOW() AND created_at > NOW() - INTERVAL '20 days'
       ORDER BY customer_id, created_at DESC`,
@@ -464,8 +463,13 @@ async function enriquecer(companyId, linhas, { hoje, config, loja }) {
       selo = R.seloDaParcela(i.due_iso, hoje);
       detalhe = `Parcela ${i.installment_number} de ${i.total_installments} · ${R.reais(saldo)}`;
     } else if (i.tipo === 'aniversario') {
-      const cupom = i.coupon_id ? { code: i.cupom_codigo, expires_at: i.cupom_expira } : (vigentes.get(i.customer_id) || null);
-      const presente = config.presente;
+      const cupom = i.coupon_id
+        ? { code: i.cupom_codigo, expires_at: i.cupom_expira, discount_type: i.cupom_tipo, discount_value: i.cupom_valor }
+        : (vigentes.get(i.customer_id) || null);
+      // O presente e o do CUPOM que a cliente vai usar (a configuracao pode ter mudado depois dele).
+      const presente = cupom && cupom.discount_type
+        ? { tipo: cupom.discount_type, valor: Number(cupom.discount_value), validade_dias: R.VALIDADE_PRESENTE_DIAS }
+        : config.presente;
       let valores = base;
       if (presente) {
         valores = {
@@ -520,9 +524,16 @@ async function enriquecer(companyId, linhas, { hoje, config, loja }) {
 const iniciaisDe = (nome) => require('./waAutomaticas/publico').iniciais(nome);
 const executorNomeDaPeca = (n) => (n ? require('./waAutomaticas/publico').nomeDaPeca(n) : null);
 
-async function carregarItens(companyId, { hoje, ids = null, config, loja }) {
+// Quem entrou em opt-out DEPOIS da montagem sai da lista (wa_contacts; e marketing_opt_out fora das parcelas).
+async function semOptOut(companyId, linhas) {
+  const bloqueadas = await chavesBloqueadas(companyId, [...new Set(linhas.map((i) => R.chaveFone(i.phone)).filter(Boolean))]);
+  return linhas.filter((i) => !bloqueadas.has(R.chaveFone(i.phone))
+    && !((i.tipo === 'aniversario' || i.tipo === 'faz_tempo') && i.marketing_opt_out === true));
+}
+
+async function carregarItens(companyId, { hoje, ids = null, config, loja, filtrar = true }) {
   const { rows } = await db.query(SQL_ITENS(!!ids), [companyId, ids || hoje]);
-  return enriquecer(companyId, rows, { hoje, config, loja });
+  return enriquecer(companyId, filtrar ? await semOptOut(companyId, rows) : rows, { hoje, config, loja });
 }
 
 // ── GET /whatsapp/fila ──────────────────────────────────────
@@ -559,7 +570,7 @@ async function ler(companyId) {
 function idValido(id) { return UUID_RE.test(String(id || '')); }
 
 async function umItem(companyId, itemId, hoje, contexto) {
-  const [item] = await carregarItens(companyId, { hoje, ids: [itemId], ...contexto });
+  const [item] = await carregarItens(companyId, { hoje, ids: [itemId], filtrar: false, ...contexto });
   return item || null;
 }
 
@@ -617,19 +628,28 @@ async function abrir(companyId, itemId) {
   const [config, loja] = await Promise.all([lerConfig(companyId), dadosDaLoja(companyId)]);
   const contexto = { config, loja };
 
+  // Estado e bloqueio ANTES da transacao; dentro, so trava a linha, reconfere e grava.
+  const { rows: pre } = await db.query(
+    `-- wafila:abrir-pre
+     SELECT dia::text AS dia, tipo, customer_id, phone FROM wa_fila_itens WHERE id = $1 AND company_id = $2`,
+    [itemId, companyId]
+  );
+  if (!pre[0]) throw naoEncontrado();
+  if (pre[0].dia !== hoje) throw new ErroFila(409, 'ITEM_DE_OUTRO_DIA', 'Esta fila é de outro dia. Atualize a tela.');
+  const chave = R.chaveFone(pre[0].phone);
+  if ((await chavesBloqueadas(companyId, chave ? [chave] : [])).size) {
+    throw new ErroFila(409, 'CLIENTE_NAO_RECEBE', 'Esta cliente pediu para não receber mensagens da loja.');
+  }
+  const atual = await umItem(companyId, itemId, hoje, contexto);
+  if (!atual) throw naoEncontrado();
+  if (atual.estado === 'paga') throw new ErroFila(409, 'ITEM_RESOLVIDO', 'Esta parcela já foi paga. Não precisa chamar.');
+  if (atual.estado === 'comprou') throw new ErroFila(409, 'ITEM_RESOLVIDO', 'Esta cliente já comprou depois que a fila foi montada. Não precisa chamar.');
+
   await comTransacao(async (client) => {
     const cru = await travarItem(client, companyId, itemId);
     if (!cru) throw naoEncontrado();
     if (cru.dia !== hoje) throw new ErroFila(409, 'ITEM_DE_OUTRO_DIA', 'Esta fila é de outro dia. Atualize a tela.');
-    const atual = await umItem(companyId, itemId, hoje, contexto);
-    if (!atual) throw naoEncontrado();
-    if (atual.estado === 'paga') throw new ErroFila(409, 'ITEM_RESOLVIDO', 'Esta parcela já foi paga. Não precisa chamar.');
-    if (atual.estado === 'comprou') throw new ErroFila(409, 'ITEM_RESOLVIDO', 'Esta cliente já comprou depois que a fila foi montada. Não precisa chamar.');
-    const chave = R.chaveFone(cru.phone);
-    if ((await chavesBloqueadas(companyId, chave ? [chave] : [])).size) {
-      throw new ErroFila(409, 'CLIENTE_NAO_RECEBE', 'Esta cliente pediu para não receber mensagens da loja.');
-    }
-    let couponId = cru.coupon_id;
+    let couponId = cru.coupon_id; // relido depois da trava: o clique duplo ve o cupom do primeiro
     if (cru.tipo === 'aniversario' && config.presente && !couponId) {
       const cupom = await criarOuReusarCupom(companyId, cru, atual.nome, config.presente, hoje);
       couponId = cupom.id;
@@ -767,6 +787,9 @@ async function salvarTextos(companyId, corpo) {
 }
 
 // ── eco do celular ──────────────────────────────────────────
+// Toque ate 2h antes do eco, com 60 s de tolerancia depois dele (a Meta manda o timestamp em segundos).
+const ECO_JANELA_SQL = `tocada_em <= $3::timestamptz + INTERVAL '${R.TOLERANCIA_ECO_S} seconds' AND tocada_em >= $3::timestamptz - INTERVAL '2 hours'`;
+
 function dataDoEco(ts) {
   const n = Number(ts);
   return Number.isFinite(n) && n > 0 ? new Date(n * 1000) : new Date();
@@ -785,17 +808,26 @@ async function marcarPorEco(companyId, telefone, quando, wamid = null) {
     const agoraDt = agora();
     let q = quando instanceof Date ? quando : (quando ? new Date(quando) : agoraDt);
     if (Number.isNaN(q.getTime())) q = new Date(agoraDt);
+    const hoje = R.hojeBRT(agoraDt);
+    // Sem item tocado candidato nao ha o que marcar: sai sem mais consultas.
+    const cand = await db.query(
+      `-- wafila:eco-candidato
+       SELECT 1 FROM wa_fila_itens
+        WHERE company_id = $1 AND dia = $2::date AND enviada_em IS NULL AND tocada_em IS NOT NULL
+          AND ${ECO_JANELA_SQL} AND ${R.sqlChaveFone('phone')} = $4 LIMIT 1`,
+      [companyId, hoje, q.toISOString(), chave]
+    );
+    if (!cand.rows.length) return false;
     if (wamid && await envioProprio(companyId, wamid)) return false;
     const { rows } = await db.query(
       `-- wafila:eco
        UPDATE wa_fila_itens SET enviada_em = LEAST($3::timestamptz, NOW()), enviada_por = 'eco'
         WHERE id = (SELECT id FROM wa_fila_itens
                      WHERE company_id = $1 AND dia = $2::date AND enviada_em IS NULL AND tocada_em IS NOT NULL
-                       AND tocada_em <= $3::timestamptz AND tocada_em >= $3::timestamptz - INTERVAL '2 hours'
-                       AND ${R.sqlChaveFone('phone')} = $4
+                       AND ${ECO_JANELA_SQL} AND ${R.sqlChaveFone('phone')} = $4
                      ORDER BY tocada_em DESC LIMIT 1 FOR UPDATE)
         RETURNING id`,
-      [companyId, R.hojeBRT(agoraDt), q.toISOString(), chave]
+      [companyId, hoje, q.toISOString(), chave]
     );
     return rows.length > 0;
   } catch (e) {

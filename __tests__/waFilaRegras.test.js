@@ -194,6 +194,6 @@ describe('estado e eco', () => {
   const eco = new Date('2026-11-30T15:00:00Z');
   it.each([
     ['2026-11-30T14:59:00Z', true], ['2026-11-30T13:00:00Z', true], ['2026-11-30T12:59:59Z', false],
-    ['2026-11-30T15:00:00Z', true], ['2026-11-30T15:00:01Z', false], [null, false],
+    ['2026-11-30T15:00:00Z', true], ['2026-11-30T15:00:59Z', true], ['2026-11-30T15:01:00Z', true], ['2026-11-30T15:01:01Z', false], [null, false],
   ])('toque %s -> marca=%s', (toque, marca) => expect(R.ecoMarca(toque, eco)).toBe(marca));
 });
