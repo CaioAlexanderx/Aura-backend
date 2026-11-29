@@ -22,6 +22,7 @@ const db = require('../config/database');
 const wa = require('./whatsapp');
 const waOutbox = require('./waOutbox');
 const hubWhatsapp = require('./hubWhatsapp');
+const { nomeNaFrase } = require('../utils/nomeDaLoja');
 
 const IDIOMA = 'pt_BR';
 const MAX_CAMPO = 60;
@@ -398,7 +399,8 @@ async function textosDaConversa({ companyId, conversationId }) {
   const conv = await nomeDoCliente(companyId, conversationId);
   if (!conv) throw erro('CONVERSA_NAO_ENCONTRADA', 'Conversa não encontrada', 404);
   const loja = await carregarLoja(companyId);
-  const auto = { nome: primeiroNome(conv.nome), loja: nomeDaLoja(loja) };
+  // Todo trecho do catálogo com a loja é seguido de pontuação: o ponto final do nome não vira "..".
+  const auto = { nome: primeiroNome(conv.nome), loja: nomeNaFrase(nomeDaLoja(loja)) };
   return {
     textos: CATALOGO.map((c) => ({
       key: c.key, titulo: c.titulo,

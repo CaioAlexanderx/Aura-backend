@@ -27,6 +27,7 @@ const comprovante = require('./waComprovanteImagem');
 const carneImagem = require('./waCarneImagem');
 const valeImagem = require('./waValeTrocaImagem');
 const R = require('./waFilaRegras');
+const { nomeNaFrase } = require('../utils/nomeDaLoja');
 const G = require('./waRespostasAuraRegras');
 const datas = require('../utils/valeTrocaDatas');
 
@@ -155,7 +156,7 @@ async function montarDocumento(tipo, { companyId, customerId, dados, lojaNome })
     const lista = await parcelas(companyId, customerId);
     if (!lista.length) throw envio.erro('SEM_PARCELAS', SEM_PARCELAS, 422);
     const img = await carneImagem.gerar({ loja: lojaNome, quando: new Date(), parcelas: lista });
-    return { buffer: img.buffer, legenda: `Suas parcelas em aberto na ${lojaNome}.`, metadata: { tipo: 'carne', parcelas: lista.length } };
+    return { buffer: img.buffer, legenda: `Suas parcelas em aberto na ${nomeNaFrase(lojaNome)}.`, metadata: { tipo: 'carne', parcelas: lista.length } };
   }
   const venda = await vendaDaCliente(companyId, customerId, dados.sale_id);
   if (!venda) throw envio.erro('VENDA_NAO_ENCONTRADA', 'Venda não encontrada', 404);
@@ -175,7 +176,7 @@ async function montarDocumento(tipo, { companyId, customerId, dados, lojaNome })
   const img = await valeImagem.gerar({ loja: lojaNome, saleId: venda.id, vendaEm: venda.created_at, ate: vale.ate });
   return {
     buffer: img.buffer,
-    legenda: `Vale-troca da sua compra de ${quandoCurto} na ${lojaNome}: troque até ${datas.formatarDiaCurto(vale.ate)}.`,
+    legenda: `Vale-troca da sua compra de ${quandoCurto} na ${nomeNaFrase(lojaNome)}: troque até ${datas.formatarDiaCurto(vale.ate)}.`,
     metadata: { tipo: 'vale_troca', sale_id: venda.id },
   };
 }
