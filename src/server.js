@@ -127,6 +127,12 @@ function startServer() {
     const { initWaSendingParadaJob } = require('./jobs/waSendingParadaJob');
     initWaSendingParadaJob();
 
+    // WhatsApp no Essencial (28/11/2026): 14 dias, fim adormecido, e-mail com
+    // os numeros e eventos. So age com WA_SALDO_ATIVO ligado. Kill switch
+    // WA_ESSENCIAL_JOB_ENABLED=false.
+    const { initWaEssencialJob } = require('./jobs/waEssencialJob');
+    initWaEssencialJob();
+
     // FASE 6: régua do crediário pelo WhatsApp oficial — diário 9h BRT,
     // kill switch CREDIT_WA_AUTO_ENABLED=false. Quem despacha continua
     // sendo o waDispatcher; este job só enfileira.
