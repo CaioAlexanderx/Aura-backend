@@ -35,7 +35,7 @@ const SILENCIO_MODULOS = 4;        // zona de silencio do QR (4 modulos)
 const MIN_MM = 22;
 const MAX_TERMICA_MM = 46;         // cabe nos ~48 mm uteis da bobina de 58 mm
 const FRASE_CUPOM = 'Aponte a câmera e receba este comprovante no seu WhatsApp';
-const FRASE_CARNE_BOBINA = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto';
+const FRASE_CARNE_BOBINA = 'Aponte a câmera e receba no WhatsApp o Pix da próxima parcela';
 // Bobina: um QR so, sem codigo; a E4 responde (intencao pix) com a parcela mais antiga em aberto, so ao telefone do cadastro.
 const MENSAGEM_PIX_BOBINA = 'Me manda o Pix da minha parcela';
 const MOTIVO_DESLIGADO = 'Desligado: o papel sai como hoje.';

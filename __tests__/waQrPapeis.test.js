@@ -240,7 +240,7 @@ describe('com wa_qr=1 e tudo ligado', () => {
     for (const sv of lista) textos.push(urlDe(await decodificar(sv)).texto);
     expect(textos.map((t) => t.replace(/ · .*/, ''))).toEqual(['Quero pagar a parcela 2 de 5', 'Quero pagar a parcela 3 de 5', 'Quero pagar a parcela 4 de 5']);
     expect((html.match(/<span>Pelo WhatsApp<\/span>/g) || []).length).toBe(3); // rotulo embaixo do QR, no estilo de "Pague com Pix"
-    expect(html).not.toContain('Pague pelo WhatsApp');
+    expect(html).not.toContain('receba no WhatsApp o Pix');
     expect(est.codigos.map((c) => c.ref_id).sort()).toEqual([pid(2), pid(3), pid(4)]);
     expect(est.codigos.every((c) => c.tipo === 'parcela')).toBe(true);
     expect(est.codigos.some((c) => c.ref_id === pid(1))).toBe(false); // a paga nao tem codigo
@@ -263,7 +263,7 @@ describe('com wa_qr=1 e tudo ligado', () => {
   test('carne na bobina: UM bloco so, depois das parcelas, sem codigo (nada gravado), mensagem "Me manda o Pix da minha parcela"', async () => {
     const html = await pegar(com(ROTAS['carne-bobina']));
     expect(blocos(html)).toBe(1);
-    expect(html).toContain('Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto');
+    expect(html).toContain('Aponte a câmera e receba no WhatsApp o Pix da próxima parcela');
     const { numero, texto } = urlDe(await decodificar(svgs(html)[0]));
     expect(numero).toBe('5511987650000');
     expect(texto).toBe('Me manda o Pix da minha parcela');
@@ -487,7 +487,7 @@ describe('papeis opcionais: sem linha = desligado, texto da loja', () => {
   test('linha antiga da 485 (true/true, sem texto) continua ligada, com o texto padrao', async () => {
     est.papeis = { cupom: true, carne: true };
     for (const n of ['cupom-80', 'cupom-a4']) expect(await pegar(com(ROTAS[n]))).toContain('Aponte a câmera e receba este comprovante no seu WhatsApp');
-    expect(await pegar(com(ROTAS['carne-bobina']))).toContain('Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto');
+    expect(await pegar(com(ROTAS['carne-bobina']))).toContain('Aponte a câmera e receba no WhatsApp o Pix da próxima parcela');
   });
   test.each(CUPONS)('texto da loja no cupom (%s), o QR decodificado nao muda', async (n) => {
     const padrao = await pegar(com(ROTAS[n]));
@@ -502,7 +502,7 @@ describe('papeis opcionais: sem linha = desligado, texto da loja', () => {
     est.papeis = { cupom: true, carne: true, texto_cupom: null, texto_carne: 'Pague a parcela pelo Zap' };
     const b = await pegar(com(ROTAS['carne-bobina']));
     expect(b).toContain('Pague a parcela pelo Zap');
-    expect(b).not.toContain('Pague pelo WhatsApp: aponte');
+    expect(b).not.toContain('receba no WhatsApp o Pix');
     expect(urlDe(await decodificar(svgs(b)[0])).texto).toBe('Me manda o Pix da minha parcela');
     const a4 = await pegar(com(ROTAS['carne-a4']));
     expect(a4).not.toContain('Pague a parcela pelo Zap');
@@ -524,7 +524,13 @@ describe('papeis opcionais: sem linha = desligado, texto da loja', () => {
 describe('GET/PUT /whatsapp/papeis', () => {
   const url = `/companies/${LOJA}/whatsapp/papeis`;
   const PAD_CUPOM = 'Aponte a câmera e receba este comprovante no seu WhatsApp';
-  const PAD_CARNE = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto';
+  const PAD_CARNE = 'Aponte a câmera e receba no WhatsApp o Pix da próxima parcela';
+  test('nenhum texto padrao passa de 70 letras', () => {
+    expect([...PAD_CUPOM].length).toBeLessThanOrEqual(waQr.MAX_TEXTO);
+    expect([...PAD_CARNE].length).toBeLessThanOrEqual(waQr.MAX_TEXTO);
+    expect([...waQr.FRASE_CUPOM].length).toBeLessThanOrEqual(70);
+    expect([...waQr.FRASE_CARNE_BOBINA].length).toBeLessThanOrEqual(70);
+  });
   test('sem linha: os dois desligados, com motivo, texto padrao e personalizado=false; cartaz com o numero', async () => {
     est.papeis = null;
     const r = await request(app).get(url);
