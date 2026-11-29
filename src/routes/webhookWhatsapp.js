@@ -347,8 +347,13 @@ router.post('/', async (req, res) => {
           if (!companyId) continue;
           // Loja adormecida: so o opt-out ("parar"/"sair") ainda vale; o resto e descartado.
           if (adormecida) {
-            await waOutbox.registrarOptOutSomente(companyId, msg.from, msg.text?.body)
-              .catch((e) => console.error('[WA-WEBHOOK] opt-out (adormecida) error:', e.message));
+            const tocado = await waOutbox.registrarOptOutSomente(companyId, msg.from, msg.text?.body)
+              .catch((e) => { console.error('[WA-WEBHOOK] opt-out (adormecida) error:', e.message); return null; });
+            // A revogacao tambem entra no historico de consentimento (como na loja desperta).
+            if (tocado) {
+              await customerConsent.handleInboundReply({ companyId, phone: msg.from, text: msg.text?.body, touched: tocado })
+                .catch((e) => console.error('[WA-WEBHOOK] consent (adormecida) error:', e.message));
+            }
             continue;
           }
           // Hub (375): mensagem para o número da Aura vira conversa do hub.

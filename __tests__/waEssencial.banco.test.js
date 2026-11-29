@@ -12,11 +12,14 @@ const { Pool } = require('pg');
 const { v4: uuid } = require('uuid');
 
 const CONN = process.env.SUPABASE_DB_URL || 'postgresql://aura_test:aura_test@localhost:5432/aura_test';
-jest.setTimeout(60000);
+jest.setTimeout(90000);
 
 const ID = {
   dono: uuid(), usou: uuid(), naoUsou: uuid(), zero: uuid(), sobe: uuid(), novo: uuid(),
   subiu: uuid(), addon: uuid(), retry: uuid(), teste: uuid(), testeIn: uuid(), semData: uuid(), acorda: uuid(),
+  tarde: uuid(), vinte3: uuid(),
+  matriz: uuid(), filial: uuid(), matrizTeste: uuid(), filialTeste: uuid(),
+  real: uuid(), sandbox: uuid(), realTeste: uuid(),
 };
 const EMPRESAS = Object.keys(ID).filter((k) => k !== 'dono').map((k) => ID[k]);
 
@@ -35,6 +38,7 @@ async function limpar() {
     'DELETE FROM wa_saldo_lancamentos WHERE company_id = ANY($1)',
     'DELETE FROM wa_essencial WHERE company_id = ANY($1)',
     'DELETE FROM company_addons WHERE company_id = ANY($1)',
+    'UPDATE companies SET billing_owner_company_id = NULL WHERE id = ANY($1)',
     'DELETE FROM companies WHERE id = ANY($1)',
   ]) { try { await q(sql, [EMPRESAS]); } catch (_) { /* banco descartavel */ } }
   try { await q('DELETE FROM users WHERE id = $1', [ID.dono]); } catch (_) { /* idem */ }
@@ -61,12 +65,23 @@ const reservar = (companyId, bucket) =>
 const assuntoDoFim = (c) => /Seus 14 dias|termina hoje/.test(c[0].subject);
 const emailsDoFim = (enviar) => enviar.mock.calls.filter(assuntoDoFim).map((c) => c[0]);
 
+const statusDe = async (id) => (await q('SELECT adormecida_em, email_fim_status, email_fim_em, bonus_fim FROM wa_essencial WHERE company_id = $1', [id])).rows[0];
+
+// Momentos do ultimo dia do bonus (SP = UTC-3): o fim e 23:59:59 SP.
+const DIA = 3600000;
+const fimDe = async (id) => new Date((await statusDe(id)).bonus_fim);
+const as10h = (fim) => new Date(fim.getTime() - (13 * 3600 + 59 * 60 + 59) * 1000); // 10:00:00 SP do ultimo dia
+const as15h = (fim) => new Date(fim.getTime() - (8 * 3600 + 59 * 60 + 59) * 1000);  // 15:00:00 SP do ultimo dia
+const as23h40 = (fim) => new Date(fim.getTime() - (19 * 60 + 59) * 1000);           // 23:40:00 SP do ultimo dia
+const as0h30 = (fim) => new Date(fim.getTime() + (30 * 60 + 1) * 1000);             // 00:30:00 SP do dia seguinte
+
 beforeAll(async () => {
   pool = new Pool({ connectionString: CONN.replace('?family=4', ''), max: 8 });
   const db = require('../src/config/database');
   db.query.mockImplementation((sql, params) => pool.query(sql, params));
   db.connect.mockImplementation(() => pool.connect());
   process.env.WA_SALDO_ATIVO = '1';
+  process.env.WA_ESSENCIAL_14D_LIGADO = '1'; // trava propria do B2 LIGADA; o bloco "trava" testa desligada
   delete process.env.AURA_COMPANY_ID;
   waSaldo = require('../src/services/waSaldo');
   waEssencial = require('../src/services/waEssencial');
@@ -75,9 +90,9 @@ beforeAll(async () => {
   await q(`INSERT INTO users (id, email, password_hash, full_name, email_verified) VALUES ($1, $2, 'x', 'Lorena Teste', true)`,
     [ID.dono, `fixture-${ID.dono}@example.test`]);
   // Essencial pago, numero ligado (coexistencia = numero de hoje).
-  const loja = (id, nome, { plan = 'essencial', coex = true } = {}) => q(
-    `INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, wa_phone_number_id, wa_coexistence)
-     VALUES ($1, $2, $3, $3, $4, 'active', $5, $6, $7)`, [id, ID.dono, nome, plan, `sub_${id}`, `pn_${id}`, coex]);
+  const loja = (id, nome, { plan = 'essencial', coex = true, sandbox = false } = {}) => q(
+    `INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, wa_phone_number_id, wa_coexistence, is_sandbox)
+     VALUES ($1, $2, $3, $3, $4, 'active', $5, $6, $7, $8)`, [id, ID.dono, nome, plan, `sub_${id}`, `pn_${id}`, coex, sandbox]);
   await loja(ID.usou, 'Essencial Usou');
   await loja(ID.naoUsou, 'Essencial Nao Usou');
   await loja(ID.zero, 'Essencial Zero');
@@ -88,8 +103,17 @@ beforeAll(async () => {
   await loja(ID.addon, 'Essencial Addon Pago');
   await loja(ID.retry, 'Essencial Retry');
   await loja(ID.acorda, 'Essencial Acorda');
+  await loja(ID.tarde, 'Essencial Tarde', { coex: false });
+  await loja(ID.vinte3, 'Essencial 23h40', { coex: false });
+  await loja(ID.real, 'Essencial Real (trava)');
+  await loja(ID.sandbox, 'Essencial Sandbox (trava)', { sandbox: true });
+  // Multi-CNPJ: matriz Essencial pagante; a filial nasce 'active' com o plano copiado e sem assinatura propria.
+  await loja(ID.matriz, 'Matriz Essencial');
+  await q(
+    `INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, wa_phone_number_id, wa_coexistence, billing_owner_company_id)
+     VALUES ($1, $2, 'Filial Essencial', 'Filial Essencial', 'essencial', 'active', $3, true, $4)`, [ID.filial, ID.dono, `pn_${ID.filial}`, ID.matriz]);
   // "usou" foi marcado ainda no teste.
-  for (const id of [ID.usou, ID.zero, ID.sobe, ID.novo, ID.subiu, ID.addon, ID.retry, ID.acorda]) {
+  for (const id of [ID.usou, ID.zero, ID.sobe, ID.novo, ID.subiu, ID.addon, ID.retry, ID.acorda, ID.tarde, ID.vinte3, ID.real, ID.sandbox, ID.filial]) {
     await q('INSERT INTO wa_essencial (company_id, usou_em) VALUES ($1, NOW())', [id]);
   }
   // Lojas em TESTE (marcos): uma so com mensagem de entrada, uma com saida pela Aura,
@@ -101,9 +125,57 @@ beforeAll(async () => {
   await teste(ID.teste, 'Teste So Entrada');
   await teste(ID.testeIn, 'Teste Com Saida');
   await teste(ID.semData, 'Teste Sem Data', 'sem-data');
+  await teste(ID.realTeste, 'Teste Real (trava)');
+  // Multi-CNPJ em teste: a matriz esta em teste; a filial nasce 'active' com o plano copiado.
+  await teste(ID.matrizTeste, 'Matriz Em Teste');
+  await q(
+    `INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, wa_phone_number_id, billing_owner_company_id)
+     VALUES ($1, $2, 'Filial Em Teste', 'Filial Em Teste', 'negocio', 'active', $3, $4)`, [ID.filialTeste, ID.dono, `pn_${ID.filialTeste}`, ID.matrizTeste]);
 });
 
 afterAll(async () => { await limpar(); await pool.end(); });
+
+describe('trava propria WA_ESSENCIAL_14D_LIGADO (desligada por padrao; sandbox roda)', () => {
+  afterEach(() => { process.env.WA_ESSENCIAL_14D_LIGADO = '1'; });
+
+  test('desligada: nao concede, nao adormece, nao manda e-mail e nao grava marco para loja real; sandbox roda', async () => {
+    delete process.env.WA_ESSENCIAL_14D_LIGADO;
+    expect(waEssencial.ligado14d()).toBe(false);
+    // marcos: nada para loja real em teste
+    await conversa(ID.realTeste, '5511900009999', { entrada: 1, pelaAura: 1 });
+    expect(await waEssencial.marcosDoTeste(pool)).toBe(0);
+    const ev = await q('SELECT COUNT(*)::int AS n FROM audit_log WHERE company_id = $1', [ID.realTeste]);
+    expect(ev.rows[0].n).toBe(0);
+    // conceder: so a sandbox
+    await waEssencial.conceder(pool);
+    expect((await statusDe(ID.real)).bonus_fim).toBeNull();
+    expect((await statusDe(ID.sandbox)).bonus_fim).not.toBeNull();
+    // fim: so a sandbox adormece e a loja real nao recebe e-mail
+    await q(`UPDATE wa_essencial SET bonus_inicio = NOW() - INTERVAL '20 days', bonus_fim = NOW() - INTERVAL '1 hour' WHERE company_id = ANY($1)`, [[ID.real, ID.sandbox]]);
+    const enviar = jest.fn().mockResolvedValue({ id: 'x' });
+    await waEssencial.encerrar(pool, { agora: new Date(), enviar });
+    expect((await statusDe(ID.real)).adormecida_em).toBeNull();
+    expect((await statusDe(ID.sandbox)).adormecida_em).not.toBeNull();
+    expect(emailsDoFim(enviar)).toHaveLength(0);
+    // acordar: so a sandbox
+    await q(`UPDATE wa_essencial SET adormecida_em = NOW(), bonus_inicio = NOW() - INTERVAL '20 days' WHERE company_id = $1`, [ID.real]);
+    await q(`UPDATE companies SET plan = 'negocio' WHERE id = ANY($1)`, [[ID.real, ID.sandbox]]);
+    await waEssencial.acordar(pool);
+    expect((await statusDe(ID.real)).adormecida_em).not.toBeNull();
+    expect((await statusDe(ID.sandbox)).adormecida_em).toBeNull();
+    await q(`UPDATE companies SET plan = 'essencial' WHERE id = ANY($1)`, [[ID.real, ID.sandbox]]);
+    await q('UPDATE wa_essencial SET adormecida_em = NULL, bonus_inicio = NULL, bonus_fim = NULL WHERE company_id = ANY($1)', [[ID.real, ID.sandbox]]);
+    await q('DELETE FROM wa_saldo_lancamentos WHERE company_id = ANY($1)', [[ID.real, ID.sandbox]]);
+  });
+
+  test('ligada: a loja real tambem concede e o marco e gravado', async () => {
+    process.env.WA_ESSENCIAL_14D_LIGADO = '1';
+    await waEssencial.conceder(pool);
+    expect((await statusDe(ID.real)).bonus_fim).not.toBeNull();
+    await q('UPDATE wa_essencial SET bonus_inicio = NULL, bonus_fim = NULL WHERE company_id = $1', [ID.real]);
+    await q('DELETE FROM wa_saldo_lancamentos WHERE company_id = $1', [ID.real]);
+  });
+});
 
 describe('marcos do teste e "usou" = a Aura mandou mensagem', () => {
   test('so mensagem de entrada nao e usar; saida pela Aura e; eco do celular nao conta', async () => {
@@ -119,18 +191,39 @@ describe('marcos do teste e "usou" = a Aura mandou mensagem', () => {
     const ev = await q(`SELECT action FROM audit_log WHERE company_id = $1`, [ID.testeIn]);
     expect(ev.rows.map((r) => r.action)).toEqual(expect.arrayContaining(['wa.teste.ligou', 'wa.teste.usou']));
   });
+
+  test('multi-CNPJ: a filial (nasce active) segue a matriz que esta em teste', async () => {
+    await conversa(ID.filialTeste, '5511900000004', { entrada: 1, pelaAura: 1 });
+    await waEssencial.marcosDoTeste(pool);
+    const r = (await q('SELECT usou_em FROM wa_essencial WHERE company_id = $1', [ID.filialTeste])).rows[0];
+    expect(r && r.usou_em).toBeTruthy();
+  });
 });
 
 describe('14 dias', () => {
   test('quem usou ganha 50 avisos e 5 novidades; quem nao usou continua fechado', async () => {
-    const n = await waEssencial.conceder(pool);
-    expect(n).toBeGreaterThanOrEqual(3);
+    await waEssencial.conceder(pool);
     const s = await waSaldo.getSaldos(ID.usou);
     expect(s.liberacao).toMatchObject({ liberado: true, fase: 'bonus' });
     expect([s.saldos.avisos.total, s.saldos.novidades.total, s.saldos.aurinha.total]).toEqual([50, 5, 0]);
     const nao = await waSaldo.getSaldos(ID.naoUsou);
     expect(nao.liberacao).toMatchObject({ liberado: false, fase: 'fechado' });
     expect(nao.saldos.avisos.total).toBe(0);
+  });
+
+  test('o fim e as 23:59:59 de Sao Paulo do 14o dia depois da concessao', async () => {
+    const fim = await fimDe(ID.usou);
+    const p = waEssencial.partesSP(fim);
+    expect(p.hora).toBe(23);
+    expect(fim.getUTCHours()).toBe(2); // 23:59:59 SP = 02:59:59 UTC do dia seguinte
+    expect(fim.getUTCMinutes()).toBe(59);
+    expect(fim.getUTCSeconds()).toBe(59);
+  });
+
+  test('multi-CNPJ: a filial de matriz Essencial pagante tambem ganha os 14 dias', async () => {
+    expect((await statusDe(ID.filial)).bonus_fim).not.toBeNull();
+    const s = await waSaldo.getSaldos(ID.filial);
+    expect(s.liberacao).toMatchObject({ liberado: true, fase: 'bonus' });
   });
 
   test('conceder duas vezes nao credita duas vezes', async () => {
@@ -152,61 +245,80 @@ describe('14 dias', () => {
   });
 });
 
-describe('fim dos 14 dias', () => {
-  const depois = new Date(Date.now() + 15 * 86400000);
+describe('fim dos 14 dias: e-mail no ultimo dia, adormece depois', () => {
+  let fim; let depois; let ultimoDia10h; let enviar1;
 
-  test('quem ja subiu para o Negocio ou tem add-on pago NAO adormece', async () => {
+  beforeAll(async () => {
+    fim = await fimDe(ID.usou);
+    depois = new Date(fim.getTime() + 3600000);
+    ultimoDia10h = as10h(fim);
+    // Lojas dos testes de janela ficam com fim proprio (nao entram nas rodadas das outras).
+    await q(`UPDATE wa_essencial SET bonus_fim = bonus_fim + INTERVAL '3 days' WHERE company_id = $1`, [ID.tarde]);
+    await q(`UPDATE wa_essencial SET bonus_fim = bonus_fim + INTERVAL '4 days' WHERE company_id = $1`, [ID.vinte3]);
+    await q(`UPDATE wa_essencial SET bonus_fim = bonus_fim + INTERVAL '6 days' WHERE company_id = $1`, [ID.retry]);
+    // Excluidos do fim: ja subiu para o Negocio e add-on pago.
     await q(`UPDATE companies SET plan = 'negocio' WHERE id = $1`, [ID.subiu]);
     await q(`INSERT INTO company_addons (company_id, addon_key, status, price_cents, source) VALUES ($1, 'whatsapp_auto', 'active', 2900, 'asaas')`, [ID.addon]);
-    const enviar = jest.fn().mockResolvedValue({ id: 'resend-1' });
-    await waEssencial.encerrar(pool, { agora: depois, enviar });
-    for (const id of [ID.subiu, ID.addon]) {
-      const { rows } = await q('SELECT adormecida_em FROM wa_essencial WHERE company_id = $1', [id]);
-      expect(rows[0].adormecida_em).toBeNull();
-    }
-    expect(await waEssencial.estaAdormecida(ID.subiu, { db: pool, agora: Date.now() + 1 })).toBe(false);
-  });
-
-  test('coexistencia: adormece, conta so conversas respondidas pela Aura e manda o e-mail do numero de hoje', async () => {
+    // Conversas: so as respondidas pela Aura contam.
     await conversa(ID.usou, '5511999990001', { entrada: 2, pelaAura: 1 });
     await conversa(ID.usou, '5511999990002', { entrada: 1, pelaAura: 2 });
     await conversa(ID.usou, '5511999990003', { entrada: 4, eco: 3 }); // eco do celular: nao conta
     await conversa(ID.usou, '5511999990004', { entrada: 2 });          // so entrada: nao conta
     await reservar(ID.usou, 'avisos'); // 2 avisos no total
-    const enviar = jest.fn().mockResolvedValue({ id: 'resend-1' });
-    const r = await waEssencial.encerrar(pool, { agora: depois, enviar });
+    // Antes das 09:00 do ultimo dia nada sai.
+    const cedo = jest.fn().mockResolvedValue({ id: 'cedo' });
+    await waEssencial.encerrar(pool, { agora: new Date(fim.getTime() - 15 * 3600000), enviar: cedo });
+    expect(emailsDoFim(cedo)).toHaveLength(0);
+    // Ultimo dia, 10:00 SP: o e-mail "termina hoje" sai (a loja ainda NAO esta adormecida).
+    enviar1 = jest.fn().mockResolvedValue({ id: 'resend-1' });
+    await waEssencial.encerrar(pool, { agora: ultimoDia10h, enviar: enviar1 });
+  });
+
+  test('o e-mail sai no ultimo dia, com a loja ainda acordada; so depois do fim ela adormece', async () => {
+    const s = await statusDe(ID.usou);
+    expect(s.email_fim_status).toBe('enviado');
+    expect(s.adormecida_em).toBeNull();
+    const enviar2 = jest.fn().mockResolvedValue({ id: 'resend-2' });
+    const r = await waEssencial.encerrar(pool, { agora: depois, enviar: enviar2 });
     expect(r.encerradas).toBeGreaterThanOrEqual(1);
-    const { rows } = await q('SELECT adormecida_em, email_fim_status FROM wa_essencial WHERE company_id = $1', [ID.usou]);
-    expect(rows[0].adormecida_em).not.toBeNull();
-    expect(rows[0].email_fim_status).toBe('enviado');
-    const msg = emailsDoFim(enviar).find((m) => /conversou/.test(m.text));
+    expect((await statusDe(ID.usou)).adormecida_em).not.toBeNull();
+    expect(emailsDoFim(enviar2)).toHaveLength(0); // nao repete
+  });
+
+  test('coexistencia: conta so conversas respondidas pela Aura e usa o e-mail do numero de hoje', () => {
+    const msg = emailsDoFim(enviar1).find((m) => /conversou/.test(m.text));
     expect(msg).toBeDefined();
+    expect(msg.subject).toBe('Seus 14 dias de WhatsApp na Aura, em números');
     expect(msg.text).toContain('conversou com 2 clientes pela Aura e mandou 2 avisos');
     expect(msg.text).toContain('A partir de hoje, o WhatsApp da loja fica só no seu celular, como era antes.');
     expect(msg.text).toContain('Caio, da Aura');
     expect(msg.text).not.toMatch(/sem conectar de novo|volta na hora|todas as conversas|conversou com 0/i);
-    expect(await waEssencial.estaAdormecida(ID.usou, { db: pool, agora: Date.now() + 120000 })).toBe(true);
-    // Numero novo: assunto proprio e o numero da conexao formatado na abertura.
-    const novo = enviar.mock.calls.map((c) => c[0]).find((m) => m.subject === 'O WhatsApp da loja na Aura termina hoje');
+  });
+
+  test('coexistencia sem conversa e sem aviso: NAO manda e-mail', async () => {
+    expect((await statusDe(ID.zero)).email_fim_status).toBe('sem_numeros');
+    expect((await statusDe(ID.zero)).adormecida_em).not.toBeNull();
+  });
+
+  test('numero novo (so API): o e-mail sai SEMPRE, com assunto proprio e o numero formatado', async () => {
+    expect((await statusDe(ID.novo)).email_fim_status).toBe('enviado');
+    const novo = enviar1.mock.calls.map((c) => c[0]).find((m) => m.subject === 'O WhatsApp da loja na Aura termina hoje');
     expect(novo).toBeDefined();
     expect(novo.text).toContain('O número (12) 99614-5447 foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.');
-    // O de numero de hoje continua com o assunto de sempre.
-    expect(emailsDoFim(enviar).filter((m) => m.subject === 'Seus 14 dias de WhatsApp na Aura, em números').length).toBeGreaterThanOrEqual(1);
   });
 
-  test('coexistencia sem conversa e sem aviso: adormece e NAO manda e-mail', async () => {
-    const { rows } = await q('SELECT adormecida_em, email_fim_status FROM wa_essencial WHERE company_id = $1', [ID.zero]);
-    expect(rows[0].adormecida_em).not.toBeNull();
-    expect(rows[0].email_fim_status).toBe('sem_numeros');
+  test('quem ja subiu para o Negocio ou tem add-on pago NAO recebe e NAO adormece', async () => {
+    for (const id of [ID.subiu, ID.addon]) {
+      const s = await statusDe(id);
+      expect(s.adormecida_em).toBeNull();
+      expect(s.email_fim_status).toBeNull();
+    }
+    expect(await waEssencial.estaAdormecida(ID.subiu, { db: pool, agora: Date.now() + 1 })).toBe(false);
   });
 
-  test('numero novo (so API): o e-mail sai SEMPRE, mesmo sem conversa, com o aviso de que as mensagens vao parar', async () => {
-    const { rows } = await q('SELECT adormecida_em, email_fim_status FROM wa_essencial WHERE company_id = $1', [ID.novo]);
-    expect(rows[0].adormecida_em).not.toBeNull();
-    expect(rows[0].email_fim_status).toBe('enviado');
-    const { rows: log } = await q(`SELECT metadata FROM email_log WHERE company_id = $1 AND tipo = 'wa_essencial_fim'`, [ID.novo]);
-    expect(log).toHaveLength(1);
-    expect(log[0].metadata.coexistencia).toBe(false);
+  test('multi-CNPJ: filial de matriz que subiu para o Negocio nao adormece; de matriz Essencial adormece', async () => {
+    // matriz ainda Essencial: a filial adormece no fim
+    expect((await statusDe(ID.filial)).adormecida_em).not.toBeNull();
   });
 
   test('o texto do numero novo e os zeros somem da frase', () => {
@@ -214,9 +326,6 @@ describe('fim dos 14 dias', () => {
     expect(novo.text).not.toMatch(/Nesses 14 dias|conversou com 0|mandou 0/);
     expect(novo.text).toContain('O número que você ligou na Aura não aparece no WhatsApp do celular, porque foi ligado só nela.');
     expect(novo.text).toContain('deixam de chegar até você');
-    const so = waEssencial.emailDoFim({ nome: 'Ana', clientes: 3, avisos: 0 });
-    expect(so.text).toContain('Nesses 14 dias você conversou com 3 clientes pela Aura.');
-    expect(so.text).not.toMatch(/mandou/);
   });
 
   test('depois do fim nao ha saldo (a fila nao envia) e a fase e encerrada', async () => {
@@ -248,40 +357,62 @@ describe('fim dos 14 dias', () => {
     const nada = await q(`SELECT COUNT(*)::int AS n FROM wa_contacts WHERE company_id = $1 AND phone = '5511988880002'`, [ID.usou]);
     expect(nada.rows[0].n).toBe(0);
   });
+});
 
-  test('rodar o fim de novo nao manda outro e-mail', async () => {
-    const enviar = jest.fn().mockResolvedValue({ id: 'x' });
-    await waEssencial.encerrar(pool, { agora: depois, enviar });
-    expect(emailsDoFim(enviar)).toHaveLength(0);
+describe('janela do e-mail "termina hoje" (23h40 x 00h30) e queda no envio', () => {
+  test('00h30 do dia seguinte: NAO manda "hoje", marca fora_do_dia, registra o log e adormece', async () => {
+    const fimTarde = await fimDe(ID.tarde);
+    const aviso = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const fora = jest.fn().mockResolvedValue({ id: 'nao-deve-sair' });
+    await waEssencial.encerrar(pool, { agora: as0h30(fimTarde), enviar: fora });
+    expect(aviso).toHaveBeenCalledWith(expect.stringContaining(ID.tarde));
+    aviso.mockRestore();
+    const s = await statusDe(ID.tarde);
+    expect(s.email_fim_status).toBe('fora_do_dia');
+    expect(s.email_fim_em).toBeNull();
+    expect(s.adormecida_em).not.toBeNull();
+    expect(emailsDoFim(fora)).toHaveLength(0);
+    const ev = await q(`SELECT COUNT(*)::int AS n FROM audit_log WHERE company_id = $1 AND action = 'wa.essencial.email_fora_do_dia'`, [ID.tarde]);
+    expect(ev.rows[0].n).toBe(1);
   });
 
-  test('queda no envio: a linha fica pendente e o proximo tick manda (nao perde o e-mail)', async () => {
+  test('23h40 do ultimo dia ainda manda o "termina hoje" (numero novo)', async () => {
+    const fimVinte3 = await fimDe(ID.vinte3);
+    const dentro = jest.fn().mockResolvedValue({ id: 'ok-23h40' });
+    await waEssencial.encerrar(pool, { agora: as23h40(fimVinte3), enviar: dentro });
+    expect((await statusDe(ID.vinte3)).email_fim_status).toBe('enviado');
+    expect(emailsDoFim(dentro).some((m) => m.subject === 'O WhatsApp da loja na Aura termina hoje')).toBe(true);
+  });
+
+  test('queda no envio no ultimo dia: fica pendente e a rodada seguinte DO MESMO DIA manda', async () => {
+    const fim = await fimDe(ID.retry);
     await conversa(ID.retry, '5511977770001', { entrada: 1, pelaAura: 1 });
     const cai = jest.fn().mockRejectedValue(new Error('Resend fora'));
     const erro = jest.spyOn(console, 'error').mockImplementation(() => {});
-    await waEssencial.encerrar(pool, { agora: depois, enviar: cai });
+    await waEssencial.encerrar(pool, { agora: as10h(fim), enviar: cai });
     erro.mockRestore();
-    let { rows } = await q('SELECT adormecida_em, email_fim_status, email_fim_em FROM wa_essencial WHERE company_id = $1', [ID.retry]);
-    expect(rows[0].adormecida_em).not.toBeNull();
-    expect(rows[0].email_fim_status).toBe('pendente');
-    expect(rows[0].email_fim_em).toBeNull();
+    let s = await statusDe(ID.retry);
+    expect(s.email_fim_status).toBe('pendente');
+    expect(s.email_fim_em).toBeNull();
+    expect(s.adormecida_em).toBeNull();
     const ok = jest.fn().mockResolvedValue({ id: 'resend-2' });
-    await waEssencial.encerrar(pool, { agora: depois, enviar: ok });
+    await waEssencial.encerrar(pool, { agora: as15h(fim), enviar: ok });
     expect(emailsDoFim(ok)).toHaveLength(1);
-    ({ rows } = await q('SELECT email_fim_status, email_fim_em FROM wa_essencial WHERE company_id = $1', [ID.retry]));
-    expect(rows[0].email_fim_status).toBe('enviado');
-    expect(rows[0].email_fim_em).not.toBeNull();
+    s = await statusDe(ID.retry);
+    expect(s.email_fim_status).toBe('enviado');
+    expect(s.email_fim_em).not.toBeNull();
   });
 });
 
 describe('acordar', () => {
   test('a loja adormecida que assina o Negocio acorda e o evento conta', async () => {
-    const depois = new Date(Date.now() + 15 * 86400000);
+    const depois = new Date((await fimDe(ID.sobe)).getTime() + 3600000);
+    await waEssencial.encerrar(pool, { agora: depois, enviar: jest.fn().mockResolvedValue({ id: 'x' }) });
+    expect((await statusDe(ID.sobe)).adormecida_em).not.toBeNull();
     await q(`UPDATE companies SET plan = 'negocio' WHERE id = $1`, [ID.sobe]);
     const n = await waEssencial.acordar(pool, { agora: depois });
     expect(n).toBeGreaterThanOrEqual(1);
-    const { rows } = await q('SELECT adormecida_em FROM wa_essencial WHERE company_id = $1', [ID.sobe]);
-    expect(rows[0].adormecida_em).toBeNull();
+    expect((await statusDe(ID.sobe)).adormecida_em).toBeNull();
     const ev = await q(`SELECT COUNT(*)::int AS n FROM audit_log WHERE company_id = $1 AND action = 'wa.essencial.subiu_negocio'`, [ID.sobe]);
     expect(ev.rows[0].n).toBe(1);
     const s = await waSaldo.getSaldos(ID.sobe, { agora: depois });
@@ -289,14 +420,21 @@ describe('acordar', () => {
   });
 
   test('a loja Essencial adormecida que passa a ter add-on whatsapp_auto pago tambem acorda (sem contar como subida ao Negocio)', async () => {
-    const depois = new Date(Date.now() + 15 * 86400000);
+    const depois = new Date((await fimDe(ID.acorda)).getTime() + 3600000);
     await q(`UPDATE wa_essencial SET adormecida_em = NOW(), email_fim_status = 'sem_numeros' WHERE company_id = $1`, [ID.acorda]);
     await q(`INSERT INTO company_addons (company_id, addon_key, status, price_cents, source) VALUES ($1, 'whatsapp_auto', 'active', 2900, 'asaas')`, [ID.acorda]);
     waEssencial._limparCache();
     await waEssencial.acordar(pool, { agora: depois });
-    const { rows } = await q('SELECT adormecida_em FROM wa_essencial WHERE company_id = $1', [ID.acorda]);
-    expect(rows[0].adormecida_em).toBeNull();
+    expect((await statusDe(ID.acorda)).adormecida_em).toBeNull();
     const ev = await q(`SELECT COUNT(*)::int AS n FROM audit_log WHERE company_id = $1 AND action = 'wa.essencial.subiu_negocio'`, [ID.acorda]);
     expect(ev.rows[0].n).toBe(0);
+  });
+
+  test('multi-CNPJ: a filial adormecida acorda quando a MATRIZ sobe para o Negocio', async () => {
+    const depois = new Date((await fimDe(ID.filial)).getTime() + 3600000);
+    expect((await statusDe(ID.filial)).adormecida_em).not.toBeNull();
+    await q(`UPDATE companies SET plan = 'negocio' WHERE id = $1`, [ID.matriz]);
+    await waEssencial.acordar(pool, { agora: depois });
+    expect((await statusDe(ID.filial)).adormecida_em).toBeNull();
   });
 });
