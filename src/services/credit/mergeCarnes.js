@@ -236,13 +236,47 @@ function resolveOrigins(ctx, rawIds) {
   return { origins, existingNames, detail };
 }
 
+// credit_plan_snapshot (sales) e refund_abatement (sales, migration 343).
+// Sondado fora da transacao; so o "sim" fica em cache, o "nao" vale 60 s.
+let _confColsOk = false;
+let _confColsCheckedAt = 0;
+async function hasConferenceCols() {
+  if (_confColsOk) return true;
+  if (Date.now() - _confColsCheckedAt < 60000) return false;
+  try {
+    const { rows } = await pool.query(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'sales'
+          AND column_name IN ('credit_plan_snapshot', 'refund_abatement')`
+    );
+    _confColsOk = (rows || []).length === 2;
+  } catch (_) { _confColsOk = false; }
+  _confColsCheckedAt = Date.now();
+  return _confColsOk;
+}
+
+// Quanto uma devolucao ja abateu de parcela (o resto virou credito no razao).
+function abatidoPorDevolucao(log) {
+  let total = 0;
+  for (const it of (log && log.installments) || []) {
+    const due = parseFloat(it.prev_amount_due) || 0;
+    const cov = parseFloat(it.prev_covered) || 0;
+    const novo = parseFloat(it.new_amount_due) || 0;
+    total += it.new_status === 'cancelled' ? (due - cov) : (due - novo);
+  }
+  return round2(Math.max(0, total));
+}
+
 /**
  * Confere o razao pelo CLIENTE (nao por carne): as parcelas abertas dele nao
  * podem passar do saldo do razao alem do que se explica por
- *   - juros: parcelas da venda que somam mais que o debito dela (a venda com
- *     juros parcela o total com juros e o razao guarda o principal);
- *   - credito de devolucao: devolucao de venda ja paga vira credito no razao
- *     sem baixar parcela.
+ *   - juros: pela taxa gravada na venda (sales.credit_plan_snapshot), por
+ *     venda que ainda tem debito: principal x (1 + taxa) - debito. Nao depende
+ *     das parcelas vivas, entao vale depois de renegociar ou juntar;
+ *   - credito de devolucao: so o credito gerado de verdade (estorno menos o
+ *     que a devolucao abateu de parcela, refund_abatement) e so de venda que
+ *     ainda tem parcela propria (sale_id) nao cancelada. Devolucao de venda
+ *     renegociada/juntada nao entra: era o orfao da Layali.
  * "Parcelar saldo" (cronograma num carne, debito em outro ou sem conta) fecha
  * por cliente e por isso passa. Passar disso e parcela orfa (venda cancelada
  * ou devolvida depois de uma juncao/renegociacao antiga): juntar espalharia o
@@ -253,34 +287,64 @@ async function assertOriginsMatchLedger(q, { companyId, customerId, origins }) {
   const excess = await installmentExcess(q, companyId, customerId);
   if (excess <= CENT_TOLERANCE) return;
 
-  const { rows: juros } = await q.query(
-    `SELECT COALESCE(SUM(GREATEST(i.total - d.total, 0)), 0) AS juros
-       FROM (SELECT sale_id, SUM(amount_due) AS total
-               FROM credit_installments
-              WHERE company_id = $1 AND customer_id = $2 AND sale_id IS NOT NULL
-                AND status <> 'cancelled'
-              GROUP BY sale_id) i
-       JOIN (SELECT sale_id, SUM(amount) AS total
-               FROM customer_credit_transactions
-              WHERE company_id = $1 AND customer_id = $2 AND type = 'debit'
-                AND sale_id IS NOT NULL
-              GROUP BY sale_id) d ON d.sale_id = i.sale_id`,
-    [companyId, customerId]
-  );
-  const { rows: cred } = await q.query(
-    `SELECT COALESCE(SUM(amount), 0) AS credito
-       FROM customer_credit_transactions
-      WHERE company_id = $1 AND customer_id = $2 AND type = 'refund'
-        AND payment_method = 'crediario_credito'`,
-    [companyId, customerId]
-  );
-  const permitido = round2((parseFloat(juros && juros[0] && juros[0].juros) || 0)
-    + (parseFloat(cred && cred[0] && cred[0].credito) || 0));
+  let permitido = 0;
+  if (await hasConferenceCols()) {
+    // Juros pela taxa gravada na venda.
+    const { rows: vendas } = await q.query(
+      `SELECT s.credit_plan_snapshot AS snap, d.total AS debito
+         FROM sales s
+         JOIN (SELECT sale_id, SUM(amount) AS total
+                 FROM customer_credit_transactions
+                WHERE company_id = $1 AND customer_id = $2 AND type = 'debit'
+                  AND sale_id IS NOT NULL
+                GROUP BY sale_id) d ON d.sale_id = s.id
+        WHERE s.company_id = $1 AND s.credit_plan_snapshot IS NOT NULL`,
+      [companyId, customerId]
+    );
+    for (const v of vendas || []) {
+      const snap = v.snap || {};
+      const principal = parseFloat(snap.total_amount) || 0;
+      const taxa = parseFloat(snap.interest_rate) || 0;
+      if (principal > 0 && taxa > 0) {
+        permitido += Math.max(0, round2(principal * (1 + taxa)) - (parseFloat(v.debito) || 0));
+      }
+    }
+
+    // Credito de devolucao de verdade, so de venda com parcela propria viva.
+    const { rows: cred } = await q.query(
+      `SELECT t.sale_id, SUM(t.amount) AS credito
+         FROM customer_credit_transactions t
+        WHERE t.company_id = $1 AND t.customer_id = $2 AND t.type = 'refund'
+          AND t.payment_method = 'crediario_credito' AND t.sale_id IS NOT NULL
+          AND EXISTS (SELECT 1 FROM credit_installments i
+                       WHERE i.sale_id = t.sale_id AND i.company_id = t.company_id
+                         AND i.status <> 'cancelled')
+        GROUP BY t.sale_id`,
+      [companyId, customerId]
+    );
+    if (cred && cred.length) {
+      const { rows: devs } = await q.query(
+        `SELECT exchange_of_sale_id AS sale_id, refund_abatement
+           FROM sales
+          WHERE company_id = $1 AND type = 'devolucao' AND COALESCE(status, 'completed') <> 'cancelled'
+            AND exchange_of_sale_id = ANY($2::uuid[])`,
+        [companyId, cred.map(r => r.sale_id)]
+      );
+      const abatido = {};
+      for (const d of devs || []) {
+        abatido[d.sale_id] = (abatido[d.sale_id] || 0) + abatidoPorDevolucao(d.refund_abatement);
+      }
+      for (const r of cred) {
+        permitido += Math.max(0, round2((parseFloat(r.credito) || 0) - (abatido[r.sale_id] || 0)));
+      }
+    }
+  }
+  permitido = round2(permitido);
   if (excess - permitido > CENT_TOLERANCE) {
     throw mergeError(409, 'CARNE_DIVERGENTE',
       'As parcelas em aberto deste cliente somam mais do que a divida dele no sistema '
       + `(R$ ${round2(excess - permitido).toFixed(2)} a mais). `
-      + 'Isso costuma vir de uma venda cancelada depois de juntar ou renegociar. '
+      + 'Isso costuma vir de uma venda cancelada ou devolvida depois de juntar ou renegociar. '
       + 'Fale com o suporte da Aura antes de juntar estes carnes.',
       { excess: round2(excess), explained: permitido });
   }

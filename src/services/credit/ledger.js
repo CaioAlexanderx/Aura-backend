@@ -1035,10 +1035,27 @@ async function applyPayment(client, {
 
 async function cancelCreditSale(client, { companyId, saleId }) {
   const { rows: saleRows } = await client.query(
-    `SELECT customer_id FROM sales WHERE id = $1 AND company_id = $2`,
+    // `contas`: carnes dos debitos da venda, lidos SEM trava na mesma query
+    // (to_jsonb nao quebra se a coluna account_id faltar). Serve so para pegar
+    // a trava por cliente ANTES do DELETE, na mesma ordem da juncao.
+    `SELECT customer_id,
+            ARRAY(SELECT to_jsonb(t) ->> 'account_id'
+                    FROM customer_credit_transactions t
+                   WHERE t.sale_id = $1 AND t.company_id = $2 AND t.type = 'debit') AS contas
+       FROM sales WHERE id = $1 AND company_id = $2`,
     [saleId, companyId]
   );
   const customerId = saleRows[0]?.customer_id;
+
+  // Ordem das travas igual a da juncao/renegociacao (creditMerge.js,
+  // creditReschedule.js): trava por cliente primeiro, linhas depois. Sem ela,
+  // cancelar (que apaga o debito e depois mexe nas parcelas) e juntar (que
+  // trava parcelas e depois move debitos) travam em ordem invertida e dao
+  // deadlock (40P01). Venda sem carne nao paga query nova.
+  const contasDaVenda = ((saleRows[0] && saleRows[0].contas) || []).filter(Boolean);
+  if (customerId && contasDaVenda.length) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
+  }
 
   // 10/10/2026: RETURNING * (e nao "RETURNING account_id") de proposito -- a
   // coluna pode faltar em deploy parcial e o cancelamento nao pode quebrar por
@@ -1136,13 +1153,6 @@ async function _shrinkMergedCarnes(client, { companyId, customerId, saleId, debi
     porConta[d.account_id] = (porConta[d.account_id] || 0) + (parseFloat(d.amount) || 0);
   }
   const out = [];
-  // Mesma trava por cliente da juncao e da renegociacao (creditMerge.js,
-  // creditReschedule.js): evita travar as parcelas em ordem invertida
-  // (deadlock 40P01). So quando ha carne com debito desta venda; venda sem
-  // carne nao ganha query nova.
-  if (Object.keys(porConta).length) {
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
-  }
   for (const accountId of Object.keys(porConta)) {
     let amount = porConta[accountId];
     if (!(amount > 0.005)) continue;

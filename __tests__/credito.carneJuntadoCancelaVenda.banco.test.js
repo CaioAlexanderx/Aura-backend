@@ -17,6 +17,8 @@
 //   5. juncao com carne divergente (parcela orfa) e recusada
 //   6. venda simples cancelada segue igual (sem recibo de ajuste)
 //   7. pagamento absorvido por renegociacao e depois cancelamento
+//   11-12. devolucao de venda renegociada nao entra na tolerancia; juros
+//        renegociados e juntados passam
 //   8-10. juncao que TEM de passar: com juros, "Parcelar saldo", carne quitado
 //        com devolucao que gerou credito
 //
@@ -55,6 +57,9 @@ beforeAll(async () => {
   reschedule = require('../src/services/credit/reschedule');
 
   await client.query(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS payment_method TEXT`);
+  // Colunas que existem em producao; o CI pode nao as ter (ver devolucaoCrediarioDesconto.banco).
+  await client.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS credit_plan_snapshot JSONB`);
+  await client.query(`ALTER TABLE sales ADD COLUMN IF NOT EXISTS refund_abatement JSONB`);
   await client.query(
     `INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture carne juntado')`,
     [userId, `fixture-${userId}@example.test`]
@@ -83,7 +88,7 @@ async function cliente(nome) {
 }
 
 // Venda no crediario com carne proprio (um carne por compra), como o PDV grava.
-async function venda(customerId, nome, parcelas, debito = null) {
+async function venda(customerId, nome, parcelas, debito = null, snapshot = null) {
   const accountId = uuid();
   await client.query(
     `INSERT INTO credit_accounts (id, company_id, customer_id, name, status) VALUES ($1, $2, $3, $4, 'open')`,
@@ -96,6 +101,9 @@ async function venda(customerId, nome, parcelas, debito = null) {
      VALUES ($1, $2, $3, $4, 'crediario', 'completed', 'sale')`,
     [saleId, companyId, customerId, amount]
   );
+  if (snapshot) {
+    await client.query(`UPDATE sales SET credit_plan_snapshot = $2::jsonb WHERE id = $1`, [saleId, JSON.stringify(snapshot)]);
+  }
   const itemId = uuid();
   await client.query(
     `INSERT INTO sale_items (id, sale_id, quantity, unit_price, total_price, product_name_snapshot)
@@ -305,7 +313,7 @@ describe('cancelar/devolver venda de carne juntado ou renegociado', () => {
 
   test('8. juncao com juros passa (parcelas somam mais que o debito)', async () => {
     const c = await cliente('Com juros');
-    const v1 = await venda(c, 'Compra J1', [55, 55], 100); // 10 de juros
+    const v1 = await venda(c, 'Compra J1', [55, 55], 100, { total_amount: 100, interest_rate: 0.1 }); // 10 de juros
     const v2 = await venda(c, 'Compra J2', [100]);
     const j = await juntar(c, [v1.accountId, v2.accountId], 2);
     expect(j.account.id).toBeTruthy();
@@ -344,6 +352,37 @@ describe('cancelar/devolver venda de carne juntado ou renegociado', () => {
     });
     expect(dev.credit_generated).toBe(100);
     const j = await juntar(c, [v1.accountId, v2.accountId], 1);
+    expect(j.account.id).toBeTruthy();
+  });
+
+  test('11. devolucao de venda renegociada NAO entra na tolerancia (orfao da Layali)', async () => {
+    const c = await cliente('Orfao devolucao');
+    const v1 = await venda(c, 'Compra O1', [100, 100]);
+    const v2 = await venda(c, 'Compra O2', [100]);
+    await reschedule.applyReschedule(client, {
+      companyId, customerId: c, accountId: v1.accountId, total: 200,
+      installments: 2, firstDueDate: '2027-02-10', createdBy: userId,
+    });
+    // devolucao antiga (antes da correcao): estorno no razao, parcelas do cronograma novo vivas
+    await client.query(
+      `INSERT INTO customer_credit_transactions
+         (company_id, customer_id, sale_id, type, amount, payment_method, notes, source, created_by, account_id)
+       VALUES ($1, $2, $3, 'refund', 100, 'crediario_credito', 'Devolucao de venda (dev legado)', 'refund', $4, $5)`,
+      [companyId, c, v1.saleId, userId, v1.accountId]);
+    await expect(juntar(c, [v1.accountId, v2.accountId], 2)).rejects.toMatchObject({
+      status: 409, code: 'CARNE_DIVERGENTE',
+    });
+  });
+
+  test('12. carne com juros renegociado e depois juntado passa', async () => {
+    const c = await cliente('Juros renegociado');
+    const v1 = await venda(c, 'Compra JR1', [55, 55], 100, { total_amount: 100, interest_rate: 0.1 });
+    const v2 = await venda(c, 'Compra JR2', [100]);
+    await reschedule.applyReschedule(client, {
+      companyId, customerId: c, accountId: v1.accountId, total: 110,
+      installments: 3, firstDueDate: '2027-02-10', createdBy: userId,
+    });
+    const j = await juntar(c, [v1.accountId, v2.accountId], 2);
     expect(j.account.id).toBeTruthy();
   });
 });
