@@ -49,6 +49,7 @@
 //   Davi clicava nele ao invés do pai com variantes.
 // ============================================================
 const router = require('express').Router({ mergeParams: true });
+const { sobEncomendaSql } = require('../utils/sobEncomenda');
 const { normalizeGallery } = require('../services/productGallery');
 const { companyGroupWhere, productVisibilityWhere } = require('../utils/companyGroup');
 const db = require('../config/database');
@@ -302,7 +303,7 @@ router.get('/', async (req, res) => {
               is_active, is_group_shared, company_id, created_at,
               -- Condicional (QA 28/11): peca personalizavel feita sob encomenda nao sai em
               -- condicional; o app barra no passo 2 em vez de so no Guardar.
-              (is_personalizable IS TRUE AND customization_config IS NOT NULL) AS sob_encomenda,
+              ${sobEncomendaSql()},
               supplier_id,
               -- Fase 1 fornecedores: objeto pronto em vez de 3 colunas soltas --
               -- fica null quando supplier_id e null OU aponta pra um supplier
