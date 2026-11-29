@@ -178,6 +178,12 @@ const falar = async (chave, fone, texto, o = {}) => {
 
 const outboxDaConversa = (convId) => q(`SELECT * FROM wa_outbox WHERE hub_conversation_id = $1 AND source_type = 'resposta_aura' ORDER BY created_at, id`, [convId]).then((r) => r.rows);
 const conversa = (convId) => um('SELECT * FROM hub_conversations WHERE id = $1', [convId]);
+// O despacho e o envio gravam sem await (linha de hub_messages, status da fila, linha da Aura, volta da conversa a
+// "Para responder"): espera aparecer (ate ~5 s) antes de ler, para o teste nao correr contra a escrita.
+const mensagemDaThread = (convId, cols) => esperar(() => um(`SELECT ${cols} FROM hub_messages WHERE conversation_id = $1`, [convId]));
+const naFila = async (convId, status) => { await esperar(async () => (((await outboxDaConversa(convId))[0]) || {}).status === status); return (await outboxDaConversa(convId))[0]; };
+const linhaAte = async (convId, resultado) => { await esperar(async () => (((await linhasDaAura(convId))[0]) || {}).resultado === resultado); return (await linhasDaAura(convId))[0]; };
+const voltou = async (convId) => { await esperar(async () => (await conversa(convId)).aguardando_resposta_desde !== null); return conversa(convId); };
 const linhasDaAura = (convId) => q('SELECT * FROM wa_respostas_aura WHERE conversation_id = $1 ORDER BY created_at, id', [convId]).then((r) => r.rows);
 const despachar = () => waOutbox.processBatch(500);
 const textosEnviadosPara = (fone) => wa.sendText.mock.calls.filter((c) => waOutbox.normalizePhone(c[2]) === waOutbox.normalizePhone(fone)).map((c) => c[3]);
@@ -348,11 +354,11 @@ describe('parcelas e Pix', () => {
     // despacho: sai pela Meta como texto livre, entra na thread como 'aurinha' com o marcador, sem virar humana
     await despachar();
     expect(textosEnviadosPara(FONE(10))).toEqual([esperado]);
-    const msg = await um(`SELECT author, direction, metadata FROM hub_messages WHERE conversation_id = $1`, [r.convId]);
+    const msg = await mensagemDaThread(r.convId, 'author, direction, metadata');
     expect(msg).toMatchObject({ author: 'aurinha', direction: 'outbound' });
     expect(msg.metadata).toMatchObject({ resposta_aura: true, resposta_aura_tipo: 'parcelas', source_type: 'resposta_aura' });
     expect((await conversa(r.convId)).ultima_mensagem_humana_em).toBeNull();
-    expect((await outboxDaConversa(r.convId))[0].status).toBe('sent');
+    expect((await naFila(r.convId, 'sent')).status).toBe('sent');
   });
 
   it('sem Pix ligado a oferta nao aparece; parcela paga em parte mostra o saldo', async () => {
@@ -578,7 +584,7 @@ describe('comprovante', () => {
     expect(corpo).toMatchObject({ type: 'image', image: { id: 'MEDIA1', caption: `Comprovante da sua compra de ${R.dataCurta(R.dataBRT(dataV1))} na ${NOME('loja')}.` } });
     // texto nenhum pela fila: 1 mensagem = 1 vaga
     expect(await outboxDaConversa(r.convId)).toHaveLength(0);
-    const msg = await um(`SELECT author, direction, content, external_message_id, metadata FROM hub_messages WHERE conversation_id = $1`, [r.convId]);
+    const msg = await mensagemDaThread(r.convId, 'author, direction, content, external_message_id, metadata');
     expect(msg).toMatchObject({ author: 'aurinha', direction: 'outbound' });
     expect(msg.metadata).toMatchObject({ resposta_aura: true, resposta_aura_tipo: 'comprovante' });
     expect((await conversa(r.convId)).ultima_mensagem_humana_em).toBeNull();
@@ -713,7 +719,7 @@ describe('limites e a vez da lojista', () => {
     const a = await falar('loja', FONE(75), 'quanto devo');
     expect(a.resultado).toBe('RESPONDEU');
     await despachar();
-    const enviado = (await outboxDaConversa(a.convId))[0];
+    const enviado = await naFila(a.convId, 'sent');
     expect(enviado.status).toBe('sent');
     const eco = await hubWhatsapp.registrarEcho({ companyId: ID.loja }, { id: enviado.wa_message_id, to: FONE(75), timestamp: String(Math.floor(Date.now() / 1000)), type: 'text', text: { body: enviado.text_body } });
     expect(eco).toMatchObject({ ok: true, proprio: true });
@@ -766,9 +772,10 @@ describe('despacho recusa', () => {
     await q(`INSERT INTO wa_contacts (company_id, phone, opted_out_at) VALUES ($1, $2, NOW())`, [ID.loja, waOutbox.normalizePhone(FONE(80))]);
     await despachar();
     expect(textosEnviadosPara(FONE(80))).toHaveLength(0);
-    const f = (await outboxDaConversa(r.convId))[0];
+    const f = await naFila(r.convId, 'skipped');
     expect(f).toMatchObject({ status: 'skipped', skip_reason: 'OPT_OUT' });
-    expect((await linhasDaAura(r.convId))[0]).toMatchObject({ resultado: 'recusada', motivo: 'OPT_OUT' });
+    expect(await linhaAte(r.convId, 'recusada')).toMatchObject({ resultado: 'recusada', motivo: 'OPT_OUT' });
+    await voltou(r.convId);
     expect(new Date(await aguardando(r)).getTime()).toBe(new Date(r.antes).getTime());
   });
 
@@ -779,9 +786,9 @@ describe('despacho recusa', () => {
       await despachar();
     } finally { await liberar('loja'); }
     expect(textosEnviadosPara(FONE(81))).toHaveLength(0);
-    expect((await outboxDaConversa(r.convId))[0]).toMatchObject({ status: 'skipped', skip_reason: 'LIMITE_RESPOSTAS' });
-    expect(await aguardando(r)).not.toBeNull();
-    expect((await linhasDaAura(r.convId))[0].resultado).toBe('recusada');
+    expect(await naFila(r.convId, 'skipped')).toMatchObject({ status: 'skipped', skip_reason: 'LIMITE_RESPOSTAS' });
+    expect((await linhaAte(r.convId, 'recusada')).resultado).toBe('recusada');
+    expect(await voltou(r.convId)).toMatchObject({ aguardando_resposta_desde: expect.anything() });
   });
 
   it('a lojista falou entre o enqueue e o despacho: a Aura nao fala por cima (e a conversa NAO volta, a lojista ja respondeu)', async () => {
@@ -789,9 +796,9 @@ describe('despacho recusa', () => {
     await hubWhatsapp.marcarRespostaHumana(ID.loja, r.convId);
     await despachar();
     expect(textosEnviadosPara(FONE(82))).toHaveLength(0);
-    expect((await outboxDaConversa(r.convId))[0]).toMatchObject({ status: 'skipped', skip_reason: 'HUMANO_RESPONDEU' });
+    expect(await naFila(r.convId, 'skipped')).toMatchObject({ status: 'skipped', skip_reason: 'HUMANO_RESPONDEU' });
+    expect((await linhaAte(r.convId, 'recusada')).resultado).toBe('recusada');
     expect(await aguardando(r)).toBeNull();
-    expect((await linhasDaAura(r.convId))[0].resultado).toBe('recusada');
   });
 
   it('a lojista falou ha menos de 10 min mesmo ANTES do enqueue... e depois dele a regra dos 10 min tambem vale no despacho', async () => {
@@ -799,15 +806,15 @@ describe('despacho recusa', () => {
     // o relogio da lojista anda para 3 min atras (sem passar por marcarRespostaHumana): o despacho reconfere
     await q(`UPDATE hub_conversations SET ultima_mensagem_humana_em = NOW() - INTERVAL '3 minutes' WHERE id = $1`, [r.convId]);
     await despachar();
-    expect((await outboxDaConversa(r.convId))[0]).toMatchObject({ status: 'skipped', skip_reason: 'HUMANO_RESPONDEU' });
+    expect(await naFila(r.convId, 'skipped')).toMatchObject({ status: 'skipped', skip_reason: 'HUMANO_RESPONDEU' });
   });
 
   it('o que saiu normalmente NAO volta para "Para responder"', async () => {
     const r = await respondeParcelas(84);
     await despachar();
-    expect((await outboxDaConversa(r.convId))[0].status).toBe('sent');
+    expect((await naFila(r.convId, 'sent')).status).toBe('sent');
+    expect((await linhaAte(r.convId, 'respondeu')).resultado).toBe('respondeu');
     expect(await aguardando(r)).toBeNull();
-    expect((await linhasDaAura(r.convId))[0].resultado).toBe('respondeu');
   });
 
   it('comprovante sem folga nas 980: nem sobe a imagem para a Meta e a conversa fica para a lojista', async () => {

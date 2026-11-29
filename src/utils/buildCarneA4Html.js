@@ -253,6 +253,7 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
   const resumo = summarize(grupos);
   const variosGrupos = grupos.length > 1;
   const temPix = grupos.some(g => g.open.some(i => i.pix_payload));
+  const temWa = grupos.some(g => g.open.some(i => i.pix_payload && i.wa_qr && i.wa_qr.svg));
   const emitidoEm = formatDiaSP(now || new Date());
 
   const logoHtml = logoUrl
@@ -273,7 +274,8 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
       ? `<div class="meta">Parcela de R$ ${formatBRL(inst.amount_due)} &middot; já pago R$ ${formatBRL(num(inst.amount_due) - inst.remaining)}</div>`
       : '';
 
-    let s = `<div class="slip${comPix ? '' : ' sem-pix'}">`;
+    const comWa = !!(comPix && inst.wa_qr && inst.wa_qr.svg);
+    let s = `<div class="slip${comPix ? '' : ' sem-pix'}${comWa ? ' wa' : ''}">`;
     s += '<div class="stub">';
     s += '<div class="lbl">Via da loja</div>';
     s += `<div class="big">${rotulo}</div>`;
@@ -282,16 +284,33 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
     s += `<div>${escapeHtml(customer.name || '')}</div>`;
     s += '<div class="sign">Recebido em ___/___/___ &nbsp; Visto</div>';
     s += '</div>';
-    s += '<div class="main">';
-    s += `<div class="top"><span class="num">${rotulo}${selo}</span><span class="val">${valor}</span></div>`;
-    s += `<div class="due">Vencimento <b>${venc}</b></div>`;
-    s += `<div class="meta">${escapeHtml(lojaNome)} &middot; ${escapeHtml(customer.name || '')}</div>`;
-    s += parcial;
-    if (comPix) {
+    if (comWa) {
+      // E5 (so com ?wa_qr=1): QR do WhatsApp na coluna do meio, a direita e abaixo do valor, longe do QR do Pix, com o
+      // rotulo "Pelo WhatsApp" embaixo (no estilo de "Pague com Pix"); o resto do cupom fica a esquerda (mais estreito).
+      // A altura da parcela nao cresce.
+      s += '<div class="main wa"><div class="wl">';
+      s += `<div class="num">${rotulo}${selo}</div>`;
+      s += `<div class="due">Vencimento <b>${venc}</b></div>`;
+      s += `<div class="meta">${escapeHtml(lojaNome)} &middot; ${escapeHtml(customer.name || '')}</div>`;
+      s += parcial;
       s += '<div class="lbl" style="margin-top:2mm">Pix copia e cola</div>';
       s += `<div class="emv">${escapeHtml(payload)}</div>`;
+      s += '</div><div class="wr">';
+      s += `<div class="val">${valor}</div>`;
+      s += `<div class="wq" data-wa-qr="1">${inst.wa_qr.svg}<span>Pelo WhatsApp</span></div>`;
+      s += '</div></div>';
+    } else {
+      s += '<div class="main">';
+      s += `<div class="top"><span class="num">${rotulo}${selo}</span><span class="val">${valor}</span></div>`;
+      s += `<div class="due">Vencimento <b>${venc}</b></div>`;
+      s += `<div class="meta">${escapeHtml(lojaNome)} &middot; ${escapeHtml(customer.name || '')}</div>`;
+      s += parcial;
+      if (comPix) {
+        s += '<div class="lbl" style="margin-top:2mm">Pix copia e cola</div>';
+        s += `<div class="emv">${escapeHtml(payload)}</div>`;
+      }
+      s += '</div>';
     }
-    s += '</div>';
     if (comPix) s += `<div class="qr">${qr}<span>Pague com Pix</span></div>`;
     s += '</div>';
     return s;
@@ -414,6 +433,22 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
   h += '.main .meta{font-size:8.5pt;color:#52525b;margin-top:1.5mm;overflow-wrap:anywhere}';
   h += '.main .emv{margin-top:0;font-family:Consolas,Menlo,monospace;font-size:6.5pt;word-break:break-all;color:#52525b;border:.2mm solid #e4e4e7;border-radius:1mm;padding:1mm 1.5mm;user-select:all}';
   h += '.qr{border-left:.3mm solid #e4e4e7;text-align:center}';
+  if (temWa) {
+    // E5: coluna do meio em duas (texto | valor + QR do WhatsApp). A zona de silencio do QR avanca sobre o padding vazio.
+    h += '.slip>.main.wa{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:2mm;padding-top:2.2mm;padding-bottom:2.2mm}';
+    h += '.slip.wa{min-height:42.85mm}'; // a parcela com o QR do WhatsApp tem a altura da sem ele: a paginacao nao muda
+    h += '.main.wa .wl{min-width:0}';
+    h += '.main.wa .num{font-size:13pt;font-weight:800;line-height:1.2}';
+    h += '.main.wa .due{font-size:9pt;margin-top:0}';
+    h += '.main.wa .meta{font-size:8pt;margin-top:.4mm}';
+    h += '.main.wa .lbl{margin-top:1.2mm!important;margin-bottom:.5mm}';
+    h += '.main.wa .emv{font-size:6pt;line-height:1.2;padding:.6mm 1.2mm}';
+    h += '.main.wa .wr{display:flex;flex-direction:column;align-items:flex-end}';
+    h += '.main.wa .val{font-size:15pt;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.2}';
+    h += '.main.wa .wq{margin:0 -1.2mm 0 0;display:flex;flex-direction:column;align-items:center}';
+    h += '.main.wa .wq svg{display:block}';
+    h += '.main.wa .wq span{font-size:7pt;font-weight:700;text-transform:uppercase;letter-spacing:.05em;line-height:1;margin-top:-1.1mm}';
+  }
   h += '.qr svg{width:28mm;height:28mm;display:block;margin:0 auto}';
   h += '.qr span{font-size:7pt;font-weight:700;text-transform:uppercase;letter-spacing:.05em}';
   h += '.late{background:#18181b;color:#fff;font-size:7pt;font-weight:800;padding:.4mm 1.6mm;border-radius:1mm;text-transform:uppercase;letter-spacing:.05em;vertical-align:middle;margin-left:1.5mm}';
