@@ -354,6 +354,9 @@ async function enviar({ companyId, conversationId, userId, key, campos }) {
     if (!r || !r.ok) {
       await client.query('ROLLBACK'); aberta = false;
       const code = (r && r.code) || 'SALDO_INDISPONIVEL';
+      if (code === 'PLANO_NEGOCIO') {
+        throw erro(code, 'As mensagens automáticas estão disponíveis no plano Negócio, depois da assinatura.', 403, { saldo: r || null });
+      }
       throw erro(code, code === 'SALDO_ESGOTADO'
         ? 'Os avisos do mês acabaram. Nada foi enviado.'
         : 'Não consegui conferir seus avisos agora. Nada foi enviado.', code === 'SALDO_ESGOTADO' ? 409 : 503,

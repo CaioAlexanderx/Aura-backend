@@ -384,18 +384,78 @@ describe('15 dias', () => {
     expect(v.saldos.avisos.restante).toBe(49);
   });
 
-  test('acordar: Negocio em atraso DENTRO da carencia acorda; passou do dia 7, continua adormecido ate regularizar', async () => {
+  test('acordar SO com billing active: Negocio overdue (mesmo na carencia) ou pending (Pix gerado) continua adormecido ate pagar', async () => {
     const dia = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
     for (const [id, atraso] of [[ID.negocioAtraso, 3], [ID.negocioAtrasoLongo, 10]]) {
       await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, next_billing_date, wa_phone_number_id) VALUES ($1, $2, 'NegAtraso', 'NegAtraso', 'negocio', 'overdue', 'sub_n', $3, 'pn_n')`, [id, ID.dono, dia(atraso)]);
       await q(`INSERT INTO wa_essencial (company_id, bonus_inicio, bonus_fim, adormecida_em) VALUES ($1, NOW() - INTERVAL '30 days', NOW() - INTERVAL '10 days', NOW() - INTERVAL '10 days')`, [id]);
     }
     await waEssencial.acordar(pool);
-    expect((await statusDe(ID.negocioAtraso)).adormecida_em).toBeNull();
+    expect((await statusDe(ID.negocioAtraso)).adormecida_em).not.toBeNull();
     expect((await statusDe(ID.negocioAtrasoLongo)).adormecida_em).not.toBeNull();
-    await q(`UPDATE companies SET billing_status = 'active' WHERE id = $1`, [ID.negocioAtrasoLongo]);
+    await q(`UPDATE companies SET billing_status = 'pending' WHERE id = ANY($1)`, [[ID.negocioAtraso, ID.negocioAtrasoLongo]]);
     await waEssencial.acordar(pool);
+    expect((await statusDe(ID.negocioAtraso)).adormecida_em).not.toBeNull();
+    await q(`UPDATE companies SET billing_status = 'active' WHERE id = ANY($1)`, [[ID.negocioAtraso, ID.negocioAtrasoLongo]]);
+    await waEssencial.acordar(pool);
+    expect((await statusDe(ID.negocioAtraso)).adormecida_em).toBeNull();
     expect((await statusDe(ID.negocioAtrasoLongo)).adormecida_em).toBeNull();
+  });
+
+  test('C1: loja em bonus que gera o Pix do Negocio (plano ja trocado, pending) NAO vira plano 100/10: mantem o bonus; pagou, vira plano', async () => {
+    await q(`UPDATE companies SET billing_status = 'active', plan = 'essencial', last_payment_date = '2026-11-01' WHERE id = $1`, [ID.pausa]);
+    await waEssencial.conceder(pool);
+    expect((await waSaldo.getSaldos(ID.pausa)).liberacao).toMatchObject({ fase: 'bonus', envio_pago: true });
+    await q(`UPDATE companies SET plan = 'negocio', billing_status = 'pending' WHERE id = $1`, [ID.pausa]);
+    const p = await waSaldo.getSaldos(ID.pausa);
+    expect(p.liberacao).toMatchObject({ fase: 'bonus', envio_pago: true }); // nao perde o que tinha
+    expect(p.plano.origem).toBe('bonus');
+    expect(p.saldos.avisos.total).toBe(50); // nao e a franquia de 100
+    await q(`UPDATE companies SET billing_status = 'active' WHERE id = $1`, [ID.pausa]);
+    const v = await waSaldo.getSaldos(ID.pausa);
+    expect(v.liberacao).toMatchObject({ fase: 'plano', envio_pago: true });
+    expect(v.saldos.avisos.total).toBe(100);
+    await q(`UPDATE companies SET plan = 'essencial', billing_status = 'active' WHERE id = $1`, [ID.pausa]);
+  });
+
+  test('C4: a consulta da carencia nao aborta a transacao do reservar', async () => {
+    await q(`UPDATE companies SET billing_status = 'overdue', next_billing_date = (CURRENT_DATE - 3) WHERE id = $1`, [ID.pausa]);
+    await q('ALTER TABLE assinatura_cobrancas RENAME TO assinatura_cobrancas_x');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const r = await waSaldo.reservar(client, { companyId: ID.pausa, bucket: 'avisos', refKey: `c4:${uuid()}` });
+      expect(r.ok).toBe(true); // sem a tabela, a data de atraso vem null = em dia
+      await client.query('SELECT 1'); // transacao ainda viva
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+      await q('ALTER TABLE assinatura_cobrancas_x RENAME TO assinatura_cobrancas');
+      await q(`UPDATE companies SET billing_status = 'active' WHERE id = $1`, [ID.pausa]);
+    }
+  });
+
+  test('C2: o e-mail "termina hoje" so sai com a assinatura em dia', async () => {
+    const id = uuid(); ID[`em_${id}`] = id;
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, wa_phone_number_id, wa_coexistence) VALUES ($1, $2, 'EmailPausa', 'EmailPausa', 'essencial', 'pending', 'sub_ep', 'pn_ep', false)`, [id, ID.dono]);
+    try {
+      const agora = new Date('2026-12-10T18:00:00Z'); // 15:00 SP do ultimo dia
+      const fim = new Date('2026-12-11T02:59:59Z');   // 23:59:59 SP
+      expect(waEssencial.dentroDaJanelaDoEmail(fim, agora)).toBe(true);
+      await q(`INSERT INTO wa_essencial (company_id, bonus_inicio, bonus_fim) VALUES ($1, '2026-11-25T12:00:00Z', $2)`, [id, fim]);
+      const enviar = jest.fn().mockResolvedValue({ id: 'x' });
+      await waEssencial.enviarPendentes(pool, { enviar, agora });
+      expect(emailsDoFim(enviar)).toHaveLength(0);
+      expect((await statusDe(id)).email_fim_status).toBe('sem_assinatura');
+      // em dia (active): o mesmo cenario manda
+      await q(`UPDATE companies SET billing_status = 'active' WHERE id = $1`, [id]);
+      await q(`UPDATE wa_essencial SET email_fim_status = NULL WHERE company_id = $1`, [id]);
+      await waEssencial.enviarPendentes(pool, { enviar, agora });
+      expect(emailsDoFim(enviar)).toHaveLength(1);
+    } finally {
+      await q('DELETE FROM wa_essencial WHERE company_id = $1', [id]);
+      await q('DELETE FROM companies WHERE id = $1', [id]);
+    }
   });
 
   test('o fim e as 23:59:59 de Sao Paulo do 15o dia depois da concessao', async () => {

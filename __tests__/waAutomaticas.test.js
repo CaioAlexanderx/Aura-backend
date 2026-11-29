@@ -9,7 +9,7 @@
 
 jest.mock('../src/config/database');
 jest.mock('../src/services/whatsapp', () => ({ createTemplate: jest.fn() }));
-jest.mock('../src/services/waSaldo', () => ({ getSaldos: jest.fn() }), { virtual: true });
+jest.mock('../src/services/waSaldo', () => ({ getSaldos: jest.fn() }));
 jest.mock('../src/services/waOutbox', () => ({
   normalizePhone: (raw) => {
     const d = String(raw || '').replace(/\D/g, '');

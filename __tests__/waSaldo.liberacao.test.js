@@ -22,11 +22,17 @@ describe('emTeste', () => {
     expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({ is_sandbox: true }) })).toMatchObject({ liberado: true, fase: 'plano' });
     expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({ dono_staff: true }) })).toMatchObject({ liberado: true, fase: 'plano' });
   });
-  test('trial vencido, assinado ou com cobranca ativa nao e teste', () => {
+  test('trial vencido ou com cobranca paga nao e teste', () => {
     expect(waSaldo.emTeste({ trial_ends_at: passado }, AGORA)).toBe(false);
-    expect(waSaldo.emTeste({ trial_ends_at: futuro, asaas_subscription_id: 'sub_1' }, AGORA)).toBe(false);
     expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'active' }, AGORA)).toBe(false);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'overdue', last_payment_date: '2026-11-01' }, AGORA)).toBe(false);
     expect(waSaldo.emTeste({}, AGORA)).toBe(false);
+  });
+  test('gerar o Pix (pending), cupom de dias gratis (trial com assinatura) ou overdue de quem nunca pagou NAO tira do teste', () => {
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'pending', asaas_subscription_id: 'sub_1' }, AGORA)).toBe(true);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'trial', asaas_subscription_id: 'sub_1' }, AGORA)).toBe(true);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, billing_status: 'overdue', asaas_subscription_id: 'sub_1' }, AGORA)).toBe(true);
+    expect(waSaldo.emTeste({ trial_ends_at: futuro, asaas_subscription_id: 'sub_1' }, AGORA)).toBe(true);
   });
 });
 
@@ -37,17 +43,25 @@ describe('testeVencido (50 lojas reais)', () => {
   });
   test('ficam como hoje: active, overdue, valor personalizado, assinatura, equipe, sandbox, trial valendo', () => {
     expect(waSaldo.testeVencido({ ...base, billing_status: 'active' }, AGORA)).toBe(false);
-    expect(waSaldo.testeVencido({ ...base, billing_status: 'overdue' }, AGORA)).toBe(false);
+    expect(waSaldo.testeVencido({ ...base, billing_status: 'overdue', last_payment_date: '2026-11-01' }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, custom_subscription_value: 99 }, AGORA)).toBe(false);
-    expect(waSaldo.testeVencido({ ...base, asaas_subscription_id: 'sub' }, AGORA)).toBe(false);
+    expect(waSaldo.testeVencido({ ...base, last_payment_date: '2026-11-01' }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, dono_staff: true }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, is_sandbox: true }, AGORA)).toBe(false);
     expect(waSaldo.testeVencido({ ...base, trial_ends_at: futuro }, AGORA)).toBe(false);
   });
+  test('overdue SEM nenhum pagamento (Pix que venceu) tambem vence como teste', () => {
+    expect(waSaldo.testeVencido({ ...base, billing_status: 'overdue' }, AGORA)).toBe(true);
+  });
+  test('pending (Pix nunca pago) e trial com assinatura de cupom vencidos tambem fecham; assinatura nao prova pagamento', () => {
+    expect(waSaldo.testeVencido({ ...base, billing_status: 'pending' }, AGORA)).toBe(true);
+    expect(waSaldo.testeVencido({ ...base, asaas_subscription_id: 'sub' }, AGORA)).toBe(true);
+    expect(waSaldo.testeVencido({ ...base, billing_status: 'pending', last_payment_date: '2026-11-01' }, AGORA)).toBe(false);
+  });
   test('lerLiberacao: plan=negocio vencido fica fechado; as demais seguem o plano', async () => {
     const q = (extra) => ({ query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce({ rows: [{ plan: 'negocio', ...base, ...extra }] }) });
-    expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({}) })).toMatchObject({ liberado: false, fase: 'fechado' });
-    for (const extra of [{ billing_status: 'active' }, { billing_status: 'overdue' }, { custom_subscription_value: 50 }, { dono_staff: true }, { is_sandbox: true }]) {
+    expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({}) })).toMatchObject({ liberado: false, fase: 'encerrado' });
+    for (const extra of [{ billing_status: 'active' }, { billing_status: 'overdue', last_payment_date: '2026-11-01' }, { custom_subscription_value: 50 }, { dono_staff: true }, { is_sandbox: true }]) {
       expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q(extra) })).toMatchObject({ liberado: true, fase: 'plano' });
     }
   });
@@ -64,18 +78,20 @@ describe('add-on: so o pago garante a franquia (a query filtra price_cents > 0 e
   test('add-on pago libera por plano; sem add-on pago e teste vencido, fecha', async () => {
     const q = (addon) => ({ query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce({ rows: [{ plan: 'negocio', billing_status: 'trial', trial_ends_at: passado, addon }] }) });
     expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q(true) })).toMatchObject({ liberado: true, fase: 'plano' });
-    expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q(false) })).toMatchObject({ liberado: false, fase: 'fechado' });
+    expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q(false) })).toMatchObject({ liberado: false, fase: 'encerrado' });
   });
 });
 
 describe('liberacaoDe', () => {
-  test('teste: so com a liberacao da equipe; sem ela, teste_fechado', () => {
+  test('teste: liberado pela equipe = teste (envio pago); sem liberacao = teste_conexao (conecta, nada pago); false = teste_fechado', () => {
     expect(waSaldo.liberacaoDe({ origem: 'teste', liberadaPelaEquipe: false }))
-      .toMatchObject({ liberado: false, fase: 'teste_fechado' });
+      .toMatchObject({ liberado: true, fase: 'teste_conexao', envio_pago: false });
     expect(waSaldo.liberacaoDe({ origem: 'teste' }))
-      .toMatchObject({ liberado: false, fase: 'teste_fechado' });
+      .toMatchObject({ liberado: true, fase: 'teste_conexao', envio_pago: false });
+    expect(waSaldo.liberacaoDe({ origem: 'teste', waOverride: false }))
+      .toMatchObject({ liberado: false, fase: 'teste_fechado', envio_pago: false });
     expect(waSaldo.liberacaoDe({ origem: 'teste', liberadaPelaEquipe: true, testeAte: '2026-12-10T12:00:00.000Z' }))
-      .toEqual({ liberado: true, fase: 'teste', teste_ate: '2026-12-10T12:00:00.000Z', bonus_ate: null, coexistencia: false });
+      .toEqual({ liberado: true, fase: 'teste', envio_pago: true, teste_ate: '2026-12-10T12:00:00.000Z', bonus_ate: null, coexistencia: false });
   });
   test('Negocio (plano, add-on, vertical) segue liberado por plano', () => {
     for (const origem of ['plano', 'addon', 'vertical']) {
@@ -92,15 +108,16 @@ describe('lerLiberacao', () => {
   test('Negocio em teste liberado pela equipe: liberado; assinando, passa para o plano', async () => {
     const runner = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ module_overrides: { whatsapp: true } })) };
     expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner })).toMatchObject({ liberado: true, fase: 'teste' });
-    const r2 = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ asaas_subscription_id: 'sub' })) };
+    const r2 = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ billing_status: 'active' })) };
     expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner: r2 })).toMatchObject({ liberado: true, fase: 'plano' });
   });
-  test('teste sem liberacao (com ou sem venda), com false, ou valor que nao e true booleano: fechado', async () => {
-    for (const extra of [{}, { module_overrides: {} }, { module_overrides: { whatsapp: false } },
-      { module_overrides: { whatsapp: 'true' } }, { module_overrides: { whatsapp: 1 } }]) {
+  test('teste sem liberacao (com ou sem venda) ou true que nao e booleano: teste_conexao; false: teste_fechado', async () => {
+    for (const extra of [{}, { module_overrides: {} }, { module_overrides: { whatsapp: 'true' } }, { module_overrides: { whatsapp: 1 } }]) {
       const runner = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha(extra)) };
-      expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner })).toMatchObject({ liberado: false, fase: 'teste_fechado' });
+      expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner })).toMatchObject({ liberado: true, fase: 'teste_conexao', envio_pago: false });
     }
+    const runner = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ module_overrides: { whatsapp: false } })) };
+    expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner })).toMatchObject({ liberado: false, fase: 'teste_fechado', envio_pago: false });
   });
   test('o override vindo como texto JSON tambem vale', async () => {
     const runner = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ module_overrides: '{"whatsapp":true}' })) };
@@ -170,6 +187,6 @@ describe('dojo, teste sem data e filial da matriz (decisoes da Nina)', () => {
   test('filial de matriz com teste vencido sem assinatura fecha junto com a matriz', async () => {
     const filial = { billing_owner_company_id: 'matriz', plan: 'negocio', billing_status: 'active' };
     const matriz = { plan: 'negocio', billing_status: 'trial', trial_ends_at: passado };
-    expect(await waSaldo.lerLiberacao('filial', { agora: AGORA, runner: q(filial, matriz) })).toMatchObject({ liberado: false, fase: 'fechado' });
+    expect(await waSaldo.lerLiberacao('filial', { agora: AGORA, runner: q(filial, matriz) })).toMatchObject({ liberado: false, fase: 'encerrado' });
   });
 });

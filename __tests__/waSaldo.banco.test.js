@@ -7,7 +7,7 @@
 //   - corrida: reservas simultaneas nunca gastam a mesma mensagem;
 //   - esgotado: sem saldo nao enfileira e grava o motivo;
 //   - saldo do teste (20/5): uma vez so, nao renova, so com a liberacao da equipe
-//     (module_overrides.whatsapp === true); sem ela, 'teste_fechado' e sem saldo;
+//     (module_overrides.whatsapp === true); sem ela, 'teste_conexao' (conecta, saldo 0, PLANO_NEGOCIO);
 //   - virada do mes no fuso de Sao Paulo;
 //   - devolver (falha de vez) e idempotente;
 //   - numero em atencao recusa novidades e deixa avisos passar;
@@ -178,11 +178,11 @@ describe('franquias por plano', () => {
     expect(s.saldos.avisos.renova_em).toBeNull();
   });
 
-  test('Teste sem a liberacao da equipe (mesmo com venda): teste_fechado, sem saldo', async () => {
+  test('Teste sem a liberacao da equipe (mesmo com venda): teste_conexao, sem saldo, PLANO_NEGOCIO', async () => {
     const s = await waSaldo.getSaldos(ID.semVenda);
-    expect(s.liberacao).toMatchObject({ liberado: false, fase: 'teste_fechado' });
+    expect(s.liberacao).toMatchObject({ liberado: true, fase: 'teste_conexao', envio_pago: false });
     expect(s.saldos.avisos.total).toBe(0);
-    expect(await reservar(ID.semVenda, 'avisos')).toMatchObject({ ok: false, code: 'SALDO_ESGOTADO' });
+    expect(await reservar(ID.semVenda, 'avisos')).toMatchObject({ ok: false, code: 'PLANO_NEGOCIO' });
     expect(await consumos(ID.semVenda, 'avisos')).toBe(0);
     const { rows } = await q(`SELECT COUNT(*)::int AS n FROM wa_saldo_lancamentos WHERE company_id = $1`, [ID.semVenda]);
     expect(rows[0].n).toBe(0); // nem o credito do teste foi gravado
@@ -224,7 +224,7 @@ describe('franquias por plano', () => {
 
   test('Teste vencido sem assinatura: saldo 0, nada sai; billing active segue com a franquia', async () => {
     const v = await waSaldo.getSaldos(ID.vencido);
-    expect(v.liberacao).toMatchObject({ liberado: false, fase: 'fechado' });
+    expect(v.liberacao).toMatchObject({ liberado: false, fase: 'encerrado' });
     expect(v.saldos.avisos.total).toBe(0);
     expect(await reservar(ID.vencido, 'avisos')).toMatchObject({ ok: false, code: 'SALDO_ESGOTADO' });
     const a = await waSaldo.getSaldos(ID.vencidoAtivo);
@@ -471,9 +471,9 @@ describe('teste fechado: nem a origem FORA_DO_SALDO sai', () => {
   test('placar_dia numa loja em teste sem liberacao: recusado; liberada: nao e barrada pelo saldo', async () => {
     const barrado = await enviar(ID.semVenda, 1, 'placar_dia');
     expect(barrado).toMatchObject({ queued: false });
-    expect(barrado.reason).toBe('SALDO_ESGOTADO');
+    expect(barrado.reason).toBe('PLANO_NEGOCIO');
     const ok = await enviar(ID.foraLib, 2, 'placar_dia');
-    expect(ok.reason).not.toBe('SALDO_ESGOTADO');
+    expect(ok.reason).not.toBe('PLANO_NEGOCIO');
     expect(await waSaldo.testeFechado(ID.semVenda)).toBe(true);
     expect(await waSaldo.testeFechado(ID.foraLib)).toBe(false);
     expect(await waSaldo.testeFechado(ID.negocio)).toBe(false);

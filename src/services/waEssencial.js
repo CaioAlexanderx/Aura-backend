@@ -87,8 +87,6 @@ const SANDBOX_EF = '(COALESCE(c.is_sandbox, false) OR COALESCE(m.is_sandbox, fal
 // cupom (tem assinatura mas ainda nao pagou), cancelled, refunded e chargeback nao contam.
 // Vale para conceder os 15 dias e para acordar quem subiu para o Negocio.
 const SQL_ASSINANTE_ATIVO = `${ef('billing_status')} = 'active'`;
-// Candidatos a "em dia" no acordar: active, ou overdue (a carencia e conferida em JS, waSaldo.assinaturaEmDia).
-const SQL_ASSINANTE_OU_ATRASO = `${ef('billing_status')} IN ('active', 'overdue')`;
 
 const SQL_ADDON_PAGO = `EXISTS (SELECT 1 FROM company_addons a
           WHERE a.company_id IN (c.id, m.id) AND a.addon_key = 'whatsapp_auto' AND a.status = 'active'
@@ -151,6 +149,7 @@ const SQL_TESTE = `
   SELECT c.id,
          ${ef('trial_ends_at')} AS trial_ends_at, ${ef('billing_status')} AS billing_status,
          ${ef('asaas_subscription_id')} AS asaas_subscription_id, ${ef('created_at')} AS created_at,
+         ${ef('last_payment_date')} AS last_payment_date,
          ${SANDBOX_EF} AS is_sandbox,
          (COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false)
           OR COALESCE((SELECT u.is_staff FROM users u WHERE u.id = m.owner_id), false)) AS dono_staff,
@@ -167,8 +166,7 @@ const SQL_TESTE = `
                              AND COALESCE(o.source_type, '') <> 'teste'))) AS usou
     FROM companies c
     ${JOIN_MATRIZ}
-   WHERE ${ef('asaas_subscription_id')} IS NULL
-     AND COALESCE(${ef('billing_status')}, 'trial') <> 'active'
+   WHERE COALESCE(${ef('billing_status')}, 'trial') <> 'active'
      AND c.is_active IS NOT FALSE
      AND NOT ${SANDBOX_EF}`;
 
@@ -234,7 +232,7 @@ async function concederUma(db, companyId, agora = new Date()) {
     const up = await client.query(
       `INSERT INTO wa_essencial (company_id, bonus_inicio, bonus_fim) VALUES ($1, $2, $3)
        ON CONFLICT (company_id) DO UPDATE
-          SET bonus_inicio = EXCLUDED.bonus_inicio, bonus_fim = EXCLUDED.bonus_fim, updated_at = NOW()
+          SET bonus_inicio = EXCLUDED.bonus_inicio, bonus_fim = EXCLUDED.bonus_fim, adormecida_em = NULL, updated_at = NOW()
         WHERE wa_essencial.bonus_inicio IS NULL
        RETURNING company_id`,
       [companyId, agora, fim]
@@ -249,6 +247,7 @@ async function concederUma(db, companyId, agora = new Date()) {
       );
     }
     await client.query('COMMIT');
+    cache.delete(companyId); // a conexao que adormeceu no fim do teste acorda com os dias concedidos
     return fim;
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch (_) { /* ja caiu */ }
@@ -370,7 +369,7 @@ const SQL_ELEGIVEL_AO_FIM = `
 async function enviarPendentes(db, { enviar, agora = new Date() } = {}) {
   const { rows } = await db.query(
     `SELECT e.company_id, e.bonus_inicio, e.bonus_fim, COALESCE(c.wa_coexistence, false) AS coexistencia,
-            c.wa_phone_display
+            c.wa_phone_display, ${ef('billing_status')} AS billing_status_ef
        FROM wa_essencial e JOIN companies c ON c.id = e.company_id
        ${JOIN_MATRIZ}
       WHERE e.bonus_fim IS NOT NULL AND e.bonus_fim > $1 AND e.bonus_fim <= $1::timestamptz + INTERVAL '24 hours'
@@ -387,8 +386,11 @@ async function enviarPendentes(db, { enviar, agora = new Date() } = {}) {
     let status = 'pendente';
     try {
       const n = await numerosDoPeriodo(db, r.company_id, r.bonus_inicio, agora);
+      // Assinatura fora de dia (pausada, cancelada, Pix pendente): o "termina hoje" nao sai.
+      if (!(await saldo().assinaturaEmDia(db, r.company_id, r.billing_status_ef, agora))) {
+        status = 'sem_assinatura';
       // Coexistencia sem conversa e sem aviso: nao sai. Numero novo: sai sempre.
-      if (r.coexistencia && n.clientes === 0 && n.avisos === 0) {
+      } else if (r.coexistencia && n.clientes === 0 && n.avisos === 0) {
         status = 'sem_numeros';
       } else {
         const C = require('./cobrancaAssinatura');
@@ -477,24 +479,19 @@ async function encerrar(db, { agora = new Date(), enviar } = {}) {
 async function acordar(db, { agora = new Date() } = {}) {
   const { rows } = await db.query(
     `SELECT e.company_id, e.bonus_fim, e.adormecida_em, c.wa_waba_id,
-            ${ef('plan')}::text IN ('negocio', 'expansao') AND ${SQL_ASSINANTE_OU_ATRASO} AS subiu,
+            ${ef('plan')}::text IN ('negocio', 'expansao') AND ${SQL_ASSINANTE_ATIVO} AS subiu,
             ${ef('billing_status')} AS billing_status_ef,
             ${SQL_ADDON_PAGO} AS addon_pago
        FROM wa_essencial e JOIN companies c ON c.id = e.company_id
        ${JOIN_MATRIZ}
       WHERE e.bonus_inicio IS NOT NULL
-        AND ((${ef('plan')}::text IN ('negocio', 'expansao') AND ${SQL_ASSINANTE_OU_ATRASO})
+        AND ((${ef('plan')}::text IN ('negocio', 'expansao') AND ${SQL_ASSINANTE_ATIVO})
              OR ${SQL_ADDON_PAGO})
         `
   );
   let n = 0;
-  for (let r of rows) {
-    // Negocio em atraso: so conta como "subiu" dentro da carencia (antes do dia 7 do atraso);
-    // depois, fica como esta (adormecida) ate regularizar.
-    if (r.subiu && r.billing_status_ef === 'overdue'
-      && !(await saldo().assinaturaEmDia(db, r.company_id, 'overdue', agora))) {
-      r = { ...r, subiu: false };
-    }
+  for (const r of rows) {
+    // So billing 'active' conta como "subiu" (o Pix gerado ja troca o plano, mas so o pagamento acorda).
     if (!r.subiu && !r.addon_pago) continue;
     if (r.subiu) {
       const diasDepois = r.bonus_fim ? (agora.getTime() - new Date(r.bonus_fim).getTime()) / 86400000 : 0;
@@ -545,9 +542,89 @@ async function estaAdormecida(companyId, { db = dbPadrao(), agora = Date.now(), 
   return v;
 }
 
+// ── Fim do teste sem assinatura: a CONEXAO adormece (30/11/2026) ──
+// Teste vencido (waSaldo.testeVencido: trial/pending sem pagamento) com numero conectado: marca
+// adormecida_em (webhook so trata opt-out, a fila nao envia), sem disconnect e sem apagar credencial,
+// sem e-mail. O item some (fase 'encerrado'). Depende so de WA_SALDO_ATIVO, nao da trava dos 15 dias.
+// Fora: sandbox, dono da equipe ou @getaura.com.br, dojo/federacao, add-on pago.
+async function adormecerTestes(db, { agora = new Date() } = {}) {
+  const { rows } = await db.query(
+    `SELECT c.id
+       FROM companies c
+       ${JOIN_MATRIZ}
+      WHERE c.wa_phone_number_id IS NOT NULL AND c.is_active IS NOT FALSE
+        AND COALESCE(${ef('billing_status')}, '') IN ('trial', 'pending')
+        AND NOT ${SANDBOX_EF}
+        AND COALESCE(c.vertical::text, '') NOT IN ('karate_dojo', 'karate_federation')
+        AND COALESCE(c.vertical_active::text, '') NOT IN ('karate_dojo', 'karate_federation')
+        AND NOT ${SQL_ADDON_PAGO}
+        AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id IN (c.owner_id, m.owner_id)
+                         AND (u.is_staff IS TRUE OR lower(COALESCE(u.email, '')) LIKE '%@getaura.com.br'))
+        AND NOT EXISTS (SELECT 1 FROM wa_essencial e WHERE e.company_id = c.id
+                         AND (e.adormecida_em IS NOT NULL OR e.bonus_inicio IS NOT NULL))`
+  );
+  let n = 0;
+  for (const r of rows) {
+    try {
+      const e = await saldo().lerEmpresa(db, r.id, agora);
+      if (!e.testeEncerrado) continue;
+      await db.query(
+        `INSERT INTO wa_essencial (company_id, adormecida_em) VALUES ($1, $2)
+         ON CONFLICT (company_id) DO UPDATE SET adormecida_em = EXCLUDED.adormecida_em, updated_at = NOW()
+          WHERE wa_essencial.adormecida_em IS NULL AND wa_essencial.bonus_inicio IS NULL`,
+        [r.id, agora]
+      );
+      cache.delete(r.id);
+      n++;
+      await registrarEvento(db, { companyId: r.id, action: 'wa.teste.encerrou', detail: 'Fim do teste sem assinatura: conexao adormecida' });
+    } catch (e) {
+      console.error('[waEssencial] adormecer teste falhou:', r.id, e.code || '', e.message);
+    }
+  }
+  return n;
+}
+
+// Acorda a conexao adormecida pelo fim do teste quando a loja volta a ter o WhatsApp: assinou o
+// Negocio (ou add-on pago), ou o teste foi prorrogado. Assinou o Essencial: acorda quando os 15
+// dias forem concedidos (o conceder limpa adormecida_em). Sem novo Embedded Signup.
+async function acordarTestes(db, { agora = new Date() } = {}) {
+  const { rows } = await db.query(
+    `-- wa:acordar-teste
+     SELECT e.company_id, c.wa_waba_id
+       FROM wa_essencial e JOIN companies c ON c.id = e.company_id
+      WHERE e.adormecida_em IS NOT NULL AND e.bonus_inicio IS NULL`
+  );
+  let n = 0;
+  for (const r of rows) {
+    try {
+      const e = await saldo().lerEmpresa(db, r.company_id, agora);
+      if (e.origem === 'essencial') continue; // continua vencido (ou Essencial sem os 15 dias ainda)
+      await db.query('UPDATE wa_essencial SET adormecida_em = NULL, updated_at = NOW() WHERE company_id = $1', [r.company_id]);
+      cache.delete(r.company_id);
+      n++;
+      try {
+        if (r.wa_waba_id) {
+          const wa = require('./whatsapp');
+          const waOutbox = require('./waOutbox');
+          const { rows: tok } = await db.query('SELECT wa_access_token FROM companies WHERE id = $1', [r.company_id]);
+          const stored = tok[0] && tok[0].wa_access_token;
+          if (stored) await wa.subscribeApp(r.wa_waba_id, waOutbox.decryptToken(stored));
+        }
+      } catch (err) {
+        console.error('[waEssencial] subscribed_apps ao acordar teste falhou:', r.company_id, err.message);
+      }
+    } catch (e) {
+      console.error('[waEssencial] acordar teste falhou:', r.company_id, e.code || '', e.message);
+    }
+  }
+  return n;
+}
+
 async function tick({ db = dbPadrao(), agora = new Date(), enviar } = {}) {
   if (!ativo()) return { desligado: true };
   const r = { trava14d: ligado14d() ? 'ligada' : 'so_sandbox' };
+  r.testesAcordados = await acordarTestes(db, { agora });
+  r.testesAdormecidos = await adormecerTestes(db, { agora });
   r.marcos = await marcosDoTeste(db, agora);
   r.concedidas = await conceder(db, agora);
   Object.assign(r, await encerrar(db, { agora, enviar }));
@@ -560,6 +637,6 @@ function _limparCache() { cache.clear(); }
 module.exports = {
   DIAS_BONUS, DIAS_SUBIDA, BONUS, GRUPO, HORA_EMAIL_SP,
   ligado14d, escopo, sqlElegiveis, sqlAdormecer, fimDoBonus, dentroDaJanelaDoEmail, partesSP,
-  registrarEvento, marcosDoTeste, conceder, concederUma, encerrar, adormecer, enviarPendentes, acordar, numerosDoPeriodo,
+  registrarEvento, marcosDoTeste, adormecerTestes, acordarTestes, conceder, concederUma, encerrar, adormecer, enviarPendentes, acordar, numerosDoPeriodo,
   fraseDosNumeros, formatarTelefone, emailDoFim, estaAdormecida, tick, _limparCache,
 };
