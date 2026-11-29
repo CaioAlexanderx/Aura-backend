@@ -11,6 +11,7 @@ const { validateWebhookSignature } = require('../utils/webhook');
 const waOutbox = require('../services/waOutbox');
 const customerConsent = require('../services/customerConsent');
 const hubWhatsapp = require('../services/hubWhatsapp');
+const waEssencial = require('../services/waEssencial');
 const queroPix = require('../services/credit/queroPix');
 const produtoGrade = require('../services/hubProdutoGrade');
 
@@ -131,6 +132,11 @@ router.post('/', async (req, res) => {
         }
         if (hubTenant) companyId = hubTenant.companyId;
 
+        // Loja ADORMECIDA (fim dos 14 dias do Essencial, services/waEssencial):
+        // a Aura nao guarda mensagem nova nem eco. O numero segue no celular
+        // da lojista; status de envio e de modelo continuam sendo tratados.
+        const adormecida = !!companyId && !hubTenant && await waEssencial.estaAdormecida(companyId);
+
         // ── ONDA 5b: aprovação/rejeição de template (o campo
         // message_template_status_update já está assinado na Meta).
         // O evento vem no nível do WABA — companyId pode ser null;
@@ -240,7 +246,7 @@ router.post('/', async (req, res) => {
           try {
             const echoes = value.message_echoes || [];
             for (const echo of echoes) {
-              if (!companyId) continue;
+              if (!companyId || adormecida) continue;
               // Hub (375): o Caio respondeu pelo celular — mensagem humana.
               if (hubTenant) {
                 await hubWhatsapp.registrarEcho(hubTenant, echo)
@@ -338,7 +344,7 @@ router.post('/', async (req, res) => {
         // Handle incoming messages
         const messages = value.messages || [];
         for (const msg of messages) {
-          if (!companyId) continue;
+          if (!companyId || adormecida) continue;
           // Hub (375): mensagem para o número da Aura vira conversa do hub.
           // Fica FORA de wa_contacts/consentimento de propósito: "cancelar"
           // e "parar" em atendimento são assunto de suporte, não opt-out.

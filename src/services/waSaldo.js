@@ -38,6 +38,9 @@ const FRANQUIA_MENSAL = { novidades: 10, avisos: 100, aurinha: 80 };
 const SALDO_TESTE = { novidades: 5, avisos: 20, aurinha: 0 };
 // Compat: o nome antigo segue exportado, agora com o saldo do teste.
 const BOAS_VINDAS = SALDO_TESTE;
+// 14 dias do Essencial que usou no teste: 50 avisos e 5 novidades, uma vez.
+const SALDO_BONUS14 = { novidades: 5, avisos: 50, aurinha: 0 };
+const GRUPO_BONUS = 'bonus14';
 // Pacotes (precos em centavos). Numero fechado no codigo: e PRECO.
 const PACOTES = {
   novidades: { qty: 100, preco_centavos: 6900 },
@@ -150,6 +153,20 @@ function testeVencido(r, agora = new Date()) {
 
 // Add-on so garante a franquia mensal quando e PAGO (price_cents > 0 e source
 // diferente de 'trial'); add-on de teste segue a regra do teste (Nina, 28/11).
+async function lerEssencial(runner, companyId) {
+  try {
+    const { rows } = await runner.query(
+      `-- wa:essencial-ler
+       SELECT usou_em, bonus_inicio, bonus_fim, adormecida_em FROM wa_essencial WHERE company_id = $1 LIMIT 1`,
+      [companyId]
+    );
+    return rows[0] || null;
+  } catch (e) {
+    if (schemaMissing(e)) return null;
+    throw e;
+  }
+}
+
 // Empresa: plano/vertical/add-on (quem tem franquia que renova), cota
 // excepcional e qualidade do numero — uma consulta so, pelo runner.
 async function lerLinhaDaMatriz(runner, matrizId) {
@@ -220,12 +237,24 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   else if (testeVencido(r, agora)) origem = 'essencial';
   else if (plan && PLANOS_COM_FRANQUIA.has(plan)) origem = 'plano';
   const primeiraVenda = !!(r.tem_venda || r.trial_started_by_sale_at);
+  // Essencial pago: tem os 14 dias de quem usou? (consulta a parte, so aqui; o
+  // schema ausente nao derruba as outras lojas)
+  let ess = null;
+  let origemFinal = origem;
+  if (origem === 'essencial') {
+    ess = await lerEssencial(runner, companyId);
+    if (ess && ess.bonus_fim) {
+      origemFinal = new Date(ess.bonus_fim) > agora ? 'bonus' : 'essencial';
+    }
+  }
   const cota = r.wa_marketing_quota === null || r.wa_marketing_quota === undefined
     ? null : Number(r.wa_marketing_quota);
   const rating = r.wa_quality_rating ? String(r.wa_quality_rating).toUpperCase() : null;
   return {
-    renova: origem !== 'essencial' && origem !== 'teste',
-    origem,
+    renova: origemFinal !== 'essencial' && origemFinal !== 'teste' && origemFinal !== 'bonus',
+    origem: origemFinal,
+    bonusFim: origemFinal === 'bonus' && ess ? new Date(ess.bonus_fim).toISOString() : null,
+    encerrada: origem === 'essencial' && !!(ess && ess.bonus_fim) && origemFinal === 'essencial',
     // Teste: o saldo so existe depois da 1a venda concluida no Caixa.
     primeiraVenda,
     testeAte: teste && fimDoTeste(r) ? fimDoTeste(r).toISOString() : null,
@@ -242,13 +271,13 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
 //   essencial: fechado (os 14 dias de quem usou entram na B2).
 function liberacaoDe(empresa) {
   const porPlano = empresa.origem === 'plano' || empresa.origem === 'addon' || empresa.origem === 'vertical';
-  const liberado = porPlano || (empresa.origem === 'teste' && empresa.primeiraVenda);
-  return {
-    liberado,
-    fase: porPlano ? 'plano' : (empresa.origem === 'teste'
-      ? (empresa.primeiraVenda ? 'teste' : 'teste_aguardando_venda') : 'fechado'),
-    teste_ate: empresa.testeAte || null,
-  };
+  const liberado = porPlano || (empresa.origem === 'teste' && empresa.primeiraVenda) || empresa.origem === 'bonus';
+  let fase = 'fechado';
+  if (porPlano) fase = 'plano';
+  else if (empresa.origem === 'bonus') fase = 'bonus';
+  else if (empresa.origem === 'teste') fase = empresa.primeiraVenda ? 'teste' : 'teste_aguardando_venda';
+  else if (empresa.encerrada) fase = 'encerrado';
+  return { liberado, fase, teste_ate: empresa.testeAte || null, bonus_ate: empresa.bonusFim || null };
 }
 
 function franquiaTotal(bucket, empresa) {
@@ -261,11 +290,11 @@ function franquiaTotal(bucket, empresa) {
 async function lerLinhas(runner, companyId, periodo) {
   const { rows } = await runner.query(
     `-- wa:saldo-linhas
-     SELECT bucket, fonte, kind, COALESCE(SUM(qty), 0)::int AS soma
+     SELECT bucket, fonte, kind, COALESCE(grupo, 'base') AS grupo, COALESCE(SUM(qty), 0)::int AS soma
        FROM wa_saldo_lancamentos
       WHERE company_id = $1
         AND (fonte <> 'franquia' OR periodo = $2::date)
-      GROUP BY bucket, fonte, kind`,
+      GROUP BY bucket, fonte, kind, COALESCE(grupo, 'base')`,
     [companyId, periodo]
   );
   return rows;
@@ -273,8 +302,12 @@ async function lerLinhas(runner, companyId, periodo) {
 
 // Monta as tres fontes de UM saldo a partir das linhas.
 function montarSaldo(bucket, empresa, linhas, periodo, renovaEm) {
+  // Os 14 dias (grupo bonus14) e o saldo do teste (base) usam a fonte
+  // boas_vindas, mas nunca se misturam: cada fase le so o seu grupo.
+  const grupoAtual = empresa.origem === 'bonus' ? GRUPO_BONUS : 'base';
+  const doGrupo = (x) => x.fonte !== 'boas_vindas' || x.grupo === grupoAtual;
   const soma = (fonte, kind) => {
-    const l = linhas.find((x) => x.bucket === bucket && x.fonte === fonte && x.kind === kind);
+    const l = linhas.find((x) => x.bucket === bucket && x.fonte === fonte && x.kind === kind && doGrupo(x));
     return l ? Number(l.soma) : 0;
   };
   const usado = (fonte) => -(soma(fonte, 'consumo') + soma(fonte, 'estorno'));
@@ -287,12 +320,13 @@ function montarSaldo(bucket, empresa, linhas, periodo, renovaEm) {
   const totalFranquia = franquiaTotal(bucket, empresa);
   if (totalFranquia > 0) pushFonte('franquia', totalFranquia, renovaEm);
 
-  const concedido = linhas.some((x) => x.bucket === bucket && x.kind === 'boas_vindas');
   // O saldo do teste so conta enquanto a loja esta em teste E ja vendeu.
   // Assinou o Negocio: vale a franquia do plano; o que sobrou do teste nao
-  // acompanha (e nunca vira saldo de quem so e Essencial).
+  // acompanha (e nunca vira saldo de quem so e Essencial). Os 14 dias so
+  // existem depois de concedidos (o job grava o credito).
   const noTeste = empresa.origem === 'teste' && empresa.primeiraVenda;
-  const creditoBV = noTeste ? soma('boas_vindas', 'boas_vindas') : 0;
+  const concedido = linhas.some((x) => x.bucket === bucket && x.kind === 'boas_vindas' && x.grupo === grupoAtual);
+  const creditoBV = (noTeste || empresa.origem === 'bonus') ? soma('boas_vindas', 'boas_vindas') : 0;
   // Ainda nao gravado no livro-razao: aparece como disponivel (o reservar grava).
   const totalBV = creditoBV || (noTeste && !concedido ? SALDO_TESTE[bucket] : 0);
   if (totalBV > 0) pushFonte('boas_vindas', totalBV, null);
@@ -428,11 +462,12 @@ async function reservar(runner, { companyId, bucket, refKey, outboxId = null, co
 
     const ins = await runner.query(
       `INSERT INTO wa_saldo_lancamentos
-         (company_id, bucket, kind, fonte, qty, periodo, ref_key, outbox_id, conversa_id)
-       VALUES ($1, $2, 'consumo', $3, -1, $4, $5, $6, $7)
+         (company_id, bucket, kind, fonte, qty, periodo, ref_key, outbox_id, conversa_id, grupo)
+       VALUES ($1, $2, 'consumo', $3, -1, $4, $5, $6, $7, $8)
        ON CONFLICT (company_id, ref_key) DO NOTHING
        RETURNING id`,
-      [companyId, bucket, alvo.fonte, alvo.fonte === 'franquia' ? periodo : null, refKey, outboxId, conversaId]
+      [companyId, bucket, alvo.fonte, alvo.fonte === 'franquia' ? periodo : null, refKey, outboxId, conversaId,
+        alvo.fonte === 'boas_vindas' && empresa.origem === 'bonus' ? GRUPO_BONUS : null]
     );
     if (!ins.rows.length) return recusa('SALDO_INDISPONIVEL', { motivo: 'REF_DUPLICADA' });
 
@@ -503,9 +538,9 @@ async function devolver({ outboxId = null, companyId = null, refKey = null } = {
     await client.query("SET LOCAL lock_timeout = '3s'");
     const { rows } = await client.query(
       outboxId
-        ? `SELECT company_id, bucket, fonte, periodo::text AS periodo, ref_key FROM wa_saldo_lancamentos
+        ? `SELECT company_id, bucket, fonte, grupo, periodo::text AS periodo, ref_key FROM wa_saldo_lancamentos
             WHERE outbox_id = $1 AND kind = 'consumo' LIMIT 1`
-        : `SELECT company_id, bucket, fonte, periodo::text AS periodo, ref_key FROM wa_saldo_lancamentos
+        : `SELECT company_id, bucket, fonte, grupo, periodo::text AS periodo, ref_key FROM wa_saldo_lancamentos
             WHERE company_id = $1 AND ref_key = $2 AND kind = 'consumo' LIMIT 1`,
       outboxId ? [outboxId] : [companyId, refKey]
     );
@@ -513,11 +548,11 @@ async function devolver({ outboxId = null, companyId = null, refKey = null } = {
     const o = rows[0];
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`wa_saldo:${o.company_id}:${o.bucket}`]);
     const ins = await client.query(
-      `INSERT INTO wa_saldo_lancamentos (company_id, bucket, kind, fonte, qty, periodo, ref_key, outbox_id)
-       VALUES ($1, $2, 'estorno', $3, 1, $4, $5, $6)
+      `INSERT INTO wa_saldo_lancamentos (company_id, bucket, kind, fonte, qty, periodo, ref_key, outbox_id, grupo)
+       VALUES ($1, $2, 'estorno', $3, 1, $4, $5, $6, $7)
        ON CONFLICT (company_id, ref_key) DO NOTHING
        RETURNING id`,
-      [o.company_id, o.bucket, o.fonte, o.periodo, `estorno:${o.ref_key}`, outboxId]
+      [o.company_id, o.bucket, o.fonte, o.periodo, `estorno:${o.ref_key}`, outboxId, o.grupo || null]
     );
     await client.query('COMMIT');
     return { devolvido: ins.rows.length > 0 };
@@ -531,7 +566,7 @@ async function devolver({ outboxId = null, companyId = null, refKey = null } = {
 }
 
 module.exports = {
-  BUCKETS, FRANQUIA_MENSAL, BOAS_VINDAS, SALDO_TESTE, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
+  BUCKETS, FRANQUIA_MENSAL, BOAS_VINDAS, SALDO_TESTE, SALDO_BONUS14, GRUPO_BONUS, lerEssencial, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
   ativo, isento, emTeste, testeVencido, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
   getSaldos, lerEmpresa, restante, reservar, reservarAvulso, devolver,
 };
