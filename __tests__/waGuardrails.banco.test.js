@@ -196,8 +196,8 @@ beforeAll(async () => {
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture Guardrails')`,
     [ID.dono, `fixture-${ID.dono}@example.test`]);
   for (const id of EMPRESAS) {
-    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, wa_marketing_consent_at, asaas_customer_id)
-             VALUES ($1, $2, 'Guard Loja', 'Guard Loja', 'negocio', NOW(), 'cus_guard')`, [id, ID.dono]);
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, wa_marketing_consent_at, asaas_customer_id)
+             VALUES ($1, $2, 'Guard Loja', 'Guard Loja', 'negocio', 'active', NOW(), 'cus_guard')`, [id, ID.dono]);
     await modelo(id, 'parcela_lembrete');
   }
 });
