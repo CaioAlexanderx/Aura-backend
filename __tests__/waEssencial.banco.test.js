@@ -295,6 +295,27 @@ describe('15 dias', () => {
     expect(new Date((await statusDe(ID.desceu)).bonus_fim).toISOString()).toBe(waEssencial.fimDoBonus(t0).toISOString());
   });
 
+  test('add-on pago nao gasta os 15 dias; cancelou o add-on, ganha no tick seguinte, uma vez so, e o numero continua', async () => {
+    await waEssencial.conceder(pool);
+    expect(await statusDe(ID.addonPago)).toBeUndefined();
+    await q(`UPDATE company_addons SET status = 'cancelled' WHERE company_id = $1`, [ID.addonPago]);
+    await waEssencial.conceder(pool);
+    const g = await statusDe(ID.addonPago);
+    expect(g.bonus_fim).not.toBeNull();
+    const s = await waSaldo.getSaldos(ID.addonPago);
+    expect(s.liberacao).toMatchObject({ liberado: true, fase: 'bonus' });
+    expect([s.saldos.avisos.total, s.saldos.novidades.total]).toEqual([50, 5]);
+    const n = await q('SELECT wa_phone_number_id FROM companies WHERE id = $1', [ID.addonPago]);
+    expect(n.rows[0].wa_phone_number_id).not.toBeNull();
+    // voltar a ter o add-on e cancelar de novo nao da de novo
+    await q(`UPDATE company_addons SET status = 'active' WHERE company_id = $1`, [ID.addonPago]);
+    await q(`UPDATE company_addons SET status = 'cancelled' WHERE company_id = $1`, [ID.addonPago]);
+    await waEssencial.conceder(pool, new Date(Date.now() + 30 * 86400000));
+    expect(new Date((await statusDe(ID.addonPago)).bonus_fim).getTime()).toBe(new Date(g.bonus_fim).getTime());
+    const l = await q(`SELECT COUNT(*)::int AS n FROM wa_saldo_lancamentos WHERE company_id = $1 AND kind = 'boas_vindas'`, [ID.addonPago]);
+    expect(l.rows[0].n).toBe(2);
+  });
+
   test('o fim e as 23:59:59 de Sao Paulo do 15o dia depois da concessao', async () => {
     const fim = await fimDe(ID.usou);
     const p = waEssencial.partesSP(fim);
