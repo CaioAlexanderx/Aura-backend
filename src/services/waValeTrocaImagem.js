@@ -36,7 +36,7 @@ async function gerar(dados) {
 
   const ate = await bloco(`Troque até ${datas.formatarDiaBR(dados.ate)}`, { tam: 28, bold: true, alinhar: 'center' });
   poeCentro(ate); y += ate.h + 14;
-  const dica = await bloco('Mostre este QR no caixa da loja para trocar sem o comprador.', { tam: 20, cor: COR.suave, alinhar: 'center', largura: CONTEUDO });
+  const dica = await bloco('Mostre este QR no caixa da loja para trocar.', { tam: 20, cor: COR.suave, alinhar: 'center', largura: CONTEUDO });
   poeCentro(dica); y += dica.h + 12;
 
   const altura = Math.ceil(y + 28);

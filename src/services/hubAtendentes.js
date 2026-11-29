@@ -53,6 +53,21 @@ async function atendentesDaLoja(companyId) {
   }
 }
 
+const VERTICAIS_SEM_ATENDENTE = new Set(['karate_dojo', 'karate_federation']);
+/** Dojo/federacao e a conta da propria Aura ficam fora da E6: o dono automatico nao existe ali. */
+async function foraDaE6(companyId) {
+  if (process.env.AURA_COMPANY_ID && String(process.env.AURA_COMPANY_ID).trim() === String(companyId)) return true;
+  try {
+    const { rows } = await db.query(`-- hubatend:vertical
+      SELECT vertical, vertical_active FROM companies WHERE id = $1 LIMIT 1`, [companyId]);
+    const r = rows[0] || {};
+    return [r.vertical_active, r.vertical].some((v) => v && VERTICAIS_SEM_ATENDENTE.has(String(v).toLowerCase()));
+  } catch (e) {
+    if (!isMissingSchema(e)) console.error('[HUB-ATEND] vertical falhou:', e.message);
+    return true; // na duvida, nao muda dono
+  }
+}
+
 /** Quantos atendentes a loja tem. Menos de 2 = a tela nao mostra nada de atendente. */
 async function quantos(companyId) {
   return (await atendentesDaLoja(companyId)).length;
@@ -85,6 +100,9 @@ function primeiroNome(nome) {
 async function assumir({ companyId, conversationId, userId, avisar = true }) {
   userId = uuidOuNull(userId);
   if (!companyId || !conversationId || !userId) return { ok: false, mudou: false, anterior: null };
+  // So onde a E6 vale: 2+ atendentes e fora de dojo/federacao/conta Aura. Loja solo e tela antiga ficam como hoje.
+  const lista = await atendentesDaLoja(companyId);
+  if (lista.length < 2 || await foraDaE6(companyId)) return { ok: true, mudou: false, anterior: null, ignorado: true };
   let r;
   try {
     ({ rows: [r] } = await db.query(
@@ -107,16 +125,16 @@ async function assumir({ companyId, conversationId, userId, avisar = true }) {
   const anterior = r.anterior ? String(r.anterior) : null;
   const mudou = anterior !== String(userId);
   if (mudou && anterior && avisar) {
-    await avisarAnterior({ companyId, conversationId, anterior, novoId: userId, r }).catch((e) => {
+    await avisarAnterior({ companyId, conversationId, anterior, novoId: userId, r, lista }).catch((e) => {
       console.error('[HUB-ATEND] aviso falhou:', String((e && e.message) || e).slice(0, 120));
     });
   }
   return { ok: true, mudou, anterior };
 }
 
-async function avisarAnterior({ companyId, conversationId, anterior, novoId, r }) {
+async function avisarAnterior({ companyId, conversationId, anterior, novoId, r, lista }) {
   if (String(anterior) === String(novoId)) return; // nunca a si mesmo
-  if (!(await temAcesso(companyId, anterior))) return; // saiu da loja ou perdeu a permissao
+  if (!lista.some((a) => a.user_id === String(anterior))) return; // saiu da loja ou perdeu a permissao
   const { rows: [q] } = await db.query(
     `-- hubatend:aviso-dados
      SELECT (SELECT split_part(COALESCE(full_name, ''), ' ', 1) FROM users WHERE id = $2) AS quem,
@@ -133,4 +151,14 @@ async function avisarAnterior({ companyId, conversationId, anterior, novoId, r }
   if (p && typeof p.catch === 'function') await p.catch(() => {});
 }
 
-module.exports = { atendentesDaLoja, quantos, temAcesso, assumir, primeiroNome, uuidOuNull };
+/** Dono que perdeu o acesso vale como SEM dono: tira assigned_* das linhas (lista ja lida, sem N+1). */
+function semDonoSemAcesso(rows, lista) {
+  const ids = new Set(lista.map((a) => a.user_id));
+  for (const r of rows) {
+    if (r.assigned_user_id && !ids.has(String(r.assigned_user_id))) {
+      r.assigned_user_id = null; r.assigned_user_name = null; r.assigned_em = null;
+    }
+  }
+}
+
+module.exports = { semDonoSemAcesso, foraDaE6, atendentesDaLoja, quantos, temAcesso, assumir, primeiroNome, uuidOuNull };

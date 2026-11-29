@@ -40,7 +40,7 @@ const { v4: uuid } = require('uuid');
 const CONN = process.env.SUPABASE_DB_URL || 'postgresql://aura_test:aura_test@localhost:5432/aura_test';
 jest.setTimeout(120000);
 
-const NOMES = ['loja', 'solo', 'filtros', 'outra'];
+const NOMES = ['loja', 'solo', 'filtros', 'outra', 'dojo'];
 const ID = { dono: uuid(), soloDono: uuid(), julia: uuid(), marcos: uuid(), bia: uuid(), inativo: uuid(), outraDona: uuid() };
 for (const n of NOMES) ID[n] = uuid();
 const EMPRESAS = NOMES.map((n) => ID[n]);
@@ -141,6 +141,10 @@ beforeAll(async () => {
   await criarLoja('filtros', ID.dono);
   await criarLoja('solo', ID.soloDono);
   await criarLoja('outra', ID.outraDona);
+  await criarLoja('dojo', ID.dono);
+  await q(`UPDATE companies SET vertical = 'karate_dojo', vertical_active = 'karate_dojo' WHERE id = $1`, [ID.dojo]);
+  await membro('dojo', 'julia', { permissions: { clientes: true } });
+  await membro('dojo', 'marcos', { permissions: { agentes: true } });
   for (const l of ['loja', 'filtros']) {
     await membro(l, 'julia', { permissions: { clientes: true } });
     await membro(l, 'marcos', { permissions: { agentes: true } });
@@ -305,6 +309,53 @@ describe('quem responde vira dono', () => {
     expect(msgs).toHaveLength(2);
     expect(msgs.map((m) => m.sent_by_user_id).sort()).toEqual([ID.julia, ID.marcos].sort());
     expect([ID.julia, ID.marcos]).toContain((await lerConversa(c)).assigned_user_id);
+  });
+});
+
+// ── onde a E6 vale ───────────────────────────────────────────
+describe('dono automatico so onde a E6 vale', () => {
+  it('dojo com 2+ pessoas respondendo: assigned_user_id nao muda', async () => {
+    const c = await conversa('dojo');
+    await request(app).post(`${hub('dojo')}/conversations/${c}/send`).set(como('julia')).send({ type: 'link_loja' });
+    await request(app).post(`${hub('dojo')}/conversations/${c}/send`).set(como('marcos')).send({ type: 'pix' });
+    expect((await lerConversa(c)).assigned_user_id).toBeNull();
+    expect((await lerConversa(c)).assigned_em).toBeNull();
+    const p = await request(app).post(`${hub('dojo')}/conversations/${c}/passar-para-mim`).set(como('julia'));
+    expect(p.status).toBe(200);
+    expect((await lerConversa(c)).assigned_user_id).toBeNull();
+    expect(webPush.notifyCompany).not.toHaveBeenCalled();
+  });
+
+  it('loja solo (1 atendente): responder nao muda o dono', async () => {
+    const c = await conversa('solo');
+    await request(app).post(`${hub('solo')}/conversations/${c}/send`).set('x-user', ID.soloDono).send({ type: 'link_loja' });
+    expect((await lerConversa(c)).assigned_user_id).toBeNull();
+  });
+
+  it('o convite da conversa fechada NAO muda o dono (mantem o autor na fila)', async () => {
+    const hubWa = require('../src/services/hubWhatsapp');
+    const c = await conversa('loja', { dono: 'julia' });
+    await hubWa.marcarRespostaHumana(ID.loja, c, ID.marcos, { semDono: true });
+    expect((await lerConversa(c)).assigned_user_id).toBe(ID.julia);
+  });
+});
+
+describe('dono que perdeu o acesso vale como SEM dono', () => {
+  it('lista, thread, filtros e donos tratam como sem ninguem', async () => {
+    const c = await conversa('filtros', { dono: 'bia', desde: new Date() }); // Bia so tem financeiro
+    const lista = await request(app).get(`${hub('filtros')}/conversations?dono=sem_ninguem`).set(como('julia'));
+    const linha = lista.body.conversations.find((x) => x.id === c);
+    expect(linha).toMatchObject({ assigned_user_id: null, assigned_user_name: null, assigned_em: null });
+    const todas = await request(app).get(`${hub('filtros')}/conversations`).set(como('julia'));
+    expect(todas.body.conversations.find((x) => x.id === c)).toMatchObject({ assigned_user_id: null, assigned_em: null });
+    expect(todas.body.donos.sem_ninguem).toBeGreaterThanOrEqual(1);
+    const t = await request(app).get(`${hub('filtros')}/conversations/${c}/messages`).set(como('julia'));
+    expect(t.body.conversation).toMatchObject({ assigned_user_id: null, assigned_user_name: null, assigned_em: null });
+    // e responder nao dispara aviso a quem nao tem acesso
+    await request(app).post(`${hub('filtros')}/conversations/${c}/send`).set(como('marcos')).send({ type: 'link_loja' });
+    await pausa(300);
+    expect(avisos()).toHaveLength(0);
+    await q('DELETE FROM hub_conversations WHERE id = $1', [c]);
   });
 });
 

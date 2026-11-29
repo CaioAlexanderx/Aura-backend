@@ -11,6 +11,10 @@
 
 const sharp = require('sharp');
 const { bloco, COR, MARGEM, CONTEUDO, LARGURA, brl, quandoEmSP } = require('./waComprovanteImagem');
+const R = require('./waFilaRegras');
+
+// Aviso de parcela vencida: ambar escuro, nunca vermelho.
+const COR_VENCIDA = '#b45309';
 
 const MAX_LINHAS = 24;
 const COL_PARCELA = 200;
@@ -35,21 +39,27 @@ async function gerar(dados) {
   poe(loja); y += loja.h + 6;
   const sub = await bloco(`Parcelas em aberto  ·  ${quandoEmSP(dados.quando || new Date()).split(' às ')[0]}`, { tam: 20, cor: COR.suave });
   poe(sub); y += sub.h + 18;
-  linha(); y += 16;
+  linha(); y += 28;
 
+  const hoje = R.hojeBRT(dados.quando ? new Date(dados.quando).getTime() : Date.now());
   const trio = async (a, b, c, o = {}) => {
     const opt = { tam: o.tam || 22, bold: !!o.bold, cor: o.cor || COR.tinta };
     const x1 = await bloco(a, { ...opt, largura: COL_PARCELA });
-    const x2 = await bloco(b, { ...opt, largura: COL_VENC });
+    const x2 = await bloco(b, { ...opt, largura: 150 });
     const x3 = await bloco(c, { ...opt, largura: COL_VALOR, alinhar: 'right' });
     poe(x1); poe(x2, MARGEM + COL_PARCELA); poe(x3, MARGEM + CONTEUDO - x3.w);
-    y += Math.max(x1.h, x2.h, x3.h) + (o.espaco == null ? 14 : o.espaco);
+    let alto = Math.max(x1.h, x2.h, x3.h);
+    if (o.vencida) {
+      const v = await bloco('venceu', { tam: 18, bold: true, cor: COR_VENCIDA, largura: 100 });
+      pecas.push({ input: v.input, left: MARGEM + COL_PARCELA + x2.w + 10, top: y + Math.max(0, Math.round((x2.h - v.h) / 2)) });
+    }
+    y += alto + (o.espaco == null ? 14 : o.espaco);
   };
 
   await trio('Parcela', 'Vencimento', 'Valor', { tam: 18, cor: COR.suave, espaco: 10 });
   const parcelas = Array.isArray(dados.parcelas) ? dados.parcelas : [];
   for (const p of parcelas.slice(0, MAX_LINHAS)) {
-    await trio(`${p.numero} de ${p.total}`, dataBR(p.vencimento), brl(p.valor));
+    await trio(`${p.numero} de ${p.total}`, dataBR(p.vencimento), brl(p.valor), { vencida: String(p.vencimento).slice(0, 10) < hoje });
   }
   if (parcelas.length > MAX_LINHAS) {
     const mais = parcelas.length - MAX_LINHAS;
@@ -65,7 +75,7 @@ async function gerar(dados) {
   y += Math.max(rot.h, val.h) + 18;
 
   linha(); y += 16;
-  const rodape = await bloco('Valores em aberto hoje. Qualquer dúvida, é só falar com a loja.', { tam: 18, cor: COR.suave, alinhar: 'center' });
+  const rodape = await bloco('Valores das parcelas. Parcela em atraso pode ter multa e juros. Qualquer dúvida, é só falar com a loja.', { tam: 18, cor: COR.suave, alinhar: 'center', largura: CONTEUDO - 40 });
   poe(rodape, Math.round((LARGURA - rodape.w) / 2)); y += rodape.h + 32;
 
   const altura = Math.ceil(y);

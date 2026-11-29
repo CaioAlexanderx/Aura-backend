@@ -597,7 +597,7 @@ async function registrarHistorico(tenant, value, { max = HISTORICO_MAX_POR_CHAMA
 }
 
 // Humano falou pelo painel (POST /hub/.../reply): mesmo efeito do eco.
-async function marcarRespostaHumana(companyId, conversationId, userId = null) {
+async function marcarRespostaHumana(companyId, conversationId, userId = null, { semDono = false } = {}) {
   try {
     await db.query(
       `UPDATE hub_conversations
@@ -613,7 +613,7 @@ async function marcarRespostaHumana(companyId, conversationId, userId = null) {
   }
   // E6: quem respondeu pela Aura fica com a conversa (e a anterior e avisada, uma vez). So aqui: o eco do celular
   // (registrarEcho), a resposta da Aura e a Aurinha nao passam por esta funcao e nunca mudam o dono.
-  if (userId) await require('./hubAtendentes').assumir({ companyId, conversationId, userId });
+  if (userId && !semDono) await require('./hubAtendentes').assumir({ companyId, conversationId, userId });
 }
 
 // O que a Aurinha tinha na fila para esta conversa e ainda não saiu.

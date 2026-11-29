@@ -368,7 +368,8 @@ async function enviar({ companyId, conversationId, userId, key, campos }) {
       { saldo: r || null });
     }
     await client.query('COMMIT'); aberta = false;
-    await hubWhatsapp.marcarRespostaHumana(companyId, conversationId, userId || null);
+    // Convite da conversa fechada fica fora da tela nova (E6): nao muda o dono.
+    await hubWhatsapp.marcarRespostaHumana(companyId, conversationId, userId || null, { semDono: true });
     return { ok: true, outbox_id: outboxId, saldo: r };
   } catch (e) {
     if (client && aberta) { try { await client.query('ROLLBACK'); } catch (_) { /* já caiu */ } }

@@ -220,7 +220,7 @@ describe('POST convite', () => {
     expect(p[6]).toContain('Oi, Bia. Chegou o cinto de couro em preto');
     expect(eventos).not.toContain('ROLLBACK');
     expect(client.release).toHaveBeenCalled();
-    expect(hubWhatsapp.marcarRespostaHumana).toHaveBeenCalledWith(COMPANY, CONV, 'user-1');
+    expect(hubWhatsapp.marcarRespostaHumana).toHaveBeenCalledWith(COMPANY, CONV, 'user-1', { semDono: true });
   });
 
   it('sem saldo: ROLLBACK, nada entra na fila e a resposta diz que acabou', async () => {

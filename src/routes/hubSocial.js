@@ -63,12 +63,17 @@ router.get('/conversations', async (req, res) => {
                            WHERE cl.conversation_id = c.id AND cl.label_id = $${vals.length} AND l.company_id = c.company_id)`);
     }
     // Atendentes (E6): com menos de 2 pessoas com acesso ao hub a loja fica como antes (sem filtro de dono, donos null).
-    const atendentes = await hubAtendentes.quantos(cid);
+    const listaAtend = await hubAtendentes.atendentesDaLoja(cid);
+    const atendentes = listaAtend.length;
+    const idsAtend = listaAtend.map((a) => a.user_id);
     const dono = atendentes >= 2 ? String(req.query.dono || '') : '';
     if (dono === 'minhas' || dono === 'sem_ninguem') {
       where.push(`c.channel = 'whatsapp'`, `c.status <> 'resolvida'`);
-      if (dono === 'sem_ninguem') where.push('c.assigned_user_id IS NULL');
-      else {
+      if (dono === 'sem_ninguem') {
+        // dono que perdeu o acesso conta como sem dono
+        vals.push(idsAtend);
+        where.push(`(c.assigned_user_id IS NULL OR NOT (c.assigned_user_id = ANY($${vals.length}::uuid[])))`);
+      } else {
         const eu = hubAtendentes.uuidOuNull(req.user && req.user.id);
         if (eu) { vals.push(eu); where.push(`c.assigned_user_id = $${vals.length}::uuid`); } else where.push('false');
       }
@@ -122,6 +127,7 @@ router.get('/conversations', async (req, res) => {
     );
     await anexarEtiquetas(rows);
     await anexarAssignedEm(rows);
+    if (atendentes >= 2) hubAtendentes.semDonoSemAcesso(rows, listaAtend);
     // Contagens dos filtros de dono (E6): só conversas do WhatsApp não resolvidas; sem atendentes suficientes, null.
     let donos = null;
     if (atendentes >= 2) {
@@ -130,10 +136,10 @@ router.get('/conversations', async (req, res) => {
         `-- hub:donos
          SELECT COUNT(*)::int AS todas,
                 COUNT(*) FILTER (WHERE c.assigned_user_id = $2::uuid)::int AS minhas,
-                COUNT(*) FILTER (WHERE c.assigned_user_id IS NULL)::int AS sem_ninguem
+                COUNT(*) FILTER (WHERE c.assigned_user_id IS NULL OR NOT (c.assigned_user_id = ANY($3::uuid[])))::int AS sem_ninguem
            FROM hub_conversations c
           WHERE c.company_id = $1 AND c.channel = 'whatsapp' AND c.status <> 'resolvida'`,
-        [cid, eu]
+        [cid, eu, idsAtend]
       );
       donos = { todas: d.todas, minhas: d.minhas, sem_ninguem: d.sem_ninguem };
     }
@@ -181,6 +187,10 @@ router.get('/conversations/:convId/messages', async (req, res) => {
     if (!conv.length) return res.status(404).json({ error: 'Conversa não encontrada' });
     await anexarEtiquetas(conv);
     await anexarAssignedEm(conv);
+    {
+      const listaAtend = await hubAtendentes.atendentesDaLoja(cid);
+      if (listaAtend.length >= 2) hubAtendentes.semDonoSemAcesso(conv, listaAtend);
+    }
 
     const { rows: messages } = conv[0].channel === 'whatsapp'
       ? await db.query(
@@ -247,8 +257,8 @@ async function anexarAutores(convId, messages, userId) {
       `-- hub:thread-autores
        SELECT m.id, m.sent_by_user_id, NULLIF(split_part(COALESCE(u.full_name, ''), ' ', 1), '') AS nome
          FROM hub_messages m LEFT JOIN users u ON u.id = m.sent_by_user_id
-        WHERE m.conversation_id = $1 AND m.sent_by_user_id IS NOT NULL`,
-      [convId]
+        WHERE m.id = ANY($1::uuid[]) AND m.sent_by_user_id IS NOT NULL`,
+      [messages.map((m) => m.id)]
     );
     const mapa = new Map(rows.map((r) => [String(r.id), r]));
     for (const m of messages) {
