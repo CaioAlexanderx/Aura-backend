@@ -252,9 +252,19 @@ router.post('/', async (req, res) => {
               const toPhone = waOutbox.normalizePhone(echo.to) || echo.to;
               const content = echo.text?.body || echo.caption || `[${echo.type || 'mensagem'}]`;
               try {
+                // Envio da própria fila (waOutbox) volta como eco e já tem a
+                // sua linha em wa_messages: não grava de novo nem conta como humano.
+                const { rows: own } = await db.query(
+                  `SELECT 1 FROM wa_outbox WHERE company_id = $1 AND wa_message_id = $2 LIMIT 1`,
+                  [companyId, echo.id]
+                );
+                if (own.length) continue;
+                // Eco reentregue: o índice único (477) + WHERE NOT EXISTS evitam a linha repetida.
                 await db.query(
                   `INSERT INTO wa_messages (company_id, direction, wa_message_id, to_phone, content, status, metadata)
-                   VALUES ($1,'outbound',$2,$3,$4,'sent',$5)`,
+                   SELECT $1::uuid,'outbound',$2::varchar,$3::varchar,$4::text,'sent',$5::jsonb
+                   WHERE NOT EXISTS (SELECT 1 FROM wa_messages WHERE company_id = $1::uuid AND wa_message_id = $2::varchar)
+                   ON CONFLICT DO NOTHING`,
                   [companyId, echo.id, toPhone, content, JSON.stringify({ source: 'smb_app' })]
                 );
               } catch (e) {
@@ -342,7 +352,8 @@ router.post('/', async (req, res) => {
           const content = msg.text?.body || msg.caption || `[${msg.type}]`;
           await db.query(
             `INSERT INTO wa_messages (company_id, direction, wa_message_id, from_phone, content, status, metadata)
-             VALUES ($1,'inbound',$2,$3,$4,'received',$5)`,
+             VALUES ($1::uuid,'inbound',$2::varchar,$3::varchar,$4::text,'received',$5::jsonb)
+             ON CONFLICT DO NOTHING`,
             [companyId, msg.id, msg.from, content, JSON.stringify(msg)]
           ).catch((e) => console.error('[WA-WEBHOOK] wa_messages write error:', e.message));
           // ONDA 5b: abre a janela de 24h e processa SAIR/PARAR (opt-out)

@@ -246,6 +246,66 @@ describe('Webhook WhatsApp — Coexistence (smb_message_echoes)', () => {
     expect(contactWrites[0].sql).not.toMatch(/opted_out_at/);
   });
 
+  // Banco simulado: wa_messages guarda por (company, wamid) e respeita o
+  // WHERE NOT EXISTS / ON CONFLICT do INSERT; wa_outbox tem os wamids da fila.
+  function ecoApp({ outboxIds = [], jaGravados = [] } = {}) {
+    const gravadas = new Set(jaGravados);
+    const touches = [];
+    db.query.mockImplementation((sql, params) => {
+      const s = String(sql);
+      if (/wa_phone_number_id=\$1/.test(s)) return Promise.resolve({ rows: [{ id: COMPANY }] });
+      if (/FROM wa_outbox/i.test(s) && /wa_message_id/.test(s)) {
+        return Promise.resolve({ rows: outboxIds.includes(params[1]) ? [{ '?column?': 1 }] : [] });
+      }
+      if (/INSERT INTO wa_messages/i.test(s)) {
+        expect(s).toMatch(/NOT EXISTS/);
+        expect(s).toMatch(/ON CONFLICT DO NOTHING/);
+        gravadas.add(params[1]);
+        return Promise.resolve({ rows: [] });
+      }
+      if (s.includes('-- wa:contact-touch-outbound-human')) { touches.push(params); return Promise.resolve({ rows: [{ id: 'c' }] }); }
+      return Promise.resolve({ rows: [] });
+    });
+    return { gravadas, touches };
+  }
+  async function enviarEcos(ids) {
+    const body = {
+      object: 'whatsapp_business_account',
+      entry: [{ id: 'WABA1', changes: [{ field: 'smb_message_echoes', value: {
+        metadata: { phone_number_id: 'PN1' },
+        message_echoes: ids.map((id) => ({ id, from: '5511999998888', to: '5511988887777', timestamp: '1780000000', text: { body: 'oi' } })),
+      } }] }],
+    };
+    const res = await request(buildWebhookApp()).post('/webhooks/whatsapp')
+      .set('x-hub-signature-256', sign(body)).send(body);
+    expect(res.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  const inserts = () => db.query.mock.calls.filter(([q]) => /INSERT INTO wa_messages/i.test(String(q)));
+
+  it('(3b) eco novo grava uma linha em wa_messages', async () => {
+    const { gravadas } = ecoApp();
+    await enviarEcos(['wamid.NOVO']);
+    expect(inserts()).toHaveLength(1);
+    expect([...gravadas]).toEqual(['wamid.NOVO']);
+  });
+
+  it('(3c) eco reentregue (mesmo id) usa INSERT idempotente e não duplica', async () => {
+    const { gravadas } = ecoApp({ jaGravados: ['wamid.REPETIDO'] });
+    await enviarEcos(['wamid.REPETIDO', 'wamid.REPETIDO']);
+    // o INSERT é idempotente por construção (NOT EXISTS + ON CONFLICT); o conjunto não cresce
+    expect(gravadas.size).toBe(1);
+    for (const [q] of inserts()) expect(String(q)).toMatch(/NOT EXISTS/);
+  });
+
+  it('(3d) eco do envio da própria fila não grava de novo nem conta como humano', async () => {
+    const { gravadas, touches } = ecoApp({ outboxIds: ['wamid.FILA'] });
+    await enviarEcos(['wamid.FILA']);
+    expect(inserts()).toHaveLength(0);
+    expect(gravadas.size).toBe(0);
+    expect(touches).toHaveLength(0);
+  });
+
   it('(4) mensagem RECEBIDA (cliente → loja) abre a janela de 24h; o echo NÃO abre', async () => {
     const touchInboundWrites = [];
     db.query.mockImplementation((sql, params) => {
@@ -275,6 +335,47 @@ describe('Webhook WhatsApp — Coexistence (smb_message_echoes)', () => {
     // touchInbound É a função que abre a janela: sua SQL grava last_inbound_at=NOW().
     expect(touchInboundWrites).toHaveLength(1);
     expect(touchInboundWrites[0].sql).toMatch(/last_inbound_at/);
+  });
+
+  it('(4c) inbound reentregue: INSERT idempotente, sem erro, e o resto (opt-out/janela) segue', async () => {
+    const vistos = new Set();
+    let inserts = 0;
+    let touches = 0;
+    const erro = jest.spyOn(console, 'error').mockImplementation(() => {});
+    db.query.mockImplementation((sql, params) => {
+      const s = String(sql);
+      if (/wa_phone_number_id=\$1/.test(s)) return Promise.resolve({ rows: [{ id: COMPANY }] });
+      if (/INSERT INTO wa_messages/i.test(s)) {
+        expect(s).toMatch(/ON CONFLICT DO NOTHING/);
+        inserts += 1;
+        vistos.add(params[1]); // conflito = DO NOTHING: sem excecao
+        return Promise.resolve({ rows: [] });
+      }
+      if (s.includes('-- wa:contact-touch') && !s.includes('outbound-human')) {
+        touches += 1;
+        return Promise.resolve({ rows: [{ id: 'contact-1', opted_out_at: null }] });
+      }
+      return Promise.resolve({ rows: [] });
+    });
+    try {
+      const body = {
+        object: 'whatsapp_business_account',
+        entry: [{ id: 'WABA1', changes: [{ field: 'messages', value: {
+          metadata: { phone_number_id: 'PN1' },
+          messages: [{ id: 'wamid.IN-REP', from: '5511988887777', type: 'text', text: { body: 'Oi' } }],
+        } }] }],
+      };
+      for (let i = 0; i < 2; i++) {
+        const res = await request(buildWebhookApp()).post('/webhooks/whatsapp')
+          .set('x-hub-signature-256', sign(body)).send(body);
+        expect(res.status).toBe(200);
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(vistos.size).toBe(1);
+      expect(inserts).toBe(2);
+      expect(touches).toBe(2);
+      expect(erro.mock.calls.filter((c) => String(c[0]).includes('wa_messages write error'))).toHaveLength(0);
+    } finally { erro.mockRestore(); }
   });
 
   it('(4b) history e smb_app_state_sync só logam a contagem, sem gravar nada', async () => {
