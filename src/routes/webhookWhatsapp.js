@@ -15,6 +15,7 @@ const waEssencial = require('../services/waEssencial');
 const queroPix = require('../services/credit/queroPix');
 const produtoGrade = require('../services/hubProdutoGrade');
 const filaDoDia = require('../services/waFilaDoDia');
+const respostasAura = require('../services/waRespostasAura');
 
 // Sem fallback hardcoded: o verify token PRECISA vir do ambiente; sem ele, a
 // verificação da Meta falha (403).
@@ -410,8 +411,14 @@ router.post('/', async (req, res) => {
             // Toque no tamanho do "Qual tamanho?" (payload TAM:...): etiqueta + sugestão de reservar.
             // Payload que não é nosso segue o fluxo normal (a mensagem já está gravada).
             if (gravada && gravada.ok && !gravada.duplicate && gravada.conversationId) {
-              await produtoGrade.tratarResposta({ companyId, msg, conversationId: gravada.conversationId })
-                .catch((e) => console.error('[WA-WEBHOOK] produto-grade error:', e.message));
+              const grade = await produtoGrade.tratarResposta({ companyId, msg, conversationId: gravada.conversationId })
+                .catch((e) => { console.error('[WA-WEBHOOK] produto-grade error:', e.message); return null; });
+              // Respostas da Aura (E4): so texto da cliente que nada acima tratou. Sem await (nao atrasa o webhook);
+              // tratar() nunca lanca e nao faz nada com a loja desligada, adormecida ou sem opcao ligada.
+              if (!(grade && grade.handled)) {
+                respostasAura.tratar({ companyId, msg, conversationId: gravada.conversationId })
+                  .catch((e) => console.error('[WA-WEBHOOK] respostas-aura error:', e.message));
+              }
             }
           }
         }

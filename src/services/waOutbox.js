@@ -1178,11 +1178,15 @@ async function markRow(id, fields) {
   let i = 1;
   for (const [k, v] of Object.entries(fields)) { sets.push(`${k} = $${i++}`); vals.push(v); }
   vals.push(id);
-  await db.query(`UPDATE wa_outbox SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $${i}`, vals);
+  const upd = await db.query(`UPDATE wa_outbox SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $${i} RETURNING source_type`, vals);
   // Saldo (472): o que nao saiu nao gasta. Falhou de vez ou foi pulado no
   // despacho -> devolve a mensagem reservada (idempotente; no-op sem reserva).
   if (fields.status === 'failed' || fields.status === 'skipped') {
     await waSaldo.devolver({ outboxId: id });
+    // Resposta da Aura (E4) que nao saiu: a conversa volta para "Para responder". Sem consulta a mais: o tipo vem do UPDATE.
+    if (upd && upd.rows && upd.rows[0] && upd.rows[0].source_type === 'resposta_aura') {
+      await require('./waRespostasAura').aoNaoSair(id);
+    }
   }
 }
 
@@ -1245,6 +1249,16 @@ async function processBatch(limit = 20) {
             status: 'skipped',
             skip_reason: humanoRespondeu ? 'HUMANO_RESPONDEU' : 'CONVERSA_NAO_IA',
           });
+          out.skipped++;
+          continue;
+        }
+      }
+      // Resposta da Aura (E4): a lojista pode ter falado, o cliente pedido opt-out ou a conversa foi resolvida
+      // enquanto a linha esperava na fila. A janela de 24 h ja foi conferida acima (windowOpenAt da conversa).
+      if (hubConv && row.source_type === 'resposta_aura') {
+        const motivoAura = await require('./waRespostasAura').motivoDeNaoEnviar({ row, hubConv, contact });
+        if (motivoAura) {
+          await markRow(row.id, { status: 'skipped', skip_reason: motivoAura });
           out.skipped++;
           continue;
         }
@@ -1381,6 +1395,10 @@ async function processBatch(limit = 20) {
       // Origem HUB: o espelho é a thread da conversa (hub_messages, 375) —
       // é também o que reconhece o eco do próprio envio como "não humano".
       if (row.hub_conversation_id) {
+        // Resposta da Aura (E4): author 'aurinha' (o CHECK so aceita cliente|aurinha|humano) + o marcador na metadata.
+        const extraAura = row.source_type === 'resposta_aura'
+          ? await require('./waRespostasAura').metadadosDoEnvio(row).catch(() => ({ resposta_aura: true }))
+          : null;
         db.query(
           `INSERT INTO hub_messages
              (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata)
@@ -1390,7 +1408,7 @@ async function processBatch(limit = 20) {
           [row.company_id, row.hub_conversation_id,
            (row.source_type === 'humano' || row.source_type === 'convite_conversa') ? 'humano' : 'aurinha', wamid,
            row.text_body || `[template ${row.template_name}]`,
-           JSON.stringify({ outbox_id: row.id, source_type: row.source_type })]
+           JSON.stringify({ outbox_id: row.id, source_type: row.source_type, ...(extraAura || {}) })]
         ).catch(() => {});
         db.query(
           `UPDATE hub_conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,

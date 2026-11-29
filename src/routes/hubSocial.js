@@ -63,7 +63,9 @@ router.get('/conversations', async (req, res) => {
     }
     vals.push(limit);
 
-    const listSql = (preview) => `-- hub:conversations
+    // para_responder (E4): aguardando a loja e nao resolvida. A coluna vem da 375, junto com hub_messages:
+    // quando a 375 nao subiu (fallback abaixo) a coluna nao existe e o campo some.
+    const listSql = (preview, paraResponder = true) => `-- hub:conversations
        SELECT c.id, c.channel, c.external_id, c.customer_id,
               -- "É ela": o nome do cadastro vale no lugar do nome do perfil.
               COALESCE(cu.name, c.customer_name) AS customer_name,
@@ -72,6 +74,7 @@ router.get('/conversations', async (req, res) => {
               c.assigned_user_id,
               (SELECT split_part(COALESCE(u.full_name, ''), ' ', 1) FROM users u WHERE u.id = c.assigned_user_id) AS assigned_user_name,
               ${preview} AS last_message_preview,
+              ${paraResponder ? "(c.channel = 'whatsapp' AND c.aguardando_resposta_desde IS NOT NULL AND c.status <> 'resolvida')" : 'false'} AS para_responder,
               (SELECT COUNT(*)::int FROM ig_outbox o
                 WHERE o.conversation_id = c.id AND o.status = 'pending_approval') AS pending_approvals
          FROM hub_conversations c
@@ -94,7 +97,7 @@ router.get('/conversations', async (req, res) => {
         _hubMessagesOk = false;
       }
     }
-    if (!rows) ({ rows } = await db.query(listSql(igPreview), vals));
+    if (!rows) ({ rows } = await db.query(listSql(igPreview, false), vals));
 
     // Contadores para os chips do app (sempre do conjunto todo, sem filtro)
     const { rows: counts } = await db.query(
