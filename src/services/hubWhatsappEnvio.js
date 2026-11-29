@@ -206,22 +206,39 @@ async function carregarLoja(companyId) {
   return cfg || {};
 }
 
-async function montarPix(companyId, { amount = null }) {
+// A chave Pix da loja lida e validada UMA vez; `codigo(valor)` monta o copia e cola de cada valor sem
+// novo acesso ao banco (a fila do dia monta ate 30 por leitura). Joga o mesmo erro de montarPix.
+async function prepararPix(companyId) {
   const loja = await carregarLoja(companyId);
   const nome = loja.pix_holder_name || loja.trade_name || loja.legal_name || 'Loja';
   if (!loja.pix_key) throw erro('SEM_PIX', 'A loja ainda não cadastrou a chave Pix. Cadastre no canal digital.', 409);
   const v = validatePixKey(loja.pix_key, loja.pix_key_type);
   if (!v.valid) throw erro('PIX_INVALIDO', 'A chave Pix da loja está inválida. Confira no canal digital.', 409);
-  const valor = amount != null && Number(amount) > 0 ? Math.round(Number(amount) * 100) / 100 : null;
-  const codigo = buildStaticBrCode({
-    pixKey: v.normalized, amount: valor, beneficiaryName: nome, beneficiaryCity: loja.pix_holder_city || 'BRASIL',
-  });
+  return {
+    nome,
+    chave: v.normalized,
+    valorEmReais(amount) { return amount != null && Number(amount) > 0 ? Math.round(Number(amount) * 100) / 100 : null; },
+    codigo(amount) {
+      return buildStaticBrCode({
+        pixKey: v.normalized, amount: this.valorEmReais(amount), beneficiaryName: nome, beneficiaryCity: loja.pix_holder_city || 'BRASIL',
+      });
+    },
+  };
+}
+
+async function montarPix(companyId, { amount = null }) {
+  const pix = await prepararPix(companyId);
+  const valor = pix.valorEmReais(amount);
+  const codigo = pix.codigo(amount);
+  const nome = pix.nome;
   const cabecalho = valor ? `Pix da ${nome}: ${reais(valor)}` : `Pix da ${nome}`;
-  const texto = `${cabecalho}\nPix copia e cola:\n${codigo}`;
+  const texto = `${cabecalho}
+Pix copia e cola:
+${codigo}`;
   return {
     graph: { type: 'text', text: { body: texto, preview_url: false } },
     content: texto,
-    metadata: { tipo: 'pix', valor, loja: nome, cartao: { valor, loja: nome, chave: v.normalized, codigo } },
+    metadata: { tipo: 'pix', valor, loja: nome, cartao: { valor, loja: nome, chave: pix.chave, codigo } },
   };
 }
 
@@ -295,5 +312,5 @@ async function enviarSessao({ companyId, conversationId, userId, tipo, dados = {
 }
 
 module.exports = {
-  TIPOS, enviarSessao, prepararEnvio, montar, gravarNaThread, carregarCredenciais, wamidDe, reais, erro,
+  TIPOS, enviarSessao, prepararEnvio, montar, prepararPix, gravarNaThread, carregarCredenciais, wamidDe, reais, erro,
 };
