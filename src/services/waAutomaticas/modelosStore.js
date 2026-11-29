@@ -405,6 +405,10 @@ async function prepararPadroesSeguro(companyId, { origem = 'manual' } = {}) {
   if (preparando.has(companyId)) return { ok: false, pulado: true };
   preparando.add(companyId);
   try {
+    // Nada pago sai (E1a): sem envio pago liberado nao ha modelo para preparar (nem na Meta). Erro de leitura: pula.
+    try {
+      if (!(await require('../waSaldo').pagoLiberado(companyId))) return { ok: true, pulado: true, motivo: 'ENVIO_PAGO_INDISPONIVEL' };
+    } catch (_) { return { ok: true, pulado: true, motivo: 'SALDO_INDISPONIVEL' }; }
     const r = await prepararPadroes(companyId);
     for (const f of r.falhas) {
       console.error(`[waModelos] preparo (${origem}) modelo recusado company=${companyId} template=${f.template} code=${f.code} ${linhaDoErroMeta(f)}`);

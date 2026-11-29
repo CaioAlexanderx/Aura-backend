@@ -21,6 +21,7 @@
 const db = require('../config/database');
 const wa = require('./whatsapp');
 const waOutbox = require('./waOutbox');
+const waRespostas = require('./waRespostas');
 const hubWhatsapp = require('./hubWhatsapp');
 const { buildStaticBrCode, validatePixKey } = require('./staticPixService');
 const { camposDoProduto, colunasPromo, colunasPromoNulas, comColunasPromo } = require('./precoEfetivo');
@@ -81,7 +82,7 @@ async function carregarConversa(companyId, conversationId) {
  * Tudo que precisa ser verdade antes de qualquer mensagem de sessão sair.
  * Devolve { conv, creds, phone } ou joga erro com { code, status }.
  */
-async function prepararEnvio(companyId, conversationId) {
+async function prepararEnvio(companyId, conversationId, extra = 1) {
   const conv = await carregarConversa(companyId, conversationId);
   if (!conv) throw erro('CONVERSA_NAO_ENCONTRADA', 'Conversa não encontrada', 404);
   if (conv.channel !== 'whatsapp') throw erro('CANAL_NAO_SUPORTADO', 'Este envio é só para conversas do WhatsApp', 400);
@@ -100,6 +101,8 @@ async function prepararEnvio(companyId, conversationId) {
 
   const creds = await carregarCredenciais(companyId);
   if (!creds) throw erro('SEM_CREDENCIAIS', 'O WhatsApp da loja não está conectado.', 409);
+  // Sem folga no contador de respostas: recusa ANTES de gravar qualquer coisa (inclusive reserva de peca).
+  await waRespostas.exigirFolga(companyId, extra);
   return { conv, creds, phone };
 }
 
@@ -282,12 +285,13 @@ function wamidDe(resp) {
 async function enviarSessao({ companyId, conversationId, userId, tipo, dados = {} }) {
   const { creds, phone } = await prepararEnvio(companyId, conversationId);
   const msg = await montar(tipo, companyId, dados);
-  const resp = await wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
+  // Contador de respostas (E1a): a vaga e reservada ANTES da Meta; sem vaga, 409 LIMITE_RESPOSTAS.
+  const resp = await waRespostas.comVaga({ companyId }, () => wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
     messaging_product: 'whatsapp', to: phone, ...msg.graph,
-  });
+  }));
   const wamid = wamidDe(resp);
   await gravarNaThread({ companyId, conversationId, userId, wamid, content: msg.content, metadata: msg.metadata });
-  return { ok: true, wamid, content: msg.content };
+  return { ok: true, wamid, content: msg.content, respostas: await waRespostas.resumo(companyId) };
 }
 
 module.exports = {

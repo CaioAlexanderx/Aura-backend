@@ -1,8 +1,8 @@
 // ============================================================
 // AURA — job do WhatsApp no Essencial (28/11/2026)
 //
-// De hora em hora (e uma rodada 2 a 5 min depois do boot): marcos do teste (liberou, ligou, usou), 14 dias para quem
-// assinou o Essencial e usou, fim dos 14 dias (adormece e manda o e-mail com
+// De hora em hora (e uma rodada 2 a 5 min depois do boot): marcos do teste (liberou, ligou, usou), 15 dias para todo
+// assinante do Essencial (uma vez por empresa), fim dos 15 dias (adormece e manda o e-mail com
 // os numeros) e quem subiu para o Negocio (acorda). Tudo em
 // services/waEssencial. Atras de WA_SALDO_ATIVO e da trava propria
 // WA_ESSENCIAL_14D_LIGADO (desligada por padrao; so empresa sandbox roda).
@@ -18,7 +18,7 @@ let _first = null;
 let _running = false;
 
 // Primeira rodada 2 a 5 min depois do boot (como o bannerIndicacaoTrialJob): cada
-// deploy zera o setInterval de 1 h, e quem assina antes do tick perderia os 14 dias.
+// deploy zera o setInterval de 1 h, e quem assina antes do tick perderia os 15 dias.
 const PRIMEIRA_MIN_MS = 2 * 60 * 1000;
 const PRIMEIRA_MAX_MS = 5 * 60 * 1000;
 function atrasoDaPrimeira(rand = Math.random) {

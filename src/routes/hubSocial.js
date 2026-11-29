@@ -19,6 +19,7 @@ const router = express.Router({ mergeParams: true });
 const db = require('../config/database');
 const igOutbox = require('../services/igOutbox');
 const waOutbox = require('../services/waOutbox');
+const waRespostas = require('../services/waRespostas');
 const hubWhatsapp = require('../services/hubWhatsapp');
 const aurinhaLiberada = require('../services/aurinhaLiberada');
 const hubMidia = require('../services/hubWhatsappMidia');
@@ -255,6 +256,10 @@ router.post('/conversations/:convId/reply', async (req, res) => {
       });
     }
     if (conv.channel === 'whatsapp') {
+      // Contador de respostas (E1a): sem folga (contando as pendentes na fila), recusa AQUI, antes de
+      // enfileirar e antes de marcar a conversa como respondida.
+      const lim = await waRespostas.recusaSincrona(cid);
+      if (lim) return res.status(409).json({ error: lim.error, code: lim.code, respostas: lim.respostas });
       // Origem hub (375): vai pela wa_outbox com a janela da conversa.
       const enq = await waOutbox.enqueueHub({
         companyId: cid, conversationId: convId, toPhone: conv.external_id,
@@ -264,9 +269,13 @@ router.post('/conversations/:convId/reply', async (req, res) => {
       if (enq.reason === 'SCHEMA_PENDENTE') {
         return res.status(409).json({ error: 'Hub ainda não disponível (migration pendente)' });
       }
+      if (enq.reason === 'LIMITE_RESPOSTAS') {
+        const r = await waRespostas.resumo(cid);
+        return res.status(409).json({ error: waRespostas.mensagemLimite(r.mes), code: 'LIMITE_RESPOSTAS', respostas: r });
+      }
       // O humano falou: a Aurinha não entra por cima nem repete.
       await hubWhatsapp.marcarRespostaHumana(cid, convId, req.user?.id || null);
-      return res.json({ ok: true, outbox_id: enq.id || null, status: enq.status || null });
+      return res.json({ ok: true, outbox_id: enq.id || null, status: enq.status || null, respostas: await waRespostas.resumo(cid) });
     }
     const enq = await igOutbox.enqueue({
       companyId: cid, conversationId: convId, toIgId: conv.external_id,

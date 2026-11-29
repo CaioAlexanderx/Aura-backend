@@ -66,6 +66,8 @@ beforeAll(async () => {
   process.env.WA_SALDO_ATIVO = '1';
   waSaldo = require('../src/services/waSaldo');
   waOutbox = require('../src/services/waOutbox');
+  // E1a: a loja deste teste conta como de envio pago liberado (a recusa tem teste proprio em waHubFundacao.banco.test.js).
+  jest.spyOn(waSaldo, 'pagoLiberado').mockResolvedValue(true);
   wa = require('../src/services/whatsapp');
 
   await limpar();

@@ -299,6 +299,9 @@ function buildComponents({ customerName, storeName, discountText, validUntil, co
 // o lojista não declarou o consentimento dos clientes. Um 403 genérico
 // deixaria a pessoa clicando no mesmo botão travado.
 async function marketingGate(companyId, templateName) {
+  // Nada pago sai (E1a): campanha, reativacao e aniversario sao template. 409 ENVIO_PAGO_INDISPONIVEL.
+  const bloqPago = await require('../waSaldo').bloqueioDeEnvioPago(companyId);
+  if (bloqPago) return { ok: false, status: bloqPago.status, code: bloqPago.code, error: bloqPago.error };
   if (!(await addons.canAutoWhatsapp(companyId))) {
     return {
       ok: false, status: 403, code: 'ADDON_REQUIRED',

@@ -51,6 +51,9 @@ const db = require('../src/config/database');
 const wa = require('../src/services/whatsapp');
 const addons = require('../src/services/addons');
 
+// E1a: estes testes cobrem a mecanica da conexao (dojo/coexistencia); a regra do numero que a loja ja usa tem teste proprio.
+jest.spyOn(require('../src/services/waSaldo'), 'foraDaRegraDoNumero').mockResolvedValue(true);
+
 const COMPANY = 'company-uuid-wa-coexistence';
 const token = jwt.sign(
   { id: 'user-admin', role: 'admin', plan: 'essencial' },

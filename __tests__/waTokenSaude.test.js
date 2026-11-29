@@ -24,6 +24,13 @@ process.env.WA_APP_ID = '1496711532094674';
 process.env.WA_ES_CONFIG_ID = 'CFG-ES-TESTE';
 
 jest.mock('../src/config/database');
+// E1a: a loja destes testes tem o envio pago liberado e a conexao livre (as recusas tem teste proprio em waHubFundacao.banco.test.js).
+jest.mock('../src/services/waSaldo', () => ({
+  ...jest.requireActual('../src/services/waSaldo'),
+  pagoLiberado: async () => true,
+  bloqueioDeEnvioPago: async () => null,
+  foraDaRegraDoNumero: async () => true,
+}));
 jest.mock('../src/services/whatsapp', () => {
   const real = jest.requireActual('../src/services/whatsapp');
   return {

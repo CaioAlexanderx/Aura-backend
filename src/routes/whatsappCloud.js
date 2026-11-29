@@ -298,7 +298,20 @@ function alreadyRegistered(err) {
 // conexão (o token já é válido e o dojô pode terminar pelo suporte),
 // mas o carimbo (wa_subscribed_at/wa_registered_at) só existe em caso
 // de sucesso — o status precisa contar a verdade.
+// Loja sem o WhatsApp (teste fechado, Essencial fechado/encerrado): nao conecta. So com WA_SALDO_ATIVO
+// ligado; Negocio, dojo, add-on, equipe e sandbox seguem como antes (liberacao 'plano'). Desconectar
+// nunca passa por aqui. Erro de leitura da liberacao nao bloqueia ninguem.
+async function recusarSeIndisponivel(req, res) {
+  if (await require('../services/waSaldo').indisponivel(req.params.id)) {
+    const w = require('../services/waSaldo');
+    res.status(403).json({ error: w.MSG_INDISPONIVEL, code: w.CODE_INDISPONIVEL });
+    return true;
+  }
+  return false;
+}
+
 router.post('/whatsapp/connect', ...guard, async (req, res) => {
+  if (await recusarSeIndisponivel(req, res)) return;
   const { code, waba_id, mode: modeRaw } = req.body || {};
   if (!code) return res.status(400).json({ error: 'Authorization code obrigatorio', code: 'VALIDATION_ERROR' });
 
@@ -330,6 +343,26 @@ router.post('/whatsapp/connect', ...guard, async (req, res) => {
         }
       } catch (e) {
         warn('Não foi possível listar os números da conta', e);
+      }
+    }
+
+    // Todas as lojas (fora dojo/federacao e conta da equipe) so conectam o numero que ja usam
+    // (coexistencia). Recusa ANTES de assinar o webhook, compartilhar a linha de credito, registrar o
+    // numero ou gravar a credencial: nada fica pela metade do nosso lado. O dado da Meta
+    // (is_on_biz_app) vence o `mode` mandado pelo app; sem resposta da Meta, vale o `mode`.
+    const waSaldoMod = require('../services/waSaldo');
+    if (!(await waSaldoMod.foraDaRegraDoNumero(req.params.id))) {
+      let coexistenciaNoTeste = mode === 'coexistence';
+      if (phoneNumberId) {
+        try {
+          const ob = await wa.getPhoneOnboarding(phoneNumberId, accessToken);
+          if (ob && typeof ob.is_on_biz_app === 'boolean') coexistenciaNoTeste = ob.is_on_biz_app;
+        } catch (e) {
+          console.warn('[whatsappCloud] getPhoneOnboarding (teste) falhou:', e.message);
+        }
+      }
+      if (!coexistenciaNoTeste) {
+        return res.status(403).json({ error: waSaldoMod.MSG_NUMERO_NOVO, code: waSaldoMod.CODE_NUMERO_NOVO });
       }
     }
 
@@ -503,6 +536,7 @@ router.post('/whatsapp/connect/funil', ...guard, async (req, res) => {
 // POST /whatsapp/connect/link-por-email: no celular a janela do Facebook
 // não abre; manda o link da tela para o e-mail de quem está logado.
 router.post('/whatsapp/connect/link-por-email', ...guard, async (req, res) => {
+  if (await recusarSeIndisponivel(req, res)) return;
   try {
     const r = await require('../services/waConexao/linkPorEmail').enviar(req.params.id, req.user && req.user.id);
     await waConexaoProgresso.registrarPasso(req.params.id, req.user && req.user.id, 'celular_link_pedido', { origem: 'app' });
@@ -1085,6 +1119,10 @@ router.post('/whatsapp/test-send', ...guard, async (req, res) => {
       textBody: b.text || null,
       sourceType: 'teste',
     });
+    if (!r.queued && r.reason === 'ENVIO_PAGO_INDISPONIVEL') {
+      const w = require('../services/waSaldo');
+      return res.status(409).json({ error: w.MSG_ENVIO_PAGO, code: w.CODE_ENVIO_PAGO });
+    }
     if (!r.queued && r.reason !== 'DUPLICADO') {
       return res.status(422).json({ error: `Não enfileirado: ${r.reason}`, code: r.reason });
     }
@@ -1220,6 +1258,12 @@ router.get('/whatsapp/marketing-packs', ...guard, async (req, res) => {
 
 router.post('/whatsapp/marketing-packs', ...guard, async (req, res) => {
   const b = req.body || {};
+  // Rota antiga de pacote: mesma recusa da nova (nada pago sai: 409 ENVIO_PAGO_INDISPONIVEL).
+  try {
+    const w = require('../services/waSaldo');
+    const bloq = await w.bloqueioDeEnvioPago(req.params.id);
+    if (bloq) return res.status(bloq.status).json({ error: bloq.error, code: bloq.code });
+  } catch (_) { return res.status(503).json({ error: 'Não consegui conferir agora. Nada foi enviado.', code: 'SALDO_INDISPONIVEL' }); }
   // Só o pacote da vitrine por ora. Aceitar qty livre aqui seria deixar
   // o cliente escolher o preço — o valor da cobrança sai do nosso lado,
   // nunca do corpo da requisição.

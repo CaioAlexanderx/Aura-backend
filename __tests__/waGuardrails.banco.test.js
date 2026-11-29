@@ -188,6 +188,9 @@ beforeAll(async () => {
 
   waSaldo = require('../src/services/waSaldo');
   waOutbox = require('../src/services/waOutbox');
+  // E1a: as lojas desta suite contam como de envio pago liberado (a recusa tem teste proprio em waHubFundacao.banco.test.js).
+  jest.spyOn(waSaldo, 'pagoLiberado').mockResolvedValue(true);
+  jest.spyOn(waSaldo, 'bloqueioDeEnvioPago').mockResolvedValue(null);
   app.use('/companies/:id', require('../src/routes/whatsappCloud'));
   app.use('/companies/:id/whatsapp', require('../src/routes/whatsappRoutes'));
   app.use('/webhooks/asaas', require('../src/routes/webhookAsaas'));

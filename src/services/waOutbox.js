@@ -146,7 +146,7 @@ async function isTemplateApproved(companyId, name, language) {
 // Meta, migration 309). Com a marca, nada é enfileirado como pendente e o
 // saldo não é reservado (28/11/2026). Mesma consulta da pausa (mesma
 // âncora) para não somar uma ida ao banco por item.
-// Loja ADORMECIDA (fim dos 14 dias do Essencial, services/waEssencial): nada sai
+// Loja ADORMECIDA (fim dos 15 dias do Essencial, services/waEssencial): nada sai
 // pela Aura, nem origem FORA_DO_SALDO. Vira PAUSADO (motivoDaGuarda). So consulta
 // com WA_SALDO_ATIVO ligado.
 async function lojaAdormecida(companyId) {
@@ -557,6 +557,19 @@ async function enqueue({
   if (contact && contact.opted_out_at) { status = 'skipped'; skipReason = 'OPT_OUT'; }
   else if (kind === 'text' && !windowOpen(contact)) { status = 'skipped'; skipReason = 'JANELA_FECHADA'; }
 
+  // Nada pago sai (E1a): template so para quem tem o envio liberado (dojo/federacao, equipe). Nao depende
+  // de WA_SALDO_ATIVO. Erro de leitura: recusa (nada sai, nada se perde: o chamador ve SALDO_INDISPONIVEL).
+  let saldoInfo = null;
+  if (status === 'pending' && kind === 'template') {
+    try {
+      if (!(await waSaldo.pagoLiberado(companyId))) { status = 'skipped'; skipReason = waSaldo.CODE_ENVIO_PAGO; }
+    } catch (e) {
+      console.error('[waOutbox] leitura do envio pago falhou (recusa):', e.code || '', e.message);
+      status = 'skipped'; skipReason = 'SALDO_INDISPONIVEL';
+      saldoInfo = { ok: false, code: 'SALDO_INDISPONIVEL', motivo: e.code || 'ERRO' };
+    }
+  }
+
   // ── Guardas de custo (Fase 2) — só valem quando ainda 'pending'
   // (opt-out e janela fechada, acima, sempre vencem primeiro). Item de
   // TESTE pula template (2) e os dois tetos automáticos (4/5), mas
@@ -621,13 +634,17 @@ async function enqueue({
     if (n >= TEST_DAILY_CAP) { status = 'skipped'; skipReason = 'LIMITE_DIARIO'; }
   }
 
+  // Contador de respostas: recusa antecipada (a reserva atomica fica no despacho, antes da Meta).
+  if (status === 'pending' && kind !== 'template' && await require('./waRespostas').recusaSincrona(companyId)) {
+    status = 'skipped'; skipReason = 'LIMITE_RESPOSTAS';
+  }
+
   // ── Saldo (migration 472): a reserva e o INSERT na MESMA transacao.
   // Todo TEMPLATE gasta saldo (o envio de teste tambem: a Meta cobra igual),
   // menos a lista fechada FORA_DO_SALDO; texto em janela aberta nao gasta.
   // Sem saldo, grava 'skipped' com o motivo (SALDO_ESGOTADO...).
   const saldoLigado = waSaldo.ativo();
   let bucket = null;
-  let saldoInfo = null;
   if (status === 'pending' && saldoLigado) {
     try {
       bucket = saldoBucket || (kind === 'template'
@@ -639,11 +656,7 @@ async function enqueue({
       saldoInfo = { ok: false, code: 'SALDO_INDISPONIVEL', motivo: e.motivo };
     }
   }
-  // Teste fechado (a equipe nao liberou): nem a origem FORA_DO_SALDO sai, ela nao passa pelo reservar.
-  if (status === 'pending' && saldoLigado && !bucket && kind === 'template' && await waSaldo.testeFechado(companyId)) {
-    status = 'skipped'; skipReason = 'SALDO_ESGOTADO';
-  }
-  if (saldoLigado && dedupeKey) await liberarDedupeRecusada(dedupeKey);
+  if ((saldoLigado || skipReason === waSaldo.CODE_ENVIO_PAGO) && dedupeKey) await liberarDedupeRecusada(dedupeKey);
   if (status === 'pending' && bucket) {
     const comp = components ? JSON.stringify(components) : null;
     const r = await inserirReservando({
@@ -779,7 +792,7 @@ function voltasDeSaldo(lastError) {
 // para as recusas de saldo (nada saiu, nada foi gasto); as outras recusas
 // seguem segurando a chave como sempre. Duas chamadas ao mesmo tempo: o
 // UPDATE trava a linha e o indice unico deixa entrar uma linha viva so.
-const RECUSAS_DE_SALDO = Object.freeze(['SALDO_ESGOTADO', 'SALDO_INDISPONIVEL', 'NUMERO_EM_ATENCAO']);
+const RECUSAS_DE_SALDO = Object.freeze(['SALDO_ESGOTADO', 'SALDO_INDISPONIVEL', 'NUMERO_EM_ATENCAO', 'ENVIO_PAGO_INDISPONIVEL', 'LIMITE_RESPOSTAS']);
 
 async function liberarDedupeRecusada(dedupeKey) {
   if (!dedupeKey) return;
@@ -815,10 +828,7 @@ async function garantirReservaNoDespacho(row) {
     if (e.code !== 'SALDO_INDISPONIVEL') throw e;
     return { ok: false, transitorio: true, code: 'SALDO_INDISPONIVEL', motivo: e.motivo };
   }
-  if (!bucket) {
-    if (await waSaldo.testeFechado(row.company_id)) return { ok: false, code: 'SALDO_ESGOTADO' };
-    return { ok: true, foraDoSaldo: true };
-  }
+  if (!bucket) return { ok: true, foraDoSaldo: true };
   try {
     const { rows } = await db.query(
       `-- wa:saldo-despacho-reserva
@@ -886,9 +896,22 @@ async function enqueueHub({
     }
   }
 
+  let saldoInfo = null;
   if (!held) {
+    // Nada pago sai (E1a): o convite da conversa fechada e template. Texto na janela: contador de respostas.
+    if (kind === 'template') {
+      try {
+        if (!(await waSaldo.pagoLiberado(companyId))) { status = 'skipped'; skipReason = waSaldo.CODE_ENVIO_PAGO; }
+      } catch (e) {
+        console.error('[waOutbox] leitura do envio pago falhou (recusa):', e.code || '', e.message);
+        status = 'skipped'; skipReason = 'SALDO_INDISPONIVEL';
+        saldoInfo = { ok: false, code: 'SALDO_INDISPONIVEL', motivo: e.code || 'ERRO' };
+      }
+    } else if (await require('./waRespostas').recusaSincrona(companyId)) {
+      status = 'skipped'; skipReason = 'LIMITE_RESPOSTAS';
+    }
     const contact = await getContact(companyId, phone).catch(() => null);
-    if (contact && contact.invalid_at) {
+    if (status === 'pending' && contact && contact.invalid_at) {
       status = 'skipped'; skipReason = 'TELEFONE_INVALIDO_META';
     }
     if (status === 'pending') {
@@ -907,8 +930,7 @@ async function enqueueHub({
   // Saldo (472): template fora da janela de 24h e um AVISO (convite de
   // conversa fechada). Texto na janela aberta e gratis e nao reserva.
   const bucketHub = saldoBucket || (kind === 'template' ? 'avisos' : null);
-  if (waSaldo.ativo() && dedupeKey) await liberarDedupeRecusada(dedupeKey);
-  let saldoInfo = null;
+  if ((waSaldo.ativo() || skipReason === waSaldo.CODE_ENVIO_PAGO) && dedupeKey) await liberarDedupeRecusada(dedupeKey);
   if (status === 'pending' && !held && bucketHub && waSaldo.ativo()) {
     try {
       const r = await inserirReservando({
@@ -1278,8 +1300,17 @@ async function processBatch(limit = 20) {
 
       // Saldo (472): ultima palavra antes da Meta. Nenhum template sai sem
       // a mensagem reservada, venha a linha de onde vier.
-      if (row.kind === 'template' && waSaldo.ativo()) {
-        const g = await garantirReservaNoDespacho(row);
+      if (row.kind === 'template') {
+        // Nada pago sai (E1a), com ou sem a trava do saldo. Recusou: a reserva ja feita volta (markRow).
+        // Erro de leitura: a linha volta para a fila sem contar tentativa.
+        let g;
+        try {
+          g = (await waSaldo.pagoLiberado(row.company_id))
+            ? (waSaldo.ativo() ? await garantirReservaNoDespacho(row) : { ok: true })
+            : { ok: false, code: waSaldo.CODE_ENVIO_PAGO };
+        } catch (ePago) {
+          g = { ok: false, transitorio: true, code: 'SALDO_INDISPONIVEL', motivo: ePago.code || 'ERRO' };
+        }
         if (!g.ok && g.transitorio) {
           // Erro de banco ou lock vencido nao e falta de saldo: nada saiu e
           // nada foi gasto. A linha volta para a fila e tenta de novo, sem
@@ -1317,7 +1348,19 @@ async function processBatch(limit = 20) {
           row.components || undefined
         );
       } else {
-        resp = await wa.sendText(creds.phoneNumberId, creds.accessToken, row.to_phone, row.text_body || '');
+        // Contador de respostas (a Meta cobra resposta sem template acima de 1.000/mes por numero):
+        // reserva atomica ANTES da Meta; devolve se a Meta recusou ou nem saiu (waRespostas.comVaga).
+        try {
+          resp = await require('./waRespostas').comVaga({ companyId: row.company_id },
+            () => wa.sendText(creds.phoneNumberId, creds.accessToken, row.to_phone, row.text_body || ''));
+        } catch (eEnvio) {
+          if (eEnvio && eEnvio.limiteRespostas) {
+            await markRow(row.id, { status: 'skipped', skip_reason: 'LIMITE_RESPOSTAS' });
+            out.skipped++;
+            continue;
+          }
+          throw eEnvio;
+        }
       }
       const wamid = resp && resp.messages && resp.messages[0] && resp.messages[0].id || null;
       try {

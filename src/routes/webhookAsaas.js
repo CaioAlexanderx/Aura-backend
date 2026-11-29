@@ -835,6 +835,20 @@ router.post('/', async function(req, res) {
       corpo.overdue_source = vencidasRestantes.fonte;
     }
     res.status(200).json(corpo);
+    // E1a (29/11/2026): pagamento confirmado -> acorda o WhatsApp (teste vencido que pagou) e concede os
+    // 15 dias do Essencial. DEPOIS da resposta, sem await, e sem poder derrubar o webhook; o job de 1 h cobre o resto.
+    if (isPaid) {
+      var companyIdPago = company.id;
+      setImmediate(function() {
+        try {
+          require('../services/waEssencial').aoConfirmarPagamento(db, companyIdPago).catch(function(e) {
+            console.error('[WEBHOOK] acordar WhatsApp falhou:', String((e && e.message) || e).slice(0, 120));
+          });
+        } catch (e) {
+          console.error('[WEBHOOK] acordar WhatsApp falhou:', String((e && e.message) || e).slice(0, 120));
+        }
+      });
+    }
   } catch (err) {
     console.error('[WEBHOOK] Error processing billing:', err.message);
     res.status(200).json({ received: true, error: true });

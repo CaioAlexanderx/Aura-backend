@@ -26,8 +26,11 @@ router.post('/conversations/:convId/midia', async (req, res) => {
       companyId: req.params.id, conversationId: req.params.convId,
       userId: req.user && req.user.id, kind, buffer, mime, caption,
     });
-    res.json({ ok: true, wamid: r.wamid });
+    res.json({ ok: true, wamid: r.wamid, respostas: r.respostas });
   } catch (e) {
+    if (e && e.limiteRespostas) {
+      return res.status(409).json({ error: e.message, code: e.code, respostas: await require('../services/waRespostas').resumo(req.params.id) });
+    }
     if (e && e.code && e.status) return res.status(e.status).json({ error: e.message, code: e.code });
     if (e && e.meta) {
       return res.status(502).json({ error: 'O WhatsApp recusou o arquivo. Tente de novo em instantes.', code: 'META_RECUSOU' });
