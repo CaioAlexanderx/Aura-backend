@@ -14,6 +14,7 @@ const hubWhatsapp = require('../services/hubWhatsapp');
 const waEssencial = require('../services/waEssencial');
 const queroPix = require('../services/credit/queroPix');
 const produtoGrade = require('../services/hubProdutoGrade');
+const filaDoDia = require('../services/waFilaDoDia');
 
 // Sem fallback hardcoded: o verify token PRECISA vir do ambiente; sem ele, a
 // verificação da Meta falha (403).
@@ -247,6 +248,9 @@ router.post('/', async (req, res) => {
             const echoes = value.message_echoes || [];
             for (const echo of echoes) {
               if (!companyId || adormecida) continue;
+              // Fila do dia: a lojista mandou pelo celular o que tocou na fila. Antes de gravar o eco na conversa
+              // (a gravacao poe o wamid em hub_messages) e sem depender de WA_HUB_LOJAS_LIGADO. Nunca lanca.
+              await filaDoDia.marcarPorEco(companyId, echo.to, filaDoDia.dataDoEco(echo.timestamp), echo.id);
               // Hub (375): o Caio respondeu pelo celular — mensagem humana.
               if (hubTenant) {
                 await hubWhatsapp.registrarEcho(hubTenant, echo)

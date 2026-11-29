@@ -378,7 +378,36 @@ async function enviar({ companyId, conversationId, userId, key, campos }) {
   }
 }
 
+// A frase final que so manda responder (o modelo aprovado a exige; no WhatsApp da lojista nao faz sentido).
+const FRASE_FINAL_RE = /\s*(?:Para falar com a gente, é só responder esta mensagem|Responda esta mensagem[^.]*)\.$/;
+
+function partesSemInstrucao(partes) {
+  const out = partes.slice();
+  const ult = out.length - 1;
+  if (typeof out[ult] === 'string') out[ult] = out[ult].replace(FRASE_FINAL_RE, '');
+  return out;
+}
+
+/** Os 4 textos para a lojista mandar pelo WhatsApp dela: mesma redação do catálogo, sem a frase de instrução final. */
+async function textosDaConversa({ companyId, conversationId }) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(conversationId || ''))) {
+    throw erro('CONVERSA_NAO_ENCONTRADA', 'Conversa não encontrada', 404);
+  }
+  const conv = await nomeDoCliente(companyId, conversationId);
+  if (!conv) throw erro('CONVERSA_NAO_ENCONTRADA', 'Conversa não encontrada', 404);
+  const loja = await carregarLoja(companyId);
+  const auto = { nome: primeiroNome(conv.nome), loja: nomeDaLoja(loja) };
+  return {
+    textos: CATALOGO.map((c) => ({
+      key: c.key, titulo: c.titulo,
+      partes: partesSemInstrucao(c.partes),
+      campos: c.campos.map((f) => ({ key: f.key, rotulo: f.rotulo, auto: !!f.auto, valor: f.auto ? auto[f.key] : null, exemplo: f.exemplo })),
+    })),
+  };
+}
+
 module.exports = {
+  textosDaConversa, partesSemInstrucao,
   CATALOGO, porChave, camposEmOrdem, corpoDoModelo, montarTexto, validarCampos, limparCampo,
   meuLink, listar, preparar, enviar, FONTE,
 };
