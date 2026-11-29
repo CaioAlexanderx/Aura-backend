@@ -6,7 +6,8 @@
 // Provado no banco de verdade:
 //   - corrida: reservas simultaneas nunca gastam a mesma mensagem;
 //   - esgotado: sem saldo nao enfileira e grava o motivo;
-//   - saldo do teste (20/5): uma vez so, nao renova, so depois da 1a venda;
+//   - saldo do teste (20/5): uma vez so, nao renova, so com a liberacao da equipe
+//     (module_overrides.whatsapp === true); sem ela, 'teste_fechado' e sem saldo;
 //   - virada do mes no fuso de Sao Paulo;
 //   - devolver (falha de vez) e idempotente;
 //   - numero em atencao recusa novidades e deixa avisos passar;
@@ -32,9 +33,9 @@ jest.setTimeout(60000);
 const ID = {
   dono: uuid(), negocio: uuid(), essencial: uuid(), addon: uuid(), corrida: uuid(),
   atencao: uuid(), fila: uuid(), virada: uuid(),
-  semVenda: uuid(), puro: uuid(), assinou: uuid(), vencido: uuid(), vencidoAtivo: uuid(), addonTeste: uuid(),
+  semVenda: uuid(), fechadoFalse: uuid(), pagoTrue: uuid(), matriz: uuid(), filial: uuid(), foraLib: uuid(), puro: uuid(), assinou: uuid(), vencido: uuid(), vencidoAtivo: uuid(), addonTeste: uuid(),
 };
-const EMPRESAS = [ID.negocio, ID.essencial, ID.addon, ID.corrida, ID.atencao, ID.fila, ID.virada,
+const EMPRESAS = [ID.filial, ID.matriz, ID.fechadoFalse, ID.pagoTrue, ID.foraLib, ID.negocio, ID.essencial, ID.addon, ID.corrida, ID.atencao, ID.fila, ID.virada,
   ID.semVenda, ID.puro, ID.assinou, ID.vencido, ID.vencidoAtivo, ID.addonTeste];
 
 let pool;
@@ -78,6 +79,8 @@ beforeAll(async () => {
   waSaldo = require('../src/services/waSaldo');
   waOutbox = require('../src/services/waOutbox');
 
+  // A coluna nasce fora de migrations/ (o CI nao a tem): garante-a no banco descartavel.
+  await q(`ALTER TABLE companies ADD COLUMN IF NOT EXISTS module_overrides JSONB DEFAULT '{}'::jsonb`);
   await limpar();
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture Saldo')`,
     [ID.dono, `fixture-${ID.dono}@example.test`]);
@@ -85,12 +88,27 @@ beforeAll(async () => {
     q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status) VALUES ($1, $2, $3, $3, $4, 'active')`,
       [id, ID.dono, nome, plan]);
   await loja(ID.negocio, 'Saldo Negocio', 'negocio');
-  // Teste (trial) com a 1a venda feita: 20 avisos e 5 novidades, uma vez so.
+  // Teste (trial) liberado pela equipe (module_overrides.whatsapp = true): 20 avisos e 5 novidades, uma vez so.
+  // A 1a venda nao libera mais nada.
   await loja(ID.essencial, 'Saldo Teste', 'negocio');
-  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01', trial_started_by_sale_at = NOW() WHERE id = $1`, [ID.essencial]);
-  // Teste ainda sem venda: o WhatsApp nao esta liberado.
-  await loja(ID.semVenda, 'Saldo Teste Sem Venda', 'negocio');
-  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01' WHERE id = $1`, [ID.semVenda]);
+  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01', module_overrides = '{"whatsapp": true}' WHERE id = $1`, [ID.essencial]);
+  // Teste sem a liberacao: fechado, mesmo COM venda feita.
+  await loja(ID.semVenda, 'Saldo Teste Fechado', 'negocio');
+  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01', trial_started_by_sale_at = NOW() WHERE id = $1`, [ID.semVenda]);
+  // Teste com whatsapp = false: fechado.
+  await loja(ID.fechadoFalse, 'Saldo Teste False', 'negocio');
+  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01', module_overrides = '{"whatsapp": false}' WHERE id = $1`, [ID.fechadoFalse]);
+  // Essencial pago com whatsapp = true: o true so vale NO teste (nada de saldo).
+  await loja(ID.pagoTrue, 'Saldo Pago True', 'essencial');
+  await q(`UPDATE companies SET module_overrides = '{"whatsapp": true}' WHERE id = $1`, [ID.pagoTrue]);
+  // Matriz em teste liberada + filial cobrada por ela: a filial herda a liberacao.
+  await loja(ID.matriz, 'Saldo Matriz', 'negocio');
+  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01', module_overrides = '{"whatsapp": true}' WHERE id = $1`, [ID.matriz]);
+  await loja(ID.filial, 'Saldo Filial', 'negocio');
+  await q(`UPDATE companies SET billing_owner_company_id = $2 WHERE id = $1`, [ID.filial, ID.matriz]);
+  // Teste liberado, para provar que a origem FORA_DO_SALDO continua saindo.
+  await loja(ID.foraLib, 'Saldo Fora Liberada', 'negocio');
+  await q(`UPDATE companies SET billing_status = 'trial', trial_ends_at = '2100-01-01', module_overrides = '{"whatsapp": true}' WHERE id = $1`, [ID.foraLib]);
   // Essencial pago, sem teste: nenhum saldo (os 14 dias entram na B2).
   await loja(ID.puro, 'Saldo Essencial', 'essencial');
   // Teste vencido, sem assinatura, billing trial: fecha. Com billing active: segue como hoje.
@@ -104,7 +122,7 @@ beforeAll(async () => {
   await q(`INSERT INTO company_addons (company_id, addon_key, status, price_cents, source) VALUES ($1, 'whatsapp_auto', 'active', 0, 'trial')`, [ID.addonTeste]);
   // Assinou o Negocio no meio do teste: passa para a franquia do Negocio.
   await loja(ID.assinou, 'Saldo Assinou', 'negocio');
-  await q(`UPDATE companies SET trial_ends_at = '2100-01-01', trial_started_by_sale_at = NOW(), asaas_subscription_id = 'sub_teste' WHERE id = $1`, [ID.assinou]);
+  await q(`UPDATE companies SET trial_ends_at = '2100-01-01', asaas_subscription_id = 'sub_teste', module_overrides = '{"whatsapp": true}' WHERE id = $1`, [ID.assinou]);
   await loja(ID.addon, 'Saldo Addon', 'essencial');
   await loja(ID.corrida, 'Saldo Corrida', 'negocio');
   await loja(ID.atencao, 'Saldo Atencao', 'negocio');
@@ -149,7 +167,7 @@ describe('franquias por plano', () => {
     expect([s.saldos.novidades.total, s.saldos.avisos.total, s.saldos.aurinha.total]).toEqual([10, 100, 80]);
   });
 
-  test('Teste com a 1a venda feita: 5 novidades e 20 avisos, sem Aurinha, sem renovar', async () => {
+  test('Teste liberado pela equipe: 5 novidades e 20 avisos, sem Aurinha, sem renovar', async () => {
     const s = await waSaldo.getSaldos(ID.essencial);
     expect(s.plano).toEqual({ renova: false, origem: 'teste' });
     expect(s.liberacao).toMatchObject({ liberado: true, fase: 'teste' });
@@ -160,11 +178,41 @@ describe('franquias por plano', () => {
     expect(s.saldos.avisos.renova_em).toBeNull();
   });
 
-  test('Teste antes da 1a venda: nao liberado e sem saldo', async () => {
+  test('Teste sem a liberacao da equipe (mesmo com venda): teste_fechado, sem saldo', async () => {
     const s = await waSaldo.getSaldos(ID.semVenda);
-    expect(s.liberacao).toMatchObject({ liberado: false, fase: 'teste_aguardando_venda' });
+    expect(s.liberacao).toMatchObject({ liberado: false, fase: 'teste_fechado' });
     expect(s.saldos.avisos.total).toBe(0);
     expect(await reservar(ID.semVenda, 'avisos')).toMatchObject({ ok: false, code: 'SALDO_ESGOTADO' });
+    expect(await consumos(ID.semVenda, 'avisos')).toBe(0);
+    const { rows } = await q(`SELECT COUNT(*)::int AS n FROM wa_saldo_lancamentos WHERE company_id = $1`, [ID.semVenda]);
+    expect(rows[0].n).toBe(0); // nem o credito do teste foi gravado
+  });
+
+  test('whatsapp = false no teste: fechado; true fora do teste nao da saldo nem abre', async () => {
+    expect((await waSaldo.getSaldos(ID.fechadoFalse)).liberacao).toMatchObject({ liberado: false, fase: 'teste_fechado' });
+    expect(await reservar(ID.fechadoFalse, 'avisos')).toMatchObject({ ok: false, code: 'SALDO_ESGOTADO' });
+    const s = await waSaldo.getSaldos(ID.pagoTrue);
+    expect(s.liberacao).toMatchObject({ liberado: false, fase: 'fechado' });
+    expect(s.saldos.avisos.total).toBe(0);
+    expect(await reservar(ID.pagoTrue, 'avisos')).toMatchObject({ ok: false, code: 'SALDO_ESGOTADO' });
+  });
+
+  test('filial herda a matriz, inclusive a liberacao da equipe; saldo e da propria filial', async () => {
+    const m = await waSaldo.getSaldos(ID.matriz);
+    const f = await waSaldo.getSaldos(ID.filial);
+    expect(m.liberacao).toMatchObject({ liberado: true, fase: 'teste' });
+    expect(f.liberacao).toMatchObject({ liberado: true, fase: 'teste' });
+    expect(f.saldos.avisos.total).toBe(20);
+    expect(await reservar(ID.filial, 'avisos')).toMatchObject({ ok: true, fonte: 'boas_vindas' });
+  });
+
+  test('Negocio pago segue como antes (fase plano), mesmo com whatsapp = false', async () => {
+    await q(`UPDATE companies SET module_overrides = '{"whatsapp": false}' WHERE id = $1`, [ID.negocio]);
+    try {
+      expect((await waSaldo.getSaldos(ID.negocio)).liberacao).toMatchObject({ liberado: true, fase: 'plano' });
+    } finally {
+      await q(`UPDATE companies SET module_overrides = '{}' WHERE id = $1`, [ID.negocio]);
+    }
   });
 
   test('Essencial pago sem teste: fechado, sem saldo', async () => {
@@ -405,6 +453,35 @@ describe('enfileirar com reserva na mesma transacao (waOutbox.enqueue)', () => {
     const t = await enfileirar(401, { sourceType: 'teste' });
     expect(t.queued).toBe(true);
     expect(await consumos(ID.fila, 'avisos')).toBe(antes + 1);
+  });
+});
+
+describe('teste fechado: nem a origem FORA_DO_SALDO sai', () => {
+  beforeAll(async () => {
+    for (const id of [ID.semVenda, ID.foraLib]) {
+      await q(`INSERT INTO wa_templates (company_id, name, language, status) VALUES ($1, 'placar_dia_x', 'pt_BR', 'APPROVED')
+               ON CONFLICT DO NOTHING`, [id]);
+    }
+  });
+  const enviar = (companyId, n, sourceType) => waOutbox.enqueue({
+    companyId, toPhone: `55119888${String(n).padStart(5, '0')}`, kind: 'template', templateName: 'placar_dia_x',
+    sourceType, sourceId: `fora-${n}`,
+  });
+
+  test('placar_dia numa loja em teste sem liberacao: recusado; liberada: nao e barrada pelo saldo', async () => {
+    const barrado = await enviar(ID.semVenda, 1, 'placar_dia');
+    expect(barrado).toMatchObject({ queued: false });
+    expect(barrado.reason).toBe('SALDO_ESGOTADO');
+    const ok = await enviar(ID.foraLib, 2, 'placar_dia');
+    expect(ok.reason).not.toBe('SALDO_ESGOTADO');
+    expect(await waSaldo.testeFechado(ID.semVenda)).toBe(true);
+    expect(await waSaldo.testeFechado(ID.foraLib)).toBe(false);
+    expect(await waSaldo.testeFechado(ID.negocio)).toBe(false);
+  });
+
+  test('com WA_SALDO_ATIVO desligado, testeFechado nao barra ninguem', async () => {
+    process.env.WA_SALDO_ATIVO = '0';
+    try { expect(await waSaldo.testeFechado(ID.semVenda)).toBe(false); } finally { process.env.WA_SALDO_ATIVO = '1'; }
   });
 });
 

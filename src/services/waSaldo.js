@@ -31,9 +31,9 @@ const FUSO = 'America/Sao_Paulo';
 
 // Franquia que RENOVA todo mes: Negocio e Essencial com o add-on.
 const FRANQUIA_MENSAL = { novidades: 10, avisos: 100, aurinha: 80 };
-// Saldo do TESTE (trial), uma vez so, sem renovar, so depois da 1a venda no
-// Caixa (28/11/2026, estrategia de planos): 20 avisos e 5 novidades. Sem
-// Aurinha na v1. Substitui o pacote de boas-vindas 30/10/50 do Essencial.
+// Saldo do TESTE (trial), uma vez so, sem renovar, so quando a EQUIPE liberou
+// a loja (module_overrides.whatsapp === true; 29/11/2026): 20 avisos e 5
+// novidades. Teste sem a liberacao fica fechado e sem saldo. Sem Aurinha na v1. Substitui o pacote de boas-vindas 30/10/50 do Essencial.
 // Se a loja assina o Negocio, passa na hora para a franquia do Negocio.
 const SALDO_TESTE = { novidades: 5, avisos: 20, aurinha: 0 };
 // Compat: o nome antigo segue exportado, agora com o saldo do teste.
@@ -105,6 +105,20 @@ function renovaEmDe(agora = new Date()) {
   return `${y}-${String(m + 1).padStart(2, '0')}-01`;
 }
 
+// module_overrides.whatsapp, so booleano de verdade. `false` (loja ou matriz)
+// vence; `true` (loja ou matriz) vale; o resto e como se nao houvesse.
+function overrideWhatsapp(propria, daMatriz) {
+  const le = (o) => {
+    let v = o;
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch (_) { return null; } }
+    return v && typeof v === 'object' && typeof v.whatsapp === 'boolean' ? v.whatsapp : null;
+  };
+  const a = le(propria); const b = le(daMatriz);
+  if (a === false || b === false) return false;
+  if (a === true || b === true) return true;
+  return null;
+}
+
 function schemaMissing(e) {
   return !!e && (e.code === '42P01' || e.code === '42703');
 }
@@ -173,9 +187,8 @@ async function lerLinhaDaMatriz(runner, matrizId) {
   const { rows } = await runner.query(
     `-- wa:saldo-matriz
      SELECT c.plan, c.trial_ends_at, c.billing_status, c.asaas_subscription_id,
-            c.custom_subscription_value, c.created_at, c.is_sandbox, c.trial_started_by_sale_at,
+            c.custom_subscription_value, c.created_at, c.is_sandbox, to_jsonb(c) -> 'module_overrides' AS module_overrides,
             COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false) AS dono_staff,
-            EXISTS (SELECT 1 FROM sales sv WHERE sv.company_id = c.id) AS tem_venda,
             EXISTS (SELECT 1 FROM company_addons a
                      WHERE a.company_id = c.id AND a.addon_key = 'whatsapp_auto'
                        AND a.status = 'active'
@@ -187,15 +200,16 @@ async function lerLinhaDaMatriz(runner, matrizId) {
   return rows[0] || null;
 }
 
+// module_overrides vem por to_jsonb(c): a coluna nasce fora de migrations/ (o CI
+// nao a tem); sem ela o valor e nulo em vez de erro 42703 dentro da transacao.
 async function lerEmpresa(runner, companyId, agora = new Date()) {
   const { rows } = await runner.query(
     `-- wa:saldo-empresa
      SELECT c.billing_owner_company_id, c.created_at, c.plan, c.vertical_active, c.vertical,
             c.wa_marketing_quota, c.wa_quality_rating, c.wa_paused_reason,
             c.trial_ends_at, c.billing_status, c.asaas_subscription_id,
-            c.trial_started_by_sale_at, c.custom_subscription_value, c.is_sandbox, c.wa_coexistence,
+            to_jsonb(c) -> 'module_overrides' AS module_overrides, c.custom_subscription_value, c.is_sandbox, c.wa_coexistence,
             COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false) AS dono_staff,
-            EXISTS (SELECT 1 FROM sales sv WHERE sv.company_id = c.id) AS tem_venda,
             EXISTS (SELECT 1 FROM company_addons a
                      WHERE a.company_id = c.id AND a.addon_key = 'whatsapp_auto'
                        AND a.status = 'active'
@@ -220,8 +234,8 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
         is_sandbox: r.is_sandbox === true || m.is_sandbox === true,
         dono_staff: r.dono_staff === true || m.dono_staff === true,
         addon: r.addon || m.addon,
-        tem_venda: r.tem_venda || m.tem_venda,
-        trial_started_by_sale_at: r.trial_started_by_sale_at || m.trial_started_by_sale_at,
+        // Liberacao da equipe: a da matriz vale para a filial (ver overrideWhatsapp).
+        module_overrides_matriz: m.module_overrides,
       };
     }
   }
@@ -236,7 +250,9 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   else if (teste) origem = 'teste';
   else if (testeVencido(r, agora)) origem = 'essencial';
   else if (plan && PLANOS_COM_FRANQUIA.has(plan)) origem = 'plano';
-  const primeiraVenda = !!(r.tem_venda || r.trial_started_by_sale_at);
+  // Liberacao pela equipe (module_overrides.whatsapp): so vale NO TESTE.
+  const waOverride = overrideWhatsapp(r.module_overrides, r.module_overrides_matriz);
+  const liberadaPelaEquipe = origem === 'teste' && waOverride === true;
   // Essencial pago: tem os 14 dias de quem usou? (consulta a parte, so aqui; o
   // schema ausente nao derruba as outras lojas)
   let ess = null;
@@ -244,7 +260,8 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   if (origem === 'essencial') {
     ess = await lerEssencial(runner, companyId);
     if (ess && ess.bonus_fim) {
-      origemFinal = new Date(ess.bonus_fim) > agora ? 'bonus' : 'essencial';
+      // `false` da equipe fecha tambem os dias de bonus.
+      origemFinal = new Date(ess.bonus_fim) > agora && waOverride !== false ? 'bonus' : 'essencial';
     }
   }
   const cota = r.wa_marketing_quota === null || r.wa_marketing_quota === undefined
@@ -256,9 +273,10 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
     // Numero de hoje (coexistencia, continua no celular) ou numero novo (so API).
     coexistencia: r.wa_coexistence === true,
     bonusFim: origemFinal === 'bonus' && ess ? new Date(ess.bonus_fim).toISOString() : null,
-    encerrada: origem === 'essencial' && !!(ess && ess.bonus_fim) && origemFinal === 'essencial',
-    // Teste: o saldo so existe depois da 1a venda concluida no Caixa.
-    primeiraVenda,
+    encerrada: origem === 'essencial' && !!(ess && ess.bonus_fim) && new Date(ess.bonus_fim) <= agora,
+    // Teste: so abre quando a equipe liberou (module_overrides.whatsapp === true).
+    liberadaPelaEquipe,
+    waOverride,
     testeAte: teste && fimDoTeste(r) ? fimDoTeste(r).toISOString() : null,
     cotaNovidades: Number.isInteger(cota) && cota >= 0 ? cota : null,
     emAtencao: rating === 'YELLOW' || rating === 'RED' || !!r.wa_paused_reason,
@@ -269,15 +287,16 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
 
 // Liberacao do WhatsApp para a loja (decidida aqui, no servidor):
 //   plano/addon/vertical: libera (o app ainda confere o plano);
-//   teste: so depois da 1a venda; antes, o item do menu nao existe;
-//   essencial: fechado (os 14 dias de quem usou entram na B2).
+//   teste: so quando a equipe liberou a loja (fase 'teste'); sem isso,
+//   fase 'teste_fechado' e liberado false (o app antigo le so `liberado`);
+//   essencial: fechado (os 15 dias entram pela waEssencial).
 function liberacaoDe(empresa) {
   const porPlano = empresa.origem === 'plano' || empresa.origem === 'addon' || empresa.origem === 'vertical';
-  const liberado = porPlano || (empresa.origem === 'teste' && empresa.primeiraVenda) || empresa.origem === 'bonus';
+  const liberado = porPlano || (empresa.origem === 'teste' && empresa.liberadaPelaEquipe === true) || empresa.origem === 'bonus';
   let fase = 'fechado';
   if (porPlano) fase = 'plano';
   else if (empresa.origem === 'bonus') fase = 'bonus';
-  else if (empresa.origem === 'teste') fase = empresa.primeiraVenda ? 'teste' : 'teste_aguardando_venda';
+  else if (empresa.origem === 'teste') fase = empresa.liberadaPelaEquipe === true ? 'teste' : 'teste_fechado';
   else if (empresa.encerrada) fase = 'encerrado';
   return {
     liberado, fase, teste_ate: empresa.testeAte || null, bonus_ate: empresa.bonusFim || null,
@@ -325,11 +344,11 @@ function montarSaldo(bucket, empresa, linhas, periodo, renovaEm) {
   const totalFranquia = franquiaTotal(bucket, empresa);
   if (totalFranquia > 0) pushFonte('franquia', totalFranquia, renovaEm);
 
-  // O saldo do teste so conta enquanto a loja esta em teste E ja vendeu.
+  // O saldo do teste so conta enquanto a loja esta em teste E a equipe liberou.
   // Assinou o Negocio: vale a franquia do plano; o que sobrou do teste nao
   // acompanha (e nunca vira saldo de quem so e Essencial). Os 14 dias so
   // existem depois de concedidos (o job grava o credito).
-  const noTeste = empresa.origem === 'teste' && empresa.primeiraVenda;
+  const noTeste = empresa.origem === 'teste' && empresa.liberadaPelaEquipe === true;
   const concedido = linhas.some((x) => x.bucket === bucket && x.kind === 'boas_vindas' && x.grupo === grupoAtual);
   const creditoBV = (noTeste || empresa.origem === 'bonus') ? soma('boas_vindas', 'boas_vindas') : 0;
   // Ainda nao gravado no livro-razao: aparece como disponivel (o reservar grava).
@@ -396,6 +415,20 @@ async function lerLiberacao(companyId, { agora = new Date(), runner = db } = {})
   }
 }
 
+// Teste NAO liberado pela equipe (fase 'teste_fechado'): nada pago nem
+// automatico sai, nem as origens FORA_DO_SALDO (que nao passam pelo reservar).
+// Nunca lanca; na duvida, false (nao muda o que ja funciona). Sem a trava
+// WA_SALDO_ATIVO, sempre false.
+async function testeFechado(companyId, { agora = new Date(), runner = db } = {}) {
+  if (!ativo() || isento(companyId)) return false;
+  try {
+    const e = await lerEmpresa(runner, companyId, agora);
+    return e.origem === 'teste' && e.liberadaPelaEquipe !== true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function restante(companyId, bucket, opts) {
   const s = await getSaldos(companyId, opts);
   return s.saldos[bucket].restante;
@@ -449,9 +482,9 @@ async function reservar(runner, { companyId, bucket, refKey, outboxId = null, co
       return recusa('NUMERO_EM_ATENCAO', { motivo: empresa.motivoAtencao });
     }
 
-    // Saldo do teste: grava uma vez (ref_key unico por saldo), so depois da
-    // 1a venda. Antes dela, sem fonte nenhuma: SALDO_ESGOTADO.
-    if (empresa.origem === 'teste' && empresa.primeiraVenda && SALDO_TESTE[bucket] > 0) {
+    // Saldo do teste: grava uma vez (ref_key unico por saldo), so com a
+    // liberacao da equipe. Sem ela, sem fonte nenhuma: SALDO_ESGOTADO.
+    if (empresa.origem === 'teste' && empresa.liberadaPelaEquipe === true && SALDO_TESTE[bucket] > 0) {
       await runner.query(
         `INSERT INTO wa_saldo_lancamentos (company_id, bucket, kind, fonte, qty, ref_key, meta)
          VALUES ($1, $2, 'boas_vindas', 'boas_vindas', $3, $4, $5)
@@ -572,6 +605,6 @@ async function devolver({ outboxId = null, companyId = null, refKey = null } = {
 
 module.exports = {
   BUCKETS, FRANQUIA_MENSAL, BOAS_VINDAS, SALDO_TESTE, SALDO_BONUS14, GRUPO_BONUS, lerEssencial, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
-  ativo, isento, emTeste, testeVencido, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
+  ativo, isento, testeFechado, overrideWhatsapp, emTeste, testeVencido, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
   getSaldos, lerEmpresa, restante, reservar, reservarAvulso, devolver,
 };
