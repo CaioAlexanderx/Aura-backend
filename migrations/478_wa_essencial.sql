@@ -1,5 +1,5 @@
 -- ============================================================
--- 477 — WhatsApp no Essencial: 14 dias para quem usou (28/11/2026)
+-- 478 — WhatsApp no Essencial: 14 dias para quem usou (28/11/2026)
 --
 -- Estrategia de planos aprovada pelo Caio: quem assinou o Essencial e "usou"
 -- o WhatsApp no teste (ligou o numero e trocou ao menos 1 mensagem pela Aura)

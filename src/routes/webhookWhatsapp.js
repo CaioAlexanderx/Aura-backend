@@ -344,7 +344,13 @@ router.post('/', async (req, res) => {
         // Handle incoming messages
         const messages = value.messages || [];
         for (const msg of messages) {
-          if (!companyId || adormecida) continue;
+          if (!companyId) continue;
+          // Loja adormecida: so o opt-out ("parar"/"sair") ainda vale; o resto e descartado.
+          if (adormecida) {
+            await waOutbox.registrarOptOutSomente(companyId, msg.from, msg.text?.body)
+              .catch((e) => console.error('[WA-WEBHOOK] opt-out (adormecida) error:', e.message));
+            continue;
+          }
           // Hub (375): mensagem para o número da Aura vira conversa do hub.
           // Fica FORA de wa_contacts/consentimento de propósito: "cancelar"
           // e "parar" em atendimento são assunto de suporte, não opt-out.

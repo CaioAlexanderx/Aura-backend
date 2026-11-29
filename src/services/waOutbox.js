@@ -146,7 +146,15 @@ async function isTemplateApproved(companyId, name, language) {
 // Meta, migration 309). Com a marca, nada é enfileirado como pendente e o
 // saldo não é reservado (28/11/2026). Mesma consulta da pausa (mesma
 // âncora) para não somar uma ida ao banco por item.
+// Loja ADORMECIDA (fim dos 14 dias do Essencial, services/waEssencial): nada sai
+// pela Aura, nem origem FORA_DO_SALDO. Vira PAUSADO (motivoDaGuarda). So consulta
+// com WA_SALDO_ATIVO ligado.
+async function lojaAdormecida(companyId) {
+  return require('./waEssencial').estaAdormecida(companyId);
+}
+
 async function loadGuardaDaConexao(companyId) {
+  if (await lojaAdormecida(companyId)) return 'LOJA_ADORMECIDA';
   try {
     const { rows } = await db.query(
       `-- wa:guard-paused
@@ -168,6 +176,7 @@ function motivoDaGuarda(g) {
 }
 
 async function loadPauseReason(companyId) {
+  if (await lojaAdormecida(companyId)) return 'LOJA_ADORMECIDA';
   try {
     const { rows } = await db.query(
       `-- wa:guard-paused
@@ -491,6 +500,14 @@ async function touchInbound(companyId, phone, textBody) {
     [companyId, p, optIn, optOut]
   );
   return { row: rows[0] || null, opt_out: optOut, opt_in: optIn };
+}
+
+// Loja adormecida: o webhook descarta tudo, MENOS o opt-out do cliente ("parar",
+// "sair"...), que continua valendo. Nao grava mais nada.
+async function registrarOptOutSomente(companyId, phone, textBody) {
+  const txt = String(textBody || '').trim().toLowerCase();
+  if (!OPT_OUT_WORDS.includes(txt)) return null;
+  return touchInbound(companyId, phone, textBody);
 }
 
 // Upsert disparado pelo WEBHOOK a cada echo de mensagem que a PRÓPRIA
@@ -1434,7 +1451,7 @@ module.exports = {
   windowOpenAt,
   // Guardas de custo (Fase 2) — expostas para o GET /whatsapp/preview e
   // para os testes de guarda.
-  dailyCap, perPhoneDailyCap, countToday, isTemplateApproved, loadPauseReason, loadGuardaDaConexao,
+  dailyCap, perPhoneDailyCap, countToday, isTemplateApproved, loadPauseReason, loadGuardaDaConexao, registrarOptOutSomente,
   markContactInvalid, markCompanyPaused, clearRegisteredFlag,
   TEST_DAILY_CAP,
   MAX_ATTEMPTS,
