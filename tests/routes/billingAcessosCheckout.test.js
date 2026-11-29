@@ -21,6 +21,7 @@ jest.mock('../../src/services/asaasClient', () => ({
 
 const request = require('supertest');
 const jwt     = require('jsonwebtoken');
+const { criarPendencias, responder: responderPendencia } = require('../helpers/bancoDePendencias');
 
 const WEBHOOK_SECRET = 'segredo-webhook-p106';
 let app, db, asaas;
@@ -56,7 +57,7 @@ const cupom = (extra = {}) => ({
 
 // passes: [{ qty, status, applied }]
 function bancoDeMentira({ company = empresa(), passes = [], codes = {}, falharTemporada = null } = {}) {
-  const estado = { company: { ...company }, passes: passes.map((p) => ({ ...p })), audit: [], logs: [], calls: [] };
+  const estado = { company: { ...company }, passes: passes.map((p) => ({ ...p })), audit: [], logs: [], calls: [], pend: criarPendencias() };
   const temporadaAtiva = () => estado.passes
     .filter((p) => p.status === 'ativo' && p.applied).reduce((s, p) => s + p.qty, 0);
 
@@ -64,6 +65,8 @@ function bancoDeMentira({ company = empresa(), passes = [], codes = {}, falharTe
     const s = sql.replace(/\s+/g, ' ').trim();
     estado.calls.push({ sql: s, params });
     const c = estado.company;
+    const dePendencia = responderPendencia(estado.pend, s, params, c);
+    if (dePendencia) return dePendencia;
     if (s.includes('AS role')) return { rows: [{ role: 'owner' }] };
     if (s.includes('SELECT * FROM companies WHERE id')) return { rows: [{ ...c }] };
     if (s.includes('SELECT * FROM users WHERE id')) return { rows: [{ id: 'u1', email: 'dona@loja.com', full_name: 'Dona' }] };
@@ -226,7 +229,7 @@ describe('sem extra_seats o checkout é o de hoje', () => {
     expect(res.body).not.toHaveProperty('season_extra_seats');
     const [, , assinatura] = asaasCalls('POST', '/subscriptions')[0];
     expect(assinatura.value).toBe(esperado);
-    expect(estado.calls.some((c) => c.sql.includes('pending_extra_seats'))).toBe(false);
+    expect(estado.calls.some((c) => c.sql.includes('pending_extra_seats') && !c.sql.includes('AND ((pending_extra_seats_subscription_id'))).toBe(false);
     expect(estado.calls.some((c) => c.sql.includes('seat_passes'))).toBe(false);
     expect(estado.company.extra_seats_granted).toBe(granted);
   });
@@ -243,14 +246,24 @@ describe('sem extra_seats o checkout é o de hoje', () => {
     expect(res.body).not.toHaveProperty('charged_extra_seats');
   });
 
-  test('assinar de novo sem extra_seats limpa a pendência de uma assinatura apagada', async () => {
-    const estado = bancoDeMentira({ company: empresa({ pending_extra_seats: 4, pending_extra_seats_subscription_id: 'sub_velha' }) });
+  test('E3: assinar de novo sem extra_seats nao mexe na pendencia da assinatura que segue viva; ao pagar, a da antiga e limpa', async () => {
+    const estado = bancoDeMentira({ company: empresa({
+      asaas_subscription_id: 'sub_velha', billing_status: 'active',
+      pending_extra_seats: 4, pending_extra_seats_subscription_id: 'sub_velha',
+    }) });
     asaasDeMentira();
     const res = await subscribe({ plan: 'essencial', cycle: 'monthly', billing_type: 'PIX' });
     expect(res.status).toBe(201);
     expect(res.body.value).toBe(89);
+    // a antiga continua valendo e a escolha dela tambem
+    expect(estado.company.asaas_subscription_id).toBe('sub_velha');
+    expect(estado.company.pending_extra_seats).toBe(4);
+    expect(asaasCalls('DELETE', '/subscriptions/sub_velha')).toHaveLength(0);
+
+    await webhook('PAYMENT_RECEIVED', pagamento({ id: 'pay_pix_1', subscription: 'sub_1', value: 89 }));
+    expect(estado.company.asaas_subscription_id).toBe('sub_1');
     expect(estado.company.pending_extra_seats).toBeNull();
-    expect(estado.company.pending_extra_seats_subscription_id).toBeNull();
+    expect(asaasCalls('DELETE', '/subscriptions/sub_velha')).toHaveLength(1);
   });
 });
 
@@ -401,9 +414,15 @@ describe('os acessos só liberam com o pagamento confirmado', () => {
     const estado = bancoDeMentira();
     asaasDeMentira();
     await subscribe({ plan: 'negocio', cycle: 'monthly', billing_type: 'PIX', extra_seats: 2 });
+    const antes = estado.company.billing_status;
     await webhook('PAYMENT_OVERDUE', pagamento({ status: 'OVERDUE', paymentDate: null }));
     expect(estado.company.extra_seats_granted).toBe(0);
-    expect(estado.company.pending_extra_seats).toBe(2);
+    // E3: o Pix vencido sem pagar encerra a pendencia da troca (e a escolha dos acessos
+    // que dependia dela); a loja nao vira 'overdue' nem muda de plano.
+    expect(estado.company.pending_extra_seats).toBeNull();
+    expect(estado.company.billing_status).toBe(antes);
+    expect(estado.company.plan).toBe('essencial');
+    expect(asaasCalls('DELETE', '/subscriptions/sub_1')).toHaveLength(1);
   });
 });
 
@@ -489,9 +508,18 @@ describe('loja com assinatura ativa e em dia', () => {
     const res = await subscribe({ plan: 'expansao', cycle: 'monthly', billing_type: 'PIX', extra_seats: 2 });
     expect(res.status).toBe(201);
     expect(res.body.value).toBe(307);
-    expect(asaasCalls('DELETE', '/subscriptions/sub_ativa')).toHaveLength(1);
+    // E3: a assinatura ativa segue viva e a loja no plano atual ate o pagamento.
+    expect(asaasCalls('DELETE', '/subscriptions/sub_ativa')).toHaveLength(0);
+    expect(estado.company.plan).toBe('negocio');
+    expect(estado.company.asaas_subscription_id).toBe('sub_ativa');
     expect(estado.company.extra_seats_granted).toBe(1);
     expect(estado.company.pending_extra_seats).toBe(2);
+
+    await webhook('PAYMENT_RECEIVED', pagamento({ value: 307 }));
+    expect(estado.company.plan).toBe('expansao');
+    expect(estado.company.asaas_subscription_id).toBe('sub_1');
+    expect(asaasCalls('DELETE', '/subscriptions/sub_ativa')).toHaveLength(1);
+    expect(estado.company.extra_seats_granted).toBe(2);
   });
 
   test('sem extra_seats a loja ativa assina como hoje', async () => {

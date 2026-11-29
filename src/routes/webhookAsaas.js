@@ -152,6 +152,7 @@ const appNotifications = require('../services/appNotifications');
 const cobrancaAssinatura = require('../services/cobrancaAssinatura');
 const assinaturasAsaas = require('../services/assinaturasAsaas');
 const acessosPendentes = require('../services/acessosPendentes');
+const planoPendente = require('../services/planoPendente');
 
 const ASAAS_WEBHOOK_TOKEN = process.env.ASAAS_WEBHOOK_SECRET;
 
@@ -617,6 +618,29 @@ router.post('/', async function(req, res) {
     // numa loja.
     if (DEDUPE_EVENTS[event] && await alreadyLogged(event, payment.id, true)) return duplicado();
 
+    // ── E3 (29/11/2026): cobranca de uma troca de plano PENDENTE ───────
+    // O Pix (ou cartao em analise) gerado no /subscribe nao mudou a loja; so o
+    // pagamento confirmado grava plano/ciclo/assinatura (planoPendente.promover)
+    // e o fluxo abaixo segue como sempre (billing_status, datas, filiais). Pix
+    // vencido sem pagar encerra a pendencia: nao e atraso de ninguem, nao toca
+    // companies nem o espelho de cobrancas. Pagamento da assinatura ANTIGA nao
+    // casa com a pendencia e segue o caminho normal sem promover nada.
+    var trocaDePlano = null;
+    if (!isNeutral && (isPaid || newStatus === 'overdue')) {
+      var cobrancaDaTroca = await planoPendente.acharDaCobranca(company.id, payment);
+      if (cobrancaDaTroca && isPaid) {
+        trocaDePlano = await planoPendente.promover({ company: company, payment: payment });
+      } else if (cobrancaDaTroca) {
+        await planoPendente.encerrarSeVencida(cobrancaDaTroca, 'nao_pago');
+        await logWebhookEvent(company.id, event, payment);
+        console.log('[WEBHOOK] Company ' + company.id + ' — Pix da troca de plano vencido sem pagamento (' + payment.id +
+          '): pendencia encerrada, plano e billing_status preservados em ' + prevStatus);
+        return res.status(200).json({
+          received: true, handled: true, status_changed: false, status: prevStatus, pending_change_closed: true,
+        });
+      }
+    }
+
     // ── Evento neutro: audita e sai SEM tocar em companies ────
     // PAYMENT_DELETED cai aqui. Apagar uma cobranca no Asaas nao diz nada
     // sobre a saude da assinatura do cliente.
@@ -778,6 +802,7 @@ router.post('/', async function(req, res) {
       next_billing_date: nextDue,
       propagated_to_children: propagated,
     };
+    if (trocaDePlano) corpo.plan_change_applied = trocaDePlano.aplicada.plano;
     if (acessosLiberados && acessosLiberados.aplicado) {
       corpo.extra_seats_applied = acessosLiberados.extra_seats_granted;
     }

@@ -150,7 +150,29 @@ async function datasDoAtraso({ db, companyId, billingStatus, now = Date.now() })
       const venc = r && r.rows && r.rows[0] && r.rows[0].venc;
       if (venc && DATA_RE.test(venc) && venc < hoje) desde = venc;
     }
-    return datasDaPausa(desde && DATA_RE.test(desde) ? desde : null);
+    const desdeOk = desde && DATA_RE.test(desde) ? desde : null;
+    if (!desdeOk) return datasDaPausa(null);
+    // E3 (29/11/2026): a carencia dos dias 7 e 14 e de quem ja pagou pelo
+    // menos uma vez. Quem nunca pagou (a cobranca vencida e a da primeira
+    // assinatura) segue a regra do trial: sem datas de pausa, o app trata como
+    // trial vencido. So o "nunca pagou" explicito tira a carencia; qualquer
+    // duvida (consulta falhou, linha ausente) mantem o comportamento de antes.
+    try {
+      const r = await db.query(
+        `SELECT (p.last_payment_date IS NOT NULL) AS pagou
+           FROM companies c
+           JOIN companies p ON p.id = COALESCE(c.billing_owner_company_id, c.id)
+          WHERE c.id = $1`,
+        [companyId]
+      );
+      const linha = r && r.rows && r.rows[0];
+      if (linha && linha.pagou === false) {
+        return { ...datasDaPausa(null), billing_overdue_since: desdeOk };
+      }
+    } catch (err) {
+      console.error('[cobrancaAssinatura] carencia: pagamento anterior nao conferido: ' + (err && err.message));
+    }
+    return datasDaPausa(desdeOk);
   } catch (err) {
     console.error('[cobrancaAssinatura] datas do atraso falharam: ' + (err && err.message));
     return datasDaPausa(null);

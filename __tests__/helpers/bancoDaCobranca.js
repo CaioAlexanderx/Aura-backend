@@ -163,6 +163,12 @@ function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAnt
       const datas = b.cobrancas.filter((c) => c.company_id === pagadora && c.status === 'OVERDUE').map((c) => c.due_date).sort();
       return { rows: [{ desde: datas[0] || null }] };
     }
+    if (s.includes('AS pagou')) {
+      // E3: so last_payment_date null EXPLICITO conta como "nunca pagou".
+      const e = b.empresas.find((x) => x.id === p[0]);
+      const pagadora = e && b.empresas.find((x) => x.id === (e.billing_owner_company_id || e.id));
+      return { rows: pagadora ? [{ pagou: pagadora.last_payment_date !== null }] : [] };
+    }
     if (s.includes('JOIN companies p ON p.id = COALESCE(c.billing_owner_company_id, c.id)')) {
       const e = b.empresas.find((x) => x.id === p[0]);
       const pagadora = e && b.empresas.find((x) => x.id === (e.billing_owner_company_id || e.id));
