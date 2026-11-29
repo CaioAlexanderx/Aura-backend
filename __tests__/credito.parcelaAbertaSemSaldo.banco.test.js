@@ -143,14 +143,16 @@ describe('parcela aberta acima do saldo do razão', () => {
   test('1. a lista de em aberto traz quem tem parcela aberta mesmo com saldo <= 0', async () => {
     const { rows } = await listBalanceRows(client, companyId, { onlyOpen: true });
 
+    // 28/11/2026: `balance` e a CONTA do cliente (customer_credit_conta):
+    // razao (-140) + o que as parcelas cobram acima dele (652,50 - 130).
     const j = porId(rows, saldoNegativo);
     expect(j).toBeDefined();
-    expect(Number(j.balance)).toBe(-140);
+    expect(Number(j.balance)).toBe(382.5);
     expect(Number(j.open_installments)).toBe(588.75);
 
     const r = porId(rows, semRazao);
     expect(r).toBeDefined();
-    expect(Number(r.balance)).toBe(0);
+    expect(Number(r.balance)).toBe(694.44); // conta: so parcelas, nenhum razao
     expect(Number(r.open_installments)).toBe(694.44);
 
     const s = porId(rows, sadio);
