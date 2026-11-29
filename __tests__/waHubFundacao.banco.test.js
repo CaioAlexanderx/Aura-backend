@@ -319,7 +319,7 @@ describe('2. nada pago sai', () => {
     expect(l.rows[0].status).toBe('pending');
     expect(Number(l.rows[0].attempts || 0)).toBe(0);
     expect(l.rows[0].last_error).toMatch(/^SALDO_INDISPONIVEL/);
-    await q(`UPDATE wa_outbox SET status = 'cancelled' WHERE id = $1`, [id]);
+    await q(`UPDATE wa_outbox SET status = 'skipped' WHERE id = $1`, [id]);
   });
 
   test('despacho: dojo e conta da equipe seguem enviando por modelo', async () => {
@@ -526,7 +526,7 @@ describe('4. reply e send: recusa sincrona, sem marcar a conversa', () => {
   });
 
   test('com folga: 200, entra na fila e traz o contador; o despacho conta uma vez e devolve quando a Meta recusa', async () => {
-    await q(`UPDATE wa_outbox SET status = 'cancelled' WHERE company_id = $1`, [ID.ctNeg]);
+    await q(`UPDATE wa_outbox SET status = 'skipped' WHERE company_id = $1`, [ID.ctNeg]);
     await poeQtd(100);
     const r = await request(app).post(`/companies/${ID.ctNeg}/hub/conversations/${conv}/reply`).send({ text: 'com folga' });
     expect(r.status).toBe(200);
