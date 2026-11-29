@@ -49,6 +49,9 @@ const addons = require('../src/services/addons');
 
 const COMPANY = 'company-uuid-guardas';
 
+// E1a: a loja destes testes tem o envio pago liberado (a recusa do envio pago tem teste proprio).
+jest.spyOn(require('../src/services/waSaldo'), 'pagoLiberado').mockResolvedValue(true);
+
 const token = jwt.sign(
   { id: 'user-admin', role: 'admin', plan: 'essencial' },
   'aura-test-secret-2026', { expiresIn: '1h' }

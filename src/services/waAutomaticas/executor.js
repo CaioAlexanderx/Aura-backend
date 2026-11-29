@@ -153,7 +153,15 @@ async function optouts(companyId, cands) {
 
 // ── envio ───────────────────────────────────────────────────
 // Parou de caber: o laço termina na primeira recusa de saldo.
-const RECUSAS_QUE_PARAM = new Set(['SALDO_ESGOTADO', 'NUMERO_EM_ATENCAO', 'SALDO_INDISPONIVEL', 'LIMITE_MARKETING']);
+// Teste sem a liberacao da equipe: null = pode. Nunca lanca (sem o modulo de saldo, deixa passar).
+async function bloqueioPago(companyId) {
+  try {
+    const w = require('../waSaldo');
+    return typeof w.bloqueioDeEnvioPago === 'function' ? await w.bloqueioDeEnvioPago(companyId) : null;
+  } catch (_) { return null; }
+}
+
+const RECUSAS_QUE_PARAM = new Set(['ENVIO_PAGO_INDISPONIVEL', 'SALDO_ESGOTADO', 'NUMERO_EM_ATENCAO', 'SALDO_INDISPONIVEL', 'LIMITE_MARKETING']);
 
 async function enfileirar({ companyId, cliente, modeloKey, valores, sourceType, dedupeKey, customerId }) {
   const m = await modelosStore.resolverParaEnvio(companyId, modeloKey);
@@ -362,6 +370,10 @@ async function rodar(companyId, key, { hoje = publico.hojeBRT(), segmento = null
   // entra na fila e nenhum saldo é reservado até a loja reconectar.
   if (await waOutbox.loadGuardaDaConexao(companyId) === 'PRECISA_RECONECTAR') {
     return { enfileiradas: 0, guardadas: 0, puladas: {}, parou_por: 'PRECISA_RECONECTAR' };
+  }
+  // Teste sem a liberacao da equipe: as automaticas ja ligadas nao disparam (a configuracao fica).
+  if (await bloqueioPago(companyId)) {
+    return { enfileiradas: 0, guardadas: 0, puladas: {}, parou_por: 'ENVIO_PAGO_INDISPONIVEL' };
   }
   const config = auto.normalizarConfig(key, linha && linha.config, segmento ? { segmento } : null);
   const loja = await mkt.loadStoreName(companyId);

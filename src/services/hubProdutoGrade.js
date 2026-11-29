@@ -26,6 +26,7 @@
 const db = require('../config/database');
 const wa = require('./whatsapp');
 const envio = require('./hubWhatsappEnvio');
+const waRespostas = require('./waRespostas');
 const { productVisibilityWhere } = require('../utils/companyGroup');
 const { camposDoProduto, camposDaVariante, colunasPromo, colunasPromoNulas, comColunasPromo } = require('./precoEfetivo');
 const { lerReservasSemFalhar, reservadoDaVariante } = require('./reservaDoPedido');
@@ -359,9 +360,16 @@ async function enviarProdutoGrade({ companyId, conversationId, userId, dados = {
 
   const preco = cor ? cor.preco : grade.produto.preco;
   const legenda = legendaDaGrade({ nome: grade.produto.nome, cor: cor && cor.nome, preco, tamanhos: doTexto, mais: oferta ? oferta.mais : 0 });
-  const post = (corpo) => wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
-    messaging_product: 'whatsapp', to: phone, ...corpo,
-  });
+  // Contador de respostas (E1a): cada mensagem da Meta conta 1; as N saem com a vaga reservada ANTES
+  // (tudo ou nada) e as que nao sairam voltam (waRespostas.comVaga).
+  let vagaAtual = null;
+  const post = async (corpo) => {
+    const r = await wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
+      messaging_product: 'whatsapp', to: phone, ...corpo,
+    });
+    if (vagaAtual) vagaAtual.confirmar();
+    return r;
+  };
 
   // Uma bolha só: foto no cabeçalho dos botões + legenda e pergunta no corpo (até 3
   // tamanhos e 1024 caracteres). Lista (acima de 3) não aceita foto no cabeçalho, e
@@ -369,42 +377,48 @@ async function enviarProdutoGrade({ companyId, conversationId, userId, dados = {
   const corpoUnico = `${legenda}
 
 ${PERGUNTA}`;
-  if (perguntar && fotos.length && cabeEmBotoes(oferta.ofertados) && corpoUnico.length <= MAX_CORPO_INTERATIVO) {
-    for (let i = 1; i < fotos.length; i++) await post({ type: 'image', image: { link: fotos[i] } });
-    const p = montarPergunta(grade.produto.id, oferta.ofertados, { foto: fotos[0], corpo: corpoUnico });
-    const wamid = envio.wamidDe(await post(p.graph));
-    await gravarCartao({
-      companyId, conversationId, userId, wamid, legenda, grade, cor, preco, tamanhos, fotos,
-      extra: { pergunta: true, formato: p.formato, opcoes: p.opcoes },
-    });
-    return { ok: true, wamid, content: legenda };
-  }
-
-  // Fotos (a 1ª leva a legenda) ou, sem foto, só o texto.
-  let primeira = null;
-  if (fotos.length) {
-    for (let i = 0; i < fotos.length; i++) {
-      const resp = await post({ type: 'image', image: i === 0 ? { link: fotos[i], caption: legenda } : { link: fotos[i] } });
-      if (i === 0) {
-        primeira = envio.wamidDe(resp);
-        await gravarCartao({ companyId, conversationId, userId, wamid: primeira, legenda, grade, cor, preco, tamanhos, fotos });
-      }
+  const emBotoes = perguntar && fotos.length > 0 && cabeEmBotoes(oferta.ofertados) && corpoUnico.length <= MAX_CORPO_INTERATIVO;
+  const totalMensagens = emBotoes ? fotos.length : Math.max(fotos.length, 1) + (perguntar ? 1 : 0);
+  const out = await waRespostas.comVaga({ companyId, n: totalMensagens }, async (vaga) => {
+    vagaAtual = vaga;
+    if (emBotoes) {
+      for (let i = 1; i < fotos.length; i++) await post({ type: 'image', image: { link: fotos[i] } });
+      const p = montarPergunta(grade.produto.id, oferta.ofertados, { foto: fotos[0], corpo: corpoUnico });
+      const wamid = envio.wamidDe(await post(p.graph));
+      await gravarCartao({
+        companyId, conversationId, userId, wamid, legenda, grade, cor, preco, tamanhos, fotos,
+        extra: { pergunta: true, formato: p.formato, opcoes: p.opcoes },
+      });
+      return { ok: true, wamid, content: legenda };
     }
-  } else {
-    const resp = await post({ type: 'text', text: { body: legenda, preview_url: false } });
-    primeira = envio.wamidDe(resp);
-    await gravarCartao({ companyId, conversationId, userId, wamid: primeira, legenda, grade, cor, preco, tamanhos, fotos });
-  }
 
-  if (perguntar) {
-    const p = montarPergunta(grade.produto.id, oferta.ofertados);
-    const resp = await post(p.graph);
-    await envio.gravarNaThread({
-      companyId, conversationId, userId, wamid: envio.wamidDe(resp), content: PERGUNTA,
-      metadata: { tipo: 'pergunta_tamanho', formato: p.formato, opcoes: p.opcoes, product_id: grade.produto.id },
-    });
-  }
-  return { ok: true, wamid: primeira, content: legenda };
+    // Fotos (a 1ª leva a legenda) ou, sem foto, só o texto.
+    let primeira = null;
+    if (fotos.length) {
+      for (let i = 0; i < fotos.length; i++) {
+        const resp = await post({ type: 'image', image: i === 0 ? { link: fotos[i], caption: legenda } : { link: fotos[i] } });
+        if (i === 0) {
+          primeira = envio.wamidDe(resp);
+          await gravarCartao({ companyId, conversationId, userId, wamid: primeira, legenda, grade, cor, preco, tamanhos, fotos });
+        }
+      }
+    } else {
+      const resp = await post({ type: 'text', text: { body: legenda, preview_url: false } });
+      primeira = envio.wamidDe(resp);
+      await gravarCartao({ companyId, conversationId, userId, wamid: primeira, legenda, grade, cor, preco, tamanhos, fotos });
+    }
+
+    if (perguntar) {
+      const p = montarPergunta(grade.produto.id, oferta.ofertados);
+      const resp = await post(p.graph);
+      await envio.gravarNaThread({
+        companyId, conversationId, userId, wamid: envio.wamidDe(resp), content: PERGUNTA,
+        metadata: { tipo: 'pergunta_tamanho', formato: p.formato, opcoes: p.opcoes, product_id: grade.produto.id },
+      });
+    }
+    return { ok: true, wamid: primeira, content: legenda };
+  });
+  return { ...out, respostas: await waRespostas.resumo(companyId) };
 }
 
 // Cartão da thread: a grade inteira, com disponivel:false no tamanho sem peça.
@@ -679,7 +693,7 @@ async function reservarEPix({
 }) {
   if (!pedidoLiberado) throw erro('PEDIDO_NAO_LIBERADO', 'A reserva de peças ainda não está liberada para esta loja.', 403);
   // Conversa fechada, pausa, número recusado: nada é gravado.
-  const { conv, creds, phone } = await envio.prepararEnvio(companyId, conversationId);
+  const { conv, creds, phone } = await envio.prepararEnvio(companyId, conversationId, 2);
 
   let sug = null;
   let mensagemId = null;
@@ -792,25 +806,36 @@ async function enviarReservaEPix({
 }) {
   // I: a quantidade gravada é a do pedido de fato (não a do corpo da requisição).
   const qtdReal = quantidadeDoPedido(pedido, quantidade);
-  const post = (corpo) => wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
-    messaging_product: 'whatsapp', to: phone, ...corpo,
-  });
+  // Contador de respostas (E1a): as 2 mensagens (texto e codigo Pix) saem com 2 vagas reservadas juntas.
+  let vagaAtual = null;
+  const post = async (corpo) => {
+    const r = await wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
+      messaging_product: 'whatsapp', to: phone, ...corpo,
+    });
+    if (vagaAtual) vagaAtual.confirmar();
+    return r;
+  };
   const intro = `Separei ${nome}${rotuloVariante ? ` (${rotuloVariante})` : ''} pra você. Total ${reais(total)}. `
     + 'Copie o código da próxima mensagem e cole no app do seu banco, em Pix > Pix copia e cola.';
-  const r1 = await post({ type: 'text', text: { body: intro, preview_url: false } });
-  await envio.gravarNaThread({
-    companyId, conversationId, userId, wamid: envio.wamidDe(r1), content: intro,
-    metadata: { tipo: 'reserva', order_id: pedido.id, order_number: pedido.order_number, product_id: productId, variant_id: variantId, quantidade: qtdReal, total },
-  });
-  const codigo = pix.metadata.cartao.codigo;
-  const r2 = await post({ type: 'text', text: { body: codigo, preview_url: false } });
-  await envio.gravarNaThread({
-    companyId, conversationId, userId, wamid: envio.wamidDe(r2), content: codigo,
-    metadata: { ...pix.metadata, order_id: pedido.id },
+  const { r1 } = await waRespostas.comVaga({ companyId, n: 2 }, async (vaga) => {
+    vagaAtual = vaga;
+    const r1 = await post({ type: 'text', text: { body: intro, preview_url: false } });
+    await envio.gravarNaThread({
+      companyId, conversationId, userId, wamid: envio.wamidDe(r1), content: intro,
+      metadata: { tipo: 'reserva', order_id: pedido.id, order_number: pedido.order_number, product_id: productId, variant_id: variantId, quantidade: qtdReal, total },
+    });
+    const codigo = pix.metadata.cartao.codigo;
+    const r2 = await post({ type: 'text', text: { body: codigo, preview_url: false } });
+    await envio.gravarNaThread({
+      companyId, conversationId, userId, wamid: envio.wamidDe(r2), content: codigo,
+      metadata: { ...pix.metadata, order_id: pedido.id },
+    });
+
+    return { r1 };
   });
 
   if (mensagemId) await marcarFeita(companyId, mensagemId, sug, pedido, qtdReal);
-  return { ok: true, order_id: pedido.id, order_number: pedido.order_number, total, wamid: envio.wamidDe(r1) };
+  return { ok: true, order_id: pedido.id, order_number: pedido.order_number, total, wamid: envio.wamidDe(r1), respostas: await waRespostas.resumo(companyId) };
 }
 
 module.exports = {

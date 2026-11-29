@@ -132,7 +132,7 @@ router.post('/', async (req, res) => {
         }
         if (hubTenant) companyId = hubTenant.companyId;
 
-        // Loja ADORMECIDA (fim dos 14 dias do Essencial, services/waEssencial):
+        // Loja ADORMECIDA (fim dos 15 dias do Essencial, services/waEssencial):
         // a Aura nao guarda mensagem nova nem eco. O numero segue no celular
         // da lojista; status de envio e de modelo continuam sendo tratados.
         const adormecida = !!companyId && !hubTenant && await waEssencial.estaAdormecida(companyId);

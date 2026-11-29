@@ -1,6 +1,11 @@
 // ============================================================
 // AURA — SALDO DO WHATSAPP (tela nova, 26/11/2026)
 //
+// E1a (29/11/2026): o teste e os 15 dias do Essencial NAO tem saldo (hub inteiro, nenhuma
+// mensagem paga). Template (mensagem paga) so sai para quem tem `pagoLiberado` (dojo/federacao,
+// a propria Aura e a conta da equipe), com ou sem WA_SALDO_ATIVO. O saldo abaixo vale para quem tem
+// franquia que renova (plano, add-on pago, dojo).
+//
 // Tres saldos com limite RIGIDO. Cada mensagem que custa dinheiro sai de
 // um deles; sem saldo, nada entra na fila:
 //
@@ -31,16 +36,8 @@ const FUSO = 'America/Sao_Paulo';
 
 // Franquia que RENOVA todo mes: Negocio e Essencial com o add-on.
 const FRANQUIA_MENSAL = { novidades: 10, avisos: 100, aurinha: 80 };
-// Saldo do TESTE (trial), uma vez so, sem renovar, so quando a EQUIPE liberou
-// a loja (module_overrides.whatsapp === true; 29/11/2026): 20 avisos e 5
-// novidades. Teste sem a liberacao fica fechado e sem saldo. Sem Aurinha na v1. Substitui o pacote de boas-vindas 30/10/50 do Essencial.
-// Se a loja assina o Negocio, passa na hora para a franquia do Negocio.
-const SALDO_TESTE = { novidades: 5, avisos: 20, aurinha: 0 };
-// Compat: o nome antigo segue exportado, agora com o saldo do teste.
-const BOAS_VINDAS = SALDO_TESTE;
-// 14 dias do Essencial que usou no teste: 50 avisos e 5 novidades, uma vez.
-const SALDO_BONUS14 = { novidades: 5, avisos: 50, aurinha: 0 };
-const GRUPO_BONUS = 'bonus14';
+// O teste e os 15 dias do Essencial NAO tem saldo (E1a, 29/11/2026): sao o hub inteiro, sem
+// mensagem paga. Saldo so existe para quem tem franquia que renova (plano, add-on, dojo).
 // Pacotes (precos em centavos). Numero fechado no codigo: e PRECO.
 const PACOTES = {
   novidades: { qty: 100, preco_centavos: 6900 },
@@ -141,14 +138,23 @@ function fimDoTeste(r) {
   return new Date(t + DIAS_TESTE_SEM_DATA * 86400000);
 }
 
+// So sai do teste quem PAGOU: billing_status 'active', ou 'overdue' de quem ja pagou alguma vez
+// (last_payment_date). Gerar o Pix (pending) ou usar cupom de dias gratis (trial com assinatura)
+// NAO tira a loja do teste: a assinatura sozinha nao prova pagamento (29/11/2026).
+function jaPagou(r) {
+  const st = String(r.billing_status || '').toLowerCase();
+  if (st === 'active') return true;
+  // overdue/pending COM pagamento anterior = pagante (atrasado, ou trocando de forma/plano); sem pagamento, nao.
+  return (st === 'overdue' || st === 'pending') && !!r.last_payment_date;
+}
+
 function emTeste(r, agora = new Date()) {
   const fim = fimDoTeste(r);
   if (!fim) return false;
   if (!(fim > agora)) return false;
-  if (r.asaas_subscription_id) return false;
   // Sandbox (Aura QA) e equipe nao entram no saldo do teste: seguem pelo plano.
   if (r.is_sandbox === true || r.dono_staff === true) return false;
-  return String(r.billing_status || '').toLowerCase() !== 'active';
+  return !jaPagou(r);
 }
 
 // Teste VENCIDO (28/11/2026, decisao da Nina): so quem tem billing_status
@@ -156,10 +162,13 @@ function emTeste(r, agora = new Date()) {
 // Ficam como estao: active, overdue, valor personalizado, equipe e sandbox.
 // O Caixa segue vendendo (Caixa vivo apos o trial); so o WhatsApp para.
 function testeVencido(r, agora = new Date()) {
-  if (!r || String(r.billing_status || '').toLowerCase() !== 'trial') return false;
+  const st = r ? String(r.billing_status || '').toLowerCase() : '';
+  // 'pending' (Pix gerado) e 'overdue' (Pix que venceu) SEM nenhum pagamento vencem como o trial;
+  // assinatura sozinha nao prova pagamento.
+  if (!['trial', 'pending', 'overdue'].includes(st)) return false;
+  if (r.last_payment_date) return false;
   const fim = fimDoTeste(r);
   if (!fim || !(fim < agora)) return false;
-  if (r.asaas_subscription_id) return false;
   if (r.custom_subscription_value !== null && r.custom_subscription_value !== undefined) return false;
   if (r.is_sandbox === true || r.dono_staff === true) return false;
   return true;
@@ -171,7 +180,7 @@ async function lerEssencial(runner, companyId) {
   try {
     const { rows } = await runner.query(
       `-- wa:essencial-ler
-       SELECT usou_em, bonus_inicio, bonus_fim, adormecida_em FROM wa_essencial WHERE company_id = $1 LIMIT 1`,
+       SELECT bonus_inicio, bonus_fim, adormecida_em FROM wa_essencial WHERE company_id = $1 LIMIT 1`,
       [companyId]
     );
     return rows[0] || null;
@@ -187,7 +196,7 @@ async function lerLinhaDaMatriz(runner, matrizId) {
   const { rows } = await runner.query(
     `-- wa:saldo-matriz
      SELECT c.plan, c.trial_ends_at, c.billing_status, c.asaas_subscription_id,
-            c.custom_subscription_value, c.created_at, c.is_sandbox, to_jsonb(c) -> 'module_overrides' AS module_overrides,
+            c.custom_subscription_value, c.created_at, c.is_sandbox, c.last_payment_date, to_jsonb(c) -> 'module_overrides' AS module_overrides,
             COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false) AS dono_staff,
             EXISTS (SELECT 1 FROM company_addons a
                      WHERE a.company_id = c.id AND a.addon_key = 'whatsapp_auto'
@@ -200,6 +209,27 @@ async function lerLinhaDaMatriz(runner, matrizId) {
   return rows[0] || null;
 }
 
+// Assinatura "em dia" para o bonus dos 15 dias (29/11/2026): billing_status 'active', ou
+// 'overdue' ainda ANTES do dia da pausa das telas (cobrancaAssinatura: vencimento da cobranca
+// OVERDUE mais antiga + 7 dias). Sem a data (falha de leitura), na duvida vale em dia: nao
+// punimos a loja por erro nosso. Qualquer outro status (pending, cancelled, refunded...) = nao.
+// A consulta da carencia usa conexao PROPRIA (o pool), nunca o `runner`: um erro de leitura dentro
+// da transacao do reservar a abortaria. Por isso o parametro `runner` e ignorado.
+async function assinaturaEmDia(_runner, companyId, billingStatus, agora = new Date()) {
+  const st = String(billingStatus || '').toLowerCase();
+  if (st === 'active') return true;
+  if (st !== 'overdue') return false;
+  try {
+    const C = require('./cobrancaAssinatura');
+    const d = await C.datasDoAtraso({ db, companyId, billingStatus: 'overdue', now: agora.getTime() });
+    const pausa = d && d.billing_pause_screens_on;
+    if (!pausa) return true;
+    return C.hojeBrt(agora.getTime()) < pausa;
+  } catch (_) {
+    return true;
+  }
+}
+
 // module_overrides vem por to_jsonb(c): a coluna nasce fora de migrations/ (o CI
 // nao a tem); sem ela o valor e nulo em vez de erro 42703 dentro da transacao.
 async function lerEmpresa(runner, companyId, agora = new Date()) {
@@ -209,6 +239,7 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
             c.wa_marketing_quota, c.wa_quality_rating, c.wa_paused_reason,
             c.trial_ends_at, c.billing_status, c.asaas_subscription_id,
             to_jsonb(c) -> 'module_overrides' AS module_overrides, c.custom_subscription_value, c.is_sandbox, c.wa_coexistence,
+            c.last_payment_date,
             COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false) AS dono_staff,
             EXISTS (SELECT 1 FROM company_addons a
                      WHERE a.company_id = c.id AND a.addon_key = 'whatsapp_auto'
@@ -230,7 +261,7 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
         ...r,
         plan: m.plan, trial_ends_at: m.trial_ends_at, billing_status: m.billing_status,
         asaas_subscription_id: m.asaas_subscription_id, custom_subscription_value: m.custom_subscription_value,
-        created_at: m.created_at,
+        created_at: m.created_at, last_payment_date: m.last_payment_date,
         is_sandbox: r.is_sandbox === true || m.is_sandbox === true,
         dono_staff: r.dono_staff === true || m.dono_staff === true,
         addon: r.addon || m.addon,
@@ -243,17 +274,29 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   const verticais = [r.vertical_active, r.vertical].map((v) => (v ? String(v).toLowerCase() : null));
   const teste = emTeste(r, agora);
   let origem = 'essencial';
+  let testeEncerrado = false;
+  const ehVertical = verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v));
+  // Conta da equipe (dono is_staff, ex.: @getaura.com.br) que nao e sandbox: hub liberado e sem freio.
+  const equipe = r.dono_staff === true && r.is_sandbox !== true;
+  // Troca de plano pendente (billing.js grava o plano novo ja na geracao do Pix, billing 'pending'):
+  // quem estava no bonus dos 15 dias NAO vira Negocio ate pagar; mantem o que tinha (bonus ou fechado).
+  let trocaPendente = false;
+  if (String(r.billing_status || '').toLowerCase() === 'pending' && plan && PLANOS_COM_FRANQUIA.has(plan) && !r.addon) {
+    const e0 = await lerEssencial(runner, companyId);
+    trocaPendente = !!(e0 && e0.bonus_inicio);
+  }
   if (r.addon) origem = 'addon';
   // Dojo/federacao (vertical karate): avaliado ANTES do teste e do teste
   // vencido; fica como hoje, inclusive Dojo com plano Negocio e teste vencido.
-  else if (verticais.some((v) => v && VERTICAIS_COM_FRANQUIA.has(v))) origem = 'vertical';
+  else if (ehVertical) origem = 'vertical';
   else if (teste) origem = 'teste';
-  else if (testeVencido(r, agora)) origem = 'essencial';
+  else if (testeVencido(r, agora)) { origem = 'essencial'; testeEncerrado = true; }
+  else if (trocaPendente) origem = 'essencial';
   else if (plan && PLANOS_COM_FRANQUIA.has(plan)) origem = 'plano';
-  // Liberacao pela equipe (module_overrides.whatsapp): so vale NO TESTE.
+  // module_overrides.whatsapp === false (loja ou matriz) fecha o hub no teste, nos 15 dias e no
+  // Essencial; `true` nao abre nada a mais (o teste ja tem o hub inteiro).
   const waOverride = overrideWhatsapp(r.module_overrides, r.module_overrides_matriz);
-  const liberadaPelaEquipe = origem === 'teste' && waOverride === true;
-  // Essencial pago: tem os 14 dias de quem usou? (consulta a parte, so aqui; o
+  // Essencial pago: tem os 15 dias? (consulta a parte, so aqui; o
   // schema ausente nao derruba as outras lojas)
   let ess = null;
   let origemFinal = origem;
@@ -262,6 +305,11 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
     if (ess && ess.bonus_fim) {
       // `false` da equipe fecha tambem os dias de bonus.
       origemFinal = new Date(ess.bonus_fim) > agora && waOverride !== false ? 'bonus' : 'essencial';
+      // Conta pausada por falta de pagamento (ou cancelada/estornada): o WhatsApp para junto, sem
+      // perder os dias ja concedidos nem adormecer; regularizou dentro do prazo, volta.
+      if (origemFinal === 'bonus' && !trocaPendente && !(await assinaturaEmDia(runner, companyId, r.billing_status, agora))) {
+        origemFinal = 'essencial';
+      }
     }
   }
   const cota = r.wa_marketing_quota === null || r.wa_marketing_quota === undefined
@@ -274,9 +322,13 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
     coexistencia: r.wa_coexistence === true,
     bonusFim: origemFinal === 'bonus' && ess ? new Date(ess.bonus_fim).toISOString() : null,
     encerrada: origem === 'essencial' && !!(ess && ess.bonus_fim) && new Date(ess.bonus_fim) <= agora,
-    // Teste: so abre quando a equipe liberou (module_overrides.whatsapp === true).
-    liberadaPelaEquipe,
     waOverride,
+    equipe,
+    sandbox: r.is_sandbox === true,
+    // Hub liberado e sem freio de respostas: dojo/federacao e conta da equipe (nao sandbox).
+    pagoLiberadoPorConta: !!(r.is_sandbox !== true && (ehVertical || r.dono_staff === true)),
+    // Teste vencido sem pagar: o item some (fase 'encerrado') e a conexao adormece (waEssencial).
+    testeEncerrado,
     testeAte: teste && fimDoTeste(r) ? fimDoTeste(r).toISOString() : null,
     cotaNovidades: Number.isInteger(cota) && cota >= 0 ? cota : null,
     emAtencao: rating === 'YELLOW' || rating === 'RED' || !!r.wa_paused_reason,
@@ -285,22 +337,27 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   };
 }
 
-// Liberacao do WhatsApp para a loja (decidida aqui, no servidor):
-//   plano/addon/vertical: libera (o app ainda confere o plano);
-//   teste: so quando a equipe liberou a loja (fase 'teste'); sem isso,
-//   fase 'teste_fechado' e liberado false (o app antigo le so `liberado`);
-//   essencial: fechado (os 15 dias entram pela waEssencial).
+// Liberacao do WhatsApp para a loja (decidida aqui, no servidor; contrato da E1a, 29/11/2026):
+//   plano    Negocio/Expansao, add-on pago, dojo/federacao, conta da equipe  -> liberado
+//   teste    prazo no futuro e nunca pagou (qualquer plano escolhido)         -> liberado
+//   bonus    Essencial dentro dos 15 dias                                     -> liberado
+//   fechado  Essencial que nunca teve os 15 dias; override false (equipe)     -> fechado
+//   encerrado teste vencido sem pagar, ou 15 dias acabados                    -> fechado
+// `pago_liberado`: so dojo/federacao, AURA_COMPANY_ID e dono da equipe (nao sandbox). Todo o resto
+// (inclui Negocio, add-on e sandbox) nao manda nada pago.
 function liberacaoDe(empresa) {
-  const porPlano = empresa.origem === 'plano' || empresa.origem === 'addon' || empresa.origem === 'vertical';
-  const liberado = porPlano || (empresa.origem === 'teste' && empresa.liberadaPelaEquipe === true) || empresa.origem === 'bonus';
+  const porPlano = empresa.origem === 'plano' || empresa.origem === 'addon' || empresa.origem === 'vertical' || empresa.equipe === true;
   let fase = 'fechado';
-  if (porPlano) fase = 'plano';
-  else if (empresa.origem === 'bonus') fase = 'bonus';
-  else if (empresa.origem === 'teste') fase = empresa.liberadaPelaEquipe === true ? 'teste' : 'teste_fechado';
-  else if (empresa.encerrada) fase = 'encerrado';
+  let liberado = false;
+  if (porPlano) { fase = 'plano'; liberado = true; }
+  else if (empresa.origem === 'teste') {
+    if (empresa.waOverride === false) fase = 'fechado'; else { fase = 'teste'; liberado = true; }
+  } else if (empresa.origem === 'bonus') { fase = 'bonus'; liberado = true; }
+  else if (empresa.encerrada || empresa.testeEncerrado) fase = 'encerrado';
   return {
     liberado, fase, teste_ate: empresa.testeAte || null, bonus_ate: empresa.bonusFim || null,
     coexistencia: empresa.coexistencia === true,
+    pago_liberado: empresa.pagoLiberadoPorConta === true,
   };
 }
 
@@ -326,12 +383,8 @@ async function lerLinhas(runner, companyId, periodo) {
 
 // Monta as tres fontes de UM saldo a partir das linhas.
 function montarSaldo(bucket, empresa, linhas, periodo, renovaEm) {
-  // Os 14 dias (grupo bonus14) e o saldo do teste (base) usam a fonte
-  // boas_vindas, mas nunca se misturam: cada fase le so o seu grupo.
-  const grupoAtual = empresa.origem === 'bonus' ? GRUPO_BONUS : 'base';
-  const doGrupo = (x) => x.fonte !== 'boas_vindas' || x.grupo === grupoAtual;
   const soma = (fonte, kind) => {
-    const l = linhas.find((x) => x.bucket === bucket && x.fonte === fonte && x.kind === kind && doGrupo(x));
+    const l = linhas.find((x) => x.bucket === bucket && x.fonte === fonte && x.kind === kind);
     return l ? Number(l.soma) : 0;
   };
   const usado = (fonte) => -(soma(fonte, 'consumo') + soma(fonte, 'estorno'));
@@ -343,17 +396,6 @@ function montarSaldo(bucket, empresa, linhas, periodo, renovaEm) {
 
   const totalFranquia = franquiaTotal(bucket, empresa);
   if (totalFranquia > 0) pushFonte('franquia', totalFranquia, renovaEm);
-
-  // O saldo do teste so conta enquanto a loja esta em teste E a equipe liberou.
-  // Assinou o Negocio: vale a franquia do plano; o que sobrou do teste nao
-  // acompanha (e nunca vira saldo de quem so e Essencial). Os 14 dias so
-  // existem depois de concedidos (o job grava o credito).
-  const noTeste = empresa.origem === 'teste' && empresa.liberadaPelaEquipe === true;
-  const concedido = linhas.some((x) => x.bucket === bucket && x.kind === 'boas_vindas' && x.grupo === grupoAtual);
-  const creditoBV = (noTeste || empresa.origem === 'bonus') ? soma('boas_vindas', 'boas_vindas') : 0;
-  // Ainda nao gravado no livro-razao: aparece como disponivel (o reservar grava).
-  const totalBV = creditoBV || (noTeste && !concedido ? SALDO_TESTE[bucket] : 0);
-  if (totalBV > 0) pushFonte('boas_vindas', totalBV, null);
 
   const totalPacote = soma('pacote', 'pacote');
   if (totalPacote > 0) pushFonte('pacote', totalPacote, null);
@@ -409,23 +451,36 @@ async function getSaldos(companyId, { agora = new Date(), runner = db } = {}) {
 // e o app cai no comportamento por plano.
 async function lerLiberacao(companyId, { agora = new Date(), runner = db } = {}) {
   try {
-    return liberacaoDe(await lerEmpresa(runner, companyId, agora));
+    const lib = liberacaoDe(await lerEmpresa(runner, companyId, agora));
+    // A propria Aura (AURA_COMPANY_ID): hub liberado e sem freio, como a conta da equipe.
+    if (isento(companyId)) return { ...lib, liberado: true, fase: 'plano', pago_liberado: true };
+    return lib;
   } catch (_) {
     return null;
   }
 }
 
-// Teste NAO liberado pela equipe (fase 'teste_fechado'): nada pago nem
-// automatico sai, nem as origens FORA_DO_SALDO (que nao passam pelo reservar).
-// Nunca lanca; na duvida, false (nao muda o que ja funciona). Sem a trava
-// WA_SALDO_ATIVO, sempre false.
-async function testeFechado(companyId, { agora = new Date(), runner = db } = {}) {
-  if (!ativo() || isento(companyId)) return false;
+// ── Nada pago sai (contrato da E1a) ─────────────────────────
+// `pagoLiberado`: so dojo/federacao, a propria Aura (AURA_COMPANY_ID) e conta da equipe que nao e
+// sandbox mandam template (mensagem paga). NAO depende de WA_SALDO_ATIVO. Lanca em erro de leitura:
+// quem chama decide (enqueue recusa com SALDO_INDISPONIVEL; despacho devolve a linha para a fila).
+async function pagoLiberado(companyId, { agora = new Date(), runner = db } = {}) {
+  if (isento(companyId)) return true;
+  const e = await lerEmpresa(runner, companyId, agora);
+  return liberacaoDe(e).pago_liberado === true;
+}
+
+const CODE_ENVIO_PAGO = 'ENVIO_PAGO_INDISPONIVEL';
+const MSG_ENVIO_PAGO = 'Este envio não está disponível. Para chamar a cliente, use o WhatsApp do celular.';
+
+// Para as rotas: null = pode; senao { status:409, code, error }. Erro de leitura: recusa (503).
+async function bloqueioDeEnvioPago(companyId, opts) {
   try {
-    const e = await lerEmpresa(runner, companyId, agora);
-    return e.origem === 'teste' && e.liberadaPelaEquipe !== true;
-  } catch (_) {
-    return false;
+    if (await pagoLiberado(companyId, opts)) return null;
+    return { status: 409, code: CODE_ENVIO_PAGO, error: MSG_ENVIO_PAGO };
+  } catch (e) {
+    console.error('[waSaldo] leitura do envio pago falhou (recusa):', e.code || '', e.message);
+    return { status: 503, code: 'SALDO_INDISPONIVEL', error: 'Não consegui conferir agora. Nada foi enviado.' };
   }
 }
 
@@ -482,17 +537,6 @@ async function reservar(runner, { companyId, bucket, refKey, outboxId = null, co
       return recusa('NUMERO_EM_ATENCAO', { motivo: empresa.motivoAtencao });
     }
 
-    // Saldo do teste: grava uma vez (ref_key unico por saldo), so com a
-    // liberacao da equipe. Sem ela, sem fonte nenhuma: SALDO_ESGOTADO.
-    if (empresa.origem === 'teste' && empresa.liberadaPelaEquipe === true && SALDO_TESTE[bucket] > 0) {
-      await runner.query(
-        `INSERT INTO wa_saldo_lancamentos (company_id, bucket, kind, fonte, qty, ref_key, meta)
-         VALUES ($1, $2, 'boas_vindas', 'boas_vindas', $3, $4, $5)
-         ON CONFLICT (company_id, ref_key) DO NOTHING`,
-        [companyId, bucket, SALDO_TESTE[bucket], `boas_vindas:${bucket}`, JSON.stringify({ origem: 'saldo_teste' })]
-      );
-    }
-
     const linhas = await lerLinhas(runner, companyId, periodo);
     const montado = montarSaldo(bucket, empresa, linhas, periodo, renovaEm);
     const alvo = montado.fontes.find((f) => f.restante > 0);
@@ -504,8 +548,7 @@ async function reservar(runner, { companyId, bucket, refKey, outboxId = null, co
        VALUES ($1, $2, 'consumo', $3, -1, $4, $5, $6, $7, $8)
        ON CONFLICT (company_id, ref_key) DO NOTHING
        RETURNING id`,
-      [companyId, bucket, alvo.fonte, alvo.fonte === 'franquia' ? periodo : null, refKey, outboxId, conversaId,
-        alvo.fonte === 'boas_vindas' && empresa.origem === 'bonus' ? GRUPO_BONUS : null]
+      [companyId, bucket, alvo.fonte, alvo.fonte === 'franquia' ? periodo : null, refKey, outboxId, conversaId, null]
     );
     if (!ins.rows.length) return recusa('SALDO_INDISPONIVEL', { motivo: 'REF_DUPLICADA' });
 
@@ -603,8 +646,37 @@ async function devolver({ outboxId = null, companyId = null, refKey = null } = {
   }
 }
 
+// Texto unico (sem bastidor) para recusar a conexao quando a loja nao tem o WhatsApp.
+const MSG_INDISPONIVEL = 'O WhatsApp da loja não está disponível no seu plano agora. Para ver as opções, abra a página de Planos.';
+const CODE_INDISPONIVEL = 'WHATSAPP_INDISPONIVEL';
+
+// A loja NAO tem o WhatsApp agora? So com WA_SALDO_ATIVO ligado. Erro de leitura = false (nao bloqueia
+// ninguem por erro nosso). Sandbox nunca e barrada na conexao (QA).
+async function indisponivel(companyId, { agora = new Date(), runner = db } = {}) {
+  if (!ativo() || isento(companyId)) return false;
+  try {
+    const e = await lerEmpresa(runner, companyId, agora);
+    if (e.sandbox) return false;
+    return liberacaoDe(e).liberado === false;
+  } catch (_) {
+    return false;
+  }
+}
+
+const CODE_NUMERO_NOVO = 'NUMERO_NOVO_INDISPONIVEL';
+const MSG_NUMERO_NOVO = 'A Aura liga o número que a loja já usa no WhatsApp. Escolha esse número e tente de novo.';
+
+// Dojo/federacao e conta da equipe ficam fora da regra do numero que a loja ja usa. Erro de leitura = false
+// (a regra vale; quem chama recusa so se a Meta disser que o numero e novo).
+async function foraDaRegraDoNumero(companyId, { agora = new Date(), runner = db } = {}) {
+  if (isento(companyId)) return true;
+  try { return liberacaoDe(await lerEmpresa(runner, companyId, agora)).pago_liberado === true; } catch (_) { return false; }
+}
+
 module.exports = {
-  BUCKETS, FRANQUIA_MENSAL, BOAS_VINDAS, SALDO_TESTE, SALDO_BONUS14, GRUPO_BONUS, lerEssencial, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
-  ativo, isento, testeFechado, overrideWhatsapp, emTeste, testeVencido, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
+  CODE_NUMERO_NOVO, MSG_NUMERO_NOVO, foraDaRegraDoNumero,
+  MSG_INDISPONIVEL, CODE_INDISPONIVEL, indisponivel, CODE_ENVIO_PAGO, MSG_ENVIO_PAGO, pagoLiberado, bloqueioDeEnvioPago,
+  BUCKETS, FRANQUIA_MENSAL, lerEssencial, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
+  ativo, isento, assinaturaEmDia, overrideWhatsapp, emTeste, testeVencido, jaPagou, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
   getSaldos, lerEmpresa, restante, reservar, reservarAvulso, devolver,
 };

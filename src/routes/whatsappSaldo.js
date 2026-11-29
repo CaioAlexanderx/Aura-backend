@@ -2,6 +2,7 @@
 // AURA — SALDO DO WHATSAPP (tela nova, 26/11/2026)
 //
 //   GET /companies/:id/whatsapp/saldo   — os tres saldos da loja
+//   GET /companies/:id/whatsapp/respostas — respostas do mes pela Aura (contador, E1a)
 //
 // So leitura: quem decide e o servidor (waSaldo.reservar). A tela mostra
 // o medidor; "sem resposta" ou erro aqui = a tela trata como TRAVADO
@@ -21,6 +22,12 @@ const waSaldoPacotes = require('../services/waSaldoPacotes');
 const { asaasRequest } = require('../services/asaasClient');
 
 const guard = [requireAuth, requireCompanyAccess({})];
+
+// GET /companies/:id/whatsapp/respostas — contador de respostas do mes (E1a). `conta:false` = sem numero,
+// dojo ou equipe: o app nao mostra o contador. Nunca lanca (erro = conta:false).
+router.get('/whatsapp/respostas', ...guard, async (req, res) => {
+  return res.json(await require('../services/waRespostas').resumo(req.params.id));
+});
 
 router.get('/whatsapp/saldo', ...guard, async (req, res) => {
   try {
@@ -100,6 +107,11 @@ router.post('/whatsapp/saldo/pacotes', ...guard, async (req, res) => {
   const base = waSaldoPacotes.pacoteDe(bucket);
   if (!base) {
     return res.status(422).json({ error: 'bucket deve ser novidades, avisos ou aurinha', code: 'VALIDATION_ERROR' });
+  }
+  // Nada pago sai (E1a): nao vende pacote que nao poderia gastar. 409 ENVIO_PAGO_INDISPONIVEL.
+  {
+    const bloq = await waSaldo.bloqueioDeEnvioPago(req.params.id);
+    if (bloq) return res.status(bloq.status).json({ error: bloq.error, code: bloq.code });
   }
   try {
     // Preco e quantidade saem do servidor, nunca do corpo da requisicao.

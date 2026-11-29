@@ -263,6 +263,13 @@ async function ligar(companyId, key, body = {}) {
   const ligada = body.ligada === undefined ? !!(atual && atual.ligada) : body.ligada === true;
 
   if (ligada) {
+    // Teste sem a liberacao da equipe: ligar automatica e do plano Negocio (nada e gravado).
+    let bloq = null;
+    try {
+      const w = require('../waSaldo');
+      bloq = typeof w.bloqueioDeEnvioPago === 'function' ? await w.bloqueioDeEnvioPago(companyId) : null;
+    } catch (_) { bloq = null; }
+    if (bloq) throw new ErroAuto(bloq.status, bloq.code, bloq.error);
     // Trava: com o job desligado nada roda, e ligar aqui tiraria a loja dos jobs antigos.
     if (!trava.ligada()) {
       throw new ErroAuto(409, 'AUTOMATICAS_DESLIGADAS',

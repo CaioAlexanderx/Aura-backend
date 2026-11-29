@@ -28,6 +28,7 @@ const wa = require('./whatsapp');
 const r2 = require('../utils/r2Privado');
 const { webmParaOgg, ehOgg, ehWebm } = require('../utils/webmParaOgg');
 const envio = require('./hubWhatsappEnvio');
+const waRespostas = require('./waRespostas');
 
 const GRAPH = 'https://graph.facebook.com/v21.0';
 const MAX_FOTO = 5 * 1024 * 1024;
@@ -145,9 +146,10 @@ async function enviarMidia({ companyId, conversationId, userId, kind, buffer, mi
   const corpo = kind === 'foto'
     ? { type: 'image', image: { id: mediaId, ...(legenda ? { caption: legenda } : {}) } }
     : { type: 'audio', audio: { id: mediaId } };
-  const resp = await wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
+  // Contador de respostas (E1a): a vaga e reservada ANTES da Meta; sem vaga, 409 LIMITE_RESPOSTAS.
+  const resp = await waRespostas.comVaga({ companyId }, () => wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
     messaging_product: 'whatsapp', to: phone, ...corpo,
-  });
+  }));
   const wamid = envio.wamidDe(resp);
 
   const key = await guardar({ companyId, conversationId, buffer: pronto.buffer, mime: pronto.mime }).catch(() => null);
@@ -159,7 +161,7 @@ async function enviarMidia({ companyId, conversationId, userId, kind, buffer, mi
       media: { kind: kind === 'foto' ? 'image' : 'audio', mime: pronto.mime, key, bytes: pronto.buffer.length, media_id: mediaId },
     },
   });
-  return { ok: true, wamid, convertido: !!pronto.convertido };
+  return { ok: true, wamid, convertido: !!pronto.convertido, respostas: await waRespostas.resumo(companyId) };
 }
 
 // ── Receber ──────────────────────────────────────────────────

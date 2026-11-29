@@ -9,6 +9,7 @@
 process.env.DOJO_BAAS_ENC_KEY = process.env.DOJO_BAAS_ENC_KEY || 'a'.repeat(64);
 
 jest.mock('../src/config/database');
+jest.mock('../src/services/waSaldo', () => ({ ...jest.requireActual('../src/services/waSaldo'), pagoLiberado: jest.fn().mockResolvedValue(true), foraDaRegraDoNumero: jest.fn().mockResolvedValue(true) }));
 jest.mock('../src/services/whatsapp', () => ({
   exchangeCodeForToken: jest.fn(), getPhoneInfo: jest.fn(), listPhoneNumbers: jest.fn(),
   subscribeApp: jest.fn(), unsubscribeApp: jest.fn(), registerPhone: jest.fn(),

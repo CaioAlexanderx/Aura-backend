@@ -11,6 +11,7 @@ const express = require('express');
 const router = express.Router({ mergeParams: true });
 const db = require('../config/database');
 const envio = require('../services/hubWhatsappEnvio');
+const waRespostas = require('../services/waRespostas');
 const produtoGrade = require('../services/hubProdutoGrade');
 const { pedidoLiberado } = require('../services/pedidoBalcao');
 const { condicionalLiberada } = require('../services/condicional');
@@ -19,7 +20,11 @@ const { camposDoProduto, colunasPromo, colunasPromoNulas, comColunasPromo } = re
 function isMissingSchema(e) { return e && (e.code === '42P01' || e.code === '42703'); }
 
 // Erro de regra vira resposta legível; o resto é 500 genérico.
-function responderErro(res, e, rotulo) {
+async function responderErro(res, e, rotulo, companyId) {
+  if (e && e.limiteRespostas) {
+    // Contador de respostas (E1a): 409 com o estado do contador para o app trocar a tela na hora.
+    return res.status(409).json({ error: e.message, code: e.code, respostas: await waRespostas.resumo(companyId) });
+  }
   if (e && e.code && e.status) return res.status(e.status).json({ error: e.message, code: e.code });
   if (e && e.meta) {
     return res.status(502).json({ error: 'O WhatsApp recusou a mensagem. Tente de novo em instantes.', code: 'META_RECUSOU' });
@@ -98,9 +103,9 @@ router.post('/conversations/:convId/send', async (req, res) => {
       const r = await produtoGrade.enviarProdutoGrade({
         companyId: req.params.id, conversationId: req.params.convId, userId: req.user && req.user.id, dados,
       });
-      return res.json({ ok: true, wamid: r.wamid });
+      return res.json({ ok: true, wamid: r.wamid, respostas: r.respostas });
     } catch (e) {
-      return responderErro(res, e, 'send produto_grade');
+      return responderErro(res, e, 'send produto_grade', req.params.id);
     }
   }
   if (!envio.TIPOS.includes(type)) {
@@ -111,9 +116,9 @@ router.post('/conversations/:convId/send', async (req, res) => {
       companyId: req.params.id, conversationId: req.params.convId,
       userId: req.user && req.user.id, tipo: type, dados,
     });
-    res.json({ ok: true, wamid: r.wamid });
+    res.json({ ok: true, wamid: r.wamid, respostas: r.respostas });
   } catch (e) {
-    responderErro(res, e, 'send');
+    responderErro(res, e, 'send', req.params.id);
   }
 });
 
@@ -143,7 +148,7 @@ router.post('/conversations/:convId/reservar-pix', async (req, res) => {
     });
     res.json(r);
   } catch (e) {
-    responderErro(res, e, 'reservar-pix');
+    responderErro(res, e, 'reservar-pix', req.params.id);
   }
 });
 

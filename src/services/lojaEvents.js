@@ -630,6 +630,21 @@ const EVENTS = Object.freeze({
   // O token da conexão foi recusado pela Meta (expirou ou foi revogado).
   // Disparado por waOutbox.markTokenInvalid só na passagem para "marcada",
   // com dedupe pelo dia da detecção: um aviso, não um por dia.
+  // ── WhatsApp: respostas pela Aura chegando no limite do mes (29/11/2026) ──
+  // Disparado por waRespostas ao chegar em 900 e em 980 respostas, uma vez por numero e mes.
+  loja_wa_respostas_limite: {
+    severity: 'atencao',
+    defaultOn: true,
+    orderless: true,
+    label: 'Respostas pela Aura chegando no limite',
+    hint: 'Avisa quando as respostas do mês pela Aura estão acabando.',
+    title: (o) => (o.nivel === 'limite' ? 'Limite de respostas pela Aura' : 'Poucas respostas pela Aura neste mês'),
+    body:  (o) => (o.nivel === 'limite'
+      ? `Você chegou ao limite de respostas pela Aura em ${o.mes_nome}. Responda pelo WhatsApp do celular até o dia 1º.`
+      : `Faltam ${o.faltam} respostas pela Aura em ${o.mes_nome}. Depois delas, responda pelo WhatsApp do celular até o dia 1º.`),
+    ctaLabel: 'Ver as conversas',
+    ctaRoute: () => '/whatsapp',
+  },
   loja_wa_precisa_reconectar: {
     severity: 'atencao',
     defaultOn: true,
