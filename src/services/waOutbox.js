@@ -870,11 +870,13 @@ function windowOpenAt(lastInboundAt) {
 async function enqueueHub({
   companyId, conversationId, toPhone, textBody,
   sourceType = 'aurinha', sourceId = null, dedupeKey = null,
-  lastInboundAt = null, template = null, saldoBucket = null,
+  lastInboundAt = null, template = null, saldoBucket = null, hubUserId = null,
 }) {
   const phone = normalizePhone(toPhone);
   if (!phone) return { queued: false, reason: 'TELEFONE_INVALIDO' };
   if (!conversationId || !textBody) return { queued: false, reason: 'DADOS_INCOMPLETOS' };
+  // E6: quem escreveu a resposta (vai para hub_messages.sent_by_user_id quando sair). Id que nao e uuid vira null.
+  hubUserId = require('./hubAtendentes').uuidOuNull(hubUserId);
 
   let kind = 'text';
   let templateName = null;
@@ -958,19 +960,28 @@ async function enqueueHub({
   }
 
   try {
-    const { rows } = await db.query(
-      `-- wa:outbox-enqueue-hub
+    const sqlHub = (comAutor) => `-- wa:outbox-enqueue-hub
        INSERT INTO wa_outbox
          (company_id, to_phone, kind, template_name, template_language,
           text_body, status, skip_reason, source_type, source_id, dedupe_key,
-          hub_conversation_id, next_attempt_at)
+          hub_conversation_id, next_attempt_at${comAutor ? ', hub_user_id' : ''})
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
-               CASE WHEN $13::boolean THEN 'infinity'::timestamptz ELSE NOW() END)
+               CASE WHEN $13::boolean THEN 'infinity'::timestamptz ELSE NOW() END${comAutor ? ', $14::uuid' : ''})
        ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
-       RETURNING id, status`,
-      [companyId, phone, kind, templateName, templateLanguage, textBody,
-       status, skipReason, sourceType, sourceId, dedupeKey, conversationId, held]
-    );
+       RETURNING id, status`;
+    const paramsHub = [companyId, phone, kind, templateName, templateLanguage, textBody,
+      status, skipReason, sourceType, sourceId, dedupeKey, conversationId, held];
+    let rows;
+    if (hubUserId) {
+      try {
+        ({ rows } = await db.query(sqlHub(true), [...paramsHub, hubUserId]));
+      } catch (e) {
+        if (e.code !== '42703') throw e;
+        ({ rows } = await db.query(sqlHub(false), paramsHub)); // 486 ainda nao subiu: sem o autor
+      }
+    } else {
+      ({ rows } = await db.query(sqlHub(false), paramsHub));
+    }
     if (!rows.length) return { queued: false, reason: 'DUPLICADO' };
     const out = { queued: status === 'pending' && !held, id: rows[0].id, status, reason: skipReason, held };
     if (saldoInfo) out.saldo = saldoInfo;
@@ -1399,17 +1410,31 @@ async function processBatch(limit = 20) {
         const extraAura = row.source_type === 'resposta_aura'
           ? await require('./waRespostasAura').metadadosDoEnvio(row).catch(() => ({ resposta_aura: true }))
           : null;
+        // E6: o autor so existe para quem escreveu pela Aura (humano/convite); Aura e Aurinha ficam sem.
+        const autorHub = (row.source_type === 'humano' || row.source_type === 'convite_conversa') ? (row.hub_user_id || null) : null;
+        const paramsMsg = [row.company_id, row.hub_conversation_id,
+          (row.source_type === 'humano' || row.source_type === 'convite_conversa') ? 'humano' : 'aurinha', wamid,
+          row.text_body || `[template ${row.template_name}]`,
+          JSON.stringify({ outbox_id: row.id, source_type: row.source_type, ...(extraAura || {}) })];
         db.query(
           `INSERT INTO hub_messages
-             (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata)
-           VALUES ($1,$2,'whatsapp','outbound',$3,$4,$5,$6)
+             (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata, sent_by_user_id)
+           VALUES ($1,$2,'whatsapp','outbound',$3,$4,$5,$6,$7)
            ON CONFLICT (company_id, channel, external_message_id)
              WHERE external_message_id IS NOT NULL DO NOTHING`,
-          [row.company_id, row.hub_conversation_id,
-           (row.source_type === 'humano' || row.source_type === 'convite_conversa') ? 'humano' : 'aurinha', wamid,
-           row.text_body || `[template ${row.template_name}]`,
-           JSON.stringify({ outbox_id: row.id, source_type: row.source_type, ...(extraAura || {}) })]
-        ).catch(() => {});
+          [...paramsMsg, autorHub]
+        ).catch((eMsg) => {
+          if (!eMsg || eMsg.code !== '42703') return;
+          // 486 ainda nao subiu: grava a mensagem como antes, sem o autor.
+          return db.query(
+            `INSERT INTO hub_messages
+               (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata)
+             VALUES ($1,$2,'whatsapp','outbound',$3,$4,$5,$6)
+             ON CONFLICT (company_id, channel, external_message_id)
+               WHERE external_message_id IS NOT NULL DO NOTHING`,
+            paramsMsg
+          ).catch(() => {});
+        });
         db.query(
           `UPDATE hub_conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
           [row.hub_conversation_id]

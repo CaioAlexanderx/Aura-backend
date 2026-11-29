@@ -147,4 +147,4 @@ async function gerar(dados) {
   return { buffer, width: LARGURA, height: altura };
 }
 
-module.exports = { gerar, esc, LARGURA, MAX_ITENS, FONTE_REGULAR, FONTE_BOLD, quandoEmSP };
+module.exports = { gerar, esc, LARGURA, MAX_ITENS, FONTE_REGULAR, FONTE_BOLD, quandoEmSP, bloco, COR, MARGEM, CONTEUDO, brl };

@@ -13,6 +13,7 @@ const db = require('../config/database');
 const envio = require('../services/hubWhatsappEnvio');
 const waRespostas = require('../services/waRespostas');
 const produtoGrade = require('../services/hubProdutoGrade');
+const documentos = require('../services/hubDocumentos');
 const { pedidoLiberado } = require('../services/pedidoBalcao');
 const { condicionalLiberada } = require('../services/condicional');
 const { camposDoProduto, colunasPromo, colunasPromoNulas, comColunasPromo } = require('../services/precoEfetivo');
@@ -108,8 +109,19 @@ router.post('/conversations/:convId/send', async (req, res) => {
       return responderErro(res, e, 'send produto_grade', req.params.id);
     }
   }
+  if (documentos.TIPOS.includes(type)) {
+    // E6: comprovante, carnê e vale_troca (imagem + legenda; 1 resposta do mês cada).
+    try {
+      const r = await documentos.enviar({
+        companyId: req.params.id, conversationId: req.params.convId, userId: req.user && req.user.id, tipo: type, dados,
+      });
+      return res.json({ ok: true, wamid: r.wamid, respostas: r.respostas });
+    } catch (e) {
+      return responderErro(res, e, `send ${type}`, req.params.id);
+    }
+  }
   if (!envio.TIPOS.includes(type)) {
-    return res.status(400).json({ error: `type inválido (${[...envio.TIPOS, 'produto_grade'].join(', ')})` });
+    return res.status(400).json({ error: `type inválido (${[...envio.TIPOS, 'produto_grade', ...documentos.TIPOS].join(', ')})` });
   }
   try {
     const r = await envio.enviarSessao({

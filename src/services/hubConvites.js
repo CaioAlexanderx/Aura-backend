@@ -345,11 +345,12 @@ async function enviar({ companyId, conversationId, userId, key, campos }) {
       `-- hubconvite:enfileira
        INSERT INTO wa_outbox
          (id, company_id, to_phone, kind, template_name, template_language, components, text_body,
-          status, source_type, source_id, dedupe_key, hub_conversation_id, next_attempt_at)
-       VALUES ($1,$2,$3,'template',$4,$5,$6,$7,'pending','convite_conversa',$8,$9,$10,NOW())
+          status, source_type, source_id, dedupe_key, hub_conversation_id, next_attempt_at, hub_user_id)
+       VALUES ($1,$2,$3,'template',$4,$5,$6,$7,'pending','convite_conversa',$8,$9,$10,NOW(),$11::uuid)
        ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
        RETURNING id`,
-      [outboxId, companyId, phone, c.template, c.idioma, JSON.stringify(components), texto, userId || null, dedupeKey, conversationId]
+      [outboxId, companyId, phone, c.template, c.idioma, JSON.stringify(components), texto, userId || null, dedupeKey, conversationId,
+       require('./hubAtendentes').uuidOuNull(userId)]
     );
     if (!rows.length) {
       await client.query('ROLLBACK'); aberta = false;

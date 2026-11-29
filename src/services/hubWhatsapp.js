@@ -611,6 +611,9 @@ async function marcarRespostaHumana(companyId, conversationId, userId = null) {
   } catch (e) {
     if (!isMissingSchema(e)) throw e;
   }
+  // E6: quem respondeu pela Aura fica com a conversa (e a anterior e avisada, uma vez). So aqui: o eco do celular
+  // (registrarEcho), a resposta da Aura e a Aurinha nao passam por esta funcao e nunca mudam o dono.
+  if (userId) await require('./hubAtendentes').assumir({ companyId, conversationId, userId });
 }
 
 // O que a Aurinha tinha na fila para esta conversa e ainda não saiu.

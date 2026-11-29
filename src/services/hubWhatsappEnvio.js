@@ -274,16 +274,31 @@ async function montar(tipo, companyId, dados) {
 
 // ── Gravação na thread ───────────────────────────────────────
 async function gravarNaThread({ companyId, conversationId, userId, wamid, content, metadata }) {
+  const meta = JSON.stringify({ ...metadata, source_type: 'humano', sessao: true });
   try {
-    await db.query(
-      `-- hubenvio:grava
-       INSERT INTO hub_messages
-         (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata)
-       VALUES ($1,$2,'whatsapp','outbound','humano',$3,$4,$5)
-       ON CONFLICT (company_id, channel, external_message_id)
-         WHERE external_message_id IS NOT NULL DO NOTHING`,
-      [companyId, conversationId, wamid, content, JSON.stringify({ ...metadata, source_type: 'humano', sessao: true })]
-    );
+    try {
+      await db.query(
+        `-- hubenvio:grava
+         INSERT INTO hub_messages
+           (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata, sent_by_user_id)
+         VALUES ($1,$2,'whatsapp','outbound','humano',$3,$4,$5,$6)
+         ON CONFLICT (company_id, channel, external_message_id)
+           WHERE external_message_id IS NOT NULL DO NOTHING`,
+        [companyId, conversationId, wamid, content, meta, require('./hubAtendentes').uuidOuNull(userId)]
+      );
+    } catch (e) {
+      if (e.code !== '42703') throw e;
+      // 486 ainda nao subiu: grava como antes (sem o autor).
+      await db.query(
+        `-- hubenvio:grava-sem-autor
+         INSERT INTO hub_messages
+           (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata)
+         VALUES ($1,$2,'whatsapp','outbound','humano',$3,$4,$5)
+         ON CONFLICT (company_id, channel, external_message_id)
+           WHERE external_message_id IS NOT NULL DO NOTHING`,
+        [companyId, conversationId, wamid, content, meta]
+      );
+    }
   } catch (e) {
     // A mensagem já saiu: falha de espelho nunca vira "não enviou".
     console.error('[HUB-ENVIO] thread não gravada: %s', e.message);

@@ -24,6 +24,7 @@ const hubWhatsapp = require('../services/hubWhatsapp');
 const aurinhaLiberada = require('../services/aurinhaLiberada');
 const hubMidia = require('../services/hubWhatsappMidia');
 const { anexarEtiquetas, UUID_RE } = require('../services/hubEtiquetas');
+const hubAtendentes = require('../services/hubAtendentes');
 
 const CATEGORIES = ['produto', 'troca', 'entrega', 'pagamento', 'novidades'];
 const STATUSES = ['ia', 'precisa_humano', 'humano', 'resolvida'];
@@ -61,6 +62,17 @@ router.get('/conversations', async (req, res) => {
       where.push(`EXISTS (SELECT 1 FROM hub_conversation_labels cl JOIN hub_labels l ON l.id = cl.label_id
                            WHERE cl.conversation_id = c.id AND cl.label_id = $${vals.length} AND l.company_id = c.company_id)`);
     }
+    // Atendentes (E6): com menos de 2 pessoas com acesso ao hub a loja fica como antes (sem filtro de dono, donos null).
+    const atendentes = await hubAtendentes.quantos(cid);
+    const dono = atendentes >= 2 ? String(req.query.dono || '') : '';
+    if (dono === 'minhas' || dono === 'sem_ninguem') {
+      where.push(`c.channel = 'whatsapp'`, `c.status <> 'resolvida'`);
+      if (dono === 'sem_ninguem') where.push('c.assigned_user_id IS NULL');
+      else {
+        const eu = hubAtendentes.uuidOuNull(req.user && req.user.id);
+        if (eu) { vals.push(eu); where.push(`c.assigned_user_id = $${vals.length}::uuid`); } else where.push('false');
+      }
+    }
     vals.push(limit);
 
     // para_responder (E4): aguardando a loja e nao resolvida. A coluna vem da 375, junto com hub_messages:
@@ -75,6 +87,8 @@ router.get('/conversations', async (req, res) => {
               (SELECT split_part(COALESCE(u.full_name, ''), ' ', 1) FROM users u WHERE u.id = c.assigned_user_id) AS assigned_user_name,
               ${preview} AS last_message_preview,
               ${paraResponder ? "(c.channel = 'whatsapp' AND c.aguardando_resposta_desde IS NOT NULL AND c.status <> 'resolvida')" : 'false'} AS para_responder,
+              -- desde quando a cliente espera (o app mostra "sem ninguém · 12 min"); só WhatsApp
+              ${paraResponder ? "CASE WHEN c.channel = 'whatsapp' THEN c.aguardando_resposta_desde END" : 'NULL::timestamptz'} AS aguardando_resposta_desde,
               (SELECT COUNT(*)::int FROM ig_outbox o
                 WHERE o.conversation_id = c.id AND o.status = 'pending_approval') AS pending_approvals
          FROM hub_conversations c
@@ -107,13 +121,46 @@ router.get('/conversations', async (req, res) => {
       [cid]
     );
     await anexarEtiquetas(rows);
-    res.json({ conversations: rows, counts });
+    await anexarAssignedEm(rows);
+    // Contagens dos filtros de dono (E6): só conversas do WhatsApp não resolvidas; sem atendentes suficientes, null.
+    let donos = null;
+    if (atendentes >= 2) {
+      const eu = hubAtendentes.uuidOuNull(req.user && req.user.id);
+      const { rows: [d] } = await db.query(
+        `-- hub:donos
+         SELECT COUNT(*)::int AS todas,
+                COUNT(*) FILTER (WHERE c.assigned_user_id = $2::uuid)::int AS minhas,
+                COUNT(*) FILTER (WHERE c.assigned_user_id IS NULL)::int AS sem_ninguem
+           FROM hub_conversations c
+          WHERE c.company_id = $1 AND c.channel = 'whatsapp' AND c.status <> 'resolvida'`,
+        [cid, eu]
+      );
+      donos = { todas: d.todas, minhas: d.minhas, sem_ninguem: d.sem_ninguem };
+    }
+    res.json({ conversations: rows, counts, atendentes, donos });
   } catch (e) {
     if (isMissingSchema(e)) return res.json({ conversations: [], counts: [], schema_pending: true });
     console.error('[HUB] conversations error:', e.message);
     res.status(500).json({ error: 'Erro ao listar conversas' });
   }
 });
+
+// assigned_em nasce na 486: lido à parte para a lista nunca cair se a migration atrasar (42703 = campo null).
+async function anexarAssignedEm(rows) {
+  for (const r of rows) r.assigned_em = null;
+  if (!rows.length) return;
+  try {
+    const { rows: em } = await db.query(
+      `-- hub:assigned-em
+       SELECT id, assigned_em FROM hub_conversations WHERE id = ANY($1::uuid[]) AND assigned_user_id IS NOT NULL`,
+      [rows.map((r) => r.id)]
+    );
+    const mapa = new Map(em.map((e) => [String(e.id), e.assigned_em]));
+    for (const r of rows) r.assigned_em = mapa.get(String(r.id)) || null;
+  } catch (e) {
+    if (!isMissingSchema(e)) throw e;
+  }
+}
 
 // ── GET /hub/conversations/:convId/messages ─────────────────
 router.get('/conversations/:convId/messages', async (req, res) => {
@@ -133,6 +180,7 @@ router.get('/conversations/:convId/messages', async (req, res) => {
     );
     if (!conv.length) return res.status(404).json({ error: 'Conversa não encontrada' });
     await anexarEtiquetas(conv);
+    await anexarAssignedEm(conv);
 
     const { rows: messages } = conv[0].channel === 'whatsapp'
       ? await db.query(
@@ -144,7 +192,12 @@ router.get('/conversations/:convId/messages', async (req, res) => {
                   jsonb_strip_nulls(jsonb_build_object('sugestao', metadata->'sugestao', 'opcoes', metadata->'opcoes',
                     'produto_grade', metadata->'produto_grade', 'cartao', metadata->'cartao',
                     'pergunta', metadata->'pergunta', 'formato', metadata->'formato')) AS metadata,
-                  metadata->'media' AS media
+                  metadata->'media' AS media,
+                  -- origem da mensagem de saída (E6): celular da loja, resposta da Aura; 'painel' vem do autor (abaixo)
+                  CASE WHEN direction <> 'outbound' THEN NULL
+                       WHEN metadata->>'source' = 'smb_app' THEN 'celular'
+                       WHEN metadata->>'resposta_aura' = 'true' THEN 'aura' END AS autor_origem,
+                  NULL::text AS autor_nome
              FROM hub_messages
             WHERE conversation_id = $1
             ORDER BY created_at DESC LIMIT 200
@@ -158,6 +211,7 @@ router.get('/conversations/:convId/messages', async (req, res) => {
           ORDER BY created_at ASC LIMIT 200`,
         [convId]
       );
+    if (conv[0].channel === 'whatsapp') await anexarAutores(convId, messages);
     // Sugestões da Aurinha aguardando aprovação aparecem no fim da thread
     const { rows: pending } = await db.query(
       `SELECT id, text_body, edited_body, status, source_type, created_at
@@ -182,6 +236,28 @@ router.get('/conversations/:convId/messages', async (req, res) => {
     res.status(500).json({ error: 'Erro ao carregar conversa' });
   }
 });
+
+// Quem mandou cada mensagem de saída pela Aura (E6): primeiro nome e origem 'painel'. Mensagem antiga (sem
+// sent_by_user_id) e eco do celular ficam como hoje. Leitura à parte: sem a 486 (42703) a thread sai igual a antes.
+async function anexarAutores(convId, messages) {
+  try {
+    const { rows } = await db.query(
+      `-- hub:thread-autores
+       SELECT m.id, NULLIF(split_part(COALESCE(u.full_name, ''), ' ', 1), '') AS nome
+         FROM hub_messages m LEFT JOIN users u ON u.id = m.sent_by_user_id
+        WHERE m.conversation_id = $1 AND m.sent_by_user_id IS NOT NULL`,
+      [convId]
+    );
+    const mapa = new Map(rows.map((r) => [String(r.id), r.nome]));
+    for (const m of messages) {
+      if (!mapa.has(String(m.id))) continue;
+      m.autor_origem = 'painel';
+      m.autor_nome = mapa.get(String(m.id));
+    }
+  } catch (e) {
+    if (!isMissingSchema(e)) throw e;
+  }
+}
 
 // ── Transições de estado da conversa ────────────────────────
 async function setStatus(req, res, newStatus, eventType) {
@@ -211,6 +287,38 @@ router.post('/conversations/:convId/assume', (req, res) => setStatus(req, res, '
 router.post('/conversations/:convId/resolve', (req, res) => setStatus(req, res, 'resolvida', 'resolvida'));
 // Devolve a conversa para a Aurinha (ex.: depois de resolver a exceção)
 router.post('/conversations/:convId/return-to-ai', (req, res) => setStatus(req, res, 'ia', 'reaberta'));
+
+// ── POST passar-para-mim (E6) ───────────────────────────────
+// A pessoa que toca fica com a conversa do WhatsApp; a anterior é avisada UMA vez. Idempotente: repetir não muda
+// nada, não avisa ninguém e devolve o mesmo dono. O campo de escrever continua livre (responder também passa a conversa).
+router.post('/conversations/:convId/passar-para-mim', async (req, res) => {
+  const cid = req.params.id;
+  const { convId } = req.params;
+  const userId = hubAtendentes.uuidOuNull(req.user && req.user.id);
+  if (!userId) return res.status(400).json({ error: 'Usuário inválido' });
+  try {
+    const { rows: conv } = UUID_RE.test(String(convId))
+      ? await db.query(`SELECT channel FROM hub_conversations WHERE id = $1 AND company_id = $2 LIMIT 1`, [convId, cid])
+      : { rows: [] };
+    if (!conv.length) return res.status(404).json({ error: 'Conversa não encontrada' });
+    if (conv[0].channel !== 'whatsapp') return res.status(400).json({ error: 'Só conversas do WhatsApp têm atendente' });
+    const r = await hubAtendentes.assumir({ companyId: cid, conversationId: convId, userId });
+    if (!r.ok) return res.status(409).json({ error: 'Hub ainda não disponível (migration pendente)' });
+    const { rows: [c] } = await db.query(
+      `SELECT c.assigned_user_id,
+              (SELECT split_part(COALESCE(u.full_name, ''), ' ', 1) FROM users u WHERE u.id = c.assigned_user_id) AS assigned_user_name
+         FROM hub_conversations c WHERE c.id = $1`,
+      [convId]
+    );
+    const alvo = { id: convId };
+    await anexarAssignedEm([alvo]);
+    res.json({ ok: true, mudou: r.mudou, assigned_user_id: c.assigned_user_id, assigned_user_name: c.assigned_user_name, assigned_em: alvo.assigned_em });
+  } catch (e) {
+    if (isMissingSchema(e)) return res.status(409).json({ error: 'Hub ainda não disponível (migration pendente)' });
+    console.error('[HUB] passar-para-mim error:', e.message);
+    res.status(500).json({ error: 'Erro ao passar a conversa' });
+  }
+});
 
 // ── PATCH categoria (correção manual da triagem) ────────────
 router.patch('/conversations/:convId/category', async (req, res) => {
@@ -267,7 +375,7 @@ router.post('/conversations/:convId/reply', async (req, res) => {
       const enq = await waOutbox.enqueueHub({
         companyId: cid, conversationId: convId, toPhone: conv.external_id,
         textBody: text, sourceType: 'humano', sourceId: req.user?.id || null,
-        lastInboundAt: conv.last_inbound_at,
+        lastInboundAt: conv.last_inbound_at, hubUserId: req.user?.id || null,
       });
       if (enq.reason === 'SCHEMA_PENDENTE') {
         return res.status(409).json({ error: 'Hub ainda não disponível (migration pendente)' });
@@ -297,6 +405,9 @@ router.use(require('./hubSocialConvites'));
 
 // Etiquetas das conversas e "É ela" (cadastro de Clientes da conversa).
 router.use(require('./hubSocialEtiquetas'));
+
+// Documentos da conversa aberta (E6): comprovante, carnê e vale-troca (lista; o envio sai pelo /send do Rico).
+router.use(require('./hubSocialDocumentos'));
 
 // Conversa aberta do WhatsApp: produto, orçamento, Pix e link da loja
 // (mensagens de sessão, sem custo).
