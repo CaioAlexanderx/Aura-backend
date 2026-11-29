@@ -128,11 +128,23 @@ async function datasDoAtraso({ db, companyId, billingStatus, now = Date.now() })
   try {
     let desde = null;
     try {
+      // E3: vencida da assinatura antiga trocada ou de pendencia morta nao e
+      // atraso. Na MESMA consulta (a ordem das idas ao banco do /auth/me nao muda).
       const r = await db.query(
         `SELECT to_char(MIN(o.due_date), 'YYYY-MM-DD') AS desde
            FROM companies c
            JOIN assinatura_cobrancas o ON o.company_id = COALESCE(c.billing_owner_company_id, c.id)
-          WHERE c.id = $1 AND o.status = 'OVERDUE'`,
+          WHERE c.id = $1 AND o.status = 'OVERDUE'
+            AND NOT EXISTS (
+              SELECT 1 FROM plano_pendencias pp
+                JOIN companies pg ON pg.id = pp.company_id
+               WHERE pp.company_id = o.company_id
+                 AND ((pp.status IN ('expirada', 'substituida')
+                       AND (pp.asaas_payment_id = o.asaas_payment_id
+                            OR (pp.asaas_subscription_id = o.asaas_subscription_id
+                                AND o.asaas_subscription_id IS DISTINCT FROM pg.asaas_subscription_id)))
+                   OR (pp.status = 'aplicada' AND pp.antiga_subscription_id = o.asaas_subscription_id
+                       AND o.asaas_subscription_id IS DISTINCT FROM pg.asaas_subscription_id)))`,
         [companyId]
       );
       desde = (r && r.rows && r.rows[0] && r.rows[0].desde) || null;
@@ -150,7 +162,30 @@ async function datasDoAtraso({ db, companyId, billingStatus, now = Date.now() })
       const venc = r && r.rows && r.rows[0] && r.rows[0].venc;
       if (venc && DATA_RE.test(venc) && venc < hoje) desde = venc;
     }
-    return datasDaPausa(desde && DATA_RE.test(desde) ? desde : null);
+    const desdeOk = desde && DATA_RE.test(desde) ? desde : null;
+    if (!desdeOk) return datasDaPausa(null);
+    // E3 (29/11/2026): a carencia dos dias 7 e 14 e de quem ja pagou pelo
+    // menos uma vez. Quem nunca pagou (a cobranca vencida e a da primeira
+    // assinatura) segue a regra do trial: sem datas de pausa, o app trata como
+    // trial vencido. So o "nunca pagou" explicito tira a carencia; qualquer
+    // duvida (consulta falhou, linha ausente) mantem o comportamento de antes.
+    try {
+      const r = await db.query(
+        `SELECT (p.last_payment_date IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM assinatura_cobrancas x WHERE x.company_id = p.id AND x.status = 'PAID')) AS pagou
+           FROM companies c
+           JOIN companies p ON p.id = COALESCE(c.billing_owner_company_id, c.id)
+          WHERE c.id = $1`,
+        [companyId]
+      );
+      const linha = r && r.rows && r.rows[0];
+      if (linha && linha.pagou === false) {
+        return { ...datasDaPausa(null), billing_overdue_since: desdeOk };
+      }
+    } catch (err) {
+      console.error('[cobrancaAssinatura] carencia: pagamento anterior nao conferido: ' + (err && err.message));
+    }
+    return datasDaPausa(desdeOk);
   } catch (err) {
     console.error('[cobrancaAssinatura] datas do atraso falharam: ' + (err && err.message));
     return datasDaPausa(null);

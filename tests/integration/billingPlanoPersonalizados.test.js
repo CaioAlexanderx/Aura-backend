@@ -53,6 +53,9 @@ function arrangeDb(company) {
     if (s.includes('SELECT * FROM companies WHERE id')) return { rows: [company] };
     if (s.includes('FROM companies c WHERE c.id')) return { rows: [{ ...company, subscription_discount: null }] };
     if (s.includes('SELECT * FROM users WHERE id')) return { rows: [{ id: 'u1', email: 'ana@loja.com', full_name: 'Ana' }] };
+    if (s.includes('INSERT INTO plano_pendencias')) {
+      return { rows: [{ id: 'pend-1', status: 'pendente', plano: params[1], ciclo: params[2], billing_type: params[3] }], rowCount: 1 };
+    }
     return { rows: [], rowCount: 0 };
   });
   return calls;
@@ -71,7 +74,9 @@ function arrangeAsaas() {
 
 const subscribe = (body) => request(app).post(`/api/v1/companies/${cid}/billing/subscribe`).set(auth).send(body);
 const status = () => request(app).get(`/api/v1/companies/${cid}/billing/status`).set(auth);
-const updateDaEmpresa = (calls) => calls.find((c) => /UPDATE companies SET plan=/.test(c.sql));
+const updateDaEmpresa = (calls) => calls.find((c) => /UPDATE companies (c )?SET plan ?=/.test(c.sql));
+// E3: o Pix nao muda a empresa; o plano aceito fica na pendencia (params[1] do INSERT).
+const planoDaPendencia = (calls) => (calls.find((c) => c.sql.includes('INSERT INTO plano_pendencias')) || { params: [] }).params[1];
 const PIX_MENSAL = { billing_type: 'PIX', cycle: 'monthly' };
 
 beforeEach(() => {
@@ -129,7 +134,8 @@ describe('POST /subscribe com Essencial', () => {
     const res = await subscribe({ plan: 'essencial', ...PIX_MENSAL });
 
     expect(res.status).toBe(201);
-    expect(updateDaEmpresa(calls).params[0]).toBe('essencial');
+    expect(planoDaPendencia(calls)).toBe('essencial');
+    expect(updateDaEmpresa(calls)).toBeUndefined();
   });
 });
 
@@ -145,7 +151,8 @@ describe('POST /subscribe com Negocio: aceito para todos', () => {
     const res = await subscribe({ plan: 'negocio', ...PIX_MENSAL });
 
     expect(res.status).toBe(201);
-    expect(updateDaEmpresa(calls).params[0]).toBe('negocio');
+    expect(planoDaPendencia(calls)).toBe('negocio');
+    expect(updateDaEmpresa(calls)).toBeUndefined();
   });
 });
 

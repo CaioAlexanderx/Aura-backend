@@ -269,6 +269,13 @@ function startServer() {
     // Kill switch LIMPEZA_PENDENTES_ENABLED=false; ..._DRY_RUN=true só loga.
     const { initLimpezaPendentesJob } = require('./jobs/limpezaPendentesJob');
     initLimpezaPendentesJob();
+
+    // Troca de plano pendente (E3, migration 482): a cada 10 min expira o Pix
+    // vencido sem pagar, encerra assinatura de pendencia morta e repete o
+    // cancelamento da assinatura antiga que a Asaas recusou. Kill switch
+    // PLANO_PENDENTE_JOB_ENABLED=false.
+    const { initPlanoPendenteJob } = require('./jobs/planoPendenteJob');
+    initPlanoPendenteJob();
   });
 
   instalarEncerramento();

@@ -70,6 +70,14 @@ function arrangeDb({ company = companyRow(), codes = { PRIMEIROMES: primeiroMesD
     }
     if (s.includes('FROM coupon_redemptions WHERE company_id')) return { rows: [] };
     if (s.includes('UPDATE access_codes SET uses = uses + 1')) return { rows: [{ uses: 1 }] };
+    if (s.includes('WITH atual AS (')) { // E3: troca imediata (empresa e linha juntas)
+      return { rows: [{ id: 'pend-t', company_id: params[0], status: 'aplicada', motivo: 'troca_imediata', plano: params[1],
+        asaas_subscription_id: params[4], antiga_subscription_id: company.asaas_subscription_id || null, dados: {} }], rowCount: 1 };
+    }
+    if (s.includes('INSERT INTO plano_pendencias')) {
+      return { rows: [{ id: 'pend-1', status: 'pendente', plano: params[1], ciclo: params[2], billing_type: params[3],
+        asaas_subscription_id: params[5], asaas_payment_id: params[6], expira_em: params[8] }], rowCount: 1 };
+    }
     return { rows: [], rowCount: 0 };
   });
   return calls;
@@ -91,7 +99,7 @@ const subscribe = (body) => request(app).post(`/api/v1/companies/${cid}/billing/
 const validar = (body) => request(app).post(`/api/v1/companies/${cid}/billing/validate-coupon`).set(auth).send(body);
 const redemptionOf = (calls) => calls.find((c) => c.sql.includes('INSERT INTO coupon_redemptions'));
 const consultouCodigo = (calls) => calls.some((c) => c.sql.includes('FROM access_codes WHERE code'));
-const updateDaEmpresa = (calls) => calls.find((c) => /UPDATE companies SET plan=/.test(c.sql));
+const updateDaEmpresa = (calls) => calls.find((c) => /UPDATE companies (c )?SET plan ?=/.test(c.sql));
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -142,9 +150,11 @@ describe('/subscribe sem cupom: nenhuma promocao', () => {
     expect(sub.value).toBe(cheio);
     expect(sub.nextDueDate).not.toBe('2026-12-01');
     expect(sub.description).not.toMatch(/PRIMEIROMES|promo/i);
-    const upd = updateDaEmpresa(calls);
-    expect(upd.params[2]).toBe('pending'); // billing_status
-    expect(upd.params[5]).toBeNull();      // trial_ends_at intocado (CASE ... ELSE trial_ends_at)
+    // E3: gerar o Pix nao muda a empresa (plano, assinatura e status ficam como estavam).
+    expect(updateDaEmpresa(calls)).toBeUndefined();
+    expect(res.body.pending).toBe(true);
+    expect(res.body.pending_change).toMatchObject({ plan: 'negocio', cycle: 'monthly', payment_id: 'pay_1' });
+    expect(calls.some((c) => c.sql.includes('INSERT INTO plano_pendencias'))).toBe(true);
     expect(consultouCodigo(calls)).toBe(false);
     expect(redemptionOf(calls)).toBeUndefined();
     expect(trialRegra.marcarTrialFixo).not.toHaveBeenCalled();
@@ -206,7 +216,7 @@ describe('cupom de dias gratis comum continua igual', () => {
     const [, , sub] = asaasCall('POST', '/subscriptions');
     expect(sub.nextDueDate).toBe('2026-11-19');
     expect(sub.description).toContain('30 dias gratis (INDICA30)');
-    expect(updateDaEmpresa(calls).params[5]).toBe('2026-11-19');
+    expect(updateDaEmpresa(calls).params[9]).toBe('2026-11-19'); // trial_ends_at (dias gratis: a troca vale ja)
     expect(trialRegra.marcarTrialFixo).toHaveBeenCalledWith(cid);
     expect(redemptionOf(calls).params[3]).toBe('INDICA30');
   });

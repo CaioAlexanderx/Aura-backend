@@ -65,6 +65,14 @@ function arrangeDb({ company = companyRow(), coupon = couponRow(), tableMissing 
     }
     if (s.includes('FROM subscription_discounts WHERE company_id')) return { rows: discountRow ? [discountRow] : [] };
     if (s.includes('INSERT INTO subscription_discounts')) return { rows: [{ id: 'd1' }] };
+    if (s.includes('WITH atual AS (')) { // E3: troca imediata (empresa e linha juntas)
+      return { rows: [{ id: 'pend-t', company_id: params[0], status: 'aplicada', motivo: 'troca_imediata', plano: params[1],
+        asaas_subscription_id: params[4], antiga_subscription_id: company.asaas_subscription_id || null, dados: {} }], rowCount: 1 };
+    }
+    if (s.includes('INSERT INTO plano_pendencias')) {
+      return { rows: [{ id: 'pend-1', status: 'pendente', plano: params[1], ciclo: params[2], billing_type: params[3],
+        asaas_subscription_id: params[5], asaas_payment_id: params[6], expira_em: params[8], dados: JSON.parse(params[13]) }], rowCount: 1 };
+    }
     return { rows: [], rowCount: 0 };
   });
   return calls;
@@ -105,14 +113,17 @@ describe('POST /billing/subscribe — R$ 50 x 3 meses', () => {
     expect(body.description).toBe('Aura Negocio — cupom NEGOCIO50: R$ 50,00 de desconto nas 3 primeiras mensalidades');
     expect(asaas.mock.calls.some((c) => c[0] === 'PUT')).toBe(false);
 
-    const insert = calls.find((c) => c.sql.includes('INSERT INTO subscription_discounts'));
-    expect(insert.params).toEqual([cid, 'u1', 'ac1', 'NEGOCIO50', 'sub_1', 'PIX', 50, 3, 0,
-      subscriptionDiscount.addMonthsIso(isoIn(1), 3)]);
-
-    const redemption = calls.find((c) => c.sql.includes('INSERT INTO coupon_redemptions'));
-    expect(redemption.params.slice(-2)).toEqual([50, 3]);
-    expect(redemption.params[10]).toBe(169); // recurring_value = valor cheio
-    expect(redemption.params[11]).toBe(119); // charged_value
+    // E3: Pix a pagar nao registra desconto nem resgate agora; ficam na
+    // pendencia e so entram com o pagamento confirmado (webhook).
+    expect(calls.some((c) => c.sql.includes('INSERT INTO subscription_discounts'))).toBe(false);
+    expect(calls.some((c) => c.sql.includes('INSERT INTO coupon_redemptions'))).toBe(false);
+    const pend = calls.find((c) => c.sql.includes('INSERT INTO plano_pendencias'));
+    expect(pend.params[10]).toBe('ac1');     // coupon_id
+    expect(pend.params[12]).toBe(true);      // coupon_reservado
+    expect(JSON.parse(pend.params[13])).toMatchObject({
+      recurring_discount: true, discount_amount: 50, discount_months: 3, charged_upfront: 0,
+      first_full_due_date: subscriptionDiscount.addMonthsIso(isoIn(1), 3), recurring_value: 169, charged_value: 119,
+    });
 
     expect(res.body.charged_now).toBe(119);
     expect(res.body.coupon).toMatchObject({ discount_value: 50, discount_months: 3, discounted_value: 119 });
@@ -159,16 +170,27 @@ describe('POST /billing/subscribe — R$ 50 x 3 meses', () => {
     expect(asaasCall('POST', '/subscriptions')).toBeUndefined();
   });
 
-  test('troca de plano com assinatura anterior: perde o desconto antes de apagar a antiga', async () => {
+  test('troca de plano com Pix a pagar: nada e apagado nem perdido ate o pagamento (E3)', async () => {
     const calls = arrangeDb({ company: companyRow({ plan: 'negocio', asaas_subscription_id: 'sub_old' }), coupon: null });
     arrangeAsaas();
     const res = await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'annual' });
+    expect(res.status).toBe(201);
+    expect(res.body.pending).toBe(true);
+    expect(calls.find((c) => c.sql.includes("SET status = 'lost'"))).toBeUndefined();
+    expect(asaasCall('DELETE', '/subscriptions/sub_old')).toBeUndefined();
+  });
+
+  test('troca imediata (cartao aprovado): cria a nova, grava, perde o desconto e so entao cancela a antiga', async () => {
+    const calls = arrangeDb({ company: companyRow({ plan: 'negocio', asaas_subscription_id: 'sub_old' }), coupon: null });
+    arrangeAsaas();
+    const res = await subscribe({ plan: 'negocio', billing_type: 'CREDIT_CARD', cycle: 'annual', credit_card_token: 'tok' });
     expect(res.status).toBe(201);
     const lose = calls.find((c) => c.sql.includes("SET status = 'lost'"));
     expect(lose.params).toEqual([cid, 'plan_change']);
     // Desconto concluido (restored com a 1a cheia ja vencida) nao e marcado como perdido.
     expect(lose.sql).toContain("status = 'restored' AND first_full_due_date > CURRENT_DATE");
-    expect(asaasCall('DELETE', '/subscriptions/sub_old')).toBeDefined();
+    const ordem = asaas.mock.calls.map((c) => c[0] + ' ' + c[1]);
+    expect(ordem.indexOf('DELETE /subscriptions/sub_old')).toBeGreaterThan(ordem.indexOf('POST /subscriptions'));
   });
 });
 
@@ -181,6 +203,7 @@ describe('cupom de 1 mes segue como antes', () => {
     expect(asaasCall('POST', '/subscriptions')[2].value).toBe(169);
     expect(asaasCall('PUT', '/payments/pay_1')[2]).toEqual({ value: 84.5, description: 'Aura Negocio — cupom SHEID50 (-50%)' });
     expect(calls.some((c) => c.sql.includes('INSERT INTO subscription_discounts'))).toBe(false);
+    expect(calls.some((c) => c.sql.includes('INSERT INTO coupon_redemptions'))).toBe(false); // so no pagamento
   });
 });
 
