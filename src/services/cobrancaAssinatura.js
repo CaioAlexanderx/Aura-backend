@@ -128,17 +128,20 @@ async function datasDoAtraso({ db, companyId, billingStatus, now = Date.now() })
   try {
     let desde = null;
     try {
-      // E3: vencida da assinatura antiga trocada ou de pendencia morta nao e atraso
-      // (require tardio: planoPendente -> assinaturasAsaas -> este modulo).
-      const ign = await require('./planoPendente').ignoradasDaEmpresa(companyId, { db });
+      // E3: vencida da assinatura antiga trocada ou de pendencia morta nao e
+      // atraso. Na MESMA consulta (a ordem das idas ao banco do /auth/me nao muda).
       const r = await db.query(
         `SELECT to_char(MIN(o.due_date), 'YYYY-MM-DD') AS desde
            FROM companies c
            JOIN assinatura_cobrancas o ON o.company_id = COALESCE(c.billing_owner_company_id, c.id)
           WHERE c.id = $1 AND o.status = 'OVERDUE'
-            AND (o.asaas_subscription_id IS NULL OR o.asaas_subscription_id <> ALL($2::text[]))
-            AND o.asaas_payment_id <> ALL($3::text[])`,
-        [companyId, ign.subs, ign.pays]
+            AND NOT EXISTS (
+              SELECT 1 FROM plano_pendencias pp
+               WHERE pp.company_id = o.company_id
+                 AND ((pp.status IN ('expirada', 'substituida')
+                       AND (pp.asaas_subscription_id = o.asaas_subscription_id OR pp.asaas_payment_id = o.asaas_payment_id))
+                   OR (pp.status = 'aplicada' AND pp.antiga_subscription_id = o.asaas_subscription_id)))`,
+        [companyId]
       );
       desde = (r && r.rows && r.rows[0] && r.rows[0].desde) || null;
     } catch (err) {

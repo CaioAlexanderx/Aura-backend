@@ -70,7 +70,10 @@ async function novaLoja({ plano = 'essencial', status = 'active', sub = 'sub_ant
   return id;
 }
 
-const asaasOk = () => jest.fn(async () => ({}));
+// GET /payments/:id devolve uma cobranca ainda pendente (a conferencia de "nao foi paga"); o resto, vazio.
+const asaasOk = () => jest.fn(async (metodo, caminho) => (
+  metodo === 'GET' && /^\/payments\/[^/?]+$/.test(caminho) ? { id: caminho.split('/')[2], status: 'PENDING' } : {}
+));
 const base = (id, extra = {}) => ({
   companyId: id, plano: 'negocio', ciclo: 'monthly', billingType: 'PIX', valor: 169,
   subscriptionId: 'sub_nova', paymentId: 'pay_nova', proximoVencimento: '2026-11-30',

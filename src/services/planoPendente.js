@@ -591,7 +591,7 @@ const PROMOVER_SQL = `
     RETURNING p.*, alvo.status AS status_antes, alvo.coupon_reservado AS cupom_estava_reservado
   )
   UPDATE companies c
-     SET plan = claim.plano, billing_cycle = claim.ciclo,
+     SET plan = claim.plano::plan_type, billing_cycle = claim.ciclo,
          asaas_subscription_id = CASE WHEN $4::boolean THEN claim.asaas_subscription_id ELSE c.asaas_subscription_id END,
          next_billing_date = CASE WHEN $4::boolean THEN COALESCE(claim.proximo_vencimento, c.next_billing_date) ELSE c.next_billing_date END,
          updated_at = NOW()

@@ -363,7 +363,7 @@ describe('15 dias', () => {
   });
 
   test('pausa por falta de pagamento: para saldo e envio sem perder os dias; regularizou dentro do prazo, volta; cancelada para', async () => {
-    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, wa_phone_number_id) VALUES ($1, $2, 'Pausa', 'Pausa', 'essencial', 'active', 'sub_p', 'pn_p')`, [ID.pausa, ID.dono]);
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, asaas_subscription_id, wa_phone_number_id, last_payment_date) VALUES ($1, $2, 'Pausa', 'Pausa', 'essencial', 'active', 'sub_p', 'pn_p', CURRENT_DATE - 40)`, [ID.pausa, ID.dono]);
     await waEssencial.conceder(pool);
     const dia = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
     await q(`UPDATE companies SET billing_status = 'overdue', next_billing_date = $2 WHERE id = $1`, [ID.pausa, dia(3)]);
