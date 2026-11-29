@@ -61,11 +61,11 @@ function codigoDoVale(saleId) {
 function valeDaVenda({ vendaEm, config, hoje = new Date() }) {
   const ate = prazoDoVale(vendaEm, config && config.vale_troca_prazo_dias);
   if (!config || config.vale_troca_enabled !== true) {
-    return { disponivel: false, codigo: 'desligado', motivo: 'O vale-troca está desligado nas Políticas do Caixa.', ate };
+    return { disponivel: false, codigo: 'desligado', motivo: 'O vale-troca está desligado nesta loja.', ate };
   }
   if (!ate) return { disponivel: false, codigo: 'desligado', motivo: 'Não foi possível calcular o prazo deste vale.', ate: null };
   if (valeVencido(ate, hoje)) {
-    return { disponivel: false, codigo: 'vencido', motivo: `O prazo de troca acabou em ${formatarDiaCurto(ate, hoje)}`, ate };
+    return { disponivel: false, codigo: 'vencido', motivo: `O prazo de troca acabou em ${formatarDiaCurto(ate, hoje)}.`, ate };
   }
   return { disponivel: true, codigo: null, motivo: null, ate };
 }

@@ -265,13 +265,13 @@ describe('GET /conversations/:id/documentos', () => {
     expect(b.vale).toMatchObject({ disponivel: true, ate: somar(diaBR(b.quando), 30) });
     expect(venc.vale.disponivel).toBe(false);
     expect(venc.vale.ate).toBe(somar(diaBR(venc.quando), 30));
-    expect(venc.vale.motivo).toBe(`O prazo de troca acabou em ${curto(venc.vale.ate)}`);
+    expect(venc.vale.motivo).toBe(`O prazo de troca acabou em ${curto(venc.vale.ate)}.`);
 
     await q(`UPDATE companies SET pdv_settings = '{}' WHERE id = $1`, [ID.lume]);
     try {
       const off = await documentos(convA);
       expect(off.body.vendas.every((v) => v.vale.disponivel === false)).toBe(true);
-      expect(off.body.vendas[0].vale.motivo).toMatch(/desligado/);
+      expect(off.body.vendas[0].vale.motivo).toBe('O vale-troca está desligado nesta loja.');
     } finally {
       await q(`UPDATE companies SET pdv_settings = $2 WHERE id = $1`, [ID.lume, JSON.stringify({ vale_troca_enabled: true, vale_troca_prazo_dias: 30 })]);
     }
@@ -468,7 +468,7 @@ describe('POST /send vale_troca', () => {
     expect(r.status).toBe(422);
     expect(r.body.code).toBe('VALE_INDISPONIVEL');
     const venc = await um('SELECT created_at FROM sales WHERE id = $1', [vVencida]);
-    expect(r.body.error).toBe(`O prazo de troca acabou em ${curto(somar(diaBR(venc.created_at), 30))}`);
+    expect(r.body.error).toBe(`O prazo de troca acabou em ${curto(somar(diaBR(venc.created_at), 30))}.`);
     expect(wa.graphPost).not.toHaveBeenCalled();
     expect((await mensagens(convA)).length).toBe(before);
   });

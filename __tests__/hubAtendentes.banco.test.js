@@ -213,7 +213,9 @@ describe('quem responde vira dono', () => {
 
     const t = await request(app).get(`${hub('loja')}/conversations/${c}/messages`).set(como('marcos'));
     const saida = t.body.messages.find((m) => m.direction === 'outbound');
-    expect(saida).toMatchObject({ autor_nome: 'Júlia', autor_origem: 'painel' });
+    expect(saida).toMatchObject({ autor_nome: 'Júlia', autor_origem: 'painel', autor_voce: false });
+    const minha = await request(app).get(`${hub('loja')}/conversations/${c}/messages`).set(como('julia'));
+    expect(minha.body.messages.find((m) => m.direction === 'outbound').autor_voce).toBe(true);
     expect(t.body.conversation).toMatchObject({ assigned_user_id: ID.julia, assigned_user_name: 'Júlia' });
     expect(t.body.conversation.assigned_em).not.toBeNull();
   });

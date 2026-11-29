@@ -211,7 +211,7 @@ router.get('/conversations/:convId/messages', async (req, res) => {
           ORDER BY created_at ASC LIMIT 200`,
         [convId]
       );
-    if (conv[0].channel === 'whatsapp') await anexarAutores(convId, messages);
+    if (conv[0].channel === 'whatsapp') await anexarAutores(convId, messages, req.user && req.user.id);
     // Sugestões da Aurinha aguardando aprovação aparecem no fim da thread
     const { rows: pending } = await db.query(
       `SELECT id, text_body, edited_body, status, source_type, created_at
@@ -239,20 +239,23 @@ router.get('/conversations/:convId/messages', async (req, res) => {
 
 // Quem mandou cada mensagem de saída pela Aura (E6): primeiro nome e origem 'painel'. Mensagem antiga (sem
 // sent_by_user_id) e eco do celular ficam como hoje. Leitura à parte: sem a 486 (42703) a thread sai igual a antes.
-async function anexarAutores(convId, messages) {
+async function anexarAutores(convId, messages, userId) {
+  const eu = hubAtendentes.uuidOuNull(userId);
+  for (const m of messages) m.autor_voce = false;
   try {
     const { rows } = await db.query(
       `-- hub:thread-autores
-       SELECT m.id, NULLIF(split_part(COALESCE(u.full_name, ''), ' ', 1), '') AS nome
+       SELECT m.id, m.sent_by_user_id, NULLIF(split_part(COALESCE(u.full_name, ''), ' ', 1), '') AS nome
          FROM hub_messages m LEFT JOIN users u ON u.id = m.sent_by_user_id
         WHERE m.conversation_id = $1 AND m.sent_by_user_id IS NOT NULL`,
       [convId]
     );
-    const mapa = new Map(rows.map((r) => [String(r.id), r.nome]));
+    const mapa = new Map(rows.map((r) => [String(r.id), r]));
     for (const m of messages) {
       if (!mapa.has(String(m.id))) continue;
       m.autor_origem = 'painel';
-      m.autor_nome = mapa.get(String(m.id));
+      m.autor_nome = mapa.get(String(m.id)).nome;
+      m.autor_voce = !!eu && String(mapa.get(String(m.id)).sent_by_user_id) === eu;
     }
   } catch (e) {
     if (!isMissingSchema(e)) throw e;
