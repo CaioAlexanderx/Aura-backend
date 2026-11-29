@@ -117,7 +117,7 @@ describe('liberacao traz o tipo do numero (para a faixa dos 14 dias)', () => {
 
 describe('fases do Essencial', () => {
   test('bonus libera, encerrado e fechado nao', () => {
-    expect(waSaldo.liberacaoDe({ origem: 'bonus', bonusFim: '2026-12-12T00:00:00.000Z' })).toEqual({ liberado: true, fase: 'bonus', teste_ate: null, bonus_ate: '2026-12-12T00:00:00.000Z', coexistencia: false });
+    expect(waSaldo.liberacaoDe({ origem: 'bonus', bonusFim: '2026-12-12T00:00:00.000Z' })).toEqual({ liberado: true, fase: 'bonus', envio_pago: true, teste_ate: null, bonus_ate: '2026-12-12T00:00:00.000Z', coexistencia: false });
     expect(waSaldo.liberacaoDe({ origem: 'essencial', encerrada: true })).toMatchObject({ liberado: false, fase: 'encerrado' });
     expect(waSaldo.liberacaoDe({ origem: 'essencial' })).toMatchObject({ liberado: false, fase: 'fechado' });
   });
@@ -156,7 +156,7 @@ describe('trava propria WA_ESSENCIAL_14D_LIGADO', () => {
     expect(sqls.some((x) => /AS liberou/.test(x))).toBe(false); // SQL_TESTE nao rodou
     // todas as consultas que escrevem ou escolhem lojas carregam o filtro de sandbox
     // (acordar fica de fora de proposito: sempre seguro, roda sem a trava)
-    const comEscolha = sqls.filter((x) => /UPDATE wa_essencial e|FROM wa_essencial e/.test(x) && !/AS addon_pago/.test(x));
+    const comEscolha = sqls.filter((x) => /UPDATE wa_essencial e|FROM wa_essencial e/.test(x) && !/AS addon_pago/.test(x) && !/wa:acordar-teste/.test(x)); // acordar do teste: sempre seguro, sem a trava dos 15 dias
     expect(comEscolha.length).toBeGreaterThan(0);
     for (const x of comEscolha) expect(x).toMatch(/is_sandbox/);
     const acordar = sqls.find((x) => /AS addon_pago/.test(x));

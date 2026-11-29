@@ -106,6 +106,8 @@ router.post('/whatsapp/saldo/pacotes', ...guard, async (req, res) => {
     if (await waSaldo.indisponivel(req.params.id)) {
       return res.status(403).json({ error: waSaldo.MSG_INDISPONIVEL, code: waSaldo.CODE_INDISPONIVEL });
     }
+    const bloq = await waSaldo.bloqueioDeEnvioPago(req.params.id);
+    if (bloq) return res.status(bloq.status).json({ error: bloq.error, code: bloq.code });
   } catch (_) { /* erro de leitura nao bloqueia a compra */ }
   try {
     // Preco e quantidade saem do servidor, nunca do corpo da requisicao.

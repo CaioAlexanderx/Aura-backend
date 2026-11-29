@@ -642,7 +642,7 @@ async function enqueue({
   // Teste fechado (a equipe nao liberou): nem a origem FORA_DO_SALDO sai, ela nao passa pelo reservar.
   if (status === 'pending' && saldoLigado && !bucket && kind === 'template') {
     const estado = await waSaldo.estadoTeste(companyId);
-    if (estado !== 'aberto') { status = 'skipped'; skipReason = estado === 'erro' ? 'SALDO_INDISPONIVEL' : 'SALDO_ESGOTADO'; }
+    if (estado !== 'aberto') { status = 'skipped'; skipReason = waSaldo.codigoDoEstado(estado); }
   }
   if (saldoLigado && dedupeKey) await liberarDedupeRecusada(dedupeKey);
   if (status === 'pending' && bucket) {
@@ -780,7 +780,7 @@ function voltasDeSaldo(lastError) {
 // para as recusas de saldo (nada saiu, nada foi gasto); as outras recusas
 // seguem segurando a chave como sempre. Duas chamadas ao mesmo tempo: o
 // UPDATE trava a linha e o indice unico deixa entrar uma linha viva so.
-const RECUSAS_DE_SALDO = Object.freeze(['SALDO_ESGOTADO', 'SALDO_INDISPONIVEL', 'NUMERO_EM_ATENCAO']);
+const RECUSAS_DE_SALDO = Object.freeze(['SALDO_ESGOTADO', 'SALDO_INDISPONIVEL', 'NUMERO_EM_ATENCAO', 'PLANO_NEGOCIO']);
 
 async function liberarDedupeRecusada(dedupeKey) {
   if (!dedupeKey) return;
@@ -820,9 +820,9 @@ async function garantirReservaNoDespacho(row) {
   // reserva ja feita volta. Erro de leitura: volta para a fila (nada sai, nada se perde).
   const estado = await waSaldo.estadoTeste(row.company_id);
   if (estado === 'erro') return { ok: false, transitorio: true, code: 'SALDO_INDISPONIVEL', motivo: 'ERRO' };
-  if (estado === 'fechado') {
+  if (estado === 'fechado' || estado === 'conexao') {
     if (bucket) await waSaldo.devolver({ outboxId: row.id });
-    return { ok: false, code: 'SALDO_ESGOTADO' };
+    return { ok: false, code: waSaldo.codigoDoEstado(estado) };
   }
   if (!bucket) return { ok: true, foraDoSaldo: true };
   try {

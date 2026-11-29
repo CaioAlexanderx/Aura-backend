@@ -346,6 +346,26 @@ router.post('/whatsapp/connect', ...guard, async (req, res) => {
       }
     }
 
+    // Teste (sem pagar): so o numero de hoje (coexistencia). Recusa ANTES de assinar o webhook,
+    // compartilhar a linha de credito, registrar o numero ou gravar a credencial: nada fica pela
+    // metade do nosso lado. O dado da Meta (is_on_biz_app) vence o `mode` mandado pelo app; sem
+    // resposta da Meta, vale o `mode`.
+    const waSaldoMod = require('../services/waSaldo');
+    if (await waSaldoMod.estaEmTeste(req.params.id)) {
+      let coexistenciaNoTeste = mode === 'coexistence';
+      if (phoneNumberId) {
+        try {
+          const ob = await wa.getPhoneOnboarding(phoneNumberId, accessToken);
+          if (ob && typeof ob.is_on_biz_app === 'boolean') coexistenciaNoTeste = ob.is_on_biz_app;
+        } catch (e) {
+          console.warn('[whatsappCloud] getPhoneOnboarding (teste) falhou:', e.message);
+        }
+      }
+      if (!coexistenciaNoTeste) {
+        return res.status(403).json({ error: waSaldoMod.MSG_NUMERO_NOVO, code: waSaldoMod.CODE_NUMERO_NOVO });
+      }
+    }
+
     // Assinatura do webhook — sem isto nenhum evento deste número chega.
     let subscribed = false;
     if (wabaId) {
@@ -1099,6 +1119,10 @@ router.post('/whatsapp/test-send', ...guard, async (req, res) => {
       textBody: b.text || null,
       sourceType: 'teste',
     });
+    if (!r.queued && r.reason === 'PLANO_NEGOCIO') {
+      const w = require('../services/waSaldo');
+      return res.status(403).json({ error: w.MSG_PLANO_NEGOCIO, code: w.CODE_PLANO_NEGOCIO });
+    }
     if (!r.queued && r.reason !== 'DUPLICADO') {
       return res.status(422).json({ error: `Não enfileirado: ${r.reason}`, code: r.reason });
     }
@@ -1234,6 +1258,13 @@ router.get('/whatsapp/marketing-packs', ...guard, async (req, res) => {
 
 router.post('/whatsapp/marketing-packs', ...guard, async (req, res) => {
   const b = req.body || {};
+  // Rota antiga de pacote: mesma recusa da nova (sem WhatsApp na fase atual, ou sem envio pago).
+  try {
+    const w = require('../services/waSaldo');
+    if (await w.indisponivel(req.params.id)) return res.status(403).json({ error: w.MSG_INDISPONIVEL, code: w.CODE_INDISPONIVEL });
+    const bloq = await w.bloqueioDeEnvioPago(req.params.id);
+    if (bloq) return res.status(bloq.status).json({ error: bloq.error, code: bloq.code });
+  } catch (_) { /* erro de leitura nao bloqueia */ }
   // Só o pacote da vitrine por ora. Aceitar qty livre aqui seria deixar
   // o cliente escolher o preço — o valor da cobrança sai do nosso lado,
   // nunca do corpo da requisição.

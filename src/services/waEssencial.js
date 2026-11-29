@@ -199,7 +199,7 @@ async function concederUma(db, companyId, agora = new Date()) {
     await client.query("SET LOCAL lock_timeout = '3s'");
     const fim = fimDoBonus(agora);
     const up = await client.query(
-      `UPDATE wa_essencial SET bonus_inicio = $2, bonus_fim = $3, updated_at = NOW()
+      `UPDATE wa_essencial SET bonus_inicio = $2, bonus_fim = $3, adormecida_em = NULL, updated_at = NOW()
         WHERE company_id = $1 AND bonus_inicio IS NULL AND usou_em IS NOT NULL
         RETURNING company_id`,
       [companyId, agora, fim]
@@ -214,6 +214,7 @@ async function concederUma(db, companyId, agora = new Date()) {
       );
     }
     await client.query('COMMIT');
+    cache.delete(companyId); // a conexao que adormeceu no fim do teste acorda com os dias concedidos
     return fim;
   } catch (e) {
     try { await client.query('ROLLBACK'); } catch (_) { /* ja caiu */ }
@@ -498,9 +499,89 @@ async function estaAdormecida(companyId, { db = dbPadrao(), agora = Date.now(), 
   return v;
 }
 
+// ── Fim do teste sem assinatura: a CONEXAO adormece (30/11/2026) ──
+// Teste vencido (waSaldo.testeVencido: trial/pending sem pagamento) com numero conectado: marca
+// adormecida_em (webhook so trata opt-out, a fila nao envia), sem disconnect e sem apagar credencial,
+// sem e-mail. O item some (fase 'encerrado'). Depende so de WA_SALDO_ATIVO, nao da trava dos 15 dias.
+// Fora: sandbox, dono da equipe ou @getaura.com.br, dojo/federacao, add-on pago.
+async function adormecerTestes(db, { agora = new Date() } = {}) {
+  const { rows } = await db.query(
+    `SELECT c.id
+       FROM companies c
+       ${JOIN_MATRIZ}
+      WHERE c.wa_phone_number_id IS NOT NULL AND c.is_active IS NOT FALSE
+        AND COALESCE(${ef('billing_status')}, '') IN ('trial', 'pending')
+        AND NOT ${SANDBOX_EF}
+        AND COALESCE(c.vertical::text, '') NOT IN ('karate_dojo', 'karate_federation')
+        AND COALESCE(c.vertical_active::text, '') NOT IN ('karate_dojo', 'karate_federation')
+        AND NOT ${SQL_ADDON_PAGO}
+        AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id IN (c.owner_id, m.owner_id)
+                         AND (u.is_staff IS TRUE OR lower(COALESCE(u.email, '')) LIKE '%@getaura.com.br'))
+        AND NOT EXISTS (SELECT 1 FROM wa_essencial e WHERE e.company_id = c.id
+                         AND (e.adormecida_em IS NOT NULL OR e.bonus_inicio IS NOT NULL))`
+  );
+  let n = 0;
+  for (const r of rows) {
+    try {
+      const e = await saldo().lerEmpresa(db, r.id, agora);
+      if (!e.testeEncerrado) continue;
+      await db.query(
+        `INSERT INTO wa_essencial (company_id, adormecida_em) VALUES ($1, $2)
+         ON CONFLICT (company_id) DO UPDATE SET adormecida_em = EXCLUDED.adormecida_em, updated_at = NOW()
+          WHERE wa_essencial.adormecida_em IS NULL AND wa_essencial.bonus_inicio IS NULL`,
+        [r.id, agora]
+      );
+      cache.delete(r.id);
+      n++;
+      await registrarEvento(db, { companyId: r.id, action: 'wa.teste.encerrou', detail: 'Fim do teste sem assinatura: conexao adormecida' });
+    } catch (e) {
+      console.error('[waEssencial] adormecer teste falhou:', r.id, e.code || '', e.message);
+    }
+  }
+  return n;
+}
+
+// Acorda a conexao adormecida pelo fim do teste quando a loja volta a ter o WhatsApp: assinou o
+// Negocio (ou add-on pago), ou o teste foi prorrogado. Assinou o Essencial: acorda quando os 15
+// dias forem concedidos (o conceder limpa adormecida_em). Sem novo Embedded Signup.
+async function acordarTestes(db, { agora = new Date() } = {}) {
+  const { rows } = await db.query(
+    `-- wa:acordar-teste
+     SELECT e.company_id, c.wa_waba_id
+       FROM wa_essencial e JOIN companies c ON c.id = e.company_id
+      WHERE e.adormecida_em IS NOT NULL AND e.bonus_inicio IS NULL`
+  );
+  let n = 0;
+  for (const r of rows) {
+    try {
+      const e = await saldo().lerEmpresa(db, r.company_id, agora);
+      if (e.origem === 'essencial') continue; // continua vencido (ou Essencial sem os 15 dias ainda)
+      await db.query('UPDATE wa_essencial SET adormecida_em = NULL, updated_at = NOW() WHERE company_id = $1', [r.company_id]);
+      cache.delete(r.company_id);
+      n++;
+      try {
+        if (r.wa_waba_id) {
+          const wa = require('./whatsapp');
+          const waOutbox = require('./waOutbox');
+          const { rows: tok } = await db.query('SELECT wa_access_token FROM companies WHERE id = $1', [r.company_id]);
+          const stored = tok[0] && tok[0].wa_access_token;
+          if (stored) await wa.subscribeApp(r.wa_waba_id, waOutbox.decryptToken(stored));
+        }
+      } catch (err) {
+        console.error('[waEssencial] subscribed_apps ao acordar teste falhou:', r.company_id, err.message);
+      }
+    } catch (e) {
+      console.error('[waEssencial] acordar teste falhou:', r.company_id, e.code || '', e.message);
+    }
+  }
+  return n;
+}
+
 async function tick({ db = dbPadrao(), agora = new Date(), enviar } = {}) {
   if (!ativo()) return { desligado: true };
   const r = { trava14d: ligado14d() ? 'ligada' : 'so_sandbox' };
+  r.testesAcordados = await acordarTestes(db, { agora });
+  r.testesAdormecidos = await adormecerTestes(db, { agora });
   r.marcos = await marcosDoTeste(db, agora);
   r.concedidas = await conceder(db, agora);
   Object.assign(r, await encerrar(db, { agora, enviar }));
@@ -513,6 +594,6 @@ function _limparCache() { cache.clear(); }
 module.exports = {
   DIAS_BONUS, DIAS_SUBIDA, BONUS, GRUPO, HORA_EMAIL_SP,
   ligado14d, escopo, sqlElegiveis, sqlAdormecer, fimDoBonus, dentroDaJanelaDoEmail, partesSP,
-  registrarEvento, marcosDoTeste, conceder, concederUma, encerrar, adormecer, enviarPendentes, acordar, numerosDoPeriodo,
+  registrarEvento, marcosDoTeste, adormecerTestes, acordarTestes, conceder, concederUma, encerrar, adormecer, enviarPendentes, acordar, numerosDoPeriodo,
   fraseDosNumeros, formatarTelefone, emailDoFim, estaAdormecida, tick, _limparCache,
 };
