@@ -279,8 +279,8 @@ function abatidoPorDevolucao(log) {
  *     renegociada/juntada nao entra: era o orfao da Layali.
  * "Parcelar saldo" (cronograma num carne, debito em outro ou sem conta) fecha
  * por cliente e por isso passa. Passar disso e parcela orfa (venda cancelada
- * ou devolvida depois de uma juncao/renegociacao antiga): juntar espalharia o
- * erro para o carne novo. Usado por preview e apply -- as mesmas recusas.
+ * ou devolvida depois de uma juncao/renegociacao antiga). NAO recusa a lojista
+ * (decisao 28/11): so registra no log. Usado por preview e apply.
  */
 async function assertOriginsMatchLedger(q, { companyId, customerId, origins }) {
   if (!(origins || []).some(o => o.key !== NO_ACCOUNT_KEY)) return;
@@ -341,12 +341,17 @@ async function assertOriginsMatchLedger(q, { companyId, customerId, origins }) {
   }
   permitido = round2(permitido);
   if (excess - permitido > CENT_TOLERANCE) {
-    throw mergeError(409, 'CARNE_DIVERGENTE',
-      'As parcelas em aberto deste cliente somam mais do que a divida dele no sistema '
-      + `(R$ ${round2(excess - permitido).toFixed(2)} a mais). `
-      + 'Isso costuma vir de uma venda cancelada ou devolvida depois de juntar ou renegociar. '
-      + 'Fale com o suporte da Aura antes de juntar estes carnes.',
-      { excess: round2(excess), explained: permitido });
+    // Divergencia e erro de calculo nosso, nao da lojista: a juncao segue como
+    // sempre e o caso fica no log estruturado para a equipe olhar.
+    console.warn('[credit/mergeCarnes] CARNE_DIVERGENTE (juncao segue)', JSON.stringify({
+      event: 'merge_ledger_divergence',
+      company_id: companyId,
+      customer_id: customerId,
+      accounts: (origins || []).filter(o => o.key !== NO_ACCOUNT_KEY).map(o => o.account_id),
+      excess: round2(excess),
+      explained: permitido,
+      unexplained: round2(excess - permitido),
+    }));
   }
 }
 

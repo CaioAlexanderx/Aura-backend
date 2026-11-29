@@ -14,10 +14,10 @@
 //   3. devolucao de venda junta -> reduz pelo valor devolvido; cancelar a
 //      devolucao restaura
 //   4. parcela ja coberta nao e tocada
-//   5. juncao com carne divergente (parcela orfa) e recusada
+//   5. juncao com carne divergente (parcela orfa) segue e registra no log
 //   6. venda simples cancelada segue igual (sem recibo de ajuste)
 //   7. pagamento absorvido por renegociacao e depois cancelamento
-//   11-12. devolucao de venda renegociada nao entra na tolerancia; juros
+//   11-12. devolucao de venda renegociada nao entra na tolerancia (registra); juros
 //        renegociados e juntados passam
 //   8-10. juncao que TEM de passar: com juros, "Parcelar saldo", carne quitado
 //        com devolucao que gerou credito
@@ -271,20 +271,21 @@ describe('cancelar/devolver venda de carne juntado ou renegociado', () => {
     expect(r2(await saldo(c))).toBe(0);
   });
 
-  test('5. juncao com carne divergente (parcela orfa) e recusada', async () => {
+  test('5. juncao com carne divergente (parcela orfa) segue e registra no log', async () => {
     const c = await cliente('Divergente');
     const v1 = await venda(c, 'Compra X1', [100]);
     const v2 = await venda(c, 'Compra X2', [100]);
     // parcela orfa: o debito do carne sumiu do razao mas a parcela ficou
     await client.query(
       `DELETE FROM customer_credit_transactions WHERE sale_id = $1 AND company_id = $2`, [v1.saleId, companyId]);
-
-    await expect(juntar(c, [v1.accountId, v2.accountId], 2)).rejects.toMatchObject({
-      status: 409, code: 'CARNE_DIVERGENTE',
-    });
-    const { rows } = await client.query(
-      `SELECT COUNT(*)::int AS n FROM credit_accounts WHERE company_id = $1 AND customer_id = $2`, [companyId, c]);
-    expect(rows[0].n).toBe(2);
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const j = await juntar(c, [v1.accountId, v2.accountId], 2);
+      expect(j.account.id).toBeTruthy();
+      const log = warn.mock.calls.map(x => x.join(' ')).find(m => m.includes('merge_ledger_divergence'));
+      expect(log).toBeTruthy();
+      expect(log).toContain(c);
+    } finally { warn.mockRestore(); }
   });
 
   test('6. venda simples cancelada segue igual: sem ajuste, sem recibo', async () => {
@@ -355,7 +356,7 @@ describe('cancelar/devolver venda de carne juntado ou renegociado', () => {
     expect(j.account.id).toBeTruthy();
   });
 
-  test('11. devolucao de venda renegociada NAO entra na tolerancia (orfao da Layali)', async () => {
+  test('11. devolucao de venda renegociada NAO entra na tolerancia: a juncao segue e registra (orfao da Layali)', async () => {
     const c = await cliente('Orfao devolucao');
     const v1 = await venda(c, 'Compra O1', [100, 100]);
     const v2 = await venda(c, 'Compra O2', [100]);
@@ -369,9 +370,12 @@ describe('cancelar/devolver venda de carne juntado ou renegociado', () => {
          (company_id, customer_id, sale_id, type, amount, payment_method, notes, source, created_by, account_id)
        VALUES ($1, $2, $3, 'refund', 100, 'crediario_credito', 'Devolucao de venda (dev legado)', 'refund', $4, $5)`,
       [companyId, c, v1.saleId, userId, v1.accountId]);
-    await expect(juntar(c, [v1.accountId, v2.accountId], 2)).rejects.toMatchObject({
-      status: 409, code: 'CARNE_DIVERGENTE',
-    });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const j = await juntar(c, [v1.accountId, v2.accountId], 2);
+      expect(j.account.id).toBeTruthy();
+      expect(warn.mock.calls.some(x => x.join(' ').includes('merge_ledger_divergence'))).toBe(true);
+    } finally { warn.mockRestore(); }
   });
 
   test('12. carne com juros renegociado e depois juntado passa', async () => {
