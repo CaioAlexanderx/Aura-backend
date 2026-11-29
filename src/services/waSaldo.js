@@ -38,8 +38,9 @@ const FRANQUIA_MENSAL = { novidades: 10, avisos: 100, aurinha: 80 };
 const SALDO_TESTE = { novidades: 5, avisos: 20, aurinha: 0 };
 // Compat: o nome antigo segue exportado, agora com o saldo do teste.
 const BOAS_VINDAS = SALDO_TESTE;
-// 14 dias do Essencial que usou no teste: 50 avisos e 5 novidades, uma vez.
-const SALDO_BONUS14 = { novidades: 5, avisos: 50, aurinha: 0 };
+// 15 dias de todo assinante do Essencial: 50 avisos e 5 novidades, uma vez.
+const SALDO_BONUS = { novidades: 5, avisos: 50, aurinha: 0 };
+// Nome historico do grupo gravado no livro-razao: nao muda.
 const GRUPO_BONUS = 'bonus14';
 // Pacotes (precos em centavos). Numero fechado no codigo: e PRECO.
 const PACOTES = {
@@ -171,7 +172,7 @@ async function lerEssencial(runner, companyId) {
   try {
     const { rows } = await runner.query(
       `-- wa:essencial-ler
-       SELECT usou_em, bonus_inicio, bonus_fim, adormecida_em FROM wa_essencial WHERE company_id = $1 LIMIT 1`,
+       SELECT bonus_inicio, bonus_fim, adormecida_em FROM wa_essencial WHERE company_id = $1 LIMIT 1`,
       [companyId]
     );
     return rows[0] || null;
@@ -253,7 +254,7 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   // Liberacao pela equipe (module_overrides.whatsapp): so vale NO TESTE.
   const waOverride = overrideWhatsapp(r.module_overrides, r.module_overrides_matriz);
   const liberadaPelaEquipe = origem === 'teste' && waOverride === true;
-  // Essencial pago: tem os 14 dias de quem usou? (consulta a parte, so aqui; o
+  // Essencial pago: tem os 15 dias? (consulta a parte, so aqui; o
   // schema ausente nao derruba as outras lojas)
   let ess = null;
   let origemFinal = origem;
@@ -326,7 +327,7 @@ async function lerLinhas(runner, companyId, periodo) {
 
 // Monta as tres fontes de UM saldo a partir das linhas.
 function montarSaldo(bucket, empresa, linhas, periodo, renovaEm) {
-  // Os 14 dias (grupo bonus14) e o saldo do teste (base) usam a fonte
+  // Os 15 dias (grupo bonus14) e o saldo do teste (base) usam a fonte
   // boas_vindas, mas nunca se misturam: cada fase le so o seu grupo.
   const grupoAtual = empresa.origem === 'bonus' ? GRUPO_BONUS : 'base';
   const doGrupo = (x) => x.fonte !== 'boas_vindas' || x.grupo === grupoAtual;
@@ -346,7 +347,7 @@ function montarSaldo(bucket, empresa, linhas, periodo, renovaEm) {
 
   // O saldo do teste so conta enquanto a loja esta em teste E a equipe liberou.
   // Assinou o Negocio: vale a franquia do plano; o que sobrou do teste nao
-  // acompanha (e nunca vira saldo de quem so e Essencial). Os 14 dias so
+  // acompanha (e nunca vira saldo de quem so e Essencial). Os 15 dias so
   // existem depois de concedidos (o job grava o credito).
   const noTeste = empresa.origem === 'teste' && empresa.liberadaPelaEquipe === true;
   const concedido = linhas.some((x) => x.bucket === bucket && x.kind === 'boas_vindas' && x.grupo === grupoAtual);
@@ -604,7 +605,7 @@ async function devolver({ outboxId = null, companyId = null, refKey = null } = {
 }
 
 module.exports = {
-  BUCKETS, FRANQUIA_MENSAL, BOAS_VINDAS, SALDO_TESTE, SALDO_BONUS14, GRUPO_BONUS, lerEssencial, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
+  BUCKETS, FRANQUIA_MENSAL, BOAS_VINDAS, SALDO_TESTE, SALDO_BONUS, GRUPO_BONUS, lerEssencial, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
   ativo, isento, testeFechado, overrideWhatsapp, emTeste, testeVencido, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
   getSaldos, lerEmpresa, restante, reservar, reservarAvulso, devolver,
 };

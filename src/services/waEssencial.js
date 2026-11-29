@@ -1,5 +1,5 @@
 // ============================================================
-// AURA — WhatsApp no Essencial: 14 dias, fim "adormecido", e-mail e eventos
+// AURA — WhatsApp no Essencial: 15 dias, fim "adormecido", e-mail e eventos
 // (28/11/2026, estrategia de planos aprovada pelo Caio)
 //
 //   TRAVA     WA_ESSENCIAL_14D_LIGADO (desligada por padrao). O WA_SALDO_ATIVO ja
@@ -11,17 +11,27 @@
 //             recusa conta sandbox; o status fica em wa_essencial.email_fim_status.)
 //             Vale so a PROPRIA loja sandbox (filial real de matriz sandbox nao roda).
 //             ACORDAR nao depende da trava: loja paga adormecida sempre acorda.
-//   usou      ligou o numero e a Aura MANDOU ao menos 1 mensagem (saida), ainda
-//             no TESTE (o job grava wa_essencial.usou_em enquanto a loja
-//             esta em teste; mensagem de depois da assinatura nao conta).
-//   14 dias   assinou o Essencial E usou: 50 avisos e 5 novidades. O fim e as
-//             23:59:59 (America/Sao_Paulo) do 14o dia depois do dia da concessao.
+//   15 dias   (29/11/2026, regra do dono) TODO assinante do Essencial ativo ganha
+//             15 dias de WhatsApp, uma vez so por empresa: 50 avisos e 5 novidades,
+//             sem exigir "usou" nem numero conectado (a loja precisa ver o item para
+//             conectar). Assinante e quem tem plano essencial e assinatura Asaas ou
+//             billing active (filial, pela matriz). Quem ja assina ganha na 1a rodada
+//             da trava ligada; quem assina depois, na rodada seguinte (de hora em
+//             hora). Cancelar e reassinar, ou sair e voltar, nao da de novo (a linha
+//             wa_essencial guarda bonus_inicio). Fora: conta interna (sandbox, dono
+//             da equipe, dono @getaura.com.br), dojo/federacao, add-on pago e loja com
+//             module_overrides.whatsapp === false. Quem desce do Negocio para o
+//             Essencial entra pela mesma regra: ganha uma vez, contando da descida.
+//             O fim e as 23:59:59 (America/Sao_Paulo) do 15o dia depois do dia da
+//             concessao (nunca menos de 15 dias cheios; "ate DD/MM" bate).
 //   fim       nada mais sai pela Aura (sem saldo, as automaticas param), a
 //             loja fica ADORMECIDA: as credenciais ficam guardadas, o
 //             webhook so trata opt-out e descarta o resto, e a fila nao envia
 //             (nem origem FORA_DO_SALDO). NAO se chama o /whatsapp/disconnect
 //             (ele apaga o token). Quem ja subiu para o Negocio, tem add-on
 //             pago ou e dojo nunca adormece.
+//             Loja que nunca conectou numero: nao recebe e-mail (status
+//             'nunca_conectou') e o item some (fase encerrada); adormece igual.
 //   e-mail    "termina hoje": sai no ULTIMO dia, a partir das 09:00 de Sao Paulo, e
 //             as retentativas so valem dentro desse dia. Passado o dia, nao manda
 //             e-mail dizendo "hoje": registra no log e marca o status proprio
@@ -33,7 +43,7 @@
 //   filial    a loja cobrada pela matriz (billing_owner_company_id) segue a
 //             matriz para plano, teste, assinatura e add-on, igual ao waSaldo.
 //   eventos   audit_log, uma vez por loja e acao: wa.teste.liberou,
-//             wa.teste.ligou, wa.teste.usou, wa.essencial.ganhou14dias,
+//             wa.teste.ligou, wa.teste.usou, wa.essencial.ganhou15dias,
 //             wa.essencial.encerrou, wa.essencial.email_fora_do_dia,
 //             wa.essencial.subiu_negocio (ate 30 dias depois do fim).
 //
@@ -46,8 +56,9 @@
 
 const L = require('./emailLayout');
 
-const DIAS_BONUS = 14;
+const DIAS_BONUS = 15;
 const DIAS_SUBIDA = 30;
+// Nome historico do grupo gravado no livro-razao (wa_saldo_lancamentos.grupo): nao muda.
 const GRUPO = 'bonus14';
 const BONUS = { avisos: 50, novidades: 5 };
 const HORA_EMAIL_SP = 9;
@@ -103,10 +114,10 @@ function partesSP(data) {
   return { ano: d.getUTCFullYear(), mes: d.getUTCMonth(), dia: d.getUTCDate(), hora: d.getUTCHours() };
 }
 
-/** 23:59:59 de Sao Paulo do 14o dia depois do dia da concessao. */
+/** 23:59:59 de Sao Paulo do 15o dia depois do dia da concessao. */
 function fimDoBonus(agora = new Date()) {
   const p = partesSP(agora);
-  // 23:59:59 SP de (dia + 14) = 02:59:59 UTC de (dia + 15)
+  // 23:59:59 SP de (dia + 15) = 02:59:59 UTC de (dia + 16)
   return new Date(Date.UTC(p.ano, p.mes, p.dia + DIAS_BONUS + 1, 3, 0, 0) - 1000);
 }
 
@@ -123,8 +134,8 @@ function dentroDaJanelaDoEmail(bonusFim, agora) {
   return partesSP(agora).hora >= HORA_EMAIL_SP;
 }
 
-// Marcos do teste: liberou (a equipe liberou a loja: module_overrides.whatsapp), ligou (numero conectado), usou (a Aura
-// mandou ao menos 1 mensagem). Quem ainda esta em teste pela MESMA conta do
+// Marcos do teste (so metrica): liberou (a equipe liberou a loja: module_overrides.whatsapp),
+// ligou (numero conectado), usou (a Aura mandou ao menos 1 mensagem). Quem ainda esta em teste pela MESMA conta do
 // waSaldo (emTeste: data de fim, ou created_at + 14 dias sem data; sem
 // sandbox nem equipe), filtrada em JS para nao duplicar a regra no SQL. Filial
 // segue a matriz.
@@ -163,32 +174,45 @@ async function marcosDoTeste(db, agora = new Date()) {
     if (!emTeste(r, agora)) continue;
     if (r.liberou && await registrarEvento(db, { companyId: r.id, action: 'wa.teste.liberou', detail: 'WhatsApp liberado no teste (pela equipe)' })) n++;
     if (r.ligou && await registrarEvento(db, { companyId: r.id, action: 'wa.teste.ligou', detail: 'Ligou o numero no teste' })) n++;
-    if (r.usou) {
-      if (await registrarEvento(db, { companyId: r.id, action: 'wa.teste.usou', detail: 'Usou o WhatsApp no teste (a Aura mandou mensagem)' })) n++;
-      // O snapshot de "usou" e tirado AINDA no teste.
-      await db.query(
-        `INSERT INTO wa_essencial (company_id, usou_em) VALUES ($1, NOW())
-         ON CONFLICT (company_id) DO UPDATE SET usou_em = COALESCE(wa_essencial.usou_em, EXCLUDED.usou_em), updated_at = NOW()`,
-        [r.id]
-      );
-    }
+    if (r.usou && await registrarEvento(db, { companyId: r.id, action: 'wa.teste.usou', detail: 'Usou o WhatsApp no teste (a Aura mandou mensagem)' })) n++;
   }
   return n;
 }
 
-// ── 14 dias: assinou o Essencial e usou ─────────────────────────
+// ── 15 dias: todo assinante do Essencial, uma vez so por empresa ─
+// Conta interna nao ganha: sandbox, dono da equipe (users.is_staff) e dono com
+// e-mail @getaura.com.br (a conta de dojo da casa pode ter is_staff = false).
+// So vale com a trava LIGADA; desligada, o escopo ja limita a sandbox (prova ao vivo).
+const DOMINIO_INTERNO = '@getaura.com.br';
+const DONO_EF = `COALESCE((SELECT u.is_staff FROM users u WHERE u.id IN (c.owner_id, m.owner_id) AND u.is_staff IS TRUE LIMIT 1), false)`;
+const SQL_CONTA_INTERNA = `(${SANDBOX_EF}
+          OR ${DONO_EF}
+          OR EXISTS (SELECT 1 FROM users u WHERE u.id IN (c.owner_id, m.owner_id)
+                      AND lower(COALESCE(u.email, '')) LIKE '%${DOMINIO_INTERNO}'))`;
+// module_overrides.whatsapp === false (loja ou matriz) fecha sempre. to_jsonb(c): a coluna
+// nasce fora de migrations/ (o CI nao a tem).
+const SQL_OVERRIDE_FALSE = `(COALESCE(to_jsonb(c) -> 'module_overrides' ->> 'whatsapp', '') = 'false'
+          OR COALESCE(to_jsonb(m) -> 'module_overrides' ->> 'whatsapp', '') = 'false')`;
+
+function exclusoesInternas(env = process.env) {
+  return ligado14d(env) ? `AND NOT ${SQL_CONTA_INTERNA}` : '';
+}
+
 function sqlElegiveis(env = process.env) {
   return `
   SELECT c.id
-    FROM wa_essencial e
-    JOIN companies c ON c.id = e.company_id
+    FROM companies c
     ${JOIN_MATRIZ}
-   WHERE e.usou_em IS NOT NULL
-     AND e.bonus_inicio IS NULL
+    LEFT JOIN wa_essencial e ON e.company_id = c.id
+   WHERE e.bonus_inicio IS NULL
      AND ${ef('plan')}::text = 'essencial'
      AND (${ef('asaas_subscription_id')} IS NOT NULL OR ${ef('billing_status')} = 'active')
-     AND c.wa_phone_number_id IS NOT NULL
      AND c.is_active IS NOT FALSE
+     AND COALESCE(c.vertical::text, '') NOT IN ('karate_dojo', 'karate_federation')
+     AND COALESCE(c.vertical_active::text, '') NOT IN ('karate_dojo', 'karate_federation')
+     AND NOT ${SQL_ADDON_PAGO}
+     AND NOT ${SQL_OVERRIDE_FALSE}
+     ${exclusoesInternas(env)}
      ${escopo(env)}`;
 }
 
@@ -198,10 +222,13 @@ async function concederUma(db, companyId, agora = new Date()) {
     await client.query('BEGIN');
     await client.query("SET LOCAL lock_timeout = '3s'");
     const fim = fimDoBonus(agora);
+    // Uma vez so: a linha guarda bonus_inicio para sempre (cancelar e voltar nao reabre).
     const up = await client.query(
-      `UPDATE wa_essencial SET bonus_inicio = $2, bonus_fim = $3, updated_at = NOW()
-        WHERE company_id = $1 AND bonus_inicio IS NULL AND usou_em IS NOT NULL
-        RETURNING company_id`,
+      `INSERT INTO wa_essencial (company_id, bonus_inicio, bonus_fim) VALUES ($1, $2, $3)
+       ON CONFLICT (company_id) DO UPDATE
+          SET bonus_inicio = EXCLUDED.bonus_inicio, bonus_fim = EXCLUDED.bonus_fim, updated_at = NOW()
+        WHERE wa_essencial.bonus_inicio IS NULL
+       RETURNING company_id`,
       [companyId, agora, fim]
     );
     if (!up.rows.length) { await client.query('ROLLBACK'); return false; }
@@ -210,7 +237,7 @@ async function concederUma(db, companyId, agora = new Date()) {
         `INSERT INTO wa_saldo_lancamentos (company_id, bucket, kind, fonte, qty, ref_key, grupo, meta)
          VALUES ($1, $2, 'boas_vindas', 'boas_vindas', $3, $4, $5, $6)
          ON CONFLICT (company_id, ref_key) DO NOTHING`,
-        [companyId, bucket, BONUS[bucket], `bonus14:${bucket}`, GRUPO, JSON.stringify({ origem: 'essencial_14_dias' })]
+        [companyId, bucket, BONUS[bucket], `bonus14:${bucket}`, GRUPO, JSON.stringify({ origem: 'essencial_15_dias' })]
       );
     }
     await client.query('COMMIT');
@@ -231,7 +258,7 @@ async function conceder(db, agora = new Date()) {
       const fim = await concederUma(db, r.id, agora);
       if (fim) {
         n++;
-        await registrarEvento(db, { companyId: r.id, action: 'wa.essencial.ganhou14dias', detail: 'Ganhou 14 dias de WhatsApp (50 avisos e 5 novidades)', metadata: { ate: fim.toISOString() } });
+        await registrarEvento(db, { companyId: r.id, action: 'wa.essencial.ganhou15dias', detail: 'Ganhou 15 dias de WhatsApp (50 avisos e 5 novidades)', metadata: { ate: fim.toISOString() } });
       }
     } catch (e) {
       console.error('[waEssencial] conceder falhou:', r.id, e.code || '', e.message);
@@ -243,7 +270,7 @@ async function conceder(db, agora = new Date()) {
 // ── Fim: e-mail "termina hoje" (no ultimo dia) e adormecimento ──
 // Conversas: so as em que a loja respondeu PELA AURA (ao menos 1 mensagem de
 // saida que nao seja eco do celular nem aviso automatico). Avisos: os
-// consumidos do saldo dos 14 dias, ja sem os estornados.
+// consumidos do saldo dos 15 dias, ja sem os estornados.
 async function numerosDoPeriodo(db, companyId, inicio, fim) {
   const c = await db.query(
     `SELECT COUNT(DISTINCT conversation_id)::int AS n FROM hub_messages
@@ -281,7 +308,7 @@ function fraseDosNumeros({ clientes, avisos }) {
   if (clientes > 0) partes.push(`conversou com ${plural(clientes, 'cliente', 'clientes')} pela Aura`);
   if (avisos > 0) partes.push(`mandou ${plural(avisos, 'aviso', 'avisos')}`);
   if (!partes.length) return null;
-  return `Nesses 14 dias você ${partes.join(' e ')}.`;
+  return `Nesses 15 dias você ${partes.join(' e ')}.`;
 }
 
 /**
@@ -291,7 +318,7 @@ function fraseDosNumeros({ clientes, avisos }) {
  */
 function emailDoFim({ nome, clientes = 0, avisos = 0, coexistencia = true, telefone = null }) {
   // Numero novo tem assunto proprio: e o aviso de que as mensagens vao parar.
-  const assunto = coexistencia ? 'Seus 14 dias de WhatsApp na Aura, em números' : 'O WhatsApp da loja na Aura termina hoje';
+  const assunto = coexistencia ? 'Seus 15 dias de WhatsApp na Aura, em números' : 'O WhatsApp da loja na Aura termina hoje';
   const oi = `Oi, ${nome}.`;
   const numeros = fraseDosNumeros({ clientes, avisos });
   const blocos = [oi];
@@ -341,6 +368,7 @@ async function enviarPendentes(db, { enviar, agora = new Date() } = {}) {
       WHERE e.bonus_fim IS NOT NULL AND e.bonus_fim > $1 AND e.bonus_fim <= $1::timestamptz + INTERVAL '24 hours'
         AND e.adormecida_em IS NULL AND e.email_fim_em IS NULL
         AND (e.email_fim_status IS NULL OR e.email_fim_status = 'pendente')
+        AND c.wa_phone_number_id IS NOT NULL
         ${SQL_ELEGIVEL_AO_FIM}
         ${escopo()}`,
     [agora]
@@ -392,14 +420,15 @@ async function enviarPendentes(db, { enviar, agora = new Date() } = {}) {
 
 // 2. Adormece quando o bonus acaba (23:59:59 do ultimo dia). Quem ainda estava com
 //    o e-mail por mandar NAO recebe um "hoje" fora do dia: status proprio
-//    'fora_do_dia' + log. Nunca adormece quem ja subiu para o Negocio, tem add-on
+//    'fora_do_dia' + log. Loja sem numero conectado: status 'nunca_conectou', sem e-mail. Nunca adormece quem ja subiu para o Negocio, tem add-on
 //    pago ou e dojo.
 function sqlAdormecer(env = process.env) {
   return `
   UPDATE wa_essencial e
      SET adormecida_em = $1,
          email_fim_status = CASE WHEN e.email_fim_em IS NULL AND (e.email_fim_status IS NULL OR e.email_fim_status = 'pendente')
-                                 THEN 'fora_do_dia' ELSE e.email_fim_status END,
+                                 THEN (CASE WHEN c.wa_phone_number_id IS NULL THEN 'nunca_conectou' ELSE 'fora_do_dia' END)
+                                 ELSE e.email_fim_status END,
          updated_at = NOW()
     FROM companies c
     ${JOIN_MATRIZ}
@@ -414,7 +443,7 @@ async function adormecer(db, agora) {
   const { rows } = await db.query(sqlAdormecer(), [agora]);
   for (const r of rows) {
     cache.delete(r.company_id);
-    await registrarEvento(db, { companyId: r.company_id, action: 'wa.essencial.encerrou', detail: 'Fim dos 14 dias: loja adormecida' });
+    await registrarEvento(db, { companyId: r.company_id, action: 'wa.essencial.encerrou', detail: 'Fim dos 15 dias: loja adormecida' });
     if (r.email_fim_status === 'fora_do_dia') {
       console.warn(`[waEssencial] e-mail do fim nao saiu no ultimo dia (nao manda "hoje" depois): company=${r.company_id}`);
       await registrarEvento(db, { companyId: r.company_id, action: 'wa.essencial.email_fora_do_dia', detail: 'O e-mail do fim nao saiu dentro do ultimo dia' });
@@ -452,7 +481,7 @@ async function acordar(db, { agora = new Date() } = {}) {
     if (r.subiu) {
       const diasDepois = r.bonus_fim ? (agora.getTime() - new Date(r.bonus_fim).getTime()) / 86400000 : 0;
       if (diasDepois <= DIAS_SUBIDA) {
-        await registrarEvento(db, { companyId: r.company_id, action: 'wa.essencial.subiu_negocio', detail: 'Subiu para o Negocio ate 30 dias depois do fim dos 14 dias', metadata: { dias_depois_do_fim: Math.round(diasDepois) } });
+        await registrarEvento(db, { companyId: r.company_id, action: 'wa.essencial.subiu_negocio', detail: 'Subiu para o Negocio ate 30 dias depois do fim dos 15 dias', metadata: { dias_depois_do_fim: Math.round(diasDepois) } });
       }
     }
     if (!r.adormecida_em) continue;

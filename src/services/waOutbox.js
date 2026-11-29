@@ -146,7 +146,7 @@ async function isTemplateApproved(companyId, name, language) {
 // Meta, migration 309). Com a marca, nada é enfileirado como pendente e o
 // saldo não é reservado (28/11/2026). Mesma consulta da pausa (mesma
 // âncora) para não somar uma ida ao banco por item.
-// Loja ADORMECIDA (fim dos 14 dias do Essencial, services/waEssencial): nada sai
+// Loja ADORMECIDA (fim dos 15 dias do Essencial, services/waEssencial): nada sai
 // pela Aura, nem origem FORA_DO_SALDO. Vira PAUSADO (motivoDaGuarda). So consulta
 // com WA_SALDO_ATIVO ligado.
 async function lojaAdormecida(companyId) {

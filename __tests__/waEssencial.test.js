@@ -17,11 +17,11 @@ describe('SQL: companies.plan e enum, nunca LOWER(plan)', () => {
   });
 });
 
-describe('e-mail do fim dos 14 dias', () => {
+describe('e-mail do fim dos 15 dias', () => {
   test('numero de hoje (coexistencia): numeros reais, assinado Caio, da Aura, sem promessa de voltar sem conectar', () => {
     const c = waEssencial.emailDoFim({ nome: 'Lorena', clientes: 23, avisos: 12, coexistencia: true });
-    expect(c.assunto).toBe('Seus 14 dias de WhatsApp na Aura, em números');
-    expect(c.text).toContain('Nesses 14 dias você conversou com 23 clientes pela Aura e mandou 12 avisos.');
+    expect(c.assunto).toBe('Seus 15 dias de WhatsApp na Aura, em números');
+    expect(c.text).toContain('Nesses 15 dias você conversou com 23 clientes pela Aura e mandou 12 avisos.');
     expect(c.text).toContain('A partir de hoje, o WhatsApp da loja fica só no seu celular, como era antes.');
     expect(c.text.trim().endsWith('Caio, da Aura')).toBe(true);
     expect(c.text + c.html).not.toMatch(/sem conectar de novo|volta na hora|nenhuma conversa se perdeu|todas as conversas|degustação|oficial/i);
@@ -34,8 +34,8 @@ describe('e-mail do fim dos 14 dias', () => {
     expect(c.text.trim().endsWith('Caio, da Aura')).toBe(true);
   });
   test('zero some, nunca "conversou com 0"; os dois zeros, a frase inteira some', () => {
-    expect(waEssencial.fraseDosNumeros({ clientes: 0, avisos: 4 })).toBe('Nesses 14 dias você mandou 4 avisos.');
-    expect(waEssencial.fraseDosNumeros({ clientes: 7, avisos: 0 })).toBe('Nesses 14 dias você conversou com 7 clientes pela Aura.');
+    expect(waEssencial.fraseDosNumeros({ clientes: 0, avisos: 4 })).toBe('Nesses 15 dias você mandou 4 avisos.');
+    expect(waEssencial.fraseDosNumeros({ clientes: 7, avisos: 0 })).toBe('Nesses 15 dias você conversou com 7 clientes pela Aura.');
     expect(waEssencial.fraseDosNumeros({ clientes: 0, avisos: 0 })).toBeNull();
     for (const [clientes, avisos] of [[0, 4], [7, 0], [0, 0], [1, 1]]) {
       for (const coexistencia of [true, false]) {
@@ -43,16 +43,16 @@ describe('e-mail do fim dos 14 dias', () => {
         expect(t).not.toMatch(/conversou com 0|mandou 0/);
       }
     }
-    expect(waEssencial.emailDoFim({ nome: 'Ana', clientes: 0, avisos: 0, coexistencia: false }).text).not.toContain('Nesses 14 dias');
+    expect(waEssencial.emailDoFim({ nome: 'Ana', clientes: 0, avisos: 0, coexistencia: false }).text).not.toContain('Nesses 15 dias');
   });
   test('singular', () => {
-    expect(waEssencial.fraseDosNumeros({ clientes: 1, avisos: 1 })).toBe('Nesses 14 dias você conversou com 1 cliente pela Aura e mandou 1 aviso.');
+    expect(waEssencial.fraseDosNumeros({ clientes: 1, avisos: 1 })).toBe('Nesses 15 dias você conversou com 1 cliente pela Aura e mandou 1 aviso.');
   });
 });
 
 describe('numero novo: assunto proprio e o numero na abertura', () => {
   test('assuntos: numero de hoje o de sempre; numero novo "termina hoje"', () => {
-    expect(waEssencial.emailDoFim({ nome: 'Ana', clientes: 2, avisos: 1, coexistencia: true }).assunto).toBe('Seus 14 dias de WhatsApp na Aura, em números');
+    expect(waEssencial.emailDoFim({ nome: 'Ana', clientes: 2, avisos: 1, coexistencia: true }).assunto).toBe('Seus 15 dias de WhatsApp na Aura, em números');
     expect(waEssencial.emailDoFim({ nome: 'Ana', coexistencia: false }).assunto).toBe('O WhatsApp da loja na Aura termina hoje');
   });
   test('formatacao: (DD) 9XXXX-XXXX, com ou sem 55 na frente e qualquer pontuacao', () => {
@@ -107,7 +107,7 @@ describe('estaAdormecida', () => {
   });
 });
 
-describe('liberacao traz o tipo do numero (para a faixa dos 14 dias)', () => {
+describe('liberacao traz o tipo do numero (para a faixa dos 15 dias)', () => {
   test('coexistencia true so quando a loja tem o numero de hoje', () => {
     expect(waSaldo.liberacaoDe({ origem: 'bonus', coexistencia: true }).coexistencia).toBe(true);
     expect(waSaldo.liberacaoDe({ origem: 'bonus', coexistencia: false }).coexistencia).toBe(false);
@@ -140,8 +140,9 @@ describe('trava propria WA_ESSENCIAL_14D_LIGADO', () => {
     expect(waEssencial.escopo(off)).toBe('AND COALESCE(c.is_sandbox, false)');
     expect(waEssencial.escopo(off)).not.toMatch(/m\./);
     expect(waEssencial.escopo(on)).toBe('');
-    expect(waEssencial.sqlElegiveis(off)).toMatch(/is_sandbox/);
-    expect(waEssencial.sqlElegiveis(on)).not.toMatch(/is_sandbox/);
+    expect(waEssencial.sqlElegiveis(off)).toMatch(/AND COALESCE\(c\.is_sandbox, false\)/);
+    // ligada: o escopo some, mas conta interna (sandbox, equipe, @getaura.com.br) fica de fora
+    expect(waEssencial.sqlElegiveis(on)).not.toMatch(/AND COALESCE\(c\.is_sandbox, false\)/);
     expect(waEssencial.sqlAdormecer(off)).toMatch(/is_sandbox/);
     expect(waEssencial.sqlAdormecer(on)).not.toMatch(/is_sandbox/);
   });
@@ -186,29 +187,67 @@ describe('multi-CNPJ: a filial segue a matriz em todo SQL do B2', () => {
   });
 });
 
-describe('fim do bonus: 23:59:59 de Sao Paulo do 14o dia', () => {
-  test('concessao ao meio-dia de SP: fim = 23:59:59 SP de 14 dias depois', () => {
+describe('quem ganha os 15 dias (SQL de elegiveis)', () => {
+  const off = {}; const on = { WA_ESSENCIAL_14D_LIGADO: '1' };
+  test('sem "usou" nem numero conectado', () => {
+    const q = waEssencial.sqlElegiveis(on);
+    expect(q).not.toMatch(/usou_em/);
+    expect(q).not.toMatch(/wa_phone_number_id/);
+    expect(q).toMatch(/e\.bonus_inicio IS NULL/);
+  });
+  test('assinante Essencial (assinatura Asaas ou billing active), filial pela matriz', () => {
+    const q = waEssencial.sqlElegiveis(on);
+    expect(q).toMatch(/CASE WHEN m\.id IS NOT NULL THEN m\.plan ELSE c\.plan END\)::text = 'essencial'/);
+    expect(q).toMatch(/asaas_subscription_id ELSE c\.asaas_subscription_id END\) IS NOT NULL OR/);
+    expect(q).toMatch(/billing_status ELSE c\.billing_status END\) = 'active'/);
+  });
+  test('fora: dojo/federacao, add-on pago e whatsapp = false (loja ou matriz)', () => {
+    const q = waEssencial.sqlElegiveis(on);
+    expect(q).toMatch(/karate_dojo/);
+    expect(q).toMatch(/NOT EXISTS|NOT \(?EXISTS \(SELECT 1 FROM company_addons/);
+    expect(q).toMatch(/to_jsonb\(c\) -> 'module_overrides' ->> 'whatsapp'/);
+    expect(q).toMatch(/to_jsonb\(m\) -> 'module_overrides' ->> 'whatsapp'/);
+  });
+  test('ligada: fora conta interna (sandbox, dono da equipe, dono @getaura.com.br); desligada, so a sandbox', () => {
+    const q = waEssencial.sqlElegiveis(on);
+    expect(q).toMatch(/is_staff/);
+    expect(q).toMatch(/%@getaura\.com\.br/);
+    expect(q).toMatch(/AND NOT \(\(COALESCE\(c\.is_sandbox/);
+    expect(waEssencial.sqlElegiveis(off)).not.toMatch(/@getaura/);
+  });
+});
+
+describe('fim do bonus: 23:59:59 de Sao Paulo do 15o dia', () => {
+  test('concessao ao meio-dia de SP: fim = 23:59:59 SP de 15 dias depois', () => {
     const fim = waEssencial.fimDoBonus(new Date('2026-12-01T15:00:00.000Z')); // 12:00 SP de 01/12
-    expect(fim.toISOString()).toBe('2026-12-16T02:59:59.000Z'); // 23:59:59 SP de 15/12
-    expect(waEssencial.partesSP(fim)).toMatchObject({ dia: 15, mes: 11, hora: 23 });
+    expect(fim.toISOString()).toBe('2026-12-17T02:59:59.000Z'); // 23:59:59 SP de 16/12
+    expect(waEssencial.partesSP(fim)).toMatchObject({ dia: 16, mes: 11, hora: 23 });
+  });
+  test('nunca menos de 15 dias cheios, e o "ate DD/MM" bate com o dia do fim', () => {
+    for (const iso of ['2026-12-01T03:00:00.000Z', '2026-12-01T15:00:00.000Z', '2026-12-02T02:59:59.000Z']) { // 00:00, 12:00 e 23:59:59 SP de 01/12
+      const agora = new Date(iso);
+      const fim = waEssencial.fimDoBonus(agora);
+      expect((fim.getTime() - agora.getTime()) / 86400000).toBeGreaterThanOrEqual(15);
+      expect(waEssencial.partesSP(fim)).toMatchObject({ dia: 16, mes: 11 });
+    }
   });
   test('concessao as 23h30 de SP vale o mesmo dia local (nao o dia UTC)', () => {
     const fim = waEssencial.fimDoBonus(new Date('2026-12-02T02:30:00.000Z')); // 23:30 SP de 01/12
-    expect(fim.toISOString()).toBe('2026-12-16T02:59:59.000Z');
+    expect(fim.toISOString()).toBe('2026-12-17T02:59:59.000Z');
   });
 });
 
 describe('janela do e-mail "termina hoje"', () => {
-  const fim = new Date('2026-12-16T02:59:59.000Z'); // 23:59:59 SP de 15/12
+  const fim = new Date('2026-12-17T02:59:59.000Z'); // 23:59:59 SP de 16/12
   const sp = (iso) => new Date(iso);
   test('so no ultimo dia, a partir das 09:00 de SP, antes do fim', () => {
-    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-15T11:59:00.000Z'))).toBe(false); // 08:59 SP
-    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-15T12:00:00.000Z'))).toBe(true);  // 09:00 SP
-    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-16T02:40:00.000Z'))).toBe(true);  // 23:40 SP
+    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-16T11:59:00.000Z'))).toBe(false); // 08:59 SP
+    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-16T12:00:00.000Z'))).toBe(true);  // 09:00 SP
+    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-17T02:40:00.000Z'))).toBe(true);  // 23:40 SP
   });
   test('00h30 do dia seguinte e dias antes: nao manda', () => {
-    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-16T03:30:00.000Z'))).toBe(false); // 00:30 SP de 16/12
-    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-14T18:00:00.000Z'))).toBe(false); // 15:00 SP de 14/12
+    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-17T03:30:00.000Z'))).toBe(false); // 00:30 SP de 17/12
+    expect(waEssencial.dentroDaJanelaDoEmail(fim, sp('2026-12-15T18:00:00.000Z'))).toBe(false); // 15:00 SP de 15/12
   });
 });
 
