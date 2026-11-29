@@ -57,11 +57,25 @@
 // (4 com parcelas e nenhum lancamento, 2 so com o desconto da renegociacao).
 // Nada e consertado aqui; e caso de Tecnologia, um a um.
 //
+// DIVERGENCIA SO DE CALCULO (28/11/2026, decisao do Caio)
+// "O numero 'a bater' e o que foi inserido pelo lojista; se nao esta batendo
+// e erro de calculo da engine." Com a conta do cliente vindo de uma fonte so
+// (services/credit/conta.js, view customer_credit_conta), o razao do carne
+// abaixo das parcelas (juros fora do debito, debito apagado com a parcela
+// viva, renegociacao sem o acrescimo) e erro de calculo: a conta ja segue as
+// parcelas. Nesse caso a exclusao NAO trava mais. Ela faz o de sempre e, no
+// fim, confere na propria conta a regra 1: a conta do cliente tem de cair
+// EXATAMENTE o que o carne tem em aberto. Caiu: segue. Nao caiu (o "Parcelar
+// saldo" de outras compras, acima): 409 CARNE_DIVERGENTE como antes, e o
+// chamador desfaz a transacao inteira -- nada muda.
+//
 // Chamar DENTRO de uma transacao do chamador (client ja em BEGIN).
 // ============================================================
 'use strict';
 
 const { reallocateCovered } = require('./undoManualEntry');
+const conta = require('./conta');
+const { CONTA_VIEW } = require('./conta');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
@@ -218,11 +232,13 @@ async function deleteCarne(client, { companyId, customerId, accountId }) {
   const openInsts = insts.filter((i) => OPEN_STATUSES.includes(i.status));
   const scheduleOpen = round2(openInsts.reduce(
     (s, i) => s + Math.max(0, num(i.amount_due) - num(i.covered_amount)), 0));
-  if (Math.abs(ledgerOpen - scheduleOpen) >= CENT) {
-    throw carneError(409, 'CARNE_DIVERGENTE',
-      'As parcelas deste carne nao batem com a divida dele. Fale com o suporte da Aura antes de excluir.',
-      { ledger_open: ledgerOpen, installments_open: scheduleOpen });
-  }
+  //    28/11/2026: nao bater deixou de travar por si so -- a conta do cliente
+  //    decide no fim (passo 12).
+  const divergente = Math.abs(ledgerOpen - scheduleOpen) >= CENT;
+  const contaAntes = divergente ? await conta.saldo(client, companyId, customerId) : null;
+  // Recusa no passo 12 volta tudo daqui em diante, mesmo que o chamador nao
+  // desfaca a transacao dele.
+  if (divergente) await client.query('SAVEPOINT excluir_carne_divergente');
 
   // 7. Cancela as parcelas abertas. Pagas e ja canceladas ficam como estao
   //    (nenhuma divida antiga reabre).
@@ -259,8 +275,22 @@ async function deleteCarne(client, { companyId, customerId, accountId }) {
 
   // 11. credit_used + saldo novo.
   await require('./ledger')._updateCreditUsed(client, companyId, customerId);
+
+  // 12. Carne divergente: a conta tem de ter caido exatamente o aberto dele.
+  if (divergente) {
+    const contaDepois = await conta.saldo(client, companyId, customerId);
+    const caiu = round2(contaAntes - contaDepois);
+    if (Math.abs(caiu - scheduleOpen) >= CENT) {
+      await client.query('ROLLBACK TO SAVEPOINT excluir_carne_divergente');
+      throw carneError(409, 'CARNE_DIVERGENTE',
+        'As parcelas deste carne nao batem com a divida dele. Fale com o suporte da Aura antes de excluir.',
+        { ledger_open: ledgerOpen, installments_open: scheduleOpen, conta_drop: caiu });
+    }
+    await client.query('RELEASE SAVEPOINT excluir_carne_divergente');
+  }
+
   const { rows: bal } = await client.query(
-    `SELECT balance FROM customer_credit_balances
+    `SELECT balance FROM ${CONTA_VIEW}
       WHERE customer_id = $1 AND company_id = $2`,
     [customerId, companyId]
   );
@@ -269,7 +299,8 @@ async function deleteCarne(client, { companyId, customerId, accountId }) {
     deleted:                true,
     account_id:             accountId,
     customer_id:            customerId,
-    removed_amount:         ledgerOpen,
+    // Carne divergente: o que saiu da conta e o aberto das parcelas.
+    removed_amount:         divergente ? scheduleOpen : ledgerOpen,
     cancelled_installments: openIds.length,
     removed_transactions:   txIds.length,
     reallocated_amount:     reallocated,

@@ -19,6 +19,7 @@
 'use strict';
 
 const TOLERANCE = 0.009;
+const { CONTA_VIEW } = require('./conta');
 
 const MISMATCH_SQL = `
   WITH inst AS (
@@ -89,4 +90,80 @@ function summarizeByCompany(mismatches) {
   return [...byCompany.values()].sort((a, b) => b.gap - a.gap);
 }
 
-module.exports = { findLedgerMismatches, summarizeByCompany, MISMATCH_SQL };
+// ------------------------------------------------------------
+// 28/11/2026 -- razao x carne x conta (docs/crediario-fonte-unica.md)
+//
+// A conta do cliente passou a sair de uma fonte so (customer_credit_conta).
+// O razao e as parcelas continuam sendo gravados cada um por conta propria,
+// e as duas diferencas que importam para a equipe sao:
+//   ajuste           conta - razao > 0: o razao lancou menos do que os carnes
+//                    cobram (juros fora do debito, debito apagado com a parcela
+//                    viva, renegociacao sem o acrescimo). A conta ja corrige;
+//                    o alarme diz onde o razao esta atras.
+//   parcelas_acima   parcelas abertas - conta > 0: os carnes cobram MAIS do
+//                    que a conta reconhece (pagamento que nao abateu parcela,
+//                    cronograma duplicado, devolucao de carne renegociado). A
+//                    conta nao muda; quem cobrar pela parcela cobra a mais.
+// So leitura. Vai para o log da equipe, nunca para a lojista.
+// ------------------------------------------------------------
+const CONTA_DIVERGENCE_SQL = `
+  SELECT v.company_id,
+         COALESCE(co.trade_name, co.legal_name) AS company_name,
+         v.customer_id,
+         v.ledger_balance, v.balance, v.open_installments,
+         v.balance - v.ledger_balance        AS ajuste,
+         v.open_installments - v.balance     AS parcelas_acima
+    FROM ${CONTA_VIEW} v
+    JOIN companies co ON co.id = v.company_id
+   WHERE co.is_active = true
+     AND (v.balance - v.ledger_balance > ${TOLERANCE}
+          OR v.open_installments - v.balance > ${TOLERANCE})
+   ORDER BY co.id, v.customer_id
+   LIMIT $1`;
+
+/**
+ * Clientes cuja conta difere do razao ou das parcelas abertas.
+ * @returns {Promise<Array<{company_id, company_name, customer_id,
+ *   ledger_balance:number, balance:number, open_installments:number,
+ *   ajuste:number, parcelas_acima:number}>>}
+ */
+async function findContaDivergences(db, { limit = 2000 } = {}) {
+  const { rows } = await db.query(CONTA_DIVERGENCE_SQL, [limit]);
+  const n = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+  return rows.map((r) => ({
+    company_id:        r.company_id,
+    company_name:      r.company_name,
+    customer_id:       r.customer_id,
+    ledger_balance:    n(r.ledger_balance),
+    balance:           n(r.balance),
+    open_installments: n(r.open_installments),
+    ajuste:            Math.max(0, n(r.ajuste)),
+    parcelas_acima:    Math.max(0, n(r.parcelas_acima)),
+  }));
+}
+
+/** Uma linha por loja: quantos clientes e quanto em cada tipo de diferenca. */
+function summarizeContaByCompany(divs) {
+  const by = new Map();
+  for (const d of divs) {
+    if (!by.has(d.company_id)) {
+      by.set(d.company_id, {
+        company_id: d.company_id, company_name: d.company_name,
+        customers: 0, ajuste_clientes: 0, ajuste: 0, acima_clientes: 0, parcelas_acima: 0,
+      });
+    }
+    const s = by.get(d.company_id);
+    s.customers += 1;
+    if (d.ajuste > TOLERANCE) { s.ajuste_clientes += 1; s.ajuste = Math.round((s.ajuste + d.ajuste) * 100) / 100; }
+    if (d.parcelas_acima > TOLERANCE) {
+      s.acima_clientes += 1;
+      s.parcelas_acima = Math.round((s.parcelas_acima + d.parcelas_acima) * 100) / 100;
+    }
+  }
+  return [...by.values()].sort((a, b) => (b.ajuste + b.parcelas_acima) - (a.ajuste + a.parcelas_acima));
+}
+
+module.exports = {
+  findLedgerMismatches, summarizeByCompany, MISMATCH_SQL,
+  findContaDivergences, summarizeContaByCompany, CONTA_DIVERGENCE_SQL,
+};

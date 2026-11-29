@@ -31,6 +31,7 @@
 const { round2 } = require('./terms');
 const { computeUnifyPlan } = require('./unify');
 const creditLedger = require('../creditLedger');
+const { CONTA_VIEW } = require('./conta');
 
 // -------------------------------------------------------------
 // Motor PURO. Recebe o saldo aberto do escopo (open_remaining) e o total
@@ -321,7 +322,7 @@ async function applyReschedule(client, {
   let newBalance = 0;
   try {
     const { rows } = await client.query(
-      `SELECT balance FROM customer_credit_balances
+      `SELECT balance FROM ${CONTA_VIEW}
         WHERE customer_id = $1 AND company_id = $2`,
       [customerId, companyId]
     );

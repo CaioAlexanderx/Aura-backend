@@ -52,6 +52,7 @@ const { buildCondicionalHtml } = require('../utils/buildCondicionalHtml');
 const { buildWarrantyHtml } = require('../utils/buildWarrantyHtml');
 const { buildCarneA4Html, classifyInstallments } = require('../utils/buildCarneA4Html');
 const { purchasesByGroup, NO_ACCOUNT_KEY } = require('../services/credit/carnePurchases');
+const { CONTA_VIEW } = require('../services/credit/conta');
 const {
   dadosDoPapel, blocoDaBobina, comPapelDeEntrega, documentoDoPapel, temEnderecoNoPapel,
 } = require('../utils/buildDeliverySlipHtml');
@@ -918,7 +919,7 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
     try {
       const { rows: balRows } = await db.query(
         `SELECT COALESCE(balance, 0) AS balance
-           FROM customer_credit_balances
+           FROM ${CONTA_VIEW}
           WHERE customer_id = $1 AND company_id = $2`,
         [customerId, companyId]
       );

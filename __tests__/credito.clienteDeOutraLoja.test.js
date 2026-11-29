@@ -62,7 +62,7 @@ function despachar({ achaCliente = true, groupOpen = [], groupOpenFalha = false 
       if (groupOpenFalha) return Promise.reject(new Error('statement timeout'));
       return Promise.resolve({ rows: groupOpen });
     }
-    if (/FROM customer_credit_balances/i.test(s)) {
+    if (/FROM customer_credit_(?:balances|conta)/i.test(s)) {
       return Promise.resolve({ rows: [{ balance: '99.99', total_debited: '99.99', total_paid: '0' }] });
     }
     return Promise.resolve({ rows: [] });

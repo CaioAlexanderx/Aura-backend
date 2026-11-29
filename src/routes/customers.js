@@ -74,6 +74,7 @@ const { normalizarTelefone, mesmoTelefone } = require('../utils/telefone');
 const { parseCpfCnpjInput } = require('../utils/cpfCnpj');
 const { parseTags, parsePreferences, parseImportantDates } = require('../services/customerProfileFields');
 const { attachProfessionalsToCustomers } = require('../services/matconProfessionals');
+const { CONTA_VIEW } = require('../services/credit/conta');
 const {
   parseCustomerAddress, hasDeliveryAddress, addressFromRow, isMissingReferenceColumn,
 } = require('../services/customerAddress');
@@ -269,7 +270,7 @@ router.get('/', async (req, res) => {
              ${comCredito ? 'COALESCE(cb.balance, 0)' : '0'} AS credit_balance
         FROM customers c
         JOIN companies comp ON comp.id = c.company_id
-        ${comCredito ? `LEFT JOIN customer_credit_balances cb
+        ${comCredito ? `LEFT JOIN ${CONTA_VIEW} cb
           ON cb.customer_id = c.id AND cb.company_id = c.company_id` : ''}
        ${where}
        ${orderBy}
