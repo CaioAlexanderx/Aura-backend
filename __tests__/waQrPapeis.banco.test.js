@@ -367,6 +367,7 @@ describe('GET/PUT /whatsapp/papeis (banco real)', () => {
     expect(blocos(await imprimir('loja', `receipt/${v}?wa_qr=1`))).toBe(1);
   });
   it('sem numero: motivo e cartaz indisponivel; dojo 403; sem WhatsApp 403', async () => {
+    await papeis('semNumero', true, true); // sem linha o papel esta desligado e o motivo seria outro
     const r = await request(papeisApp).get(url('semNumero'));
     expect(r.status).toBe(200);
     expect(r.body.cupom).toMatchObject({ sai: false, motivo: 'Conecte o número da loja.' });
