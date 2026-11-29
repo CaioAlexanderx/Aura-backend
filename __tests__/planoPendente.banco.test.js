@@ -306,8 +306,9 @@ test('item 9: "nunca pagou" exige last_payment_date nulo E nenhuma cobranca paga
   const comPago = await novaLoja({ status: 'overdue', ultimo: null });
   await client.query(
     `INSERT INTO assinatura_cobrancas (company_id, asaas_payment_id, status, due_date, valor) VALUES
-       ($1, 'pay_pg_' || substr($1::text, 1, 6), 'PAID', '2026-09-10', 169),
-       ($1, 'pay_vc_' || substr($1::text, 1, 6), 'OVERDUE', '2026-11-10', 169)`, [comPago]
+       ($1::uuid, $2::text, 'PAID', '2026-09-10', 169),
+       ($1::uuid, $3::text, 'OVERDUE', '2026-11-10', 169)`,
+    [comPago, 'pay_pg_' + comPago.slice(0, 8), 'pay_vc_' + comPago.slice(0, 8)]
   );
   expect(await datasDoAtraso({ db: client, companyId: comPago, billingStatus: 'overdue' })).toMatchObject({
     billing_pause_screens_on: '2026-11-17', billing_pause_caixa_on: '2026-11-24',
