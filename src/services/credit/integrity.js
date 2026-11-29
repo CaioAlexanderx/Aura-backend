@@ -96,14 +96,13 @@ function summarizeByCompany(mismatches) {
 // A conta do cliente passou a sair de uma fonte so (customer_credit_conta).
 // O razao e as parcelas continuam sendo gravados cada um por conta propria,
 // e as duas diferencas que importam para a equipe sao:
-//   ajuste           conta - razao - encargos pagos > 0: o razao lancou menos do que os carnes
-//                    cobram (juros fora do debito, debito apagado com a parcela
-//                    viva, renegociacao sem o acrescimo). A conta ja corrige;
-//                    o alarme diz onde o razao esta atras.
-//   parcelas_acima   parcelas abertas - conta > 0: os carnes cobram MAIS do
-//                    que a conta reconhece (pagamento que nao abateu parcela,
-//                    cronograma duplicado, devolucao de carne renegociado). A
-//                    conta nao muda; quem cobrar pela parcela cobra a mais.
+//   ajuste           conta - razao - encargos pagos > 0: juros provados que nao
+//                    entraram no debito. A conta ja corrige.
+//   parcelas_acima   parcelas abertas - conta > 0: os carnes cobram MAIS do que
+//                    a conta reconhece (parcela de lancamento excluido ou de
+//                    venda cancelada, pagamento ou devolucao que nao saiu da
+//                    parcela, juros em parcela renegociada). A conta nao sobe
+//                    por parcela sem prova; cada caso sai no log, um a um.
 // So leitura. Vai para o log da equipe, nunca para a lojista.
 // ------------------------------------------------------------
 const CONTA_DIVERGENCE_SQL = `
@@ -112,12 +111,12 @@ const CONTA_DIVERGENCE_SQL = `
          v.customer_id,
          v.ledger_balance, v.balance, v.open_installments,
          v.balance - v.ledger_balance - v.late_charges AS ajuste,
-         v.open_installments - v.balance     AS parcelas_acima
+         v.open_installments - GREATEST(v.balance, 0) AS parcelas_acima
     FROM ${CONTA_VIEW} v
     JOIN companies co ON co.id = v.company_id
    WHERE co.is_active = true
      AND (v.balance - v.ledger_balance - v.late_charges > ${TOLERANCE}
-          OR v.open_installments - v.balance > ${TOLERANCE})
+          OR v.open_installments - GREATEST(v.balance, 0) > ${TOLERANCE})
    ORDER BY co.id, v.customer_id
    LIMIT $1`;
 

@@ -5,8 +5,10 @@
 // nao esta batendo e erro de calculo da engine". A conta sai da view
 // customer_credit_conta (migration 479):
 //
-//   conta = saldo do razao + encargos pagos
-//           + o que os carnes cobram acima do que o razao lancou
+//   conta = saldo do razao + encargos pagos + juros provados fora do debito
+//
+// Regra da prova viva (29/11): parcela sozinha nao prova divida. So sobe do
+// razao o que esta ligado a lancamento que existe ou a venda nao cancelada.
 //
 // O razao (customer_credit_transactions) continua sendo gravado por todos os
 // caminhos e continua sendo a trilha de auditoria; so deixa de ser a fonte do
@@ -46,9 +48,7 @@ function fromRow(r) {
     // Quanto da conta nao esta em parcela (fiado sem carne). Negativo quando
     // as parcelas abertas cobram MAIS que a conta: o alarme olha isso.
     sem_parcela:        round2(saldo - abertas),
-    cronograma:         round2(num(row.schedule_total)),
-    divida_razao:       round2(num(row.ledger_debt)),
-    devolvido_das_parcelas: round2(num(row.refund_abated)),
+    juros_provados:     round2(num(row.proven_interest)),
     encargos:           round2(num(row.late_charges)),
     total_debited:      round2(num(row.total_debited)),
     total_paid:         round2(num(row.total_paid)),

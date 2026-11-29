@@ -10,11 +10,11 @@
 //
 //   A1. a view não é legível por anon/authenticated (migration 479)
 //   M1. cancelar devolução grava credit_used certo
-//   M2. excluir carnê não some com fiado quando outro carnê é órfão; o órfão
-//       puro continua podendo ser excluído
+//   M2. excluir carnê: órfão puro sai; com compra descoberta fora dele, não
 //   M3. encargo pago e depois renegociação com desconto: conta = carnê
-//   M4. excluir lançamento renegociado ou juntado encolhe o carnê junto
-//   A3. limite registrado: parcela órfã paga em parte e renegociada
+//   Prova viva. excluir lançamento, cancelar venda renegociada ou depois de
+//       "Parcelar saldo", juros fora do débito: a conta é o razão, nunca some
+//       com crédito e nenhuma parcela muda além do que já mudava
 //   Alarme: encargo pago não conta como "razão abaixo dos carnês"
 //
 // Valores fictícios e redondos. Uma transação revertida no afterAll.
@@ -159,7 +159,7 @@ const juntar = (cid, ids, installments = 1) =>
     { account_ids: ids, installments, first_due_date: VENCE });
 
 /** Fiado 1x do Caixa: createCreditSale com o carnê automático, como o PDV. */
-async function fiado(cid, amount, { installments = 1, firstDueDate = null } = {}) {
+async function fiado(cid, amount, { installments = 1, firstDueDate = null, interestRate = 0, accountId = null } = {}) {
   const saleId = uuid();
   await client.query(
     `INSERT INTO sales (id, company_id, customer_id, total_amount, payment_method, status, type)
@@ -172,13 +172,16 @@ async function fiado(cid, amount, { installments = 1, firstDueDate = null } = {}
      VALUES ($1, $2, 1, $3, $3, 'Item')`,
     [itemId, saleId, amount]
   );
-  const carne = await carneAuto.createAutoCarne(client, { companyId, customerId: cid, prefix: 'Compra', date: '2026-11-29' });
+  const carne = accountId ? { id: accountId }
+    : await carneAuto.createAutoCarne(client, { companyId, customerId: cid, prefix: 'Compra', date: '2026-11-29' });
   await ledger.createCreditSale(client, {
     companyId, customerId: cid, saleId, amount, installments, firstDueDate,
-    interestRate: 0, accountId: carne ? carne.id : null, productNames: ['Item'], createdBy: userId,
+    interestRate, accountId: carne ? carne.id : null, productNames: ['Item'], createdBy: userId,
   });
   return { saleId, itemId, accountId: carne ? carne.id : null };
 }
+
+const fiadoNoCarne = (cid, amount, accountId) => fiado(cid, amount, { accountId });
 
 const carneVazio = async (cid) => {
   const r = await chama('post', `/credit/customer/${cid}/accounts`, { name: 'Carnê K' });
@@ -268,20 +271,61 @@ test('M1. cancelar devolução grava credit_used = conta, sem inflar', async () 
 // ── M2 ──────────────────────────────────────────────────────────────────────
 
 describe('M2. excluir carnê com outro carnê órfão no cliente', () => {
+  async function recusado(cid, k) {
+    const antes = await ver(cid);
+    const r = await excluirCarne(cid, k);
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('CARNE_DIVERGENTE');
+    const depois = await ver(cid);
+    expect(depois.saldo).toBe(antes.saldo);
+    expect(depois.razao).toBe(antes.razao);
+    expect(depois.parcelas_abertas).toBe(antes.parcelas_abertas);
+  }
+
   test('fiado 900 parcelado no carnê K + carnê órfão de 1.000: excluir K é recusado e nada muda', async () => {
     const cid = await cliente();
     await fiado(cid, 900);
     const k = await carneVazio(cid);
     await renegociar(cid, k, 900, 3); // "Parcelar saldo"
     await carneOrfao(cid, 1000);
-    expect((await ver(cid)).saldo).toBe(1900);
-
-    const r = await excluirCarne(cid, k);
-    expect(r.status).toBe(409);
-    expect(r.body.code).toBe('CARNE_DIVERGENTE');
     const c = await ver(cid);
-    expect(c.saldo).toBe(1900);
-    expect(c.parcelas_abertas).toBe(1900);
+    expect(c.razao).toBe(900);
+    expect(c.saldo).toBe(900); // o órfão não prova dívida
+    await recusado(cid, k);
+  });
+
+  test('fiado em carnê com cronograma solto já pago: a cobertura não soma, recusado', async () => {
+    const cid = await cliente();
+    const a = await lancar(cid, 300, 3);
+    await renegociar(cid, a.accountId, 300, 1);
+    await receber(cid, 300);
+    // Fiado de 900 no MESMO carnê A (venda 1x sem data).
+    await fiadoNoCarne(cid, 900, a.accountId);
+    const k = await carneVazio(cid);
+    await renegociar(cid, k, 900, 3);
+    await carneOrfao(cid, 1000);
+    const c = await ver(cid);
+    expect(c.razao).toBe(900);
+    expect(c.saldo).toBe(900);
+    await recusado(cid, k);
+  });
+
+  test('razão 0 porque o pagamento caiu no órfão: não encerra a checagem, recusado', async () => {
+    const cid = await cliente();
+    await fiado(cid, 900);
+    await carneOrfao(cid, 1000);
+    const k = await carneVazio(cid);
+    // Parcelar saldo com órfão aberto não existe pela rota (saldo sem parcela
+    // = 0); o cronograma de K entra como a rota o gravaria sem o órfão.
+    await client.query(
+      `INSERT INTO credit_installments (company_id, customer_id, installment_number, total_installments,
+                                        amount_due, due_date, status, covered_amount, account_id)
+       VALUES ($1, $2, 1, 1, 900, CURRENT_DATE + 60, 'pending', 0, $3)`, [companyId, cid, k]);
+    await receber(cid, 900);
+    const c = await ver(cid);
+    expect(c.razao).toBe(0);
+    expect(c.saldo).toBe(0);
+    await recusado(cid, k);
   });
 
   test('K com débito próprio menor que o cronograma (fiado dele + de outra compra): recusado', async () => {
@@ -289,71 +333,61 @@ describe('M2. excluir carnê com outro carnê órfão no cliente', () => {
     await fiado(cid, 900);
     const proprio = await fiado(cid, 200);
     await renegociar(cid, proprio.accountId, 1100, 2);
-    // Sem a venda no carnê, como um lançamento manual antigo sem parcela.
     await client.query(
       `UPDATE customer_credit_transactions SET sale_id = NULL, source = 'manual' WHERE account_id = $1 AND type = 'debit'`,
       [proprio.accountId]);
     await carneOrfao(cid, 1000);
-    const r = await excluirCarne(cid, proprio.accountId);
-    expect(r.status).toBe(409);
-    expect(r.body.code).toBe('CARNE_DIVERGENTE');
-    expect((await ver(cid)).saldo).toBe(2100);
+    await recusado(cid, proprio.accountId);
   });
 
-  test('órfão puro: exclui e a conta cai exatamente o aberto dele', async () => {
+  test('órfão puro: exclui, as parcelas saem e o saldo não mexe', async () => {
     const cid = await cliente();
     const orfao = await carneOrfao(cid, 1000);
+    expect((await ver(cid)).saldo).toBe(0);
     const r = await excluirCarne(cid, orfao);
     expect(r.status).toBe(200);
-    expect((await ver(cid)).saldo).toBe(0);
+    expect(r.body.new_balance).toBe(0);
+    const c = await ver(cid);
+    expect(c.saldo).toBe(0);
+    expect(c.parcelas_abertas).toBe(0);
   });
 
-  test('órfão ao lado de carnê em dia e de carnê renegociado: exclui', async () => {
+  test('órfão ao lado de carnê em dia e de carnê renegociado: exclui só ele', async () => {
     const cid = await cliente();
     await lancar(cid, 300, 3);
     const b = await lancar(cid, 200, 2);
     await renegociar(cid, b.accountId, 220, 2);
     const orfao = await carneOrfao(cid, 1000);
-    expect((await ver(cid)).saldo).toBe(1520);
-    const r = await excluirCarne(cid, orfao);
-    expect(r.status).toBe(200);
     expect((await ver(cid)).saldo).toBe(520);
-  });
-
-  test('dois órfãos de quem já quitou o fiado: exclui (nada a perder no razão)', async () => {
-    const cid = await cliente();
-    await fiado(cid, 100);
-    await receber(cid, 100);
-    await carneOrfao(cid, 700);
-    const orfao = await carneOrfao(cid, 1000);
-    const antes = (await ver(cid)).saldo;
     const r = await excluirCarne(cid, orfao);
     expect(r.status).toBe(200);
-    expect((await ver(cid)).saldo).toBe(antes - 1000);
+    const c = await ver(cid);
+    expect(c.saldo).toBe(520);
+    expect(c.razao).toBe(520);
+    expect(c.parcelas_abertas).toBe(520);
   });
 
-  test('limite 2: órfão de 1.000 e fiado de 100 quitado: a conta mostra 900 e o carnê segue travado', async () => {
+  test('limite: órfão de quem tem fiado sem parcela, mesmo quitado, fica travado', async () => {
     const cid = await cliente();
     await fiado(cid, 100);
     await receber(cid, 100);
     const orfao = await carneOrfao(cid, 1000);
-    expect((await ver(cid)).saldo).toBe(900);
-    const r = await excluirCarne(cid, orfao);
-    expect(r.status).toBe(409);
-    expect((await ver(cid)).saldo).toBe(900);
+    expect((await ver(cid)).saldo).toBe(0);
+    await recusado(cid, orfao);
   });
 
-  test('juros fora do débito (parcelas do próprio lançamento) com fiado e órfão na cliente: exclui', async () => {
+  test('juros fora do débito (parcelas do próprio lançamento): exclui e a conta cai o aberto', async () => {
     const cid = await cliente();
     await fiado(cid, 900);
     const l = await lancar(cid, 1000, 2, { interest_rate: 0.3 });
     // Como o lançamento antigo gravava: o débito só com o principal.
     await client.query(`UPDATE customer_credit_transactions SET amount = 1000 WHERE id = $1`, [l.txId]);
-    await carneOrfao(cid, 2000);
-    const antes = (await ver(cid)).saldo;
+    expect((await ver(cid)).saldo).toBe(2200);
     const r = await excluirCarne(cid, l.accountId);
     expect(r.status).toBe(200);
-    expect((await ver(cid)).saldo).toBe(antes - 1300);
+    const c = await ver(cid);
+    expect(c.saldo).toBe(900);
+    expect(c.razao).toBe(900);
   });
 });
 
@@ -400,112 +434,148 @@ describe('M3. encargo pago e renegociação', () => {
   });
 });
 
-// ── M4 ──────────────────────────────────────────────────────────────────────
+// ── Prova viva ──────────────────────────────────────────────────────────────
 
-describe('M4. excluir lançamento manual', () => {
+describe('prova viva: parcela sozinha não sobe a conta', () => {
   const excluir = (txId) => chama('delete', `/credit/transaction/${txId}`);
+  const cancelar = (saleId) => chama('post', `/sales/${saleId}/cancel`, {});
 
-  test('normal (sem renegociação): como sempre', async () => {
-    const cid = await cliente();
-    const l = await lancar(cid, 300, 3);
-    const r = await excluir(l.txId);
-    expect(r.body.cancelled_installments).toBe(3);
+  async function confere(cid, { razao, saldo, parcelas }) {
     const c = await ver(cid);
-    expect(c.saldo).toBe(0);
-    expect(c.parcelas_abertas).toBe(0);
+    expect({ razao: c.razao, saldo: c.saldo, parcelas: c.parcelas_abertas })
+      .toEqual({ razao, saldo, parcelas });
+  }
+
+  test('B1. cancelar venda depois de "Parcelar saldo": a conta não sobe', async () => {
+    const cid = await cliente();
+    const v = await fiado(cid, 900);
+    const k = await carneVazio(cid);
+    await renegociar(cid, k, 900, 3);
+    await confere(cid, { razao: 900, saldo: 900, parcelas: 900 });
+    await cancelar(v.saleId);
+    await confere(cid, { razao: 0, saldo: 0, parcelas: 900 }); // parcela solta: alarme
+    const divs = await integrity.findContaDivergences(client, { limit: 100000 });
+    expect(divs.find((d) => d.customer_id === cid).parcelas_acima).toBe(900);
   });
 
-  test('renegociado com acréscimo (300 -> 330): sobra só o acréscimo, no carnê e na conta', async () => {
+  test('B2. venda 300 renegociada, paga 300 e cancelada: -300; com outro carnê de 500: 200', async () => {
     const cid = await cliente();
-    const l = await lancar(cid, 300, 3);
-    await renegociar(cid, l.accountId, 330, 3);
-    const r = await excluir(l.txId);
-    const c = await ver(cid);
-    expect(c.razao).toBe(30);
-    expect(c.parcelas_abertas).toBe(30);
-    expect(c.saldo).toBe(30);
-    expect(r.body.new_balance).toBe(30);
-  });
-
-  test('renegociado pelo mesmo total: zera', async () => {
-    const cid = await cliente();
-    const l = await lancar(cid, 300, 3);
-    await renegociar(cid, l.accountId, 300, 2);
-    await excluir(l.txId);
-    const c = await ver(cid);
-    expect(c.parcelas_abertas).toBe(0);
-    expect(c.saldo).toBe(0);
-  });
-
-  test('juntado com outro: o carnê junto fica só com o outro', async () => {
-    const cid = await cliente();
-    const a = await lancar(cid, 300, 3);
-    const b = await lancar(cid, 200, 2);
-    await juntar(cid, [a.accountId, b.accountId], 5);
-    await excluir(a.txId);
-    const c = await ver(cid);
+    const v = await fiado(cid, 300, { installments: 3, firstDueDate: VENCE });
+    await renegociar(cid, v.accountId, 300, 2);
+    await receber(cid, 300);
+    await confere(cid, { razao: 0, saldo: 0, parcelas: 0 });
+    await cancelar(v.saleId);
+    let c = await ver(cid);
+    expect(c.razao).toBe(-300);
+    expect(c.saldo).toBe(-300);
+    await lancar(cid, 500, 5);
+    c = await ver(cid);
     expect(c.razao).toBe(200);
-    expect(c.parcelas_abertas).toBe(200);
     expect(c.saldo).toBe(200);
   });
 
-  test('pago em parte e renegociado: o que ela pagou vira crédito, nenhuma parcela sobra', async () => {
+  test('excluir lançamento com parcela paga: o que ela pagou é crédito', async () => {
     const cid = await cliente();
     const l = await lancar(cid, 300, 3);
     await receber(cid, 100);
-    await renegociar(cid, l.accountId, 200, 2);
+    await excluir(l.txId);
+    await confere(cid, { razao: -100, saldo: -100, parcelas: 0 });
+  });
+
+  test('excluir lançamento renegociado (300 -> 330): a conta é o razão e nenhuma parcela muda', async () => {
+    const cid = await cliente();
+    const l = await lancar(cid, 300, 3);
+    await renegociar(cid, l.accountId, 330, 3);
+    await excluir(l.txId);
+    await confere(cid, { razao: 30, saldo: 30, parcelas: 330 });
+  });
+
+  test('excluir lançamento renegociado e pago em parte: o crédito aparece', async () => {
+    const cid = await cliente();
+    const l = await lancar(cid, 300, 3);
+    await renegociar(cid, l.accountId, 300, 2, );
+    await receber(cid, 150);
     await excluir(l.txId);
     const c = await ver(cid);
-    expect(c.razao).toBe(-100);
-    expect(c.parcelas_abertas).toBe(0);
-    expect(c.saldo).toBe(-100);
+    expect(c.razao).toBe(-150);
+    expect(c.saldo).toBe(-150);
   });
 
-  test('parcela já coberta do carnê junto não é tocada', async () => {
+  test('X e Y juntados no mesmo carnê, excluir X: a conta fica em Y e o cronograma junto não muda', async () => {
+    const cid = await cliente();
+    const x = await lancar(cid, 300, 3);
+    const y = await lancar(cid, 200, 2);
+    await juntar(cid, [x.accountId, y.accountId], 5);
+    await excluir(x.txId);
+    await confere(cid, { razao: 200, saldo: 200, parcelas: 500 });
+  });
+
+  test('X e Y lançados no mesmo carnê, excluir X: só as parcelas de X saem', async () => {
+    const cid = await cliente();
+    const x = await lancar(cid, 300, 3);
+    await lancar(cid, 200, 2, { new_account: undefined, account_id: x.accountId });
+    await excluir(x.txId);
+    await confere(cid, { razao: 200, saldo: 200, parcelas: 200 });
+  });
+
+  test('fiado no carnê de uma parcela solta já paga: conta e razão', async () => {
     const cid = await cliente();
     const a = await lancar(cid, 300, 3);
-    const b = await lancar(cid, 200, 2);
-    await juntar(cid, [a.accountId, b.accountId], 5);
-    await receber(cid, 250); // 2 parcelas pagas e meia
-    await excluir(a.txId);
-    const { rows } = await client.query(
-      `SELECT COALESCE(SUM(covered_amount), 0) AS coberto FROM credit_installments
-        WHERE company_id = $1 AND customer_id = $2 AND status <> 'cancelled'`, [companyId, cid]);
-    expect(Number(rows[0].coberto)).toBe(250);
-    const c = await ver(cid);
-    expect(c.razao).toBe(-50);          // 200 - 250: crédito
-    expect(c.parcelas_abertas).toBe(0);
+    await renegociar(cid, a.accountId, 300, 1);
+    await receber(cid, 300);
+    await fiadoNoCarne(cid, 900, a.accountId);
+    await confere(cid, { razao: 900, saldo: 900, parcelas: 0 });
   });
 
-  test('outro lançamento da cliente, em outro carnê, não é tocado', async () => {
+  test('parcela órfã paga em parte e renegociada: a conta é o razão', async () => {
     const cid = await cliente();
-    const a = await lancar(cid, 300, 3);
-    await renegociar(cid, a.accountId, 330, 3);
-    await lancar(cid, 400, 4);
-    await excluir(a.txId);
-    const c = await ver(cid);
-    expect(c.parcelas_abertas).toBe(430);
-    expect(c.saldo).toBe(430);
+    const orfao = await carneOrfao(cid, 1000);
+    await receber(cid, 200);
+    await renegociar(cid, orfao, 800, 4);
+    await confere(cid, { razao: -200, saldo: -200, parcelas: 800 });
   });
-});
 
-// ── A3: limite registrado ───────────────────────────────────────────────────
+  test('venda com juros de antes do tq-22 (débito do principal): a conta sobe só os juros do snapshot', async () => {
+    const cid = await cliente();
+    const v = await fiado(cid, 1000, { installments: 4, firstDueDate: VENCE, interestRate: 0.1 });
+    await confere(cid, { razao: 1100, saldo: 1100, parcelas: 1100 });
+    await client.query(`UPDATE customer_credit_transactions SET amount = 1000 WHERE sale_id = $1 AND type = 'debit'`, [v.saleId]);
+    await confere(cid, { razao: 1000, saldo: 1100, parcelas: 1100 });
+    // Cancelada, a prova acaba.
+    await cancelar(v.saleId);
+    await confere(cid, { razao: 0, saldo: 0, parcelas: 0 });
+  });
 
-test('A3 (limite). carnê órfão pago em parte e renegociado: a conta fica abaixo do carnê pelo que já foi pago', async () => {
-  const cid = await cliente();
-  const orfao = await carneOrfao(cid, 1000);
-  await receber(cid, 200);
-  let c = await ver(cid);
-  expect(c.saldo).toBe(800);
-  expect(c.parcelas_abertas).toBe(800);
+  test('limite: os mesmos juros, depois de renegociar, ficam no razão', async () => {
+    const cid = await cliente();
+    const l = await lancar(cid, 1000, 2, { interest_rate: 0.3 });
+    await client.query(`UPDATE customer_credit_transactions SET amount = 1000 WHERE id = $1`, [l.txId]);
+    await confere(cid, { razao: 1000, saldo: 1300, parcelas: 1300 });
+    await renegociar(cid, l.accountId, 1300, 4);
+    await confere(cid, { razao: 1000, saldo: 1000, parcelas: 1300 });
+  });
 
-  // A renegociação zera a cobertura e monta o cronograma em cima do resto: o
-  // cronograma perde os 200, e o razão desconta os mesmos 200 outra vez.
-  await renegociar(cid, orfao, 800, 4);
-  c = await ver(cid);
-  expect(c.parcelas_abertas).toBe(800);
-  expect(c.saldo).toBe(600);
-  // O alarme acusa: parcelas 200 acima da conta.
-  const divs = await integrity.findContaDivergences(client, { limit: 100000 });
-  expect(divs.find((d) => d.customer_id === cid).parcelas_acima).toBe(200);
+  test('unificar compra nova no carnê não conta o saldo antigo duas vezes', async () => {
+    const cid = await cliente();
+    const v1 = await fiado(cid, 600, { installments: 3, firstDueDate: VENCE });
+    const v2 = await fiado(cid, 400, { installments: 2, firstDueDate: VENCE, accountId: v1.accountId });
+    await ledger.applyUnify(client, {
+      companyId, customerId: cid, accountId: v1.accountId, newAmount: 0, installments: 4,
+      firstDueDate: VENCE, interestRate: 0, saleId: v2.saleId,
+    });
+    const c = await ver(cid);
+    expect(c.razao).toBe(1000);
+    expect(c.saldo).toBe(1000);
+  });
+
+  test('devolução parcial de venda com juros fora do débito: fica no razão', async () => {
+    const cid = await cliente();
+    const v = await fiado(cid, 300, { installments: 3, firstDueDate: VENCE, interestRate: 0.1 });
+    await client.query(`UPDATE customer_credit_transactions SET amount = 300 WHERE sale_id = $1 AND type = 'debit'`, [v.saleId]);
+    await client.query(`UPDATE sale_items SET quantity = 3, unit_price = 100 WHERE id = $1`, [v.itemId]);
+    await chama('post', `/credit/sales/${v.saleId}/refund`, { items: [{ sale_item_id: v.itemId, quantity: 1 }] });
+    const c = await ver(cid);
+    expect(c.razao).toBe(200);
+    expect(c.saldo).toBe(200);
+  });
 });

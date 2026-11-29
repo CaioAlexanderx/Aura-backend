@@ -26,19 +26,11 @@
 //      que sobrar fica como credito no ledger -- exatamente o que o saldo da
 //      view customer_credit_balances passa a dizer.
 //   4. So entao o debito e apagado.
-//   4b. (29/11/2026) Lancamento cujo cronograma foi RENEGOCIADO ou JUNTADO: as
-//      parcelas dele foram canceladas e o valor mora no cronograma solto do
-//      carne. O que falta para o valor do lancamento sai dali, pela mesma
-//      regra do cancelamento de venda (shrinkMergedCarne): so o que esta em
-//      aberto, das ultimas para as primeiras, nunca a parte coberta. Antes o
-//      debito saia e essas parcelas ficavam orfas, cobrando o que a lojista
-//      tinha excluido.
 //   5. Acrescimo de renegociacao (source='reschedule') NAO e desfeito aqui:
 //      409 RESCHEDULE_ADJUSTMENT (07/10/2026).
 // ============================================================
 'use strict';
 const { CONTA_VIEW } = require('./conta');
-const { shrinkMergedCarne } = require('./shrinkMergedCarne');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -175,51 +167,9 @@ async function reallocateCovered(client, companyId, customerId, accountId, amoun
 }
 
 // ---------------------------------------------------------------
-// Encolhe o cronograma solto do carne no que falta para o valor do lancamento.
-// So com prova: o lancamento TEM parcelas ligadas por transaction_id (migration
-// 324) e as vivas somam menos que ele -- o resto foi cancelado ou encurtado por
-// renegociacao/juncao. Lancamento antigo sem esse vinculo fica como era.
-// ---------------------------------------------------------------
-async function encolherCronogramaSolto(client, { companyId, tx, linked }) {
-  if (!tx.account_id) return 0;
-  let ligadas;
-  try {
-    const { rows } = await client.query(
-      `SELECT COUNT(*)::int AS n FROM credit_installments
-        WHERE company_id = $1 AND customer_id = $2 AND transaction_id = $3`,
-      [companyId, tx.customer_id, tx.id]
-    );
-    ligadas = Number(rows[0] && rows[0].n) || 0;
-  } catch (err) {
-    if (err.code === '42703') return 0;
-    throw err;
-  }
-  if (!ligadas) return 0;
-  const vivas = round2(linked.reduce((s, i) => s + (Number(i.amount_due) || 0), 0));
-  const falta = round2((Number(tx.amount) || 0) - vivas);
-  if (falta <= 0.005) return 0;
-  const r = await shrinkMergedCarne(client, {
-    companyId, customerId: tx.customer_id, accountId: tx.account_id,
-    saleId: null, amount: falta, kind: 'undo_manual', refId: tx.id,
-  });
-  return r ? r.shrunk : 0;
-}
-
-// ---------------------------------------------------------------
 // undoManualEntry -- DENTRO de uma transacao do chamador.
 // ---------------------------------------------------------------
 async function undoManualEntry(client, { companyId, transactionId }) {
-  // Mesma trava por cliente da juncao, da renegociacao e do cancelamento de
-  // venda, ANTES de travar linha (a ordem deles; ao contrario da deadlock).
-  const { rows: dono } = await client.query(
-    `SELECT customer_id FROM customer_credit_transactions
-      WHERE id = $1 AND company_id = $2 AND sale_id IS NULL AND account_id IS NOT NULL`,
-    [transactionId, companyId]
-  );
-  if (dono.length) {
-    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + dono[0].customer_id]);
-  }
-
   const { rows: txRows } = await client.query(
     `SELECT id, customer_id, type, amount, account_id, source, created_at
        FROM customer_credit_transactions
@@ -265,9 +215,6 @@ async function undoManualEntry(client, { companyId, transactionId }) {
     );
   }
 
-  // 4b. A parte do lancamento que foi para o cronograma solto do carne.
-  const shrunk = await encolherCronogramaSolto(client, { companyId, tx, linked });
-
   await client.query(
     `DELETE FROM customer_credit_transactions WHERE id = $1 AND company_id = $2`,
     [tx.id, companyId]
@@ -295,8 +242,6 @@ async function undoManualEntry(client, { companyId, transactionId }) {
     customer_id:            tx.customer_id,
     new_balance:            parseFloat(bal[0]?.balance || 0),
     cancelled_installments: ids.length,
-    // Quanto saiu do cronograma renegociado ou junto (0 no caso normal).
-    removed_from_schedule:  shrunk,
     reallocated_amount:     reallocated,
     credit_left:            round2(freed - reallocated),
   };

@@ -75,6 +75,10 @@ async function triggerCreditContaCheck({ db, log } = {}) {
     for (const l of lojas) {
       log(`[creditConta]   ${l.company_name} (${l.company_id}): razao abaixo em ${l.ajuste_clientes} cliente(s) ${brl(l.ajuste)}; parcelas acima em ${l.acima_clientes} cliente(s) ${brl(l.parcelas_acima)}`);
     }
+    // Um a um, so com id curto (nada de nome de cliente no log).
+    for (const d of divs) {
+      log(`[creditConta]     cliente ${String(d.customer_id).slice(0, 8)} loja ${String(d.company_id).slice(0, 8)}: razao ${brl(d.ledger_balance)}, conta ${brl(d.balance)}, parcelas ${brl(d.open_installments)}`);
+    }
     return { customers: divs.length, companies: lojas.length, ajuste, parcelas_acima: acima };
   } catch (e) {
     if (e && (e.code === '42P01' || e.code === '42703')) return null; // schema parcial

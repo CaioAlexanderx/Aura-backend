@@ -401,7 +401,7 @@ describe('deleteCarne', () => {
     expect(e.status).toBe(409);
     expect(e.code).toBe('CARNE_DIVERGENTE');
     // 28/11/2026: a conta do cliente decide; aqui ela nao cairia nada.
-    expect(e.extra).toEqual({ ledger_open: 0, installments_open: 400, conta_drop: 0 });
+    expect(e.extra).toEqual({ ledger_open: 0, installments_open: 400, conta_drop: 0, outside_debt: 400 });
     expect(await statusDoCarne(cA)).toBe('open');
     expect(await saldo(cid)).toBe(400);
   });

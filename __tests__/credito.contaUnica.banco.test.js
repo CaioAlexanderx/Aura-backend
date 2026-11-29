@@ -1,32 +1,14 @@
 // ============================================================
 // AURA CRÉDITO — a conta do cliente de uma fonte só (Postgres real, 28/11/2026)
 //
-// Decisão do Caio: "o número 'a bater' é o que foi inserido pelo lojista; se
-// não está batendo é erro de cálculo da engine". A conta sai da view
-// customer_credit_conta (migration 479, services/credit/conta.js):
+// A conta sai da view customer_credit_conta (migration 479, conta.js):
 //
-//   conta = razão + encargos pagos + o que os carnês cobram acima do razão
+//   conta = razão + encargos pagos + juros provados fora do débito
 //
-// Uma forma de divergência por teste, com valores fictícios e redondos, cada
-// um num cliente próprio:
-//   Juntado   1. junção + devolução: a venda devolvida tinha ido para o
-//                cronograma do carnê junto; a conta fica no razão (e, com o
-//                #1164, as parcelas encolhem junto)
-//             2. cancelamento com recebimento: o crédito da cliente fica
-//             3. venda sem débito no razão juntada no carnê: a conta segue
-//                as parcelas
-//   Débito    4. lançamento manual antigo: débito pelo principal, parcela
-//                com 30% (renegociada): a conta é a parcela
-//             5. parcela sem débito (o "Excluir" antigo) e um pagamento
-//   Livre     6. recebimento livre (FIFO) + parcela empurrada pelo lápis +
-//                devolução parcial de venda parcelada: a conta é o razão
-//   Juros     7. venda com juros de hoje (tq-22): conta = razão = parcelas
-//             8. venda com juros de antes do tq-22: conta = parcelas; pagar
-//                abate o que foi pago
-//   e mais:   9. fiado sem carnê, 10. encargos pagos, 11. parcelas acima da
-//             conta, 12. desconto de renegociação sobre parcela órfã,
-//             13. excluir carnê divergente só de cálculo, 14. alarme,
-//             15. credit_used segue a conta
+// Regra da prova viva: parcela sozinha não prova dívida. Só sobe do razão o
+// que está ligado a lançamento que existe ou a venda não cancelada. Aqui a
+// forma do dado é montada à mão, com valores fictícios; os escritores de
+// verdade estão em credito.contaUnicaEscritores.banco.test.js.
 //
 // Nenhum teste muda parcela, débito ou pagamento para "consertar": só a
 // leitura muda. Tudo numa transação revertida no afterAll.
@@ -232,7 +214,7 @@ describe('conta do cliente (customer_credit_conta)', () => {
     expect(c.ajuste_calculo).toBe(0);
   });
 
-  test('Juntado 3. venda sem débito no razão, juntada no carnê: a conta segue as parcelas', async () => {
+  test('Juntado 3. cronograma acima dos débitos, sem prova: a conta é o razão', async () => {
     const cid = await cliente();
     const cA = await carne(cid);
     const semDebito = await venda(cid, 300);
@@ -250,13 +232,12 @@ describe('conta do cliente (customer_credit_conta)', () => {
     const antes = await retrato(cid);
     const c = await ver(cid);
     expect(c.razao).toBe(1000);
-    expect(c.saldo).toBe(1300);
-    expect(c.ajuste_calculo).toBe(300);
-    expect(c.sem_parcela).toBe(0);
+    expect(c.saldo).toBe(1000);
+    expect(c.sem_parcela).toBe(-300); // alarme
     expect(await retrato(cid)).toEqual(antes); // só leitura
   });
 
-  test('Débito 4. lançamento manual antigo: débito pelo principal, parcela com 30%: a conta é a parcela', async () => {
+  test('Débito 4. lançamento manual antigo: débito pelo principal, parcela com 30% já renegociada: a conta é o razão (limite)', async () => {
     const cid = await cliente();
     const tx = await razao(cid, 'debit', 1000);
     await parcela(cid, 1300, { txId: tx, status: 'cancelled', due: '2026-09-10' });
@@ -264,19 +245,17 @@ describe('conta do cliente (customer_credit_conta)', () => {
 
     const c = await ver(cid);
     expect(c.razao).toBe(1000);
-    expect(c.saldo).toBe(1300);
-    expect(c.ajuste_calculo).toBe(300);
+    expect(c.saldo).toBe(1000);
   });
 
-  test('Débito 5. parcela sem débito (o "Excluir" antigo) e um pagamento livre', async () => {
+  test('Débito 5. parcela sem débito (o "Excluir" antigo) e um pagamento livre: a conta é o razão', async () => {
     const cid = await cliente();
     await razao(cid, 'payment', 100);
     await parcela(cid, 1000, { status: 'overdue', due: '2026-10-10' });
 
     const c = await ver(cid);
     expect(c.razao).toBe(-100);
-    expect(c.saldo).toBe(900);
-    expect(c.ajuste_calculo).toBe(1000);
+    expect(c.saldo).toBe(-100);
   });
 
   test('Livre 6. recebimento livre, parcela empurrada e devolução parcial: a conta é o razão', async () => {
@@ -298,7 +277,6 @@ describe('conta do cliente (customer_credit_conta)', () => {
     const c = await ver(cid);
     expect(c.razao).toBe(900 - 200 + 400 - 200);
     expect(c.saldo).toBe(c.razao);
-    expect(c.devolvido_das_parcelas).toBe(200);
     expect(c.ajuste_calculo).toBe(0);
     expect(c.parcelas_abertas).toBe(c.saldo);
   });
@@ -318,10 +296,12 @@ describe('conta do cliente (customer_credit_conta)', () => {
     expect(c.ajuste_calculo).toBe(0);
   });
 
-  test('Juros 8. venda com juros de antes do tq-22: conta = parcelas; o pagamento abate', async () => {
+  test('Juros 8. venda com juros de antes do tq-22, com o snapshot: conta = parcelas; o pagamento abate', async () => {
     const cid = await cliente();
     const v = await venda(cid, 1000);
     await razao(cid, 'debit', 1000, { saleId: v.saleId }); // principal, como era
+    await client.query(`UPDATE sales SET credit_plan_snapshot = $2::jsonb WHERE id = $1`,
+      [v.saleId, JSON.stringify({ installments: 4, total_amount: 1000, interest_rate: 0.1 })]);
     for (let n = 1; n <= 4; n++) {
       await parcela(cid, 275, { saleId: v.saleId, n, de: 4, due: `2026-1${n % 3}-10` });
     }
@@ -373,14 +353,14 @@ describe('conta do cliente (customer_credit_conta)', () => {
     expect(c.sem_parcela).toBe(-100);
   });
 
-  test('12. desconto de renegociação sobre parcela órfã: o crédito falso some', async () => {
+  test('12. desconto de renegociação sem débito: a conta é o razão (nunca some com crédito)', async () => {
     const cid = await cliente();
     await razao(cid, 'refund', 2000, { source: 'reschedule' });
     await razao(cid, 'payment', 100);
     await parcela(cid, 100, { status: 'paid', covered: 100 });
     const c = await ver(cid);
     expect(c.razao).toBe(-2100);
-    expect(c.saldo).toBe(0);
+    expect(c.saldo).toBe(-2100);
   });
 
   test('13. excluir carnê divergente só de cálculo: exclui e a conta cai o aberto dele', async () => {
@@ -416,8 +396,8 @@ describe('conta do cliente (customer_credit_conta)', () => {
 
   test('14. o alarme diário vê o razão atrás dos carnês e as parcelas acima da conta', async () => {
     const atras = await cliente();
-    await razao(atras, 'debit', 500);
-    await parcela(atras, 650);
+    const txA = await razao(atras, 'debit', 500);
+    await parcela(atras, 650, { txId: txA });
     const acima = await cliente();
     const tx = await razao(acima, 'debit', 100);
     await parcela(acima, 100, { txId: tx });
