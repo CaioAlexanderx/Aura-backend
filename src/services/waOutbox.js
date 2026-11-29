@@ -621,6 +621,11 @@ async function enqueue({
     if (n >= TEST_DAILY_CAP) { status = 'skipped'; skipReason = 'LIMITE_DIARIO'; }
   }
 
+  // Freio de respostas no teste: recusa antecipada (a contagem atomica fica no despacho).
+  if (status === 'pending' && kind !== 'template' && await require('./waRespostas').noLimite(companyId)) {
+    status = 'skipped'; skipReason = 'LIMITE_RESPOSTAS_TESTE';
+  }
+
   // ── Saldo (migration 472): a reserva e o INSERT na MESMA transacao.
   // Todo TEMPLATE gasta saldo (o envio de teste tambem: a Meta cobra igual),
   // menos a lista fechada FORA_DO_SALDO; texto em janela aberta nao gasta.
@@ -1323,7 +1328,21 @@ async function processBatch(limit = 20) {
           row.components || undefined
         );
       } else {
-        resp = await wa.sendText(creds.phoneNumberId, creds.accessToken, row.to_phone, row.text_body || '');
+        // Freio de respostas (a Meta cobra resposta sem template acima de 1.000/mes por numero):
+        // conta de forma atomica com o envio; no teste (coexistencia) para no limite.
+        const waRespostas = require('./waRespostas');
+        const resposta = await waRespostas.consumir(row.company_id);
+        if (!resposta.ok) {
+          await markRow(row.id, { status: 'skipped', skip_reason: resposta.code });
+          out.skipped++;
+          continue;
+        }
+        try {
+          resp = await wa.sendText(creds.phoneNumberId, creds.accessToken, row.to_phone, row.text_body || '');
+        } catch (eEnvio) {
+          await waRespostas.devolver(resposta);
+          throw eEnvio;
+        }
       }
       const wamid = resp && resp.messages && resp.messages[0] && resp.messages[0].id || null;
       try {
