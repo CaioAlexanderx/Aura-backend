@@ -27,13 +27,18 @@ const TAMANHO_CODIGO = 6;
 let TETO_MS = 1500;
 function definirTeto(ms) { TETO_MS = Number.isFinite(ms) && ms > 0 ? ms : 1500; }
 
-const MODULO_TERMICA_MM = 0.875;   // 7 pontos exatos a 203 dpi
-const MODULO_A4_MM = 0.635;        // 1/40 pol: inteiro a 600 dpi
+const MODULO_TERMICA_MM = 0.625;   // 5 pontos exatos a 203 dpi (8 pontos/mm): cupom 58/80 e bobina do carne
+const MODULO_CUPOM_A4_MM = 0.875;  // cupom no A4: o tamanho de antes
+const MODULO_A4_MM = 0.55033;      // carne A4: 13 pontos a 600 dpi (cabe na parcela sem aumentar a altura)
+const VERSAO_TERMICA = 6;          // 41 modulos = 25,6 mm de simbolo: o mesmo tamanho no cupom e na bobina do carne
 const SILENCIO_MODULOS = 4;        // zona de silencio do QR (4 modulos)
 const MIN_MM = 22;
 const MAX_TERMICA_MM = 46;         // cabe nos ~48 mm uteis da bobina de 58 mm
 const FRASE_CUPOM = 'Aponte a câmera e receba este comprovante no seu WhatsApp';
 const FRASE_CARNE = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix desta parcela';
+const FRASE_CARNE_BOBINA = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto';
+// Bobina: um QR so, sem codigo; a E4 responde (intencao pix) com a parcela mais antiga em aberto, so ao telefone do cadastro.
+const MENSAGEM_PIX_BOBINA = 'Me manda o Pix da minha parcela';
 const MOTIVO_CUPOM = 'Sai quando a resposta de comprovante estiver ligada.';
 const MOTIVO_CARNE = 'Sai quando a resposta de Pix da parcela estiver ligada.';
 const MOTIVO_SEM_NUMERO = 'Conecte o número da loja.';
@@ -104,12 +109,15 @@ const urlDoWhatsapp = (numero, texto) => `https://wa.me/${numero}?text=${encodeU
 // ── QR em SVG ────────────────────────────────────────────────
 /**
  * SVG inline do QR com zona de silencio, em modulos inteiros. Devolve { svg, larguraMm, simboloMm } ou null.
- * Na termica tenta ECC M e cai para L se passar da bobina de 58 mm.
+ * `versao`: versao minima (a termica fixa a 6, para o cupom e a bobina do carne terem o MESMO tamanho).
+ * Tenta ECC M e cai para L se nao couber na largura ou na versao pedida.
  */
-function qrSvg(texto, { moduloMm = MODULO_TERMICA_MM, maxMm = MAX_TERMICA_MM } = {}) {
+function qrSvg(texto, { moduloMm = MODULO_TERMICA_MM, maxMm = MAX_TERMICA_MM, versao = null } = {}) {
   for (const ecc of ['M', 'L']) {
     let qr;
-    try { qr = QRCode.create(String(texto), { errorCorrectionLevel: ecc }); } catch (_) { return null; }
+    try {
+      qr = QRCode.create(String(texto), versao ? { errorCorrectionLevel: ecc, version: versao } : { errorCorrectionLevel: ecc });
+    } catch (_) { continue; }
     const n = qr.modules.size;
     const dim = n + SILENCIO_MODULOS * 2;
     const larguraMm = Math.round(dim * moduloMm * 1000) / 1000;
@@ -136,25 +144,19 @@ function qrSvg(texto, { moduloMm = MODULO_TERMICA_MM, maxMm = MAX_TERMICA_MM } =
   return null;
 }
 
-// Cupom (termica 58/80 e A4): bloco depois do rodape ("Obrigado..."). Depois dele de proposito: o app injeta o
-// vale-troca ANTES do rodape, entao os dois QRs ficam separados pelo texto do rodape (mais de 8 mm). Sem `footer`
-// no class, para a busca do app nao parar aqui.
-function htmlDoCupom(svg, larguraMm) {
+// Termica (cupom 58/80 e bobina do carne): QR de 5 pontos por modulo; o vao de ~2,5 mm antes dele e a zona de silencio
+// do proprio SVG (4 modulos), e ela tambem afasta a frase de baixo. Sem `footer` no class, para a busca do app nao parar aqui.
+function htmlTermica(svg, larguraMm, frase, margemTopo) {
+  return `<div data-wa-qr="1" style="text-align:center;margin:${margemTopo} 0 0;page-break-inside:avoid;break-inside:avoid">`
+    + `<div style="width:${larguraMm}mm;max-width:100%;margin:0 auto">${svg}</div>`
+    + `<div style="font-size:10px;line-height:1.2;overflow-wrap:anywhere">${frase}</div></div>`;
+}
+
+// Cupom A4: o bloco de antes (so o tamanho do QR e a margem ficam como estavam).
+function htmlCupomA4(svg, larguraMm) {
   return `<div data-wa-qr="1" style="text-align:center;margin:3mm 0 0;padding-top:2mm;page-break-inside:avoid;break-inside:avoid">`
     + `<div style="width:${larguraMm}mm;max-width:100%;margin:0 auto">${svg}</div>`
     + `<div style="font-size:10px;line-height:1.3;margin-top:1.5mm;overflow-wrap:anywhere">${FRASE_CUPOM}</div></div>`;
-}
-
-function htmlDaParcelaTermica(svg, larguraMm) {
-  return `<tr><td colspan="5" style="padding:4mm 4px 10px"><div data-wa-qr="1" style="text-align:center;page-break-inside:avoid;break-inside:avoid">`
-    + `<div style="width:${larguraMm}mm;max-width:100%;margin:0 auto">${svg}</div>`
-    + `<div style="font-size:10px;line-height:1.3;margin-top:1.5mm;overflow-wrap:anywhere">${FRASE_CARNE}</div></div></td></tr>`;
-}
-
-function htmlDaParcelaA4(svg) {
-  return `<div data-wa-qr="1" style="display:flex;gap:3mm;align-items:center;margin-top:2.5mm;padding-top:2mm;border-top:.2mm dashed #a1a1aa">`
-    + `<div style="flex:none">${svg}</div>`
-    + `<div style="font-size:8.5pt;font-weight:700;line-height:1.3">${FRASE_CARNE}</div></div>`;
 }
 
 // ── configuracao, ligacao e porta ────────────────────────────
@@ -221,8 +223,8 @@ async function podeImprimir(companyId, papel) {
 }
 
 // ── o que as rotas de impressao chamam ───────────────────────
-/** HTML do bloco do cupom, ou '' (papel sem QR). Nunca lanca; no maximo TETO_MS. */
-async function blocoDoCupom(companyId, sale) {
+/** HTML do bloco do cupom, ou '' (papel sem QR). Nunca lanca; no maximo TETO_MS. `a4`: cupom A4 (tamanho de antes). */
+async function blocoDoCupom(companyId, sale, { a4 = false } = {}) {
   const r = await comTeto(async () => {
     if (!sale || !UUID_RE.test(String(sale.id))) return '';
     const ok = await podeImprimir(companyId, 'cupom');
@@ -230,17 +232,36 @@ async function blocoDoCupom(companyId, sale) {
     const codigos = await garantirCodigos(companyId, 'cupom', [sale.id]);
     const codigo = codigos.get(String(sale.id));
     if (!codigo) return '';
-    const qr = qrSvg(urlDoWhatsapp(ok.numero, mensagemDoCupom(sale.created_at, codigo)));
-    return qr ? htmlDoCupom(qr.svg, qr.larguraMm) : '';
+    const url = urlDoWhatsapp(ok.numero, mensagemDoCupom(sale.created_at, codigo));
+    if (a4) {
+      const qr = qrSvg(url, { moduloMm: MODULO_CUPOM_A4_MM });
+      return qr ? htmlCupomA4(qr.svg, qr.larguraMm) : '';
+    }
+    const qr = qrSvg(url, { versao: VERSAO_TERMICA });
+    return qr ? htmlTermica(qr.svg, qr.larguraMm, FRASE_CUPOM, '0') : '';
   });
   return r || '';
 }
 
 /**
- * Blocos das parcelas EM ABERTO do carne: Map parcela_id -> HTML, ou null (papel sem QR). Uma consulta para todas.
- * `parcelas`: [{ id, installment_number, total_installments }]. `a4`: bloco do A4 (dentro do cupom da parcela).
+ * Carne na bobina: UM bloco so, depois das parcelas a pagar, sem codigo (nada e gravado): "Me manda o Pix da minha
+ * parcela". A E4 entende como pedido de Pix e responde a parcela mais antiga em aberto, so ao telefone do cadastro.
  */
-async function blocosDasParcelas(companyId, parcelas, { a4 = false } = {}) {
+async function blocoDoCarneBobina(companyId) {
+  const r = await comTeto(async () => {
+    const ok = await podeImprimir(companyId, 'carne');
+    if (!ok) return '';
+    const qr = qrSvg(urlDoWhatsapp(ok.numero, MENSAGEM_PIX_BOBINA), { versao: VERSAO_TERMICA });
+    return qr ? htmlTermica(qr.svg, qr.larguraMm, FRASE_CARNE_BOBINA, '2mm') : '';
+  });
+  return r || '';
+}
+
+/**
+ * Carne A4: Map parcela_id -> { svg, frase } para as parcelas EM ABERTO, ou null (papel sem QR). Uma consulta para
+ * todas. `parcelas`: [{ id, installment_number, total_installments }].
+ */
+async function blocosDasParcelas(companyId, parcelas) {
   return comTeto(async () => {
     if (!Array.isArray(parcelas) || !parcelas.length) return null;
     const ok = await podeImprimir(companyId, 'carne');
@@ -251,8 +272,8 @@ async function blocosDasParcelas(companyId, parcelas, { a4 = false } = {}) {
       const codigo = codigos.get(String(p.id));
       if (!codigo) continue;
       const url = urlDoWhatsapp(ok.numero, mensagemDaParcela(p.installment_number, p.total_installments, codigo));
-      const qr = a4 ? qrSvg(url, { moduloMm: MODULO_A4_MM, maxMm: 60 }) : qrSvg(url);
-      if (qr) out.set(String(p.id), a4 ? htmlDaParcelaA4(qr.svg) : htmlDaParcelaTermica(qr.svg, qr.larguraMm));
+      const qr = qrSvg(url, { moduloMm: MODULO_A4_MM, maxMm: 60, versao: VERSAO_TERMICA });
+      if (qr) out.set(String(p.id), { svg: qr.svg, frase: FRASE_CARNE });
     }
     return out.size ? out : null;
   });
@@ -325,8 +346,8 @@ async function salvar(companyId, corpo) {
 }
 
 module.exports = {
-  ALFABETO, TAMANHO_CODIGO, FRASE_CUPOM, FRASE_CARNE, MODULO_TERMICA_MM, MODULO_A4_MM, MIN_MM,
+  ALFABETO, TAMANHO_CODIGO, FRASE_CUPOM, FRASE_CARNE, FRASE_CARNE_BOBINA, MENSAGEM_PIX_BOBINA, MODULO_TERMICA_MM, MODULO_CUPOM_A4_MM, MODULO_A4_MM, MIN_MM,
   ErroPapeis, definirTeto, gerarCodigo, garantirCodigos, mensagemDoCupom, mensagemDaParcela,
   numeroDoWhatsapp, urlDoWhatsapp, qrSvg, lerConfig, lerLigacao, podeImprimir,
-  blocoDoCupom, blocosDasParcelas, estado, salvar,
+  blocoDoCupom, blocoDoCarneBobina, blocosDasParcelas, estado, salvar,
 };

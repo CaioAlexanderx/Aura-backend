@@ -250,18 +250,19 @@ describe('impressao com ?wa_qr=1 (banco real)', () => {
     expect(textoDoQr(lidos[0]).endsWith(linhas[0].codigo)).toBe(true);
   });
 
-  it('carne (bobina e A4): so as 2 parcelas em aberto, a paga fica sem QR; as duas impressoes usam os mesmos codigos', async () => {
+  it('carne na bobina: UM bloco sem codigo (nada gravado); no A4, um por parcela em aberto (a paga fica sem QR)', async () => {
     const a = await imprimir('loja', `credit/${cli}/carne?wa_qr=1`);
+    expect(blocos(a)).toBe(1);
+    expect(textoDoQr(await decodificar(svgs(a)[0]))).toBe('Me manda o Pix da minha parcela');
+    expect((await um(`SELECT count(*)::int AS n FROM wa_qr_codigos WHERE company_id = $1 AND tipo = 'parcela'`, [ID.loja])).n).toBe(0);
     const b = await imprimir('loja', `credit/${cli}/carne?wa_qr=1&format=a4`);
-    expect(blocos(a)).toBe(2); expect(blocos(b)).toBe(2);
+    expect(blocos(b)).toBe(2);
     const textos = [];
-    for (const s of svgs(b)) textos.push(textoDoQr(await decodificar(s)));
+    for (const sv of svgs(b)) textos.push(textoDoQr(await decodificar(sv)));
     expect(textos.map((t) => t.replace(/ · .*/, '')).sort()).toEqual(['Quero pagar a parcela 2 de 3', 'Quero pagar a parcela 3 de 3']);
     const linhas = (await q(`SELECT ref_id FROM wa_qr_codigos WHERE company_id = $1 AND tipo = 'parcela'`, [ID.loja])).rows.map((r) => r.ref_id).sort();
     expect(linhas).toEqual([p1, p2].sort());
     expect(linhas).not.toContain(paga);
-    const tA = []; for (const s of svgs(a)) tA.push(textoDoQr(await decodificar(s)));
-    expect(tA.sort()).toEqual(textos.sort());
   });
 
   it('resposta desligada, papel desligado, sem numero, dojo e sem WhatsApp: o papel sai sem QR', async () => {
@@ -275,12 +276,12 @@ describe('impressao com ?wa_qr=1 (banco real)', () => {
     expect(blocos(await imprimir('loja', `credit/${cli}/carne?wa_qr=1`))).toBe(0);
     await ligar('loja', { pix: true });
     expect(blocos(await imprimir('loja', `receipt/${v}?wa_qr=1`))).toBe(0);
-    expect(blocos(await imprimir('loja', `credit/${cli}/carne?wa_qr=1`))).toBe(2);
+    expect(blocos(await imprimir('loja', `credit/${cli}/carne?wa_qr=1`))).toBe(1);
     await ligar('loja', { pix: true, comprovante: true });
     // papel desligado
     await papeis('loja', false, true);
     expect(blocos(await imprimir('loja', `receipt/${v}?wa_qr=1`))).toBe(0);
-    expect(blocos(await imprimir('loja', `credit/${cli}/carne?wa_qr=1`))).toBe(2);
+    expect(blocos(await imprimir('loja', `credit/${cli}/carne?wa_qr=1`))).toBe(1);
     await papeis('loja', true, false);
     expect(blocos(await imprimir('loja', `receipt/${v}?wa_qr=1`))).toBe(1);
     expect(blocos(await imprimir('loja', `credit/${cli}/carne?wa_qr=1`))).toBe(0);
@@ -313,8 +314,9 @@ describe('impressao com ?wa_qr=1 (banco real)', () => {
     const c = await cliente('loja', { fone: FONE(901) });
     for (let i = 1; i <= 60; i++) await parcela('loja', c, { n: i, total: 60, dias: -i });
     const t0 = Date.now();
-    const h = await imprimir('loja', `credit/${c}/carne?wa_qr=1`);
+    const h = await imprimir('loja', `credit/${c}/carne?wa_qr=1&format=a4`);
     expect(blocos(h)).toBe(60);
+    expect(blocos(await imprimir('loja', `credit/${c}/carne?wa_qr=1`))).toBe(1); // bobina: um bloco so
     expect(Date.now() - t0).toBeLessThan(1500 + 4000);
     expect((await um(`SELECT count(*)::int AS n FROM wa_qr_codigos WHERE company_id = $1 AND tipo = 'parcela'`, [ID.loja])).n).toBeGreaterThanOrEqual(60);
   });
@@ -402,6 +404,20 @@ describe('a mensagem pronta chega na E4 (codigo reconhecido de verdade)', () => 
     const ok = await falar('loja', FONE(920), texto, depois(3));
     expect(ok).toMatchObject({ resultado: 'RESPONDEU', tipo: 'pix' });
     expect((await outbox(ok.convId))[0].text_body).toMatch(/^Pix da parcela 3 de 5/);
+  });
+
+  it('bobina do carne: "Me manda o Pix da minha parcela" -> Pix da parcela mais antiga em aberto, so para o telefone do cadastro', async () => {
+    const c2 = await cliente('loja', { nome: 'Cliente Bobina', fone: FONE(960) });
+    const velha = await parcela('loja', c2, { n: 1, total: 2, dias: 40 });
+    await parcela('loja', c2, { n: 2, total: 2, dias: -10 });
+    const texto = 'Me manda o Pix da minha parcela';
+    const sem = await falar('loja', FONE(961), texto);
+    expect(sem).toMatchObject({ resultado: 'IGNORADA', motivo: 'SEM_CADASTRO' });
+    expect(await outbox(sem.convId)).toHaveLength(0);
+    const ok = await falar('loja', FONE(960), texto, depois(8));
+    expect(ok).toMatchObject({ resultado: 'RESPONDEU', tipo: 'pix' });
+    expect((await outbox(ok.convId))[0].text_body).toMatch(/^Pix da parcela 1 de 2/);
+    expect((await q('SELECT ref_id FROM wa_respostas_aura WHERE conversation_id = $1', [ok.convId])).rows[0].ref_id).toBe(velha);
   });
 
   it('parcela paga: nao responde', async () => {

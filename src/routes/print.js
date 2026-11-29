@@ -461,9 +461,9 @@ async function _cupomComEntrega(html, data) {
 
 // E5: bloco do QR do WhatsApp so com ?wa_qr=1 (e so se a loja pode: numero, plano, papel e resposta ligados).
 // Sem o parametro nem toca no banco: '' e o cupom e o de sempre, byte a byte. Nunca lanca e nunca passa de 1,5 s.
-async function _waQrCupom(req, data) {
+async function _waQrCupom(req, data, opts) {
   if (String(req.query.wa_qr) !== '1') return '';
-  return waQr.blocoDoCupom(req.params.id, data.sale);
+  return waQr.blocoDoCupom(req.params.id, data.sale, opts);
 }
 
 // GET /print/receipt/:saleId
@@ -515,7 +515,7 @@ router.get('/receipt/:saleId/a4', requireAuth, async (req, res) => {
     const data = await _loadSaleData(req.params.saleId, req.params.id);
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(receiptHTML({ ...data, options: { autoprint: false, width80: false, waQr: await _waQrCupom(req, data) } }));
+    res.send(receiptHTML({ ...data, options: { autoprint: false, width80: false, waQr: await _waQrCupom(req, data, { a4: true }) } }));
   } catch (err) { console.error('[print] a4 error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
 
@@ -1158,15 +1158,19 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
       });
     }
 
-    // E5: QR do WhatsApp por parcela em aberto (so com ?wa_qr=1 e Pix da loja). Uma consulta para todas as parcelas.
-    // Qualquer falha ou mais de 1,5 s = carne sem QR (Map null).
+    // E5: QR do WhatsApp so com ?wa_qr=1, Pix na loja e ao menos uma parcela em aberto. Qualquer falha ou mais de
+    // 1,5 s = carne sem QR. A4: um QR por parcela (codigo da parcela, uma consulta para todas). Bobina: UM bloco so,
+    // depois das parcelas a pagar, sem codigo (economiza papel).
     let waQrMap = null;
+    let waQrBobina = '';
     if (String(req.query.wa_qr) === '1' && pixSetup) {
       const abertas = [];
       for (const key of orderedKeys) abertas.push(...classifyInstallments(groups[key]).open);
-      waQrMap = await waQr.blocosDasParcelas(companyId, abertas, { a4: formatA4 });
+      if (abertas.length) {
+        if (formatA4) waQrMap = await waQr.blocosDasParcelas(companyId, abertas);
+        else waQrBobina = await waQr.blocoDoCarneBobina(companyId);
+      }
     }
-    const waQrDaParcela = (inst) => (waQrMap && waQrMap.get(String(inst.id))) || '';
 
     // ── Formato A4: a rota só consulta e despacha (builder puro) ──
     if (formatA4) {
@@ -1193,7 +1197,7 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
           installments: groups[key].map((inst) => {
             const remaining = Math.max(0, parseFloat(inst.amount_due) - parseFloat(inst.covered_amount || 0));
             const aberta = inst.status !== 'paid' && remaining > 0.005;
-            return { ...inst, pix_payload: aberta ? installmentPix(inst, remaining) : null, wa_qr_html: aberta ? waQrDaParcela(inst) : '' };
+            return { ...inst, pix_payload: aberta ? installmentPix(inst, remaining) : null, wa_qr: aberta && waQrMap ? (waQrMap.get(String(inst.id)) || null) : null };
           }),
         };
       });
@@ -1324,7 +1328,7 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
             <td style="padding:3px 4px;text-align:right">R$${fmt(inst.amount_due)}</td>
             <td style="padding:3px 4px;text-align:right">R$${fmt(remaining)}</td>
             <td style="padding:3px 4px;text-align:center">${statusLabel(inst)}</td>
-          </tr>${pixRow}${waQrDaParcela(inst)}`;
+          </tr>${pixRow}`;
         }).join('');
 
         const aPagarHTML = openList.length
@@ -1445,7 +1449,7 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
   <div style="text-align:right;font-size:13px;font-weight:bold;margin-bottom:8px">
     ${onlyAccount ? 'SALDO DESTE CARNE' : 'SALDO TOTAL EM ABERTO'}: R$${fmt(totalBalance)}
   </div>
-  ${pixHTML}
+  ${pixHTML}${waQrBobina}
   <div class="divider"></div>
   <div style="font-size:10px;text-align:center;margin-top:6px">
     ${esc(company.display_name)} &mdash; Powered by Aura. &mdash; getaura.com.br

@@ -163,7 +163,8 @@ async function decodificar(svg) {
   const r = jsQR(new Uint8ClampedArray(data), info.width, info.height);
   return r && r.data;
 }
-const svgs = (html) => (html.match(/<div data-wa-qr="1"[\s\S]*?<\/svg>/g) || []).map((b) => b.match(/<svg[\s\S]*<\/svg>/)[0]);
+const blocos = (html) => (html.match(/data-wa-qr="1"/g) || []).length;
+const svgs = (html) => html.match(/<svg[^>]*aria-label="QR Code do WhatsApp"[\s\S]*?<\/svg>/g) || [];
 const urlDe = (txt) => ({ numero: txt.match(/wa\.me\/(\d+)/)[1], texto: decodeURIComponent(txt.split('?text=')[1]) });
 
 beforeEach(() => {
@@ -203,48 +204,83 @@ describe('com wa_qr=1 e tudo ligado', () => {
     expect(html).not.toContain('data-vale-troca');
   });
 
-  test('QR com modulo inteiro em pontos da termica (7 pontos), >= 22 mm e zona de silencio', async () => {
-    const [svg] = svgs(await pegar(com(ROTAS['cupom-80'])));
+  test.each(['cupom-80', 'cupom-80-preview'])('%s: QR de 5 pontos por modulo (0,625 mm), simbolo de ~25 mm, zona de silencio, cabe nos 48 mm', async (n) => {
+    const [svg] = svgs(await pegar(com(ROTAS[n])));
     const dim = Number(svg.match(/viewBox="0 0 (\d+) \d+"/)[1]);
     const mm = Number(svg.match(/width="([\d.]+)mm"/)[1]);
-    expect(Math.round(mm / dim * 100000) / 100000).toBe(0.875);
-    expect(mm / dim * 8).toBeCloseTo(7, 5); // 8 pontos/mm (203 dpi)
-    expect((dim - 8) * 0.875).toBeGreaterThanOrEqual(22);
+    expect(Math.round(mm / dim * 100000) / 100000).toBe(0.625);
+    expect(mm / dim * 8).toBeCloseTo(5, 5); // 8 pontos/mm (203 dpi)
+    expect(dim - 8).toBe(41);               // versao 6 fixa: o mesmo tamanho no cupom e na bobina do carne
+    expect((dim - 8) * 0.625).toBeGreaterThanOrEqual(22);
+    expect((dim - 8) * 0.625).toBeLessThan(27);
     expect(mm).toBeLessThanOrEqual(46); // cabe nos 48 mm da bobina de 58
     expect(svg).toMatch(/<rect width="\d+" height="\d+" fill="#fff"\/>/);
     expect(svg).not.toMatch(/<image|href=|http:\/\/(?!www\.w3\.org)/);
   });
 
-  test.each(CARNES)('%s: so parcela em aberto ganha QR, com a mensagem da parcela', async (n) => {
-    const html = await pegar(com(ROTAS[n]));
-    const lista = svgs(html).filter((s) => /aria-label="QR Code do WhatsApp"/.test(s));
+  test('cupom A4: o QR segue no tamanho de antes (7 pontos, 0,875 mm)', async () => {
+    const [svg] = svgs(await pegar(com(ROTAS['cupom-a4'])));
+    const dim = Number(svg.match(/viewBox="0 0 (\d+) \d+"/)[1]);
+    const mm = Number(svg.match(/width="([\d.]+)mm"/)[1]);
+    expect(Math.round(mm / dim * 100000) / 100000).toBe(0.875);
+    expect((dim - 8) * 0.875).toBeGreaterThanOrEqual(22);
+  });
+
+  test('carne A4: um QR por parcela em aberto, com a mensagem da parcela e o codigo dela', async () => {
+    const html = await pegar(com(ROTAS['carne-a4']));
+    const lista = svgs(html);
     expect(lista).toHaveLength(3);
     const textos = [];
-    for (const s of lista) textos.push(urlDe(await decodificar(s)).texto);
+    for (const sv of lista) textos.push(urlDe(await decodificar(sv)).texto);
     expect(textos.map((t) => t.replace(/ · .*/, ''))).toEqual(['Quero pagar a parcela 2 de 5', 'Quero pagar a parcela 3 de 5', 'Quero pagar a parcela 4 de 5']);
     expect(html).toContain('Pague pelo WhatsApp: aponte a câmera e receba o Pix desta parcela');
     expect(est.codigos.map((c) => c.ref_id).sort()).toEqual([pid(2), pid(3), pid(4)]);
     expect(est.codigos.every((c) => c.tipo === 'parcela')).toBe(true);
-    // a parcela paga nao tem codigo
-    expect(est.codigos.some((c) => c.ref_id === pid(1))).toBe(false);
+    expect(est.codigos.some((c) => c.ref_id === pid(1))).toBe(false); // a paga nao tem codigo
   });
 
-  test.each(CARNES)('%s: tirando os blocos o carne e o ouro; QR do Pix continua', async (n) => {
-    const html = await pegar(com(ROTAS[n]));
-    const sem = n === 'carne-bobina'
-      ? html.replace(/<tr><td colspan="5" style="padding:4mm 4px 10px"><div data-wa-qr="1"[\s\S]*?<\/svg>[\s\S]*?<\/div><\/div><\/td><\/tr>/g, '')
-      : html.replace(/<div data-wa-qr="1"[\s\S]*?<\/svg><\/div><div[^>]*>[^<]*<\/div><\/div>/g, '');
-    expect(sem).toBe(ouro(n));
-  });
-
-  test('o carne A4 tem o QR do WhatsApp na coluna do meio (longe do Pix) e modulo de 0,635 mm', async () => {
+  test('carne A4: QR na coluna do meio (direita, abaixo do valor), longe do Pix; modulo de 13 pontos a 600 dpi, simbolo >= 22 mm', async () => {
     const html = await pegar(com(ROTAS['carne-a4']));
     const slip = html.match(/<div class="slip">[\s\S]*?<div class="qr">/)[0];
-    expect(slip).toContain('data-wa-qr="1"');
-    const [s] = svgs(html);
-    const dim = Number(s.match(/viewBox="0 0 (\d+) \d+"/)[1]);
-    expect(Number(s.match(/width="([\d.]+)mm"/)[1])).toBeCloseTo(dim * 0.635, 3);
-    expect((dim - 8) * 0.635).toBeGreaterThanOrEqual(22);
+    expect(slip).toContain('class="main wa"');
+    expect(slip.indexOf('class="val"')).toBeLessThan(slip.indexOf('data-wa-qr="1"')); // o valor vem antes do QR
+    expect(slip.indexOf('class="emv"')).toBeLessThan(slip.indexOf('class="fr"'));      // a frase vem embaixo do copia e cola
+    expect((html.match(/class="main"/g) || []).length).toBe(0);
+    const [sv] = svgs(html);
+    const dim = Number(sv.match(/viewBox="0 0 (\d+) \d+"/)[1]);
+    expect(Number(sv.match(/width="([\d.]+)mm"/)[1])).toBeCloseTo(dim * 0.55033, 3);
+    expect((dim - 8) * 0.55033).toBeGreaterThanOrEqual(22);
+  });
+
+  test('carne na bobina: UM bloco so, depois das parcelas, sem codigo (nada gravado), mensagem "Me manda o Pix da minha parcela"', async () => {
+    const html = await pegar(com(ROTAS['carne-bobina']));
+    expect(blocos(html)).toBe(1);
+    expect(html).toContain('Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto');
+    const { numero, texto } = urlDe(await decodificar(svgs(html)[0]));
+    expect(numero).toBe('5511987650000');
+    expect(texto).toBe('Me manda o Pix da minha parcela');
+    expect(est.codigos).toHaveLength(0);
+    expect(db.query.mock.calls.map(([q]) => String(q)).some((q) => /waqr:(le|cria)\b/.test(q))).toBe(false);
+    expect(html.indexOf('data-wa-qr')).toBeGreaterThan(html.lastIndexOf('Pix da parcela 4/5'));
+    // mesmo tamanho do cupom (5 pontos, 41 modulos)
+    const sv = svgs(html)[0];
+    const dim = Number(sv.match(/viewBox="0 0 (\d+) \d+"/)[1]);
+    expect(Math.round(Number(sv.match(/width="([\d.]+)mm"/)[1]) / dim * 100000) / 100000).toBe(0.625);
+    expect(dim - 8).toBe(41);
+    // tirando o bloco, o carne e o ouro
+    expect(html.replace(/<div data-wa-qr="1"[\s\S]*?<\/svg>[\s\S]*?<\/div><\/div>/, '')).toBe(ouro('carne-bobina'));
+  });
+
+  test('carne na bobina sem parcela em aberto: sem bloco', async () => {
+    PARCELAS = [inst(pid(1), 1, { status: 'paid', covered_amount: '89.90', paid_at: '2026-10-29T14:00:00Z' })];
+    expect(blocos(await pegar(com(ROTAS['carne-bobina'])))).toBe(0);
+  });
+
+  test('a mensagem da bobina cai na intencao "pix" da E4 (e nao e barrada pelas palavras de comprovante/erro)', () => {
+    const G = require('../src/services/waRespostasAuraRegras');
+    expect(G.reconhecer(waQr.MENSAGEM_PIX_BOBINA).intencao).toBe('pix');
+    expect(G.reconhecer('me manda o pix da minha parcela').intencao).toBe('pix');
+    expect(G.temNegativa(G.normalizar(waQr.MENSAGEM_PIX_BOBINA))).toBe(false);
   });
 
   test('combina com ?entrega=1, ?format=, ?account= e a 2a via', async () => {
@@ -312,24 +348,28 @@ describe('papel sem QR (HTML igual ao ouro)', () => {
   });
 });
 
-describe('carne com 60 parcelas: uma consulta em lote, sem N+1', () => {
-  test('1 leitura + 1 INSERT para as 60; as 60 com QR', async () => {
+describe('carne com 60 parcelas', () => {
+  test('A4: uma leitura + um INSERT para as 60; as 60 com QR; a 2a impressao so le', async () => {
     PARCELAS = Array.from({ length: 60 }, (_, i) => inst(pid(100 + i), (i % 12) + 1, { total_installments: 12 }));
-    for (const n of CARNES) {
-      est.codigos = []; est.nUnnest = 0; db.query.mockClear();
-      const html = await pegar(com(ROTAS[n]));
-      expect((html.match(/data-wa-qr="1"/g) || [])).toHaveLength(60);
-      expect(est.codigos).toHaveLength(60);
-      expect(new Set(est.codigos.map((c) => c.codigo)).size).toBe(60);
-      const qs = db.query.mock.calls.map(([s]) => String(s));
-      expect(qs.filter((s) => /-- waqr:le\b/.test(s))).toHaveLength(2); // volta 1 (vazia) e a conferencia
-      expect(est.nUnnest).toBe(1);
-      expect(qs.filter((s) => /-- waqr:/.test(s)).length).toBeLessThanOrEqual(8);
-      // segunda impressao: so le, nenhum INSERT
-      est.nUnnest = 0;
-      await pegar(com(ROTAS[n]));
-      expect(est.nUnnest).toBe(0);
-    }
+    est.codigos = []; est.nUnnest = 0; db.query.mockClear();
+    const html = await pegar(com(ROTAS['carne-a4']));
+    expect(blocos(html)).toBe(60);
+    expect(est.codigos).toHaveLength(60);
+    expect(new Set(est.codigos.map((c) => c.codigo)).size).toBe(60);
+    const qs = db.query.mock.calls.map(([q]) => String(q));
+    expect(qs.filter((q) => /-- waqr:le\b/.test(q))).toHaveLength(2); // volta 1 (vazia) e a conferencia
+    expect(est.nUnnest).toBe(1);
+    expect(qs.filter((q) => /-- waqr:/.test(q)).length).toBeLessThanOrEqual(8);
+    est.nUnnest = 0;
+    await pegar(com(ROTAS['carne-a4']));
+    expect(est.nUnnest).toBe(0);
+  });
+  test('bobina: continua UM bloco, sem codigo e sem consulta de codigo', async () => {
+    PARCELAS = Array.from({ length: 60 }, (_, i) => inst(pid(100 + i), (i % 12) + 1, { total_installments: 12 }));
+    est.codigos = []; db.query.mockClear();
+    expect(blocos(await pegar(com(ROTAS['carne-bobina'])))).toBe(1);
+    expect(est.codigos).toHaveLength(0);
+    expect(db.query.mock.calls.map(([q]) => String(q)).some((q) => /waqr:(le|cria)\b/.test(q))).toBe(false);
   });
 });
 
