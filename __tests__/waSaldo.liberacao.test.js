@@ -45,7 +45,7 @@ describe('testeVencido (50 lojas reais)', () => {
     expect(waSaldo.testeVencido({ ...base, trial_ends_at: futuro }, AGORA)).toBe(false);
   });
   test('lerLiberacao: plan=negocio vencido fica fechado; as demais seguem o plano', async () => {
-    const q = (extra) => ({ query: jest.fn().mockResolvedValueOnce({ rows: [{ plan: 'negocio', ...base, ...extra }] }) });
+    const q = (extra) => ({ query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce({ rows: [{ plan: 'negocio', ...base, ...extra }] }) });
     expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q({}) })).toMatchObject({ liberado: false, fase: 'fechado' });
     for (const extra of [{ billing_status: 'active' }, { billing_status: 'overdue' }, { custom_subscription_value: 50 }, { dono_staff: true }, { is_sandbox: true }]) {
       expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q(extra) })).toMatchObject({ liberado: true, fase: 'plano' });
@@ -55,14 +55,14 @@ describe('testeVencido (50 lojas reais)', () => {
 
 describe('add-on: so o pago garante a franquia (a query filtra price_cents > 0 e source <> trial)', () => {
   test('o SELECT da empresa so conta add-on pago', async () => {
-    const runner = { query: jest.fn().mockResolvedValueOnce({ rows: [{ plan: 'negocio', billing_status: 'trial', trial_ends_at: passado, addon: false }] }) };
+    const runner = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce({ rows: [{ plan: 'negocio', billing_status: 'trial', trial_ends_at: passado, addon: false }] }) };
     await waSaldo.lerLiberacao('c', { agora: AGORA, runner });
     const sql = runner.query.mock.calls[0][0];
     expect(sql).toMatch(/price_cents, 0\) > 0/);
     expect(sql).toMatch(/source, ''\) <> 'trial'/);
   });
   test('add-on pago libera por plano; sem add-on pago e teste vencido, fecha', async () => {
-    const q = (addon) => ({ query: jest.fn().mockResolvedValueOnce({ rows: [{ plan: 'negocio', billing_status: 'trial', trial_ends_at: passado, addon }] }) });
+    const q = (addon) => ({ query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce({ rows: [{ plan: 'negocio', billing_status: 'trial', trial_ends_at: passado, addon }] }) });
     expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q(true) })).toMatchObject({ liberado: true, fase: 'plano' });
     expect(await waSaldo.lerLiberacao('c', { agora: AGORA, runner: q(false) })).toMatchObject({ liberado: false, fase: 'fechado' });
   });
@@ -73,7 +73,7 @@ describe('liberacaoDe', () => {
     expect(waSaldo.liberacaoDe({ origem: 'teste', primeiraVenda: false }))
       .toMatchObject({ liberado: false, fase: 'teste_aguardando_venda' });
     expect(waSaldo.liberacaoDe({ origem: 'teste', primeiraVenda: true, testeAte: '2026-12-10T12:00:00.000Z' }))
-      .toEqual({ liberado: true, fase: 'teste', teste_ate: '2026-12-10T12:00:00.000Z' });
+      .toEqual({ liberado: true, fase: 'teste', teste_ate: '2026-12-10T12:00:00.000Z', bonus_ate: null, coexistencia: false });
   });
   test('Negocio (plano, add-on, vertical) segue liberado por plano', () => {
     for (const origem of ['plano', 'addon', 'vertical']) {
@@ -88,13 +88,13 @@ describe('liberacaoDe', () => {
 describe('lerLiberacao', () => {
   const linha = (extra) => ({ rows: [{ plan: 'negocio', trial_ends_at: futuro, tem_venda: true, ...extra }] });
   test('Negocio em teste com venda: liberado; assinando, passa para o plano', async () => {
-    const runner = { query: jest.fn().mockResolvedValueOnce(linha({})) };
+    const runner = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({})) };
     expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner })).toMatchObject({ liberado: true, fase: 'teste' });
-    const r2 = { query: jest.fn().mockResolvedValueOnce(linha({ asaas_subscription_id: 'sub' })) };
+    const r2 = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ asaas_subscription_id: 'sub' })) };
     expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner: r2 })).toMatchObject({ liberado: true, fase: 'plano' });
   });
   test('teste sem venda: nao liberado', async () => {
-    const runner = { query: jest.fn().mockResolvedValueOnce(linha({ tem_venda: false })) };
+    const runner = { query: jest.fn().mockResolvedValue({ rows: [] }).mockResolvedValueOnce(linha({ tem_venda: false })) };
     expect(await waSaldo.lerLiberacao('c1', { agora: AGORA, runner })).toMatchObject({ liberado: false });
   });
   test('erro de banco: null (o app cai no plano)', async () => {

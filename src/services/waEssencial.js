@@ -1,0 +1,518 @@
+// ============================================================
+// AURA — WhatsApp no Essencial: 14 dias, fim "adormecido", e-mail e eventos
+// (28/11/2026, estrategia de planos aprovada pelo Caio)
+//
+//   TRAVA     WA_ESSENCIAL_14D_LIGADO (desligada por padrao). O WA_SALDO_ATIVO ja
+//             esta ligado em producao; esta trava e propria do B2. Desligada:
+//             nada concede, nada adormece, nenhum e-mail sai e nenhum marco e
+//             gravado para loja real. EXCECAO: empresa sandbox (is_sandbox) roda
+//             como se estivesse ligada, para a prova ao vivo na Aura sandbox. (O
+//             e-mail em si nao chega a sandbox: o destinatario da cobranca
+//             recusa conta sandbox; o status fica em wa_essencial.email_fim_status.)
+//             Vale so a PROPRIA loja sandbox (filial real de matriz sandbox nao roda).
+//             ACORDAR nao depende da trava: loja paga adormecida sempre acorda.
+//   usou      ligou o numero e a Aura MANDOU ao menos 1 mensagem (saida), ainda
+//             no TESTE (o job grava wa_essencial.usou_em enquanto a loja
+//             esta em teste; mensagem de depois da assinatura nao conta).
+//   14 dias   assinou o Essencial E usou: 50 avisos e 5 novidades. O fim e as
+//             23:59:59 (America/Sao_Paulo) do 14o dia depois do dia da concessao.
+//   fim       nada mais sai pela Aura (sem saldo, as automaticas param), a
+//             loja fica ADORMECIDA: as credenciais ficam guardadas, o
+//             webhook so trata opt-out e descarta o resto, e a fila nao envia
+//             (nem origem FORA_DO_SALDO). NAO se chama o /whatsapp/disconnect
+//             (ele apaga o token). Quem ja subiu para o Negocio, tem add-on
+//             pago ou e dojo nunca adormece.
+//   e-mail    "termina hoje": sai no ULTIMO dia, a partir das 09:00 de Sao Paulo, e
+//             as retentativas so valem dentro desse dia. Passado o dia, nao manda
+//             e-mail dizendo "hoje": registra no log e marca o status proprio
+//             'fora_do_dia'. Por tipo de numero: coexistencia so sai se houve
+//             conversa ou aviso; numero novo sai SEMPRE. NAO promete "volta sem
+//             conectar de novo" (nao foi provado).
+//   Negocio   a loja adormecida que sobe para o Negocio (ou passa a ter o
+//             add-on pago) acorda: tira a marca e chama subscribed_apps.
+//   filial    a loja cobrada pela matriz (billing_owner_company_id) segue a
+//             matriz para plano, teste, assinatura e add-on, igual ao waSaldo.
+//   eventos   audit_log, uma vez por loja e acao: wa.teste.liberou,
+//             wa.teste.ligou, wa.teste.usou, wa.essencial.ganhou14dias,
+//             wa.essencial.encerrou, wa.essencial.email_fora_do_dia,
+//             wa.essencial.subiu_negocio (ate 30 dias depois do fim).
+//
+// Atencao ao SQL: companies.plan e o enum plan_type; aplicar lower() nele da erro 42883.
+// Use plan::text.
+//
+// Tudo atras de WA_SALDO_ATIVO e da trava propria: desligado, nenhuma funcao daqui escreve.
+// ============================================================
+'use strict';
+
+const L = require('./emailLayout');
+
+const DIAS_BONUS = 14;
+const DIAS_SUBIDA = 30;
+const GRUPO = 'bonus14';
+const BONUS = { avisos: 50, novidades: 5 };
+const HORA_EMAIL_SP = 9;
+
+function dbPadrao() { return require('../config/database'); }
+function saldo() { return require('./waSaldo'); }
+function ativo() { return saldo().ativo(); }
+
+// Trava propria do B2 (desligada por padrao). Sandbox roda mesmo desligada.
+function ligado14d(env = process.env) {
+  return ['1', 'true', 'sim', 'on'].includes(String(env.WA_ESSENCIAL_14D_LIGADO || '').trim().toLowerCase());
+}
+
+function schemaMissing(e) { return !!e && (e.code === '42P01' || e.code === '42703'); }
+
+// ── Filial segue a matriz (billing_owner_company_id), como o waSaldo ──
+// Toda consulta usa `c` (a loja) e `m` (a matriz, se houver) e le a SITUACAO
+// (plano, teste, assinatura, add-on) pelo valor efetivo.
+const JOIN_MATRIZ = 'LEFT JOIN companies m ON m.id = c.billing_owner_company_id AND m.id <> c.id';
+const ef = (col) => `(CASE WHEN m.id IS NOT NULL THEN m.${col} ELSE c.${col} END)`;
+const SANDBOX_EF = '(COALESCE(c.is_sandbox, false) OR COALESCE(m.is_sandbox, false))';
+
+// Add-on do WhatsApp PAGO (preco > 0 e fora de trial), da loja ou da matriz.
+const SQL_ADDON_PAGO = `EXISTS (SELECT 1 FROM company_addons a
+          WHERE a.company_id IN (c.id, m.id) AND a.addon_key = 'whatsapp_auto' AND a.status = 'active'
+            AND COALESCE(a.price_cents, 0) > 0 AND COALESCE(a.source, '') <> 'trial')`;
+
+// Escopo da trava: ligada = todas as lojas; desligada = so a PROPRIA loja sandbox
+// (filial real de matriz sandbox nao roda; o waSaldo segue herdando a matriz).
+function escopo(env = process.env) {
+  return ligado14d(env) ? '' : 'AND COALESCE(c.is_sandbox, false)';
+}
+
+// ── Eventos (audit_log), uma vez por loja e acao ───────────────
+async function registrarEvento(db, { companyId, action, detail, metadata = null }) {
+  try {
+    const r = await db.query(
+      `INSERT INTO audit_log (user_id, company_id, action, detail, metadata)
+       SELECT NULL::uuid, $1::uuid, $2::text, $3::text, $4::jsonb
+        WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE company_id = $1::uuid AND action = $2::text)`,
+      [companyId, action, detail, metadata ? JSON.stringify(metadata) : null]
+    );
+    return !!(r && r.rowCount);
+  } catch (e) {
+    console.error(`[waEssencial] evento ${action} falhou:`, e.code || '', e.message);
+    return false;
+  }
+}
+
+// ── Datas em America/Sao_Paulo (UTC-3, sem horario de verao) ───
+function partesSP(data) {
+  const d = new Date(new Date(data).getTime() - 3 * 3600000);
+  return { ano: d.getUTCFullYear(), mes: d.getUTCMonth(), dia: d.getUTCDate(), hora: d.getUTCHours() };
+}
+
+/** 23:59:59 de Sao Paulo do 14o dia depois do dia da concessao. */
+function fimDoBonus(agora = new Date()) {
+  const p = partesSP(agora);
+  // 23:59:59 SP de (dia + 14) = 02:59:59 UTC de (dia + 15)
+  return new Date(Date.UTC(p.ano, p.mes, p.dia + DIAS_BONUS + 1, 3, 0, 0) - 1000);
+}
+
+function mesmoDiaSP(a, b) {
+  const x = partesSP(a); const y = partesSP(b);
+  return x.ano === y.ano && x.mes === y.mes && x.dia === y.dia;
+}
+
+/** Dentro do ULTIMO dia do bonus, a partir das 09:00 de SP e antes do fim: pode mandar o "termina hoje". */
+function dentroDaJanelaDoEmail(bonusFim, agora) {
+  const fim = new Date(bonusFim);
+  if (!(agora < fim)) return false;
+  if (!mesmoDiaSP(fim, agora)) return false;
+  return partesSP(agora).hora >= HORA_EMAIL_SP;
+}
+
+// Marcos do teste: liberou (1a venda), ligou (numero conectado), usou (a Aura
+// mandou ao menos 1 mensagem). Quem ainda esta em teste pela MESMA conta do
+// waSaldo (emTeste: data de fim, ou created_at + 14 dias sem data; sem
+// sandbox nem equipe), filtrada em JS para nao duplicar a regra no SQL. Filial
+// segue a matriz.
+const SQL_TESTE = `
+  SELECT c.id,
+         ${ef('trial_ends_at')} AS trial_ends_at, ${ef('billing_status')} AS billing_status,
+         ${ef('asaas_subscription_id')} AS asaas_subscription_id, ${ef('created_at')} AS created_at,
+         ${SANDBOX_EF} AS is_sandbox,
+         (COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false)
+          OR COALESCE((SELECT u.is_staff FROM users u WHERE u.id = m.owner_id), false)) AS dono_staff,
+         (c.trial_started_by_sale_at IS NOT NULL OR m.trial_started_by_sale_at IS NOT NULL
+          OR EXISTS (SELECT 1 FROM sales s WHERE s.company_id IN (c.id, m.id))) AS liberou,
+         (c.wa_phone_number_id IS NOT NULL) AS ligou,
+         (c.wa_phone_number_id IS NOT NULL
+          AND (EXISTS (SELECT 1 FROM hub_messages hm
+                        WHERE hm.company_id = c.id AND hm.channel = 'whatsapp' AND hm.direction = 'outbound'
+                          AND hm.metadata->>'source_type' IS NOT NULL
+                          AND COALESCE(hm.metadata->>'source', '') <> 'smb_app')
+               OR EXISTS (SELECT 1 FROM wa_outbox o
+                           WHERE o.company_id = c.id AND o.status IN ('sent', 'delivered', 'read')
+                             AND COALESCE(o.source_type, '') <> 'teste'))) AS usou
+    FROM companies c
+    ${JOIN_MATRIZ}
+   WHERE ${ef('asaas_subscription_id')} IS NULL
+     AND COALESCE(${ef('billing_status')}, 'trial') <> 'active'
+     AND c.is_active IS NOT FALSE
+     AND NOT ${SANDBOX_EF}`;
+
+async function marcosDoTeste(db, agora = new Date()) {
+  // Marco e metrica de loja real: com a trava desligada nao grava nada.
+  if (!ligado14d()) return 0;
+  const { rows } = await db.query(SQL_TESTE);
+  const { emTeste } = saldo();
+  let n = 0;
+  for (const r of rows) {
+    if (!emTeste(r, agora)) continue;
+    if (r.liberou && await registrarEvento(db, { companyId: r.id, action: 'wa.teste.liberou', detail: 'WhatsApp liberado no teste (1a venda)' })) n++;
+    if (r.ligou && await registrarEvento(db, { companyId: r.id, action: 'wa.teste.ligou', detail: 'Ligou o numero no teste' })) n++;
+    if (r.usou) {
+      if (await registrarEvento(db, { companyId: r.id, action: 'wa.teste.usou', detail: 'Usou o WhatsApp no teste (a Aura mandou mensagem)' })) n++;
+      // O snapshot de "usou" e tirado AINDA no teste.
+      await db.query(
+        `INSERT INTO wa_essencial (company_id, usou_em) VALUES ($1, NOW())
+         ON CONFLICT (company_id) DO UPDATE SET usou_em = COALESCE(wa_essencial.usou_em, EXCLUDED.usou_em), updated_at = NOW()`,
+        [r.id]
+      );
+    }
+  }
+  return n;
+}
+
+// ── 14 dias: assinou o Essencial e usou ─────────────────────────
+function sqlElegiveis(env = process.env) {
+  return `
+  SELECT c.id
+    FROM wa_essencial e
+    JOIN companies c ON c.id = e.company_id
+    ${JOIN_MATRIZ}
+   WHERE e.usou_em IS NOT NULL
+     AND e.bonus_inicio IS NULL
+     AND ${ef('plan')}::text = 'essencial'
+     AND (${ef('asaas_subscription_id')} IS NOT NULL OR ${ef('billing_status')} = 'active')
+     AND c.wa_phone_number_id IS NOT NULL
+     AND c.is_active IS NOT FALSE
+     ${escopo(env)}`;
+}
+
+async function concederUma(db, companyId, agora = new Date()) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("SET LOCAL lock_timeout = '3s'");
+    const fim = fimDoBonus(agora);
+    const up = await client.query(
+      `UPDATE wa_essencial SET bonus_inicio = $2, bonus_fim = $3, updated_at = NOW()
+        WHERE company_id = $1 AND bonus_inicio IS NULL AND usou_em IS NOT NULL
+        RETURNING company_id`,
+      [companyId, agora, fim]
+    );
+    if (!up.rows.length) { await client.query('ROLLBACK'); return false; }
+    for (const bucket of Object.keys(BONUS)) {
+      await client.query(
+        `INSERT INTO wa_saldo_lancamentos (company_id, bucket, kind, fonte, qty, ref_key, grupo, meta)
+         VALUES ($1, $2, 'boas_vindas', 'boas_vindas', $3, $4, $5, $6)
+         ON CONFLICT (company_id, ref_key) DO NOTHING`,
+        [companyId, bucket, BONUS[bucket], `bonus14:${bucket}`, GRUPO, JSON.stringify({ origem: 'essencial_14_dias' })]
+      );
+    }
+    await client.query('COMMIT');
+    return fim;
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* ja caiu */ }
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function conceder(db, agora = new Date()) {
+  const { rows } = await db.query(sqlElegiveis());
+  let n = 0;
+  for (const r of rows) {
+    try {
+      const fim = await concederUma(db, r.id, agora);
+      if (fim) {
+        n++;
+        await registrarEvento(db, { companyId: r.id, action: 'wa.essencial.ganhou14dias', detail: 'Ganhou 14 dias de WhatsApp (50 avisos e 5 novidades)', metadata: { ate: fim.toISOString() } });
+      }
+    } catch (e) {
+      console.error('[waEssencial] conceder falhou:', r.id, e.code || '', e.message);
+    }
+  }
+  return n;
+}
+
+// ── Fim: e-mail "termina hoje" (no ultimo dia) e adormecimento ──
+// Conversas: so as em que a loja respondeu PELA AURA (ao menos 1 mensagem de
+// saida que nao seja eco do celular nem aviso automatico). Avisos: os
+// consumidos do saldo dos 14 dias, ja sem os estornados.
+async function numerosDoPeriodo(db, companyId, inicio, fim) {
+  const c = await db.query(
+    `SELECT COUNT(DISTINCT conversation_id)::int AS n FROM hub_messages
+      WHERE company_id = $1 AND channel = 'whatsapp' AND direction = 'outbound' AND author = 'humano'
+        AND metadata->>'source_type' = 'humano' AND COALESCE(metadata->>'source', '') <> 'smb_app'
+        AND created_at >= $2 AND created_at <= $3`,
+    [companyId, inicio, fim]
+  );
+  const a = await db.query(
+    `SELECT COALESCE(-SUM(qty), 0)::int AS n FROM wa_saldo_lancamentos
+      WHERE company_id = $1 AND bucket = 'avisos' AND grupo = $2 AND kind IN ('consumo', 'estorno')`,
+    [companyId, GRUPO]
+  );
+  return { clientes: c.rows[0].n, avisos: Math.max(0, a.rows[0].n) };
+}
+
+/**
+ * Telefone da conexao no padrao (DD) 9XXXX-XXXX. Aceita com ou sem 55 na frente e
+ * com qualquer pontuacao; celular de 11 digitos ou fixo de 10. Fora disso, null
+ * (o e-mail cai no texto sem o numero).
+ */
+function formatarTelefone(bruto) {
+  let d = String(bruto || '').replace(/\D/g, '');
+  if ((d.length === 12 || d.length === 13) && d.startsWith('55')) d = d.slice(2);
+  if (d.length === 11) return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`;
+  if (d.length === 10) return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6)}`;
+  return null;
+}
+
+function plural(n, um, varios) { return `${n} ${n === 1 ? um : varios}`; }
+
+/** A frase dos numeros. Zero some; os dois zeros, a frase inteira some. */
+function fraseDosNumeros({ clientes, avisos }) {
+  const partes = [];
+  if (clientes > 0) partes.push(`conversou com ${plural(clientes, 'cliente', 'clientes')} pela Aura`);
+  if (avisos > 0) partes.push(`mandou ${plural(avisos, 'aviso', 'avisos')}`);
+  if (!partes.length) return null;
+  return `Nesses 14 dias você ${partes.join(' e ')}.`;
+}
+
+/**
+ * Conteudo do e-mail do fim (puro). `coexistencia`: numero de hoje (continua no
+ * celular) ou numero novo (so API, as mensagens deixam de chegar). Sem promessa
+ * de "voltar sem conectar de novo".
+ */
+function emailDoFim({ nome, clientes = 0, avisos = 0, coexistencia = true, telefone = null }) {
+  // Numero novo tem assunto proprio: e o aviso de que as mensagens vao parar.
+  const assunto = coexistencia ? 'Seus 14 dias de WhatsApp na Aura, em números' : 'O WhatsApp da loja na Aura termina hoje';
+  const oi = `Oi, ${nome}.`;
+  const numeros = fraseDosNumeros({ clientes, avisos });
+  const blocos = [oi];
+  if (numeros) blocos.push(numeros);
+  if (coexistencia) {
+    blocos.push('A partir de hoje, o WhatsApp da loja fica só no seu celular, como era antes.');
+    blocos.push('Se quiser as conversas e as mensagens automáticas na Aura, o WhatsApp da loja faz parte do plano Negócio. A troca é na página de Planos.');
+  } else {
+    const fone = formatarTelefone(telefone);
+    const abertura = fone
+      ? `O número ${fone} foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.`
+      : 'O número que você ligou na Aura não aparece no WhatsApp do celular, porque foi ligado só nela.';
+    blocos.push(abertura + ' A partir de hoje, as mensagens que as clientes mandarem para ele deixam de chegar até você. Para voltar a receber e responder, é só passar para o plano Negócio na página de Planos.');
+  }
+  blocos.push('Qualquer dúvida, é só responder este e-mail.');
+  blocos.push('Caio, da Aura');
+  return {
+    assunto,
+    html: L.montarEmail({
+      variante: 'aura-carta',
+      assunto,
+      previa: numeros || (coexistencia ? 'O WhatsApp da loja fica só no seu celular' : 'As mensagens deste número deixam de chegar'),
+      corpo: blocos.map((t) => L.p(t)).join('\n'),
+      whatsapp: false,
+      assinatura: false,
+    }),
+    text: blocos.join('\n\n'),
+  };
+}
+
+// Quem pode ser adormecido / receber o e-mail do fim: Essencial (da matriz, se
+// houver) que nao subiu, nao tem add-on pago e nao e dojo.
+const SQL_ELEGIVEL_AO_FIM = `
+     AND ${ef('plan')}::text = 'essencial'
+     AND COALESCE(c.vertical::text, '') NOT IN ('karate_dojo', 'karate_federation')
+     AND COALESCE(c.vertical_active::text, '') NOT IN ('karate_dojo', 'karate_federation')
+     AND NOT ${SQL_ADDON_PAGO}`;
+
+// 1. E-mail do ULTIMO dia (a partir das 09:00 de SP, antes do fim), com retentativa
+//    nas rodadas seguintes dentro do mesmo dia. Falha deixa 'pendente'.
+async function enviarPendentes(db, { enviar, agora = new Date() } = {}) {
+  const { rows } = await db.query(
+    `SELECT e.company_id, e.bonus_inicio, e.bonus_fim, COALESCE(c.wa_coexistence, false) AS coexistencia,
+            c.wa_phone_display
+       FROM wa_essencial e JOIN companies c ON c.id = e.company_id
+       ${JOIN_MATRIZ}
+      WHERE e.bonus_fim IS NOT NULL AND e.bonus_fim > $1 AND e.bonus_fim <= $1::timestamptz + INTERVAL '24 hours'
+        AND e.adormecida_em IS NULL AND e.email_fim_em IS NULL
+        AND (e.email_fim_status IS NULL OR e.email_fim_status = 'pendente')
+        ${SQL_ELEGIVEL_AO_FIM}
+        ${escopo()}`,
+    [agora]
+  );
+  const out = { emails: 0, semEmail: 0, pendentes: 0 };
+  for (const r of rows) {
+    if (!dentroDaJanelaDoEmail(r.bonus_fim, agora)) continue; // ainda antes das 09:00 do ultimo dia
+    let status = 'pendente';
+    try {
+      const n = await numerosDoPeriodo(db, r.company_id, r.bonus_inicio, agora);
+      // Coexistencia sem conversa e sem aviso: nao sai. Numero novo: sai sempre.
+      if (r.coexistencia && n.clientes === 0 && n.avisos === 0) {
+        status = 'sem_numeros';
+      } else {
+        const C = require('./cobrancaAssinatura');
+        const { enviarEmailRegistrado } = require('./emailLog');
+        const destino = await C.destinatarioDaEmpresa(db, r.company_id, { tipo: 'wa_essencial_fim' });
+        if (!destino || !destino.email) {
+          status = 'sem_destino';
+        } else {
+          const c = emailDoFim({ nome: destino.nome, clientes: n.clientes, avisos: n.avisos, coexistencia: r.coexistencia, telefone: r.wa_phone_display });
+          const env = await enviarEmailRegistrado({
+            db, enviar, chave: `wa-essencial-fim:${r.company_id}`, tipo: 'wa_essencial_fim',
+            companyId: r.company_id, userId: destino.userId, metadata: { ...n, coexistencia: r.coexistencia },
+            to: destino.email, subject: c.assunto, html: c.html, text: c.text,
+          });
+          if (env.status === 'sent') status = 'enviado';
+          else if (env.status === 'suprimido') status = 'suprimido';
+          else if (env.status === 'duplicate') status = 'duplicado';
+          else status = 'pendente'; // failed / sem_registro: tenta de novo na proxima rodada do dia
+        }
+      }
+    } catch (e) {
+      console.error('[waEssencial] e-mail do fim falhou (tenta de novo hoje):', r.company_id, e.code || '', e.message);
+      status = 'pendente';
+    }
+    // 'pendente' tambem e gravado (a linha mostra que tentou e vai retentar dentro do dia).
+    if (status === 'pendente') out.pendentes++;
+    else if (status === 'enviado') out.emails++;
+    else out.semEmail++;
+    await db.query(
+      `UPDATE wa_essencial SET email_fim_em = CASE WHEN $2 = 'enviado' THEN NOW() ELSE email_fim_em END,
+              email_fim_status = $2, updated_at = NOW() WHERE company_id = $1`,
+      [r.company_id, status]
+    ).catch((e) => console.error('[waEssencial] status do e-mail nao gravado:', e.message));
+  }
+  return out;
+}
+
+// 2. Adormece quando o bonus acaba (23:59:59 do ultimo dia). Quem ainda estava com
+//    o e-mail por mandar NAO recebe um "hoje" fora do dia: status proprio
+//    'fora_do_dia' + log. Nunca adormece quem ja subiu para o Negocio, tem add-on
+//    pago ou e dojo.
+function sqlAdormecer(env = process.env) {
+  return `
+  UPDATE wa_essencial e
+     SET adormecida_em = $1,
+         email_fim_status = CASE WHEN e.email_fim_em IS NULL AND (e.email_fim_status IS NULL OR e.email_fim_status = 'pendente')
+                                 THEN 'fora_do_dia' ELSE e.email_fim_status END,
+         updated_at = NOW()
+    FROM companies c
+    ${JOIN_MATRIZ}
+   WHERE c.id = e.company_id
+     AND e.bonus_fim IS NOT NULL AND e.bonus_fim <= $1 AND e.adormecida_em IS NULL
+     ${SQL_ELEGIVEL_AO_FIM}
+     ${escopo(env)}
+  RETURNING e.company_id, e.email_fim_status`;
+}
+
+async function adormecer(db, agora) {
+  const { rows } = await db.query(sqlAdormecer(), [agora]);
+  for (const r of rows) {
+    cache.delete(r.company_id);
+    await registrarEvento(db, { companyId: r.company_id, action: 'wa.essencial.encerrou', detail: 'Fim dos 14 dias: loja adormecida' });
+    if (r.email_fim_status === 'fora_do_dia') {
+      console.warn(`[waEssencial] e-mail do fim nao saiu no ultimo dia (nao manda "hoje" depois): company=${r.company_id}`);
+      await registrarEvento(db, { companyId: r.company_id, action: 'wa.essencial.email_fora_do_dia', detail: 'O e-mail do fim nao saiu dentro do ultimo dia' });
+    }
+  }
+  return rows.length;
+}
+
+async function encerrar(db, { agora = new Date(), enviar } = {}) {
+  // Primeiro o e-mail (dentro do ultimo dia), depois o adormecimento.
+  const env = await enviarPendentes(db, { enviar, agora });
+  const encerradas = await adormecer(db, agora);
+  return { encerradas, ...env };
+}
+
+// ── Subiu para o Negocio (ou add-on pago): acorda e conta ───────
+// SEMPRE seguro: roda sem o escopo da trava. Se a trava for ligada e depois desligada
+// como recuo, a loja paga que estava adormecida nao pode ficar sem WhatsApp.
+async function acordar(db, { agora = new Date() } = {}) {
+  const { rows } = await db.query(
+    `SELECT e.company_id, e.bonus_fim, e.adormecida_em, c.wa_waba_id,
+            (${ef('plan')}::text IN ('negocio', 'expansao')
+             AND (${ef('asaas_subscription_id')} IS NOT NULL OR ${ef('billing_status')} = 'active')) AS subiu,
+            ${SQL_ADDON_PAGO} AS addon_pago
+       FROM wa_essencial e JOIN companies c ON c.id = e.company_id
+       ${JOIN_MATRIZ}
+      WHERE e.bonus_inicio IS NOT NULL
+        AND ((${ef('plan')}::text IN ('negocio', 'expansao')
+              AND (${ef('asaas_subscription_id')} IS NOT NULL OR ${ef('billing_status')} = 'active'))
+             OR ${SQL_ADDON_PAGO})
+        `
+  );
+  let n = 0;
+  for (const r of rows) {
+    if (r.subiu) {
+      const diasDepois = r.bonus_fim ? (agora.getTime() - new Date(r.bonus_fim).getTime()) / 86400000 : 0;
+      if (diasDepois <= DIAS_SUBIDA) {
+        await registrarEvento(db, { companyId: r.company_id, action: 'wa.essencial.subiu_negocio', detail: 'Subiu para o Negocio ate 30 dias depois do fim dos 14 dias', metadata: { dias_depois_do_fim: Math.round(diasDepois) } });
+      }
+    }
+    if (!r.adormecida_em) continue;
+    await db.query('UPDATE wa_essencial SET adormecida_em = NULL, updated_at = NOW() WHERE company_id = $1', [r.company_id]);
+    cache.delete(r.company_id);
+    n++;
+    // subscribed_apps de novo (idempotente na Meta); sem novo Embedded Signup.
+    try {
+      if (r.wa_waba_id) {
+        const wa = require('./whatsapp');
+        const waOutbox = require('./waOutbox');
+        const { rows: tok } = await db.query('SELECT wa_access_token FROM companies WHERE id = $1', [r.company_id]);
+        const stored = tok[0] && tok[0].wa_access_token;
+        if (stored) await wa.subscribeApp(r.wa_waba_id, waOutbox.decryptToken(stored));
+      }
+    } catch (e) {
+      console.error('[waEssencial] subscribed_apps ao acordar falhou:', r.company_id, e.message);
+    }
+  }
+  return n;
+}
+
+// ── Adormecida? (webhook e fila ignoram) ────────────────────────
+const cache = new Map(); // companyId -> { v, ate }
+const TTL_MS = 60 * 1000;
+
+// Sem WA_SALDO_ATIVO nada fica adormecido e nenhuma consulta e feita (a fila e
+// o webhook seguem como sempre).
+async function estaAdormecida(companyId, { db = dbPadrao(), agora = Date.now(), forcar = false } = {}) {
+  if (!companyId) return false;
+  if (!forcar && !ativo()) return false;
+  const c = cache.get(companyId);
+  if (c && c.ate > agora) return c.v;
+  let v = false;
+  try {
+    const { rows } = await db.query('SELECT adormecida_em FROM wa_essencial WHERE company_id = $1 LIMIT 1', [companyId]);
+    v = !!(rows && rows[0] && rows[0].adormecida_em);
+  } catch (e) {
+    if (!schemaMissing(e)) console.error('[waEssencial] estaAdormecida falhou:', e.code || '', e.message);
+    v = false;
+  }
+  cache.set(companyId, { v, ate: agora + TTL_MS });
+  return v;
+}
+
+async function tick({ db = dbPadrao(), agora = new Date(), enviar } = {}) {
+  if (!ativo()) return { desligado: true };
+  const r = { trava14d: ligado14d() ? 'ligada' : 'so_sandbox' };
+  r.marcos = await marcosDoTeste(db, agora);
+  r.concedidas = await conceder(db, agora);
+  Object.assign(r, await encerrar(db, { agora, enviar }));
+  r.acordadas = await acordar(db, { agora });
+  return r;
+}
+
+function _limparCache() { cache.clear(); }
+
+module.exports = {
+  DIAS_BONUS, DIAS_SUBIDA, BONUS, GRUPO, HORA_EMAIL_SP,
+  ligado14d, escopo, sqlElegiveis, sqlAdormecer, fimDoBonus, dentroDaJanelaDoEmail, partesSP,
+  registrarEvento, marcosDoTeste, conceder, concederUma, encerrar, adormecer, enviarPendentes, acordar, numerosDoPeriodo,
+  fraseDosNumeros, formatarTelefone, emailDoFim, estaAdormecida, tick, _limparCache,
+};

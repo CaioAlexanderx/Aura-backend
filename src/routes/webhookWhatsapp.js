@@ -11,6 +11,7 @@ const { validateWebhookSignature } = require('../utils/webhook');
 const waOutbox = require('../services/waOutbox');
 const customerConsent = require('../services/customerConsent');
 const hubWhatsapp = require('../services/hubWhatsapp');
+const waEssencial = require('../services/waEssencial');
 const queroPix = require('../services/credit/queroPix');
 const produtoGrade = require('../services/hubProdutoGrade');
 
@@ -131,6 +132,11 @@ router.post('/', async (req, res) => {
         }
         if (hubTenant) companyId = hubTenant.companyId;
 
+        // Loja ADORMECIDA (fim dos 14 dias do Essencial, services/waEssencial):
+        // a Aura nao guarda mensagem nova nem eco. O numero segue no celular
+        // da lojista; status de envio e de modelo continuam sendo tratados.
+        const adormecida = !!companyId && !hubTenant && await waEssencial.estaAdormecida(companyId);
+
         // ── ONDA 5b: aprovação/rejeição de template (o campo
         // message_template_status_update já está assinado na Meta).
         // O evento vem no nível do WABA — companyId pode ser null;
@@ -240,7 +246,7 @@ router.post('/', async (req, res) => {
           try {
             const echoes = value.message_echoes || [];
             for (const echo of echoes) {
-              if (!companyId) continue;
+              if (!companyId || adormecida) continue;
               // Hub (375): o Caio respondeu pelo celular — mensagem humana.
               if (hubTenant) {
                 await hubWhatsapp.registrarEcho(hubTenant, echo)
@@ -252,9 +258,19 @@ router.post('/', async (req, res) => {
               const toPhone = waOutbox.normalizePhone(echo.to) || echo.to;
               const content = echo.text?.body || echo.caption || `[${echo.type || 'mensagem'}]`;
               try {
+                // Envio da própria fila (waOutbox) volta como eco e já tem a
+                // sua linha em wa_messages: não grava de novo nem conta como humano.
+                const { rows: own } = await db.query(
+                  `SELECT 1 FROM wa_outbox WHERE company_id = $1 AND wa_message_id = $2 LIMIT 1`,
+                  [companyId, echo.id]
+                );
+                if (own.length) continue;
+                // Eco reentregue: o índice único (477) + WHERE NOT EXISTS evitam a linha repetida.
                 await db.query(
                   `INSERT INTO wa_messages (company_id, direction, wa_message_id, to_phone, content, status, metadata)
-                   VALUES ($1,'outbound',$2,$3,$4,'sent',$5)`,
+                   SELECT $1::uuid,'outbound',$2::varchar,$3::varchar,$4::text,'sent',$5::jsonb
+                   WHERE NOT EXISTS (SELECT 1 FROM wa_messages WHERE company_id = $1::uuid AND wa_message_id = $2::varchar)
+                   ON CONFLICT DO NOTHING`,
                   [companyId, echo.id, toPhone, content, JSON.stringify({ source: 'smb_app' })]
                 );
               } catch (e) {
@@ -329,6 +345,17 @@ router.post('/', async (req, res) => {
         const messages = value.messages || [];
         for (const msg of messages) {
           if (!companyId) continue;
+          // Loja adormecida: so o opt-out ("parar"/"sair") ainda vale; o resto e descartado.
+          if (adormecida) {
+            const tocado = await waOutbox.registrarOptOutSomente(companyId, msg.from, msg.text?.body)
+              .catch((e) => { console.error('[WA-WEBHOOK] opt-out (adormecida) error:', e.message); return null; });
+            // A revogacao tambem entra no historico de consentimento (como na loja desperta).
+            if (tocado) {
+              await customerConsent.handleInboundReply({ companyId, phone: msg.from, text: msg.text?.body, touched: tocado })
+                .catch((e) => console.error('[WA-WEBHOOK] consent (adormecida) error:', e.message));
+            }
+            continue;
+          }
           // Hub (375): mensagem para o número da Aura vira conversa do hub.
           // Fica FORA de wa_contacts/consentimento de propósito: "cancelar"
           // e "parar" em atendimento são assunto de suporte, não opt-out.
@@ -342,7 +369,8 @@ router.post('/', async (req, res) => {
           const content = msg.text?.body || msg.caption || `[${msg.type}]`;
           await db.query(
             `INSERT INTO wa_messages (company_id, direction, wa_message_id, from_phone, content, status, metadata)
-             VALUES ($1,'inbound',$2,$3,$4,'received',$5)`,
+             VALUES ($1::uuid,'inbound',$2::varchar,$3::varchar,$4::text,'received',$5::jsonb)
+             ON CONFLICT DO NOTHING`,
             [companyId, msg.id, msg.from, content, JSON.stringify(msg)]
           ).catch((e) => console.error('[WA-WEBHOOK] wa_messages write error:', e.message));
           // ONDA 5b: abre a janela de 24h e processa SAIR/PARAR (opt-out)
