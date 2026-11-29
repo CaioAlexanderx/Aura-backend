@@ -237,7 +237,7 @@ function emailDoFim({ nome, clientes = 0, avisos = 0, coexistencia = true, telef
     const fone = formatarTelefone(telefone);
     const abertura = fone
       ? `O número ${fone} foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.`
-      : 'Esse número foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.';
+      : 'O número que você ligou na Aura não aparece no WhatsApp do celular, porque foi ligado só nela.';
     blocos.push(abertura + ' A partir de hoje, as mensagens que as clientes mandarem para ele deixam de chegar até você. Para voltar a receber e responder, é só passar para o plano Negócio na página de Planos.');
   }
   blocos.push('Qualquer dúvida, é só responder este e-mail.');

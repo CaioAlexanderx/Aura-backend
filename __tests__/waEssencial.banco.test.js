@@ -212,7 +212,7 @@ describe('fim dos 14 dias', () => {
   test('o texto do numero novo e os zeros somem da frase', () => {
     const novo = waEssencial.emailDoFim({ nome: 'Ana', clientes: 0, avisos: 0, coexistencia: false });
     expect(novo.text).not.toMatch(/Nesses 14 dias|conversou com 0|mandou 0/);
-    expect(novo.text).toContain('Esse número foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.');
+    expect(novo.text).toContain('O número que você ligou na Aura não aparece no WhatsApp do celular, porque foi ligado só nela.');
     expect(novo.text).toContain('deixam de chegar até você');
     const so = waEssencial.emailDoFim({ nome: 'Ana', clientes: 3, avisos: 0 });
     expect(so.text).toContain('Nesses 14 dias você conversou com 3 clientes pela Aura.');

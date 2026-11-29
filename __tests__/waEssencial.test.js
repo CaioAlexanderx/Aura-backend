@@ -28,7 +28,7 @@ describe('e-mail do fim dos 14 dias', () => {
   });
   test('numero novo (so API): o texto da Nina, sem a frase do celular', () => {
     const c = waEssencial.emailDoFim({ nome: 'Lorena', clientes: 5, avisos: 2, coexistencia: false });
-    expect(c.text).toContain('Esse número foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular. A partir de hoje, as mensagens que as clientes mandarem para ele deixam de chegar até você. Para voltar a receber e responder, é só passar para o plano Negócio na página de Planos.');
+    expect(c.text).toContain('O número que você ligou na Aura não aparece no WhatsApp do celular, porque foi ligado só nela. A partir de hoje, as mensagens que as clientes mandarem para ele deixam de chegar até você. Para voltar a receber e responder, é só passar para o plano Negócio na página de Planos.');
     expect(c.text).not.toContain('fica só no seu celular');
     expect(c.text.trim().endsWith('Caio, da Aura')).toBe(true);
   });
@@ -65,7 +65,7 @@ describe('numero novo: assunto proprio e o numero na abertura', () => {
     for (const bruto of [null, undefined, '', '996145447', 'abc']) {
       expect(waEssencial.formatarTelefone(bruto)).toBeNull();
       const t = waEssencial.emailDoFim({ nome: 'Ana', coexistencia: false, telefone: bruto }).text;
-      expect(t).toContain('Esse número foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.');
+      expect(t).toContain('O número que você ligou na Aura não aparece no WhatsApp do celular, porque foi ligado só nela.');
       expect(t).not.toMatch(/O número \(/);
     }
   });
@@ -73,7 +73,7 @@ describe('numero novo: assunto proprio e o numero na abertura', () => {
     const com = waEssencial.emailDoFim({ nome: 'Ana', coexistencia: false, telefone: '5512996145447' }).text;
     expect(com).toContain('O número (12) 99614-5447 foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular. A partir de hoje, as mensagens que as clientes mandarem para ele deixam de chegar até você.');
     const sem = waEssencial.emailDoFim({ nome: 'Ana', coexistencia: false }).text;
-    expect(com.replace('O número (12) 99614-5447', 'Esse número')).toBe(sem);
+    expect(com.replace('O número (12) 99614-5447 foi ligado só na Aura, por isso ele não aparece no WhatsApp do celular.', 'O número que você ligou na Aura não aparece no WhatsApp do celular, porque foi ligado só nela.')).toBe(sem);
   });
   test('o telefone nao entra no e-mail do numero de hoje', () => {
     expect(waEssencial.emailDoFim({ nome: 'Ana', clientes: 1, avisos: 0, coexistencia: true, telefone: '5512996145447' }).text).not.toContain('99614');
