@@ -217,6 +217,7 @@ describe('impressao com ?wa_qr=1 (banco real)', () => {
   let cli; let v; let p1; let p2; let paga;
   beforeAll(async () => {
     await ligar('loja', { pix: true, comprovante: true });
+    await papeis('loja', true, true); // sem linha o papel sai desligado (487)
     cli = await cliente('loja', { nome: 'Dona Da Compra', fone: FONE(900) });
     v = await venda('loja', cli, { total: 319.8 });
     paga = await parcela('loja', cli, { n: 1, total: 3, status: 'paid', ledger: false });
@@ -324,29 +325,49 @@ describe('impressao com ?wa_qr=1 (banco real)', () => {
 
 describe('GET/PUT /whatsapp/papeis (banco real)', () => {
   const url = (c) => `/companies/${ID[c]}/whatsapp/papeis`;
-  it('padrao ligado, cartaz com o numero conectado; PUT muda um de cada vez', async () => {
+  it('sem linha = desligado; PUT liga um de cada vez, grava so o pedido e guarda o texto da loja', async () => {
     await q('DELETE FROM wa_papeis_config WHERE company_id = $1', [ID.loja]);
     await ligar('loja', { pix: true, comprovante: true });
     let r = await request(papeisApp).get(url('loja'));
     expect(r.status).toBe(200);
-    expect(r.body.cupom).toEqual({ ligado: true, sai: true, motivo: null });
-    expect(r.body.carne).toEqual({ ligado: true, sai: true, motivo: null });
+    expect(r.body.cupom).toMatchObject({ ligado: false, sai: false, motivo: 'Desligado: o papel sai como hoje.', personalizado: false });
+    expect(r.body.carne).toMatchObject({ ligado: false, sai: false, motivo: 'Desligado: o papel sai como hoje.', personalizado: false });
     expect(r.body.cartaz).toMatchObject({ disponivel: true, telefone: DISPLAY, loja: 'Lume Moda', crediario: true });
     expect(r.body.cartaz.url).toBe(`https://wa.me/${NUMERO}?text=Oi!%20Vim%20pelo%20cartaz%20da%20loja.`);
-    r = await request(papeisApp).put(url('loja')).send({ carne: false });
-    expect(r.body.carne).toEqual({ ligado: false, sai: false, motivo: null });
-    expect(r.body.cupom.ligado).toBe(true);
-    await ligar('loja', { pix: true });
     r = await request(papeisApp).put(url('loja')).send({ carne: true });
-    expect(r.body.cupom).toEqual({ ligado: true, sai: false, motivo: 'Sai quando a resposta de comprovante estiver ligada.' });
+    expect(r.body.carne).toMatchObject({ ligado: true, sai: true, motivo: null });
+    expect(r.body.cupom.ligado).toBe(false);
+    expect(await um('SELECT cupom, carne, texto_cupom, texto_carne FROM wa_papeis_config WHERE company_id = $1', [ID.loja]))
+      .toEqual({ cupom: false, carne: true, texto_cupom: null, texto_carne: null });
+    r = await request(papeisApp).put(url('loja')).send({ texto_cupom: 'Comprovante pelo Zap' });
+    expect(r.body.cupom).toMatchObject({ ligado: false, texto: 'Comprovante pelo Zap', personalizado: true });
+    expect(r.body.carne.ligado).toBe(true);
+    r = await request(papeisApp).put(url('loja')).send({ texto_cupom: null });
+    expect(r.body.cupom.personalizado).toBe(false);
+    r = await request(papeisApp).put(url('loja')).send({ texto_carne: 'x'.repeat(71) });
+    expect(r.status).toBe(422);
+    expect(r.body).toMatchObject({ code: 'TEXTO_INVALIDO', campo: 'texto_carne' });
+    await ligar('loja', { pix: true });
+    r = await request(papeisApp).put(url('loja')).send({ cupom: true });
+    expect(r.body.cupom).toEqual(expect.objectContaining({ ligado: true, sai: false, motivo: 'Sai quando a resposta de comprovante estiver ligada.' }));
     await ligar('loja', { comprovante: true });
-    r = await request(papeisApp).get(url('loja'));
-    expect(r.body.carne).toEqual({ ligado: true, sai: false, motivo: 'Sai quando a resposta de Pix da parcela estiver ligada.' });
+    r = await request(papeisApp).put(url('loja')).send({ carne: false });
+    expect(r.body.carne).toMatchObject({ ligado: false, motivo: 'Desligado: o papel sai como hoje.' });
     expect((await request(papeisApp).put(url('loja')).send({ cupom: 'x' })).status).toBe(400);
     await papeis('loja', true, true);
     await ligar('loja', { pix: true, comprovante: true });
   });
+  it('impressao com o texto da loja (escapado) e linha antiga da 485 continua ligada', async () => {
+    await q(`UPDATE wa_papeis_config SET texto_cupom = $2 WHERE company_id = $1`, [ID.loja, 'Joao & <i>Maria</i>']);
+    const c = await cliente('loja', { fone: FONE(920) });
+    const v = await venda('loja', c);
+    const h = await imprimir('loja', `receipt/${v}?wa_qr=1`);
+    expect(h).toContain('Joao &amp; &lt;i&gt;Maria&lt;/i&gt;');
+    await q(`UPDATE wa_papeis_config SET texto_cupom = NULL WHERE company_id = $1`, [ID.loja]);
+    expect(blocos(await imprimir('loja', `receipt/${v}?wa_qr=1`))).toBe(1);
+  });
   it('sem numero: motivo e cartaz indisponivel; dojo 403; sem WhatsApp 403', async () => {
+    await papeis('semNumero', true, true); // sem linha o papel esta desligado e o motivo seria outro
     const r = await request(papeisApp).get(url('semNumero'));
     expect(r.status).toBe(200);
     expect(r.body.cupom).toMatchObject({ sai: false, motivo: 'Conecte o número da loja.' });
@@ -363,6 +384,7 @@ describe('a mensagem pronta chega na E4 (codigo reconhecido de verdade)', () => 
   beforeAll(async () => {
     await ligar('loja', { parcelas: true, pix: true, comprovante: true });
     await ligar('outra', { pix: true, comprovante: true });
+    await papeis('loja', true, true); await papeis('outra', true, true);
     dona = await cliente('loja', { nome: 'Dona Do Cupom', fone: FONE(920) });
     v = await venda('loja', dona, { total: 175 });
     await q(`UPDATE sales SET payment_method = 'crediario' WHERE id = $1`, [v]);

@@ -6,7 +6,7 @@
 // parametro nada daqui roda e o HTML e identico ao de antes, byte a byte (__tests__/waQrPapeis.ouro.test.js).
 //
 // O bloco entra so se, ao mesmo tempo: numero conectado e valido, WhatsApp liberado no plano, nao e dojo/federacao,
-// papel ligado (wa_papeis_config; padrao ligado) e a resposta correspondente ligada (cupom -> Comprovante;
+// papel ligado (wa_papeis_config; sem linha = DESLIGADO, migration 487) e a resposta correspondente ligada (cupom -> Comprovante;
 // carne -> Pix). Qualquer erro ou mais de 1,5 s = papel sem o bloco: o QR NUNCA atrasa nem impede a impressao.
 //
 // O codigo nasce aqui, ao imprimir (wa_qr_codigos): 6 de [A-Z2-9] sem I, L, O, aleatorio criptografico; a mesma venda
@@ -35,9 +35,11 @@ const SILENCIO_MODULOS = 4;        // zona de silencio do QR (4 modulos)
 const MIN_MM = 22;
 const MAX_TERMICA_MM = 46;         // cabe nos ~48 mm uteis da bobina de 58 mm
 const FRASE_CUPOM = 'Aponte a câmera e receba este comprovante no seu WhatsApp';
-const FRASE_CARNE_BOBINA = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix da próxima parcela em aberto';
+const FRASE_CARNE_BOBINA = 'Aponte a câmera e receba no WhatsApp o Pix da próxima parcela';
 // Bobina: um QR so, sem codigo; a E4 responde (intencao pix) com a parcela mais antiga em aberto, so ao telefone do cadastro.
 const MENSAGEM_PIX_BOBINA = 'Me manda o Pix da minha parcela';
+const MOTIVO_DESLIGADO = 'Desligado: o papel sai como hoje.';
+const MAX_TEXTO = 70;               // limite do texto da loja (os padroes podem passar disso)
 const MOTIVO_CUPOM = 'Sai quando a resposta de comprovante estiver ligada.';
 const MOTIVO_CARNE = 'Sai quando a resposta de Pix da parcela estiver ligada.';
 const MOTIVO_SEM_NUMERO = 'Conecte o número da loja.';
@@ -152,22 +154,35 @@ function htmlTermica(svg, larguraMm, frase, margemTopo) {
 }
 
 // Cupom A4: o bloco de antes (so o tamanho do QR e a margem ficam como estavam).
-function htmlCupomA4(svg, larguraMm) {
+function htmlCupomA4(svg, larguraMm, frase) {
   return `<div data-wa-qr="1" style="text-align:center;margin:3mm 0 0;padding-top:2mm;page-break-inside:avoid;break-inside:avoid">`
     + `<div style="width:${larguraMm}mm;max-width:100%;margin:0 auto">${svg}</div>`
-    + `<div style="font-size:10px;line-height:1.3;margin-top:1.5mm;overflow-wrap:anywhere">${FRASE_CUPOM}</div></div>`;
+    + `<div style="font-size:10px;line-height:1.3;margin-top:1.5mm;overflow-wrap:anywhere">${frase}</div></div>`;
 }
 
 // ── configuracao, ligacao e porta ────────────────────────────
+const SEM_CONFIG = { cupom: false, carne: false, texto_cupom: null, texto_carne: null };
+const PADRAO = { cupom: FRASE_CUPOM, carne: FRASE_CARNE_BOBINA };
+
+function limparTexto(t) {
+  if (t == null) return null;
+  const x = String(t).replace(/\s+/g, ' ').trim();
+  return x || null;
+}
+const escapar = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+/** Sem linha (ou sem a tabela) = tudo desligado. Texto da loja so conta se nao for vazio. */
 async function lerConfig(companyId) {
   try {
     const { rows } = await db.query(
       `-- waqr:config
-       SELECT cupom, carne FROM wa_papeis_config WHERE company_id = $1`, [companyId]);
+       SELECT cupom, carne, texto_cupom, texto_carne FROM wa_papeis_config WHERE company_id = $1`, [companyId]);
     const r = rows[0];
-    return r ? { cupom: r.cupom !== false, carne: r.carne !== false } : { cupom: true, carne: true };
+    return r
+      ? { cupom: r.cupom === true, carne: r.carne === true, texto_cupom: limparTexto(r.texto_cupom), texto_carne: limparTexto(r.texto_carne) }
+      : { ...SEM_CONFIG };
   } catch (e) {
-    if (schemaMissing(e)) return { cupom: true, carne: true };
+    if (schemaMissing(e)) return { ...SEM_CONFIG };
     throw e;
   }
 }
@@ -218,7 +233,7 @@ async function podeImprimir(companyId, papel) {
   if (!cfg[papel]) return null;
   if (!(papel === 'cupom' ? resp.comprovante : resp.pix)) return null;
   if (!lig.conectado) return null;
-  return { numero: lig.numero };
+  return { numero: lig.numero, texto: escapar(cfg['texto_' + papel] || PADRAO[papel]) };
 }
 
 // ── o que as rotas de impressao chamam ───────────────────────
@@ -234,10 +249,10 @@ async function blocoDoCupom(companyId, sale, { a4 = false } = {}) {
     const url = urlDoWhatsapp(ok.numero, mensagemDoCupom(sale.created_at, codigo));
     if (a4) {
       const qr = qrSvg(url, { moduloMm: MODULO_CUPOM_A4_MM });
-      return qr ? htmlCupomA4(qr.svg, qr.larguraMm) : '';
+      return qr ? htmlCupomA4(qr.svg, qr.larguraMm, ok.texto) : '';
     }
     const qr = qrSvg(url, { versao: VERSAO_TERMICA });
-    return qr ? htmlTermica(qr.svg, qr.larguraMm, FRASE_CUPOM, '0') : '';
+    return qr ? htmlTermica(qr.svg, qr.larguraMm, ok.texto, '0') : '';
   });
   return r || '';
 }
@@ -251,7 +266,7 @@ async function blocoDoCarneBobina(companyId) {
     const ok = await podeImprimir(companyId, 'carne');
     if (!ok) return '';
     const qr = qrSvg(urlDoWhatsapp(ok.numero, MENSAGEM_PIX_BOBINA), { versao: VERSAO_TERMICA });
-    return qr ? htmlTermica(qr.svg, qr.larguraMm, FRASE_CARNE_BOBINA, '2mm') : '';
+    return qr ? htmlTermica(qr.svg, qr.larguraMm, ok.texto, '2mm') : '';
   });
   return r || '';
 }
@@ -304,15 +319,18 @@ async function estado(companyId) {
   const [cfg, lig, op, loja] = await Promise.all([
     lerConfig(companyId), lerLigacao(companyId), respostas.estado(companyId), lerLojaDoCartaz(companyId),
   ]);
-  const papel = (ligado, ligadaResposta, motivoResposta) => {
+  const papel = (nome, ligadaResposta, motivoResposta) => {
+    const ligado = cfg[nome];
     const sai = ligado && lig.conectado && ligadaResposta;
     let motivo = null;
-    if (ligado && !sai) motivo = !lig.conectado ? MOTIVO_SEM_NUMERO : motivoResposta;
-    return { ligado, sai, motivo };
+    if (!ligado) motivo = MOTIVO_DESLIGADO;
+    else if (!sai) motivo = !lig.conectado ? MOTIVO_SEM_NUMERO : motivoResposta;
+    const proprio = cfg['texto_' + nome];
+    return { ligado, sai, motivo, texto: proprio || PADRAO[nome], texto_padrao: PADRAO[nome], personalizado: !!proprio };
   };
   return {
-    cupom: papel(cfg.cupom, op.opcoes.comprovante.ligada, MOTIVO_CUPOM),
-    carne: papel(cfg.carne, op.opcoes.pix.ligada, MOTIVO_CARNE),
+    cupom: papel('cupom', op.opcoes.comprovante.ligada, MOTIVO_CUPOM),
+    carne: papel('carne', op.opcoes.pix.ligada, MOTIVO_CARNE),
     cartaz: {
       disponivel: lig.conectado,
       motivo: lig.conectado ? null : MOTIVO_SEM_NUMERO,
@@ -325,6 +343,19 @@ async function estado(companyId) {
   };
 }
 
+/** Texto da loja: 1 a 70 letras, uma linha so, sem HTML. null restaura o padrao. Devolve o texto limpo ou null. */
+function validarTexto(campo, v) {
+  if (v === null) return null;
+  const erro = (m) => { const e = new ErroPapeis(422, 'TEXTO_INVALIDO', m); e.campo = campo; return e; };
+  if (typeof v !== 'string') throw erro('O texto precisa ser uma frase.');
+  if (/[\u0000-\u001f\u007f\u2028\u2029]/.test(v)) throw erro('O texto precisa caber em uma linha, sem quebra de linha.');
+  if (/<[^>]*>/.test(v)) throw erro('O texto não pode ter código HTML.');
+  const t = v.trim();
+  if (!t) throw erro('Escreva o texto ou restaure o padrão.');
+  if ([...t].length > MAX_TEXTO) throw erro(`O texto pode ter até ${MAX_TEXTO} letras.`);
+  return t;
+}
+
 async function salvar(companyId, corpo) {
   const b = corpo && typeof corpo === 'object' ? corpo : {};
   const pedido = {};
@@ -333,20 +364,25 @@ async function salvar(companyId, corpo) {
     if (typeof b[k] !== 'boolean') throw new ErroPapeis(400, 'DADOS_INVALIDOS', `"${k}" precisa ser verdadeiro ou falso.`);
     pedido[k] = b[k];
   }
-  if (!Object.keys(pedido).length) throw new ErroPapeis(400, 'DADOS_INVALIDOS', 'Diga quais papéis ligar ou desligar.');
-  const atual = { ...(await lerConfig(companyId)), ...pedido };
+  for (const k of ['texto_cupom', 'texto_carne']) {
+    if (b[k] === undefined) continue;
+    pedido[k] = validarTexto(k, b[k]);
+  }
+  const cols = Object.keys(pedido);
+  if (!cols.length) throw new ErroPapeis(400, 'DADOS_INVALIDOS', 'Diga o que mudar: papéis ligados ou desligados, ou o texto.');
+  // grava so o que foi pedido; o resto da linha (e o padrao de uma linha nova) fica como esta
   await db.query(
     `-- waqr:salva
-     INSERT INTO wa_papeis_config (company_id, cupom, carne) VALUES ($1, $2, $3)
-     ON CONFLICT (company_id) DO UPDATE SET cupom = EXCLUDED.cupom, carne = EXCLUDED.carne, updated_at = NOW()`,
-    [companyId, atual.cupom, atual.carne]
+     INSERT INTO wa_papeis_config (company_id, ${cols.join(', ')}) VALUES ($1, ${cols.map((_, i) => `$${i + 2}`).join(', ')})
+     ON CONFLICT (company_id) DO UPDATE SET ${cols.map((c) => `${c} = EXCLUDED.${c}`).join(', ')}, updated_at = NOW()`,
+    [companyId, ...cols.map((c) => pedido[c])]
   );
   return estado(companyId);
 }
 
 module.exports = {
   ALFABETO, TAMANHO_CODIGO, FRASE_CUPOM, FRASE_CARNE_BOBINA, MENSAGEM_PIX_BOBINA, MODULO_TERMICA_MM, MODULO_CUPOM_A4_MM, MODULO_A4_MM, MIN_MM,
-  ErroPapeis, definirTeto, gerarCodigo, garantirCodigos, mensagemDoCupom, mensagemDaParcela,
+  ErroPapeis, MAX_TEXTO, definirTeto, gerarCodigo, garantirCodigos, mensagemDoCupom, mensagemDaParcela,
   numeroDoWhatsapp, urlDoWhatsapp, qrSvg, lerConfig, lerLigacao, podeImprimir,
   blocoDoCupom, blocoDoCarneBobina, blocosDasParcelas, estado, salvar,
 };
