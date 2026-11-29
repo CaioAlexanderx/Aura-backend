@@ -352,7 +352,8 @@ router.post('/', async (req, res) => {
           const content = msg.text?.body || msg.caption || `[${msg.type}]`;
           await db.query(
             `INSERT INTO wa_messages (company_id, direction, wa_message_id, from_phone, content, status, metadata)
-             VALUES ($1,'inbound',$2,$3,$4,'received',$5)`,
+             VALUES ($1::uuid,'inbound',$2::varchar,$3::varchar,$4::text,'received',$5::jsonb)
+             ON CONFLICT DO NOTHING`,
             [companyId, msg.id, msg.from, content, JSON.stringify(msg)]
           ).catch((e) => console.error('[WA-WEBHOOK] wa_messages write error:', e.message));
           // ONDA 5b: abre a janela de 24h e processa SAIR/PARAR (opt-out)

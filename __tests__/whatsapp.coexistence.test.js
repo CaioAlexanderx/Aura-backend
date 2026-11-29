@@ -337,6 +337,47 @@ describe('Webhook WhatsApp — Coexistence (smb_message_echoes)', () => {
     expect(touchInboundWrites[0].sql).toMatch(/last_inbound_at/);
   });
 
+  it('(4c) inbound reentregue: INSERT idempotente, sem erro, e o resto (opt-out/janela) segue', async () => {
+    const vistos = new Set();
+    let inserts = 0;
+    let touches = 0;
+    const erro = jest.spyOn(console, 'error').mockImplementation(() => {});
+    db.query.mockImplementation((sql, params) => {
+      const s = String(sql);
+      if (/wa_phone_number_id=\$1/.test(s)) return Promise.resolve({ rows: [{ id: COMPANY }] });
+      if (/INSERT INTO wa_messages/i.test(s)) {
+        expect(s).toMatch(/ON CONFLICT DO NOTHING/);
+        inserts += 1;
+        vistos.add(params[1]); // conflito = DO NOTHING: sem excecao
+        return Promise.resolve({ rows: [] });
+      }
+      if (s.includes('-- wa:contact-touch') && !s.includes('outbound-human')) {
+        touches += 1;
+        return Promise.resolve({ rows: [{ id: 'contact-1', opted_out_at: null }] });
+      }
+      return Promise.resolve({ rows: [] });
+    });
+    try {
+      const body = {
+        object: 'whatsapp_business_account',
+        entry: [{ id: 'WABA1', changes: [{ field: 'messages', value: {
+          metadata: { phone_number_id: 'PN1' },
+          messages: [{ id: 'wamid.IN-REP', from: '5511988887777', type: 'text', text: { body: 'Oi' } }],
+        } }] }],
+      };
+      for (let i = 0; i < 2; i++) {
+        const res = await request(buildWebhookApp()).post('/webhooks/whatsapp')
+          .set('x-hub-signature-256', sign(body)).send(body);
+        expect(res.status).toBe(200);
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(vistos.size).toBe(1);
+      expect(inserts).toBe(2);
+      expect(touches).toBe(2);
+      expect(erro.mock.calls.filter((c) => String(c[0]).includes('wa_messages write error'))).toHaveLength(0);
+    } finally { erro.mockRestore(); }
+  });
+
   it('(4b) history e smb_app_state_sync só logam a contagem, sem gravar nada', async () => {
     db.query.mockImplementation((sql) => {
       const s = String(sql);
