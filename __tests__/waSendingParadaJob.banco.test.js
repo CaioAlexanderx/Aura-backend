@@ -60,6 +60,7 @@ beforeAll(async () => {
   db.query.mockImplementation((sql, params) => pool.query(sql, params));
   db.connect.mockImplementation(() => pool.connect());
   waOutbox = require('../src/services/waOutbox');
+  jest.spyOn(require('../src/services/waSaldo'), 'pagoLiberado').mockResolvedValue(true); // E1a: envio pago liberado nesta suite
   job = require('../src/jobs/waSendingParadaJob');
 
   await limpar();

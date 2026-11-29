@@ -55,6 +55,10 @@ router.post('/whatsapp/automaticas/:key/enviar-agora', ...guard, async (req, res
       return res.status(422).json({ error: 'Essa automática não tem envio manual.', code: 'AUTOMATICA_DESCONHECIDA' });
     }
     const r = await executor.rodar(req.params.id, key, { segmento: (req.body || {}).segmento || null, ignorarLigada: true });
+    if (r.parou_por === 'ENVIO_PAGO_INDISPONIVEL') {
+      const w = require('../services/waSaldo');
+      return res.status(409).json({ error: w.MSG_ENVIO_PAGO, code: w.CODE_ENVIO_PAGO });
+    }
     const semSaldo = ['SEM_SALDO', 'SALDO_ESGOTADO', 'SALDO_INDISPONIVEL', 'NUMERO_EM_ATENCAO'].includes(r.parou_por);
     if (r.enfileiradas === 0 && semSaldo) {
       return res.status(409).json({

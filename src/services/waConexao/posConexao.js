@@ -64,9 +64,16 @@ async function executar(companyId, c, deps = {}) {
     await marcar(companyId, 'perfil', false, 'sem-numero');
   }
 
-  // 4: modelos (só com número registrado e WABA).
+  // 4: modelos (só com número registrado e WABA). Sem envio pago liberado (E1a) não há o que preparar:
+  // o item fica ok na hora, sem tocar na Meta.
   let okModelos = false;
-  if (c.registered && c.wabaId) {
+  let pagoLiberado = false;
+  try {
+    pagoLiberado = await (deps.pagoLiberado || ((id) => require('../waSaldo').pagoLiberado(id)))(companyId);
+  } catch (_) { pagoLiberado = false; }
+  if (!pagoLiberado) {
+    okModelos = await marcar(companyId, 'modelos', true);
+  } else if (c.registered && c.wabaId) {
     okModelos = await rodar(companyId, 'modelos', () =>
       modelos().prepararPadroesSeguro(companyId, { origem: 'conexao' }));
   } else {

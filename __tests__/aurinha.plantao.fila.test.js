@@ -17,6 +17,12 @@
 process.env.DOJO_BAAS_ENC_KEY = process.env.DOJO_BAAS_ENC_KEY || 'a'.repeat(64);
 
 jest.mock('../src/config/database');
+// E1a: a loja deste teste tem o envio pago liberado (a recusa tem teste proprio em waHubFundacao.banco.test.js).
+jest.mock('../src/services/waSaldo', () => ({
+  ...jest.requireActual('../src/services/waSaldo'),
+  pagoLiberado: async () => true,
+  bloqueioDeEnvioPago: async () => null,
+}));
 jest.mock('../src/services/whatsapp', () => ({
   sendTemplate: jest.fn(),
   sendText: jest.fn(),

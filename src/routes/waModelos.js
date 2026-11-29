@@ -40,6 +40,8 @@ router.get('/whatsapp/modelos', ...guard, async (req, res) => {
 
 router.post('/whatsapp/modelos/preparar', ...guard, async (req, res) => {
   try {
+    const bloq = await require('../services/waSaldo').bloqueioDeEnvioPago(req.params.id);
+    if (bloq) return res.status(bloq.status).json({ error: bloq.error, code: bloq.code });
     return res.json(await store.prepararPadroes(req.params.id));
   } catch (e) { return responderErro(res, e, 'preparar'); }
 });

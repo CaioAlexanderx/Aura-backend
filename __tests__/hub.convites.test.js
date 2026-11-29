@@ -25,7 +25,7 @@ jest.mock('../src/services/waOutbox', () => ({
   dailyCap: jest.fn(() => 200),
 }));
 const mockSaldo = { reservar: jest.fn(), getSaldos: jest.fn() };
-jest.mock('../src/services/waSaldo', () => mockSaldo, { virtual: true });
+jest.mock('../src/services/waSaldo', () => mockSaldo);
 
 const express = require('express');
 const request = require('supertest');
@@ -181,6 +181,23 @@ describe('GET convites', () => {
 describe('POST convite', () => {
   const enviar = (body = { key: 'chegou', campos: { produto: 'o cinto de couro em preto', ate: 'sábado' } }) =>
     request(app()).post(`/companies/${COMPANY}/hub/conversations/${CONV}/convites`).send(body);
+
+  it('nada pago sai: loja sem envio pago liberado leva 409 ENVIO_PAGO_INDISPONIVEL e nada e lido, gravado nem reservado', async () => {
+    mockSaldo.bloqueioDeEnvioPago = jest.fn().mockResolvedValue({
+      status: 409, code: 'ENVIO_PAGO_INDISPONIVEL', error: 'Este envio não está disponível. Para chamar a cliente, use o WhatsApp do celular.',
+    });
+    try {
+      db.query.mockClear();
+      const res = await enviar();
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject({ code: 'ENVIO_PAGO_INDISPONIVEL' });
+      expect(mockSaldo.reservar).not.toHaveBeenCalled();
+      expect(db.query).not.toHaveBeenCalled();
+      expect(db.connect).not.toHaveBeenCalled();
+    } finally {
+      delete mockSaldo.bloqueioDeEnvioPago;
+    }
+  });
 
   it('enfileira o modelo com os parâmetros na ordem e reserva 1 aviso na MESMA transação', async () => {
     const res = await enviar();

@@ -1368,6 +1368,9 @@ router.post('/collection/auto/run', async (req, res) => {
 async function triggerViaCloudApi(req, res, { companyId, installmentId, template }) {
   const client = await pool.connect();
   try {
+    // Nada pago sai (E1a): a cobranca pela Cloud API e template. 409 ENVIO_PAGO_INDISPONIVEL.
+    const bloqPago = await require('../services/waSaldo').bloqueioDeEnvioPago(companyId);
+    if (bloqPago) return res.status(bloqPago.status).json({ error: bloqPago.error, code: bloqPago.code });
     if (!(await addons.canAutoWhatsapp(companyId))) {
       return res.status(403).json({
         error: 'O envio automático por WhatsApp não está no seu plano. Fale com a Aura para ativar.',

@@ -83,6 +83,8 @@ beforeAll(async () => {
   db.connect.mockImplementation(() => pool.connect());
   process.env.WA_SALDO_ATIVO = '1';
   waSaldo = require('../src/services/waSaldo');
+  // E1a: a loja deste teste conta como de envio pago liberado (a recusa 409 tem teste proprio em waHubFundacao.banco.test.js).
+  jest.spyOn(waSaldo, 'bloqueioDeEnvioPago').mockResolvedValue(null);
   pacotes = require('../src/services/waSaldoPacotes');
   asaasRequest = require('../src/services/asaasClient').asaasRequest;
   app.use('/companies/:id', require('../src/routes/whatsappSaldo'));

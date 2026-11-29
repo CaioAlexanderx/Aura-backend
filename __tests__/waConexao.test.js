@@ -5,6 +5,7 @@
 'use strict';
 
 jest.mock('../src/config/database');
+jest.mock('../src/services/waSaldo', () => ({ ...jest.requireActual('../src/services/waSaldo'), pagoLiberado: jest.fn().mockResolvedValue(true), foraDaRegraDoNumero: jest.fn().mockResolvedValue(true) }));
 const db = require('../src/config/database');
 const { causaDoErro } = require('../src/services/waConexao/causas');
 const { montarPerfil, aplicarPerfil } = require('../src/services/waConexao/perfil');

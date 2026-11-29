@@ -269,6 +269,13 @@ async function preparar({ companyId }) {
 async function enviar({ companyId, conversationId, userId, key, campos }) {
   const c = porChave(key);
   if (!c) throw erro('CONVITE_DESCONHECIDO', 'Convite desconhecido', 404);
+  // Nada pago sai (E1a): o convite da conversa fechada e um template. So quem tem o envio liberado
+  // (dojo/federacao, equipe). Recusa antes de qualquer leitura ou gravacao.
+  const saldoMod = waSaldo();
+  if (saldoMod && typeof saldoMod.bloqueioDeEnvioPago === 'function') {
+    const bloq = await saldoMod.bloqueioDeEnvioPago(companyId);
+    if (bloq) throw erro(bloq.code, bloq.error, bloq.status);
+  }
   const conv = await nomeDoCliente(companyId, conversationId);
   if (!conv) throw erro('CONVERSA_NAO_ENCONTRADA', 'Conversa não encontrada', 404);
   if (conv.channel !== 'whatsapp') throw erro('CANAL_NAO_SUPORTADO', 'Convite é só para conversas do WhatsApp', 400);
