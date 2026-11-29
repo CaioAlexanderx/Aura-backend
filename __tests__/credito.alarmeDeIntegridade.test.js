@@ -94,15 +94,15 @@ describe('triggerCreditContaCheck', () => {
     const log = jest.fn();
     const db = { query: async () => ({ rows: [
       div('a', '1', 500, 650, 650),        // razão atrás dos carnês
-      div('a', '2', 490.7, 490.7, 605.6),  // parcelas acima da conta
-      div('b', '3', 0, 25000, 25000),
+      div('a', '2', 200, 200, 300),  // parcelas acima da conta
+      div('b', '3', 0, 1000, 1000),
     ] }) };
     const r = await triggerCreditContaCheck({ db, log });
-    expect(r).toEqual({ customers: 3, companies: 2, ajuste: 25150, parcelas_acima: 114.9 });
+    expect(r).toEqual({ customers: 3, companies: 2, ajuste: 1150, parcelas_acima: 100 });
     expect(log).toHaveBeenCalledTimes(3);
     expect(log.mock.calls[0][0]).toContain('[creditConta] 3 cliente(s) em 2 loja(s)');
     expect(log.mock.calls[1][0]).toContain('Loja b');
-    expect(log.mock.calls[2][0]).toContain('razao abaixo em 1 cliente(s) R$150.00; parcelas acima em 1 cliente(s) R$114.90');
+    expect(log.mock.calls[2][0]).toContain('razao abaixo em 1 cliente(s) R$150.00; parcelas acima em 1 cliente(s) R$100.00');
   });
 
   test('schema parcial não vira erro', async () => {

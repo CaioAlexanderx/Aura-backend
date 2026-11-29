@@ -7,18 +7,18 @@
 //
 //   conta = razão + encargos pagos + o que os carnês cobram acima do razão
 //
-// Casos reconstruídos de produção (formas de 28/11/2026, valores reais, sem
-// nome de cliente), cada um num cliente próprio:
-//   Layali    1. junção + devolução: a venda devolvida tinha ido para o
+// Uma forma de divergência por teste, com valores fictícios e redondos, cada
+// um num cliente próprio:
+//   Juntado   1. junção + devolução: a venda devolvida tinha ido para o
 //                cronograma do carnê junto; a conta fica no razão (e, com o
 //                #1164, as parcelas encolhem junto)
 //             2. cancelamento com recebimento: o crédito da cliente fica
 //             3. venda sem débito no razão juntada no carnê: a conta segue
 //                as parcelas
-//   Valen     4. lançamento manual antigo: débito pelo principal, parcela
+//   Débito    4. lançamento manual antigo: débito pelo principal, parcela
 //                com 30% (renegociada): a conta é a parcela
 //             5. parcela sem débito (o "Excluir" antigo) e um pagamento
-//   Jenniffer 6. recebimento livre (FIFO) + parcela empurrada pelo lápis +
+//   Livre     6. recebimento livre (FIFO) + parcela empurrada pelo lápis +
 //                devolução parcial de venda parcelada: a conta é o razão
 //   Juros     7. venda com juros de hoje (tq-22): conta = razão = parcelas
 //             8. venda com juros de antes do tq-22: conta = parcelas; pagar
@@ -176,22 +176,22 @@ async function retrato(customerId) {
 // ── casos ───────────────────────────────────────────────────────────────────
 
 describe('conta do cliente (customer_credit_conta)', () => {
-  test('Layali 1. junção + devolução: a venda devolvida estava no cronograma junto; a conta é o razão', async () => {
+  test('Juntado 1. junção + devolução: a venda devolvida estava no cronograma junto; a conta é o razão', async () => {
     const cid = await cliente();
     const cA = await carne(cid);
     const cB = await carne(cid);
-    const v1 = await venda(cid, 580);
-    const v2 = await venda(cid, 630);
-    await razao(cid, 'debit', 580, { saleId: v1.saleId, accountId: cA });
-    await razao(cid, 'debit', 630, { saleId: v2.saleId, accountId: cB });
+    const v1 = await venda(cid, 600);
+    const v2 = await venda(cid, 900);
+    await razao(cid, 'debit', 600, { saleId: v1.saleId, accountId: cA });
+    await razao(cid, 'debit', 900, { saleId: v2.saleId, accountId: cB });
     // A junção cancelou as parcelas da venda e montou o cronograma no carnê
     // (sale_id nulo), como mergeCarnes grava.
-    await parcela(cid, 290, { saleId: v1.saleId, accountId: cA, status: 'cancelled', n: 1, de: 2 });
-    await parcela(cid, 290, { saleId: v1.saleId, accountId: cA, status: 'cancelled', n: 2, de: 2 });
-    for (const [n, v] of [[1, 193.33], [2, 193.33], [3, 193.34]]) {
+    await parcela(cid, 300, { saleId: v1.saleId, accountId: cA, status: 'cancelled', n: 1, de: 2 });
+    await parcela(cid, 300, { saleId: v1.saleId, accountId: cA, status: 'cancelled', n: 2, de: 2 });
+    for (const [n, v] of [[1, 200], [2, 200], [3, 200]]) {
       await parcela(cid, v, { accountId: cA, n, de: 3 });
     }
-    for (let n = 1; n <= 3; n++) await parcela(cid, 210, { saleId: v2.saleId, accountId: cB, n, de: 3 });
+    for (let n = 1; n <= 3; n++) await parcela(cid, 300, { saleId: v2.saleId, accountId: cB, n, de: 3 });
 
     // Devolução real da venda 1 inteira: não acha parcela da venda para abater.
     await refund.refundCreditSale(client, {
@@ -199,106 +199,106 @@ describe('conta do cliente (customer_credit_conta)', () => {
     });
 
     const c = await ver(cid);
-    expect(c.razao).toBe(630);
-    expect(c.saldo).toBe(630);           // a devolução vale; o carnê junto não
+    expect(c.razao).toBe(900);
+    expect(c.saldo).toBe(900);           // a devolução vale; o carnê junto não
     expect(c.ajuste_calculo).toBe(0);
     // Desde o Aura-backend#1164 a devolução também encolhe o carnê junto, e as
-    // parcelas batem com a conta. Antes dele ficavam 1.210 em parcelas
-    // (580 acima da conta, o caso Layali de produção).
-    expect(c.parcelas_abertas).toBe(630);
+    // parcelas batem com a conta. Antes dele ficavam 1.500 em parcelas
+    // (600 acima da conta).
+    expect(c.parcelas_abertas).toBe(900);
     expect(c.sem_parcela).toBe(0);
   });
 
-  test('Layali 2. cancelamento de venda com recebimento: o crédito da cliente fica', async () => {
+  test('Juntado 2. cancelamento de venda com recebimento: o crédito da cliente fica', async () => {
     const cid = await cliente();
     const cA = await carne(cid);
     const v = await venda(cid, 400);
     await razao(cid, 'debit', 400, { saleId: v.saleId, accountId: cA });
     await parcela(cid, 200, { saleId: v.saleId, accountId: cA, n: 1, de: 2, due: '2026-12-20' });
     await parcela(cid, 200, { saleId: v.saleId, accountId: cA, n: 2, de: 2, due: '2027-01-20' });
-    await receber(cid, 360);
+    await receber(cid, 300);
     await ledger.cancelCreditSale(client, { companyId, saleId: v.saleId });
     await client.query(`UPDATE sales SET status = 'cancelled' WHERE id = $1`, [v.saleId]);
 
     const cB = await carne(cid);
-    const v2 = await venda(cid, 28);
-    await razao(cid, 'debit', 28, { saleId: v2.saleId, accountId: cB });
-    await parcela(cid, 14, { saleId: v2.saleId, accountId: cB, n: 1, de: 2 });
-    await parcela(cid, 14, { saleId: v2.saleId, accountId: cB, n: 2, de: 2 });
+    const v2 = await venda(cid, 100);
+    await razao(cid, 'debit', 100, { saleId: v2.saleId, accountId: cB });
+    await parcela(cid, 50, { saleId: v2.saleId, accountId: cB, n: 1, de: 2 });
+    await parcela(cid, 50, { saleId: v2.saleId, accountId: cB, n: 2, de: 2 });
 
     const c = await ver(cid);
-    expect(c.razao).toBe(-332);
-    expect(c.saldo).toBe(-332);
+    expect(c.razao).toBe(-200);
+    expect(c.saldo).toBe(-200);
     expect(c.ajuste_calculo).toBe(0);
   });
 
-  test('Layali 3. venda sem débito no razão, juntada no carnê: a conta segue as parcelas', async () => {
+  test('Juntado 3. venda sem débito no razão, juntada no carnê: a conta segue as parcelas', async () => {
     const cid = await cliente();
     const cA = await carne(cid);
-    const semDebito = await venda(cid, 350);
-    const v2 = await venda(cid, 189);
-    const v3 = await venda(cid, 1090);
-    await razao(cid, 'debit', 189, { saleId: v2.saleId, accountId: cA });
-    await razao(cid, 'debit', 711, { saleId: v3.saleId, accountId: cA });
+    const semDebito = await venda(cid, 300);
+    const v2 = await venda(cid, 200);
+    const v3 = await venda(cid, 1000);
+    await razao(cid, 'debit', 200, { saleId: v2.saleId, accountId: cA });
+    await razao(cid, 'debit', 800, { saleId: v3.saleId, accountId: cA });
     for (let n = 1; n <= 3; n++) {
-      await parcela(cid, n === 3 ? 116.68 : 116.66, { saleId: semDebito.saleId, status: 'cancelled', n, de: 3 });
+      await parcela(cid, 100, { saleId: semDebito.saleId, status: 'cancelled', n, de: 3 });
     }
-    await parcela(cid, 189, { saleId: v2.saleId, accountId: cA, status: 'cancelled' });
-    await parcela(cid, 639.5, { saleId: v3.saleId, accountId: cA, n: 1, de: 2 });
-    await parcela(cid, 639.5, { saleId: v3.saleId, accountId: cA, n: 2, de: 2 });
+    await parcela(cid, 200, { saleId: v2.saleId, accountId: cA, status: 'cancelled' });
+    await parcela(cid, 650, { saleId: v3.saleId, accountId: cA, n: 1, de: 2 });
+    await parcela(cid, 650, { saleId: v3.saleId, accountId: cA, n: 2, de: 2 });
 
     const antes = await retrato(cid);
     const c = await ver(cid);
-    expect(c.razao).toBe(900);
-    expect(c.saldo).toBe(1279);
-    expect(c.ajuste_calculo).toBe(379);
+    expect(c.razao).toBe(1000);
+    expect(c.saldo).toBe(1300);
+    expect(c.ajuste_calculo).toBe(300);
     expect(c.sem_parcela).toBe(0);
     expect(await retrato(cid)).toEqual(antes); // só leitura
   });
 
-  test('Valen 4. lançamento manual antigo: débito pelo principal, parcela com 30%: a conta é a parcela', async () => {
+  test('Débito 4. lançamento manual antigo: débito pelo principal, parcela com 30%: a conta é a parcela', async () => {
     const cid = await cliente();
-    const tx = await razao(cid, 'debit', 500);
-    await parcela(cid, 650, { txId: tx, status: 'cancelled', due: '2026-09-18' });
-    await parcela(cid, 650, { due: '2026-09-02' }); // renegociada: sem transaction_id
+    const tx = await razao(cid, 'debit', 1000);
+    await parcela(cid, 1300, { txId: tx, status: 'cancelled', due: '2026-09-10' });
+    await parcela(cid, 1300, { due: '2026-09-20' }); // renegociada: sem transaction_id
 
     const c = await ver(cid);
-    expect(c.razao).toBe(500);
-    expect(c.saldo).toBe(650);
-    expect(c.ajuste_calculo).toBe(150);
-  });
-
-  test('Valen 5. parcela sem débito (o "Excluir" antigo) e um pagamento livre', async () => {
-    const cid = await cliente();
-    await razao(cid, 'payment', 200);
-    await parcela(cid, 1500, { status: 'overdue', due: '2026-10-07' });
-
-    const c = await ver(cid);
-    expect(c.razao).toBe(-200);
+    expect(c.razao).toBe(1000);
     expect(c.saldo).toBe(1300);
-    expect(c.ajuste_calculo).toBe(1500);
+    expect(c.ajuste_calculo).toBe(300);
   });
 
-  test('Jenniffer 6. recebimento livre, parcela empurrada e devolução parcial: a conta é o razão', async () => {
+  test('Débito 5. parcela sem débito (o "Excluir" antigo) e um pagamento livre', async () => {
     const cid = await cliente();
-    const tx = await razao(cid, 'debit', 919);
-    const p919 = await parcela(cid, 919, { txId: tx, due: '2026-07-16' });
-    // R$180 por mês pelo "Receber pagamento" livre, com data retroativa.
-    for (const dia of ['2026-07-07', '2026-08-07']) await receber(cid, 180, { paidAt: dia });
-    // O lápis empurra o vencimento (só a data muda).
-    await client.query(`UPDATE credit_installments SET due_date = '2027-01-08' WHERE id = $1`, [p919]);
+    await razao(cid, 'payment', 100);
+    await parcela(cid, 1000, { status: 'overdue', due: '2026-10-10' });
 
-    const v = await venda(cid, 358, { itens: [179, 179] });
-    await razao(cid, 'debit', 358, { saleId: v.saleId });
-    for (let n = 1; n <= 4; n++) await parcela(cid, 89.5, { saleId: v.saleId, n, de: 4 });
+    const c = await ver(cid);
+    expect(c.razao).toBe(-100);
+    expect(c.saldo).toBe(900);
+    expect(c.ajuste_calculo).toBe(1000);
+  });
+
+  test('Livre 6. recebimento livre, parcela empurrada e devolução parcial: a conta é o razão', async () => {
+    const cid = await cliente();
+    const tx = await razao(cid, 'debit', 900);
+    const p900 = await parcela(cid, 900, { txId: tx, due: '2026-07-20' });
+    // R$100 por mês pelo "Receber pagamento" livre, com data retroativa.
+    for (const dia of ['2026-07-10', '2026-08-10']) await receber(cid, 100, { paidAt: dia });
+    // O lápis empurra o vencimento (só a data muda).
+    await client.query(`UPDATE credit_installments SET due_date = '2027-01-10' WHERE id = $1`, [p900]);
+
+    const v = await venda(cid, 400, { itens: [200, 200] });
+    await razao(cid, 'debit', 400, { saleId: v.saleId });
+    for (let n = 1; n <= 4; n++) await parcela(cid, 100, { saleId: v.saleId, n, de: 4 });
     await refund.refundCreditSale(client, {
       companyId, saleId: v.saleId, items: [{ sale_item_id: v.itemIds[0], quantity: 1 }], reason: 'Devolução',
     });
 
     const c = await ver(cid);
-    expect(c.razao).toBe(919 - 360 + 358 - 179);
+    expect(c.razao).toBe(900 - 200 + 400 - 200);
     expect(c.saldo).toBe(c.razao);
-    expect(c.devolvido_das_parcelas).toBe(179);
+    expect(c.devolvido_das_parcelas).toBe(200);
     expect(c.ajuste_calculo).toBe(0);
     expect(c.parcelas_abertas).toBe(c.saldo);
   });
@@ -364,22 +364,22 @@ describe('conta do cliente (customer_credit_conta)', () => {
 
   test('11. pagamento que não abateu parcela: a conta fica no razão, as parcelas acima dela', async () => {
     const cid = await cliente();
-    const tx = await razao(cid, 'debit', 344.7);
-    for (let n = 1; n <= 3; n++) await parcela(cid, 114.9, { txId: tx, n, de: 3 });
-    await razao(cid, 'payment', 114.9); // gravado sem cobrir parcela
+    const tx = await razao(cid, 'debit', 300);
+    for (let n = 1; n <= 3; n++) await parcela(cid, 100, { txId: tx, n, de: 3 });
+    await razao(cid, 'payment', 100); // gravado sem cobrir parcela
     const c = await ver(cid);
-    expect(c.saldo).toBe(229.8);
-    expect(c.parcelas_abertas).toBe(344.7);
-    expect(c.sem_parcela).toBe(-114.9);
+    expect(c.saldo).toBe(200);
+    expect(c.parcelas_abertas).toBe(300);
+    expect(c.sem_parcela).toBe(-100);
   });
 
   test('12. desconto de renegociação sobre parcela órfã: o crédito falso some', async () => {
     const cid = await cliente();
-    await razao(cid, 'refund', 2128.9, { source: 'reschedule' });
-    await razao(cid, 'payment', 1);
-    await parcela(cid, 1, { status: 'paid', covered: 1 });
+    await razao(cid, 'refund', 2000, { source: 'reschedule' });
+    await razao(cid, 'payment', 100);
+    await parcela(cid, 100, { status: 'paid', covered: 100 });
     const c = await ver(cid);
-    expect(c.razao).toBe(-2129.9);
+    expect(c.razao).toBe(-2100);
     expect(c.saldo).toBe(0);
   });
 

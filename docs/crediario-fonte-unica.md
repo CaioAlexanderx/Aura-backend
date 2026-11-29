@@ -18,7 +18,7 @@ Cada caminho de escrita mexe nos dois por conta própria. Quando um caminho esqu
 - **Juros fora do débito.** A venda com juros anterior ao tq-22 (18/10) e o lançamento manual anterior à migration 367 debitavam o principal, enquanto as parcelas levavam os juros.
 - **Débito apagado com a parcela viva.** O "Excluir" antigo da linha do tempo (corrigido no Aura-backend#690) e o `POST /credit/installments`, desligado no Aura-backend#859, criavam parcela sem débito.
 - **Renegociação sem o acréscimo no razão.** Isso acontecia antes de existir o `installmentExcess`.
-- **Junção, cancelamento e devolução de carnê juntado.** É o caso Layali, tratado no Aura-backend#1164.
+- **Junção, cancelamento e devolução de carnê juntado.** Tratado no Aura-backend#1164.
 - **Pagamento que não abateu parcela.** Pagamento direcionado a um carnê já quitado (antes do t3-08) ou cobertura zerada ao excluir ou cancelar.
 
 ## 2. Quem lê o saldo do razão
@@ -68,7 +68,7 @@ Os números de linha são deste PR. ✅ marca o que passa a ler a conta (`custom
 - ⏸ `src/services/credit/queroPix.js:107`: "Quero Pix" pelo WhatsApp (tem dívida?).
 - ⏸ `src/services/waAutomaticas/publico.js:284-296`: "limite livre", calculado do `credit_used` gravado. Esse valor segue a conta a cada escrita, mas não é recalculado na leitura.
 
-Por que ficam no razão: trocar a condição 5 para a conta faz a régua mandar WhatsApp sobre parcelas que hoje ela ignora. São as parcelas sem débito no razão, como a de R$ 25.000 de um cliente da Valen. É uma linha em `overdue.js`, mas é mensagem ao cliente final, e quem decide é o Caio, olhando a tabela da seção 5.
+Por que ficam no razão: trocar a condição 5 para a conta faz a régua mandar WhatsApp sobre parcelas que hoje ela ignora (as que não têm débito no razão). É uma linha em `overdue.js`, mas é mensagem ao cliente final, e quem decide é o Caio, olhando a tabela (fora do repositório).
 
 ### Dentro dos caminhos de escrita (motor)
 - ⏸ `src/services/credit/ledger.js:966`, `applyPayment`: o "spill" do pagamento direcionado.
@@ -154,69 +154,35 @@ Propriedades:
 
 **Limites conhecidos (documentados, não resolvidos aqui):**
 
-1. **Cronograma duplicado.** Uma renegociação antiga gravou um cronograma novo sem cancelar o velho. A conta segue o carnê, que cobra a mais. Exemplo: um cliente da Looks da Jenny, parcela de R$ 739 criada em 08/07 ao lado da de R$ 919. O alarme não acusa isso como "parcelas acima da conta", porque a conta já subiu junto; aparece como "razão atrás dos carnês".
+1. **Cronograma duplicado ou parcela órfã.** Um cronograma que ficou vivo ao lado de outro da mesma dívida, ou a parcela de um lançamento que a lojista já excluiu. A conta segue o carnê, que cobra a mais. O alarme não acusa isso como "parcelas acima da conta", porque a conta subiu junto; aparece como "razão abaixo dos carnês".
 2. **Fiado sem carnê e juros fora do débito no mesmo cliente.** O fiado esconde os juros, e a conta fica no razão. Erra para menos, nunca cobra a mais do que hoje.
-3. **Venda cancelada dentro de carnê juntado, antes do #1164.** A conta segue o cronograma junto. Em produção há um caso só (Layali, cliente `027ed36d`, carnês `1b37bf9f` e `a6939499`, já reparado em 28/11). O #1164 corrige daqui para a frente.
+3. **Venda cancelada dentro de carnê juntado, antes do #1164.** A conta segue o cronograma junto. O #1164 corrige daqui para a frente.
 
 ## 5. O razão
 
 O razão continua sendo gravado por todos os caminhos, do mesmo jeito. Ele vira a trilha de auditoria (linha do tempo, recibos, desfazer) e a base dos caminhos de escrita. Deixa de ser a fonte do "em aberto". Nenhuma linha do razão é alterada por este PR.
 
-## 6. Os clientes divergentes de hoje
+## 6. Os clientes divergentes
 
-Medido em produção em 28/11/2026, às 22h, só com leitura (`BEGIN READ ONLY`). "Hoje" é o saldo do razão; "novo" é a conta. Nenhuma parcela, débito ou pagamento foi tocado: a diferença é só de cálculo.
+A medição de produção, cliente a cliente (só leitura), não fica neste repositório, que é público. Vai para o Caio por fora, com o saldo de hoje, o saldo novo, as parcelas abertas e o motivo de cada um. Nenhuma parcela, débito ou pagamento é tocado: a diferença é só de cálculo.
 
-**Sobre o número 18.** Pela regra antiga do alarme (parcelas abertas acima do razão, loja ativa) são **23 clientes em 8 lojas**. Um deles é da conta interna "Aura" e sobram 22 em 7 lojas de clientes. A tabela traz os 23 e mais os 4 cuja conta muda sem ter parcela aberta.
+Exemplos fictícios dos casos que existem:
 
-### A conta muda (17 clientes de 6 lojas, mais 1 da conta interna)
+| Exemplo | Razão (hoje) | Conta (novo) | Parcelas abertas | Por quê |
+|---|---:|---:|---:|---|
+| Loja A, cliente 1 | 1.000,00 | 1.300,00 | 1.300,00 | Lançamento manual com 30% de juros: o débito ficou no principal |
+| Loja A, cliente 2 | 0,00 | 500,00 | 500,00 | Parcela sem débito no razão: pode ser dívida real ou sobra de lançamento excluído |
+| Loja B, cliente 3 | -2.000,00 | 0,00 | 0,00 | Crédito falso: desconto de renegociação sobre parcela órfã |
+| Loja B, cliente 4 | 400,00 | 400,00 | 500,00 | Recebimento que não abateu parcela: a conta não muda e a parcela cobra a mais |
 
-| Loja | Cliente | Hoje | Novo | Diferença | Por quê |
-|---|---|---:|---:|---:|---|
-| Fernanda Rangel | `16918932` | -90,00 | 110,00 | +200,00 | Cronograma de R$ 200 sem débito, depois renegociado para R$ 110 com desconto |
-| Fernanda Rangel | `d13c1492` | -0,01 | 0,00 | +0,01 | Centavo de arredondamento |
-| Fernanda Rangel | `f8172415` | -2.129,90 | 0,00 | +2.129,90 | Crédito falso: desconto de renegociação sobre parcela órfã (citado no t3-08) |
-| Kaio Cesar | `14873617` | 500,00 | 650,00 | +150,00 | Lançamento manual a 30%: o débito ficou no principal (a 367 não pegou porque havia parcela cancelada) |
-| Layali | `e789def7` | 900,00 | 1.279,00 | +379,00 | Venda de R$ 350 sem débito no razão, juntada no carnê com as outras |
-| Looks da Jenny | `f5d799c7` | 703,00 | 1.442,00 | +739,00 | **Atenção:** parcela de R$ 739 de 08/07 ao lado da de R$ 919, provável cronograma duplicado (limite 1) |
-| MHT | `1d52c9f8` | 0,00 | 80,00 | +80,00 | Parcela de R$ 80 sem débito |
-| MHT | `3cee2983` | -120,00 | 0,00 | +120,00 | Parcela de R$ 120 paga, sem débito: o pagamento deixa de virar crédito |
-| MHT | `41b13e60` | -120,00 | -110,00 | +10,00 | Idem, com um fiado de R$ 110 (limite 2: o certo seria 0) |
-| Valen | `2ad0c50c` | 970,00 | 4.295,00 | +3.325,00 | **Atenção:** carnê de 5×820 sem débito ao lado do carnê de R$ 5.000. Pode ser dívida real ou cronograma duplicado |
-| Valen | `2e6dd02c` | 515,00 | 3.560,00 | +3.045,00 | Três carnês de 10× sem débito no razão |
-| Valen | `41ff2b0a` | -1.410,00 | 416,25 | +1.826,25 | Descontos de renegociação sobre parcelas órfãs (crédito falso de -1.580) |
-| Valen | `511997f7` | 0,00 | 734,00 | +734,00 | Carnê de R$ 734 sem débito |
-| Valen | `8e2e5249` | -200,00 | 1.300,00 | +1.500,00 | Parcela de R$ 1.500 sem débito, com um recebimento de R$ 200 |
-| Valen | `d41d6520` | 0,00 | 25.000,00 | +25.000,00 | **Atenção:** 36×694,44 sem nenhum lançamento no razão |
-| Valen | `df82f8d1` | 4.090,00 | 5.830,00 | +1.740,00 | Cronograma acima do razão em carnês renegociados; a conferir |
-| Valen | `ed6c90cd` | 10.080,00 | 12.980,00 | +2.900,00 | **Atenção:** carnê de R$ 3.800 sem débito ao lado da renegociação do débito de R$ 12.680. Pode ser dívida real ou duplicado |
-| (interna) Aura | `c75d235b` | 0,00 | 890,04 | +890,04 | Conta de teste |
+O que o Caio decide antes do merge:
 
-Total nos clientes de lojistas: R$ 43.878,16 a mais em aberto, em 17 clientes de 6 lojas: Fernanda 3, Kaio 1, Layali 1, Jenny 1, MHT 3 e Valen 8. Somando a conta interna, são 18 clientes.
-
-### A conta não muda, mas as parcelas cobram mais que ela (9 clientes)
-
-A conta fica no razão, porque o razão é o que a lojista inseriu. As parcelas desses clientes seguem cobrando a mais: quem receber "pela parcela" cobra o que o cliente já pagou ou devolveu. O alarme diário passa a listar esses casos.
-
-| Loja | Cliente | Hoje = novo | Parcelas abertas | Por quê |
-|---|---|---:|---:|---|
-| Essencial Moda | `f70a59f7` | 490,70 | 605,60 | Recebimento de R$ 114,90 que não abateu parcela (o carnê dele foi cancelado) |
-| Fernanda Rangel | `2e02c53c` | 1.092,90 | 1.106,90 | Renegociação de R$ 14,90 virou parcela de R$ 28,90 |
-| Layali | `2365da3b` | -332,00 | 28,00 | Recebimento de R$ 360 numa venda cancelada: crédito da cliente |
-| Layali | `e9d3bf4d` | 1.080,00 | 1.660,00 | Devolução de R$ 580 de venda juntada: o carnê junto ficou (o #1164 trata) |
-| Looks da Jenny | `6b7dd684` | 619,00 | 908,00 | Recebimentos que não abateram parcela |
-| Looks da Jenny | `a40b4f37` | 183,10 | 294,85 | Idem |
-| Looks da Jenny | `cfa40369` | 1.753,00 | 1.898,00 | Idem (achado de 17/11: bug do `-rest-`) |
-| Valen | `026d9d5f` | 470,00 | 590,00 | Idem |
-| Valen | `d6df2558` | 4.205,00 | 4.254,84 | Idem |
-
-**O que o Caio decide antes do merge:**
-
-1. Se a conta dos 17 clientes sobe como na tabela. Os marcados "Atenção" são cronograma sem lançamento no razão que pode ser duplicado em vez de dívida: o da Jenny, os R$ 25.000 da Valen e dois outros da Valen. Juntos somam R$ 31.964. Pela regra "o que a lojista inseriu", a parcela conta. Se o Caio preferir confirmar antes, o merge espera a Cassie falar com a Valen e a Jenniffer.
-2. Se a régua e o WhatsApp passam a cobrar pela conta (condição 5, seção 2). Isso fica fora deste PR.
+1. Se a conta dos clientes afetados sobe como na tabela. Os marcados "Atenção" são cronogramas sem lançamento no razão que podem ser sobra ou duplicata, e não dívida.
+2. Se a régua automática e o WhatsApp passam a ler a conta (condição 5, seção 2). Fica fora deste PR.
 
 ## 7. O que muda para a lojista
 
-- **"Em aberto" na ficha, na lista, no painel e no relatório.** Passa a ser a conta. Nos 17 clientes acima o número sobe; nos outros, nada muda.
+- **"Em aberto" na ficha, na lista, no painel e no relatório.** Passa a ser a conta. Nos clientes da tabela o número sobe; nos outros, nada muda.
 - **Limite do Caixa.** O "em uso" passa a ser a conta e é recalculado na hora em que a ficha ou o Caixa abre.
 - **Excluir carnê.** Não trava mais com `CARNE_DIVERGENTE` quando o razão do carnê está abaixo das parcelas por erro de cálculo. A exclusão confere na própria conta que ela cai exatamente o aberto do carnê; se não cair (o "Parcelar saldo" de outras compras), recusa como antes, e nada muda.
 - **Junção, renegociação e "Parcelar saldo".** Continuam usando o razão por dentro (`installmentExcess`, `getUnscheduledBalance`). Não travam a lojista por divergência: o desconto que passa do razão só encolhe o cronograma, como já era.
@@ -232,10 +198,10 @@ O alarme vai só para o log da equipe (`[creditConta]`) e não grava em `alert_h
 
 ## 9. Testes
 
-`__tests__/credito.contaUnica.banco.test.js` roda em Postgres real, com casos reconstruídos de produção:
+`__tests__/credito.contaUnica.banco.test.js` roda em Postgres real, com valores fictícios, um por forma de divergência:
 
-- **Layali:** junção + devolução, cancelamento com recebimento, venda sem débito juntada no carnê.
-- **Valen:** lançamento manual antigo a 30%, parcela sem débito com um pagamento.
-- **Jenniffer:** recebimento livre FIFO, parcela empurrada pelo lápis, devolução parcial.
+- **Carnê juntado:** junção + devolução, cancelamento com recebimento, venda sem débito juntada no carnê.
+- **Sem débito ou com débito menor:** lançamento manual antigo a 30%, parcela sem débito com um pagamento.
+- **Recebimento livre:** recebimento livre FIFO, parcela empurrada pelo lápis, devolução parcial.
 - **Venda com juros:** de hoje e de antes do tq-22.
 - **Outros:** fiado sem carnê, encargos, parcelas acima da conta, crédito falso de renegociação, excluir carnê divergente (exclui) e "Parcelar saldo" (continua travado), alarme e `credit_used`.
