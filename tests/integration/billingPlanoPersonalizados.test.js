@@ -74,7 +74,7 @@ function arrangeAsaas() {
 
 const subscribe = (body) => request(app).post(`/api/v1/companies/${cid}/billing/subscribe`).set(auth).send(body);
 const status = () => request(app).get(`/api/v1/companies/${cid}/billing/status`).set(auth);
-const updateDaEmpresa = (calls) => calls.find((c) => /UPDATE companies SET plan=/.test(c.sql));
+const updateDaEmpresa = (calls) => calls.find((c) => /UPDATE companies (c )?SET plan ?=/.test(c.sql));
 // E3: o Pix nao muda a empresa; o plano aceito fica na pendencia (params[1] do INSERT).
 const planoDaPendencia = (calls) => (calls.find((c) => c.sql.includes('INSERT INTO plano_pendencias')) || { params: [] }).params[1];
 const PIX_MENSAL = { billing_type: 'PIX', cycle: 'monthly' };

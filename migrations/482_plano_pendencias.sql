@@ -16,6 +16,9 @@
 --   subscription_ended_at  quando a assinatura da pendencia morta foi
 --                       encerrada na Asaas (nulo = ainda por encerrar).
 --   proxima_tentativa_em   espera crescente (5 min * 2^n, teto 1 dia) do job.
+--   promocao_pendente_em   pagamento confirmado cuja promocao nao foi gravada (ou
+--                       nao terminou de liberar a loja): o job repete.
+--                       promocao_payment_id e a cobranca paga.
 --   recriar_pendente       troca paga depois de a assinatura ser apagada: a
 --                       recorrencia ainda precisa ser recriada.
 --
@@ -47,6 +50,8 @@ CREATE TABLE IF NOT EXISTS plano_pendencias (
   proxima_tentativa_em    TIMESTAMPTZ,
   recriar_pendente        BOOLEAN     NOT NULL DEFAULT FALSE,
   pago_em                 DATE,
+  promocao_pendente_em    TIMESTAMPTZ,
+  promocao_payment_id     TEXT,
   coupon_id               UUID,
   coupon_code             TEXT,
   coupon_reservado        BOOLEAN     NOT NULL DEFAULT FALSE,
@@ -54,9 +59,13 @@ CREATE TABLE IF NOT EXISTS plano_pendencias (
   motivo                  TEXT,
   aplicada_em             TIMESTAMPTZ,
   encerrada_em            TIMESTAMPTZ,
-  created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  -- clock_timestamp: a ordem em que as trocas foram geradas decide qual vale.
+  created_at              TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
   updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE plano_pendencias ADD COLUMN IF NOT EXISTS promocao_pendente_em TIMESTAMPTZ;
+ALTER TABLE plano_pendencias ADD COLUMN IF NOT EXISTS promocao_payment_id TEXT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_plano_pendencias_uma_pendente
   ON plano_pendencias (company_id) WHERE status = 'pendente';
@@ -64,6 +73,8 @@ CREATE INDEX IF NOT EXISTS ix_plano_pendencias_assinatura
   ON plano_pendencias (asaas_subscription_id);
 CREATE INDEX IF NOT EXISTS ix_plano_pendencias_pagamento
   ON plano_pendencias (asaas_payment_id) WHERE asaas_payment_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS ix_plano_pendencias_promocao
+  ON plano_pendencias (updated_at) WHERE promocao_pendente_em IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_plano_pendencias_manutencao
   ON plano_pendencias (status, expira_em);
 

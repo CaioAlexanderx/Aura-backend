@@ -16,10 +16,14 @@
 //                           ainda viva e adotada; ja apagada, e recriada.
 //   encerrarSeVencida       Pix venceu sem pagar -> 'expirada' (antes confere
 //                           na Asaas se nao foi paga)
-//   manutencao              job: promove o pago sem webhook, expira, encerra
+//   manutencao              job: promove o pago sem webhook (ou cuja promocao
+//                           falhou: promocao_pendente_em), expira, encerra
 //                           assinaturas mortas, cancela antigas e recria
 //                           recorrencia, com espera crescente (ate 1 dia)
-//   cancelarAntigaAposTroca trocas imediatas (cartao aprovado, dias gratis)
+//   promoverSePaga          /subscribe: antes de cobrar, confere se a pendente
+//                           ja foi paga (webhook atrasado) e promove
+//   aplicarTrocaImediata    cartao aprovado e dias gratis: empresa e linha
+//   concluirTrocaImediata   'aplicada' numa instrucao so; depois cancela a antiga
 //
 // Nada daqui lanca para o webhook: toda falha vai ao log com RECONCILIAR e,
 // quando e dinheiro, ao sino da equipe.
@@ -32,6 +36,7 @@ const { asaas: defaultAsaas } = require('./asaasClient');
 const { releaseCoupon, reserveCoupon, recordRedemption } = require('./checkoutCoupon');
 const subscriptionDiscount = require('./subscriptionDiscount');
 const { marcarEncerramentoPedido } = require('./assinaturasAsaas');
+const { assinaturaAtiva, proximoVencimento } = require('./asaasAssinaturas');
 const acessosPendentes = require('./acessosPendentes');
 
 const MOTIVO_ENCERRAMENTO = 'troca_de_plano';
@@ -102,6 +107,19 @@ async function alertarEquipe({ titulo, corpo, chave }, deps = {}) {
   }
 }
 
+// DATE do Postgres chega do driver como Date (meia-noite local); da Asaas, como
+// texto. Os dois viram 'AAAA-MM-DD' (String(Date).slice daria 'Sat Nov 29').
+function dataIso(v) {
+  if (!v) return null;
+  if (v instanceof Date) {
+    if (isNaN(v.getTime())) return null;
+    const dois = (n) => String(n).padStart(2, '0');
+    return v.getFullYear() + '-' + dois(v.getMonth() + 1) + '-' + dois(v.getDate());
+  }
+  const s = String(v).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
 const hojeBrt = () => new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
 
 /** Forma que o app recebe (GET /status e resposta do /subscribe). */
@@ -154,18 +172,21 @@ async function ignoradasDaEmpresa(companyId, deps = {}) {
   const vazio = { subs: [], pays: [] };
   if (!companyId) return vazio;
   try {
+    // "atual": a assinatura que a loja usa hoje nunca e ignorada (a antiga pode
+    // ter voltado a ser a da loja, por exemplo pela Gestao Aura).
     const r = await db.query(
-      `SELECT status, asaas_subscription_id AS sub, asaas_payment_id AS pay, antiga_subscription_id AS antiga
-         FROM plano_pendencias
-        WHERE company_id = $1
-          AND (status IN ('expirada', 'substituida') OR (status = 'aplicada' AND antiga_subscription_id IS NOT NULL))`,
+      `SELECT p.status, p.asaas_subscription_id AS sub, p.asaas_payment_id AS pay, p.antiga_subscription_id AS antiga,
+              c.asaas_subscription_id AS atual
+         FROM plano_pendencias p JOIN companies c ON c.id = p.company_id
+        WHERE p.company_id = $1
+          AND (p.status IN ('expirada', 'substituida') OR (p.status = 'aplicada' AND p.antiga_subscription_id IS NOT NULL))`,
       [companyId]
     );
     const rows = r && Array.isArray(r.rows) ? r.rows : [];
     const subs = new Set(); const pays = new Set();
     for (const l of rows) {
-      if (l.status === 'aplicada') { if (l.antiga) subs.add(String(l.antiga)); continue; }
-      if (l.sub) subs.add(String(l.sub));
+      if (l.status === 'aplicada') { if (l.antiga && l.antiga !== l.atual) subs.add(String(l.antiga)); continue; }
+      if (l.sub && l.sub !== l.atual) subs.add(String(l.sub));
       if (l.pay) pays.add(String(l.pay));
     }
     return { subs: [...subs], pays: [...pays] };
@@ -182,7 +203,9 @@ async function ehDaAntigaTrocada(companyId, payment, deps = {}) {
   if (!companyId || !sub) return false;
   try {
     const r = await db.query(
-      `SELECT 1 FROM plano_pendencias WHERE company_id = $1 AND status = 'aplicada' AND antiga_subscription_id = $2 LIMIT 1`,
+      `SELECT 1 FROM plano_pendencias p JOIN companies c ON c.id = p.company_id
+        WHERE p.company_id = $1 AND p.status = 'aplicada' AND p.antiga_subscription_id = $2
+          AND c.asaas_subscription_id IS DISTINCT FROM p.antiga_subscription_id LIMIT 1`,
       [companyId, sub]
     );
     return !!(r && r.rows && r.rows.length);
@@ -220,11 +243,26 @@ async function lerCobranca(paymentId, deps = {}) {
   }
 }
 
-const dataDoPagamento = (p) => {
-  const v = p && (p.paymentDate || p.confirmedDate || p.clientPaymentDate);
-  const s = v ? String(v).slice(0, 10) : '';
-  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
-};
+/** A assinatura esta ativa na Asaas? 'ativa' | 'morta' | 'nao_sei' (a Asaas nao respondeu). Nunca lanca. */
+async function situacaoDaAssinatura(subscriptionId, deps = {}) {
+  const { asaas } = resolver(deps);
+  if (!subscriptionId) return 'morta';
+  let erro = 'sem resposta';
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const s = await asaas('GET', '/subscriptions/' + encodeURIComponent(subscriptionId));
+      if (s && s.id) return assinaturaAtiva(s) ? 'ativa' : 'morta';
+      erro = 'resposta sem assinatura';
+    } catch (err) {
+      if (jaNaoExiste(err)) return 'morta';
+      erro = String((err && err.message) || err);
+    }
+  }
+  console.error('[planoPendente] assinatura ' + subscriptionId + ' nao conferida na Asaas: ' + erro);
+  return 'nao_sei';
+}
+
+const dataDoPagamento = (p) => dataIso(p && (p.paymentDate || p.confirmedDate || p.clientPaymentDate));
 
 // ── falhas com espera crescente ─────────────────────────────────
 
@@ -350,15 +388,16 @@ async function encerrarMorta(row, deps = {}, opts = {}) {
   const { db, asaas } = resolver(deps);
   if (!row) return { ok: true };
 
-  if (!opts.semChecar && row.asaas_payment_id) {
-    const c = await lerCobranca(row.asaas_payment_id, deps);
+  const cobranca = row.promocao_payment_id || row.asaas_payment_id;
+  if (!opts.semChecar && cobranca) {
+    const c = await lerCobranca(cobranca, deps);
     if (c.erro) {
       await marcarFalha(row, 'cobranca nao conferida: ' + c.erro, 'Nao foi possivel conferir se a cobranca foi paga antes de encerrar', deps);
       return { ok: false, adiado: true };
     }
     if (c.status && PAGOS.includes(c.status)) {
-      await promoverForaDoWebhook(row, c.real, deps);
-      return { ok: true, paga: true };
+      const p = await promoverForaDoWebhook(row, c.real, deps);
+      return p && p.erro ? { ok: false, adiado: true, paga: true } : { ok: true, paga: true };
     }
     if (c.status && EM_ANALISE.includes(c.status)) {
       // Cartao ainda em analise: a assinatura fica viva ate a operadora decidir
@@ -369,7 +408,7 @@ async function encerrarMorta(row, deps = {}, opts = {}) {
       ).catch(() => {});
       return { ok: false, adiado: true, emAnalise: true };
     }
-    if (row.billing_type === 'CREDIT_CARD' && c.status) {
+    if (row.billing_type === 'CREDIT_CARD' && c.status && row.asaas_payment_id) {
       // A cobranca avulsa do cartao e uma cobranca de verdade: nao pode ficar.
       try { await asaas('DELETE', '/payments/' + row.asaas_payment_id); } catch (err) {
         if (!jaNaoExiste(err)) {
@@ -512,13 +551,16 @@ async function acharDaCobranca(companyId, payment, deps = {}) {
   const pay = payment.id ? String(payment.id) : '';
   const sub = payment.subscription ? String(payment.subscription) : '';
   if (!pay && !sub) return null;
-  try {
-    const r = await db.query(CANDIDATA_SQL, [companyId, pay || null, sub || '-']);
-    return (r && r.rows && r.rows[0]) || null;
-  } catch (err) {
-    if (!err || err.code !== '42P01') console.error('[planoPendente] busca da pendencia falhou: ' + (err && err.message));
-    return null;
+  for (let tentativa = 0; tentativa < 2; tentativa += 1) {
+    try {
+      const r = await db.query(CANDIDATA_SQL, [companyId, pay || null, sub || '-']);
+      return (r && r.rows && r.rows[0]) || null;
+    } catch (err) {
+      if (err && err.code === '42P01') return null;
+      console.error('[planoPendente] busca da pendencia falhou: ' + (err && err.message));
+    }
   }
+  return null;
 }
 
 /**
@@ -571,119 +613,224 @@ async function encerrarSeVencida(row, motivo, deps = {}, opts = {}) {
 
 /** Troca imediata (cartao aprovado, dias gratis) ou /cancel: a pendente de Pix da loja nao vale mais. */
 async function encerrarPendenteDaEmpresa(companyId, motivo, deps = {}) {
+  if (motivo === 'cancelamento') {
+    // Cancelou: a recorrencia de uma troca paga nao pode ser recriada depois.
+    const { db } = resolver(deps);
+    try {
+      await db.query(`UPDATE plano_pendencias SET recriar_pendente = FALSE, updated_at = NOW() WHERE company_id = $1 AND recriar_pendente = TRUE`, [companyId]);
+    } catch (err) {
+      if (!err || err.code !== '42P01') console.error('[planoPendente] recriacao nao desligada no cancelamento: ' + (err && err.message));
+    }
+  }
   const row = await buscarPendente(companyId, deps);
   if (!row) return null;
   return encerrarSeVencida(row, motivo || 'trocada', deps);
 }
 
-// Uma instrucao so: reivindica a linha E grava companies. Ou os dois, ou nenhum.
+// Estados que ainda podem virar 'aplicada'.
+const PROMOVIVEIS = ['pendente', 'substituida', 'expirada'];
+
+// Troca MAIS NOVA que a linha `p` (gerada depois dela) ja aplicada: Pix ou
+// cartao confirmados e as trocas imediatas (cartao aprovado, dias gratis), que
+// tambem tem linha. Compara o momento em que cada troca foi GERADA.
+const MAIS_NOVA = `
+     SELECT 1 FROM plano_pendencias n
+      WHERE n.company_id = p.company_id AND n.status = 'aplicada' AND n.id <> p.id
+        AND n.created_at > p.created_at
+        AND COALESCE(n.motivo, '') NOT LIKE 'pago_tardio_sobreposto%'`;
+
+async function haTrocaMaisNova(id, deps = {}) {
+  const { db } = resolver(deps);
+  const r = await db.query(`SELECT 1 FROM plano_pendencias p WHERE p.id = $1 AND EXISTS (${MAIS_NOVA})`, [id]);
+  return !!(r && r.rows && r.rows.length);
+}
+
+// Uma instrucao so: grava companies E reivindica a linha. Ou os dois, ou
+// nenhum: se a assinatura da loja mudou desde a leitura ($7) ou se ha troca
+// mais nova aplicada, nada e gravado.
 // $1 id da linha, $2 estados aceitos, $3 motivo, $4 adotar a assinatura da
-// linha (viva), $5 data do pagamento, $6 assinatura antiga a cancelar.
+// linha (ativa na Asaas), $5 data do pagamento, $6 assinatura antiga a
+// cancelar, $7 assinatura da loja lida antes.
 const PROMOVER_SQL = `
   WITH alvo AS (
-    SELECT * FROM plano_pendencias WHERE id = $1 AND status = ANY($2::text[]) FOR UPDATE
+    SELECT p.* FROM plano_pendencias p
+     WHERE p.id = $1 AND p.status = ANY($2::text[]) AND NOT EXISTS (${MAIS_NOVA})
+       FOR UPDATE OF p
+  ), emp AS (
+    UPDATE companies c
+       SET plan = alvo.plano::plan_type, billing_cycle = alvo.ciclo,
+           asaas_subscription_id = CASE WHEN $4::boolean THEN alvo.asaas_subscription_id ELSE c.asaas_subscription_id END,
+           next_billing_date = CASE WHEN $4::boolean THEN COALESCE(alvo.proximo_vencimento, c.next_billing_date) ELSE c.next_billing_date END,
+           updated_at = NOW()
+      FROM alvo
+     WHERE c.id = alvo.company_id AND c.asaas_subscription_id IS NOT DISTINCT FROM $7::text
+    RETURNING c.id AS empresa_id
   ), claim AS (
     UPDATE plano_pendencias p
        SET status = 'aplicada', motivo = $3, aplicada_em = NOW(), encerrada_em = COALESCE(p.encerrada_em, NOW()),
-           antiga_subscription_id = $6, coupon_reservado = FALSE, pago_em = $5::date, updated_at = NOW()
-      FROM alvo
-     WHERE p.id = alvo.id
+           antiga_subscription_id = $6::text, coupon_reservado = FALSE, pago_em = $5::date,
+           recriar_pendente = NOT $4::boolean,
+           subscription_ended_at = CASE WHEN $4::boolean THEN p.subscription_ended_at ELSE COALESCE(p.subscription_ended_at, NOW()) END,
+           proxima_tentativa_em = CASE WHEN NOT $4::boolean OR $6::text IS NOT NULL THEN NOW() + INTERVAL '5 minutes' END,
+           updated_at = NOW()
+      FROM alvo, emp
+     WHERE p.id = alvo.id AND emp.empresa_id = alvo.company_id
     RETURNING p.*, alvo.status AS status_antes, alvo.coupon_reservado AS cupom_estava_reservado
   )
-  UPDATE companies c
-     SET plan = claim.plano::plan_type, billing_cycle = claim.ciclo,
-         asaas_subscription_id = CASE WHEN $4::boolean THEN claim.asaas_subscription_id ELSE c.asaas_subscription_id END,
-         next_billing_date = CASE WHEN $4::boolean THEN COALESCE(claim.proximo_vencimento, c.next_billing_date) ELSE c.next_billing_date END,
-         updated_at = NOW()
-    FROM claim
-   WHERE c.id = claim.company_id
-  RETURNING claim.*`;
+  SELECT * FROM claim`;
 
-// Pagamento tardio que chegou depois de uma troca mais nova ja aplicada: o
-// dinheiro entrou, mas o plano da loja e o da troca mais nova.
+// Pagamento que chegou depois de uma troca mais nova ja aplicada: o dinheiro
+// entrou, mas o plano da loja e o da troca mais nova. $4 = a assinatura da
+// propria linha, quando ainda esta viva: entra na fila das antigas (passo 3 do
+// job) para ser cancelada com repeticao, senao seriam duas recorrencias.
 const SOBREPOSTO_SQL = `
   UPDATE plano_pendencias
      SET status = 'aplicada', motivo = 'pago_tardio_sobreposto', aplicada_em = NOW(),
-         encerrada_em = COALESCE(encerrada_em, NOW()), coupon_reservado = FALSE, pago_em = $3::date, updated_at = NOW()
+         encerrada_em = COALESCE(encerrada_em, NOW()), coupon_reservado = FALSE, pago_em = $3::date,
+         antiga_subscription_id = $4::text, promocao_pendente_em = NULL,
+         proxima_tentativa_em = CASE WHEN $4::text IS NOT NULL THEN NOW() + INTERVAL '5 minutes' END, updated_at = NOW()
    WHERE id = $1 AND status = ANY($2::text[])
   RETURNING *`;
 
 /**
- * Pagamento confirmado de uma cobranca da pendencia.
- *  - pendente (ou morta com a assinatura ainda viva): grava plano, ciclo,
- *    assinatura nova e data, e cancela a antiga;
- *  - morta com a assinatura ja apagada: aplica plano e ciclo e RECRIA a
- *    recorrencia (mesmo valor, proximo vencimento um ciclo a frente);
- *  - troca mais nova ja aplicada: so registra (nunca sobrescreve);
- * Devolve null quando a cobranca nao e de pendencia (ou ja foi aplicada),
- * { erro: true } quando nada foi gravado e o evento precisa voltar, ou o
- * resultado. NAO muda billing_status nem last_payment_date: o webhook segue.
+ * Marca: o pagamento desta linha esta confirmado e a troca ainda nao foi
+ * gravada (ou gravou e faltou liberar). O passo 1b do job repete, seja a linha
+ * pendente, substituida ou expirada. Nunca lanca; devolve se gravou.
  */
-async function promover({ company, payment }, deps = {}) {
+async function marcarPromocaoPendente(row, paymentId, deps = {}) {
+  const { db } = resolver(deps);
+  if (!row || !row.id) return false;
+  let erro = null;
+  for (let i = 0; i < 3; i += 1) {
+    try {
+      await db.query(
+        `UPDATE plano_pendencias
+            SET proxima_tentativa_em = CASE WHEN promocao_pendente_em IS NULL THEN NULL ELSE proxima_tentativa_em END,
+                promocao_pendente_em = COALESCE(promocao_pendente_em, NOW()),
+                promocao_payment_id = COALESCE($2::text, promocao_payment_id), updated_at = NOW()
+          WHERE id = $1`,
+        [row.id, paymentId ? String(paymentId) : null]
+      );
+      return true;
+    } catch (err) { erro = err; }
+  }
+  console.error('[BILLING] RECONCILIAR: pagamento ' + paymentId + ' da pendencia ' + row.id + ' confirmado, troca nao gravada e marca de repeticao nao gravada: ' + (erro && erro.message));
+  return false;
+}
+
+async function limparMarcaDePromocao(id, deps = {}) {
   const { db } = resolver(deps);
   try {
-    const cand = await acharDaCobranca(company.id, payment, deps);
-    if (!cand) return null;
-    const emAberto = cand.status === 'pendente';
-    const viva = !cand.subscription_ended_at;
-    const tardio = !emAberto;
-    const adotar = emAberto || viva;
-    const pagoEm = dataDoPagamento(payment) || hojeBrt();
-    const estados = ['pendente', 'substituida', 'expirada'];
+    await db.query(`UPDATE plano_pendencias SET promocao_pendente_em = NULL, updated_at = NOW() WHERE id = $1 AND promocao_pendente_em IS NOT NULL`, [id]);
+  } catch (err) {
+    console.error('[planoPendente] marca de promocao nao limpa (' + id + '): ' + err.message);
+  }
+}
 
-    if (tardio) {
-      const nova = await db.query(
-        `SELECT 1 FROM plano_pendencias WHERE company_id = $1 AND status = 'aplicada' AND id <> $2
-            AND aplicada_em > $3 AND motivo NOT LIKE 'pago_tardio_sobreposto%' LIMIT 1`,
-        [company.id, cand.id, cand.created_at]
-      );
-      if (nova && nova.rows && nova.rows.length) {
-        const s = await db.query(SOBREPOSTO_SQL, [cand.id, estados, pagoEm]);
-        const linha = s && s.rows && s.rows[0];
-        if (!linha) return null;
-        console.error('[BILLING] RECONCILIAR: pagamento ' + payment.id + ' da pendencia ' + cand.id + ' chegou depois de uma troca mais nova — plano da loja mantido; dinheiro a conferir');
-        await auditar(db, {
-          companyId: company.id, action: 'plano_pendente.pagamento_tardio',
-          detail: 'Pagamento de troca antiga chegou depois de uma troca mais nova: plano mantido, conferir',
-          metadata: { pendencia_id: cand.id, pagamento: payment.id, sobreposto: true },
-        });
-        await alertarEquipe({
-          titulo: 'Pagamento de troca de plano antiga recebido',
-          corpo: 'Loja ' + company.id + ': a cobranca ' + payment.id + ' foi paga depois de a troca ser substituida e ja ha uma troca mais nova aplicada. Conferir e, se for o caso, estornar.',
-          chave: 'plano-pendente-sobreposto:' + cand.id,
-        }, deps);
-        return { aplicada: linha, tardio: true, sobreposto: true, antiga: null, cancelamento: 'sem_antiga' };
-      }
-    }
-
-    const lido = await db.query('SELECT asaas_subscription_id FROM companies WHERE id = $1', [company.id]);
-    const atual = (lido && lido.rows && lido.rows[0] && lido.rows[0].asaas_subscription_id) || null;
-    const antiga = adotar && atual && atual !== cand.asaas_subscription_id ? atual : null;
-
-    const res = await db.query(PROMOVER_SQL, [cand.id, estados, tardio ? 'pago_tardio' : 'pago', adotar, pagoEm, antiga]);
-    const row = res && res.rows && res.rows[0];
-    if (!row) {
-      // A linha nao saiu do lugar: ou outra entrega do evento chegou primeiro
-      // (ja aplicada: nada a fazer), ou a empresa nao foi gravada (erro: o
-      // evento precisa voltar e a linha continua como estava).
-      const de_novo = await db.query('SELECT status FROM plano_pendencias WHERE id = $1', [cand.id]);
-      const st = de_novo && de_novo.rows && de_novo.rows[0] && de_novo.rows[0].status;
-      if (st === 'aplicada') return null;
-      throw new Error('a troca nao foi gravada (linha ' + cand.id + ' segue ' + st + ')');
-    }
-
-    if (adotar) company.asaas_subscription_id = row.asaas_subscription_id;
-    company.plan = row.plano;
+// O pagamento e de uma troca que outra mais nova ja substituiu de verdade.
+async function registrarSobreposto(cand, company, payment, pagoEm, atual, deps = {}) {
+  const { db } = resolver(deps);
+  const viva = !cand.subscription_ended_at && cand.asaas_subscription_id && cand.asaas_subscription_id !== atual
+    ? cand.asaas_subscription_id : null;
+  const s = await db.query(SOBREPOSTO_SQL, [cand.id, PROMOVIVEIS, pagoEm, viva]);
+  const linha = s && s.rows && s.rows[0];
+  if (!linha) return null;
+  let cancelamento = 'sem_antiga';
+  try {
+    if (viva) cancelamento = await cancelarAntigaDaLinha(linha, viva, deps);
+    console.error('[BILLING] RECONCILIAR: pagamento ' + payment.id + ' da pendencia ' + cand.id + ' chegou depois de uma troca mais nova — plano da loja mantido; dinheiro a conferir');
     await auditar(db, {
-      companyId: company.id, action: tardio ? 'plano_pendente.pagamento_tardio' : 'plano_pendente.aplicada',
-      detail: tardio
-        ? 'Pagamento da troca para ' + row.plano + ' chegou depois de a pendencia ser ' + cand.status + ': plano aplicado'
-        : 'Pagamento confirmado: plano ' + row.plano + ' (' + row.ciclo + ') aplicado',
-      metadata: { pendencia_id: row.id, estado_antes: cand.status, pagamento: payment.id, assinatura_nova: row.asaas_subscription_id, assinatura_antiga: antiga, assinatura_viva: viva },
+      companyId: company.id, action: 'plano_pendente.pagamento_tardio',
+      detail: 'Pagamento de troca antiga chegou depois de uma troca mais nova: plano mantido, conferir',
+      metadata: { pendencia_id: cand.id, pagamento: payment.id, sobreposto: true, assinatura_cancelada: viva, cancelamento },
     });
+    await alertarEquipe({
+      titulo: 'Pagamento de troca de plano antiga recebido',
+      corpo: 'Loja ' + company.id + ': a cobranca ' + payment.id + ' foi paga depois de a troca ser substituida e ja ha uma troca mais nova aplicada. Conferir e, se for o caso, estornar.',
+      chave: 'plano-pendente-sobreposto:' + cand.id,
+    }, deps);
+  } catch (err) {
+    console.error('[planoPendente] sobreposto ' + cand.id + ': ' + err.message);
+  }
+  return { aplicada: linha, tardio: cand.status !== 'pendente', sobreposto: true, antiga: viva, cancelamento };
+}
 
-    // A escolha de acessos ligada a assinatura antiga nao vale para a nova; a
-    // da propria troca (guardada na linha) volta, mesmo que tenha sido limpa.
+/**
+ * Pagamento confirmado de uma cobranca da pendencia (`linha`, se quem chama ja
+ * a tem; senao e procurada pela cobranca).
+ *  - assinatura da linha ativa na Asaas: grava plano, ciclo, assinatura nova e
+ *    data, e cancela a antiga;
+ *  - assinatura ja apagada: aplica plano e ciclo e RECRIA a recorrencia (mesmo
+ *    valor, proximo vencimento um ciclo a frente);
+ *  - troca mais nova ja aplicada: so registra (nunca sobrescreve) e cancela a
+ *    assinatura da linha, se ainda viva.
+ * Devolve null quando a cobranca nao e de pendencia (ou ja foi aplicada),
+ * { erro: true } quando nada foi gravado (quem chama marca para o job repetir),
+ * ou o resultado. NAO muda billing_status nem last_payment_date.
+ */
+async function promover({ company, payment, linha = null }, deps = {}) {
+  const { db } = resolver(deps);
+  let cand = null; let row = null; let adotar = false; let antiga = null; let pagoEm = null;
+  try {
+    cand = linha || await acharDaCobranca(company.id, payment, deps);
+    if (!cand || !PROMOVIVEIS.includes(cand.status)) return null;
+    pagoEm = dataDoPagamento(payment) || hojeBrt();
+
+    for (let tentativa = 0; tentativa < 3 && !row; tentativa += 1) {
+      if (tentativa > 0) {
+        // Nada foi gravado: outra entrega chegou primeiro (ja aplicada), uma
+        // troca mais nova entrou ou a assinatura da loja mudou. Rele e decide.
+        const de_novo = await db.query('SELECT * FROM plano_pendencias WHERE id = $1', [cand.id]);
+        cand = (de_novo && de_novo.rows && de_novo.rows[0]) || cand;
+        if (!PROMOVIVEIS.includes(cand.status)) return null;
+      }
+      const lido = await db.query('SELECT asaas_subscription_id FROM companies WHERE id = $1', [company.id]);
+      const atual = (lido && lido.rows && lido.rows[0] && lido.rows[0].asaas_subscription_id) || null;
+
+      if (await haTrocaMaisNova(cand.id, deps)) return await registrarSobreposto(cand, company, payment, pagoEm, atual, deps);
+
+      // Antes de adotar: a assinatura da linha esta ativa na Asaas?
+      const situacao = cand.subscription_ended_at ? 'morta' : await situacaoDaAssinatura(cand.asaas_subscription_id, deps);
+      if (situacao === 'nao_sei') throw new Error('assinatura ' + cand.asaas_subscription_id + ' nao conferida na Asaas');
+      adotar = situacao === 'ativa';
+      antiga = adotar && atual && atual !== cand.asaas_subscription_id ? atual : null;
+      const res = await db.query(PROMOVER_SQL, [
+        cand.id, PROMOVIVEIS, cand.status === 'pendente' ? 'pago' : 'pago_tardio', adotar, pagoEm, antiga, atual,
+      ]);
+      row = res && res.rows && res.rows[0];
+    }
+    if (!row) throw new Error('a troca nao foi gravada (linha ' + cand.id + ' segue ' + cand.status + ')');
+  } catch (err) {
+    console.error('[BILLING] RECONCILIAR: promocao da pendencia da loja ' + (company && company.id) +
+      ' (pagamento ' + (payment && payment.id) + ') falhou: ' + err.message);
+    return { erro: true, mensagem: err.message, linha: cand };
+  }
+
+  // Daqui em diante a troca ESTA gravada: uma falha nao desfaz nem repete a
+  // promocao; antiga e recorrencia ja estao na fila do job.
+  const tardio = cand.status !== 'pendente';
+  let cancelamento = 'sem_antiga';
+  let recriacao = null;
+  if (adotar) company.asaas_subscription_id = row.asaas_subscription_id;
+  company.plan = row.plano;
+  const passo = async (nome, fn) => {
+    try { return await fn(); } catch (err) {
+      console.error('[BILLING] RECONCILIAR: troca ' + row.id + ' gravada, mas "' + nome + '" falhou: ' + err.message);
+      return null;
+    }
+  };
+
+  await auditar(db, {
+    companyId: company.id, action: tardio ? 'plano_pendente.pagamento_tardio' : 'plano_pendente.aplicada',
+    detail: tardio
+      ? 'Pagamento da troca para ' + row.plano + ' chegou depois de a pendencia ser ' + cand.status + ': plano aplicado'
+      : 'Pagamento confirmado: plano ' + row.plano + ' (' + row.ciclo + ') aplicado',
+    metadata: { pendencia_id: row.id, estado_antes: cand.status, pagamento: payment.id, assinatura_nova: row.asaas_subscription_id, assinatura_antiga: antiga, assinatura_viva: adotar },
+  });
+
+  // A escolha de acessos ligada a assinatura antiga nao vale para a nova; a
+  // da propria troca (guardada na linha) volta, mesmo que tenha sido limpa.
+  await passo('acessos', async () => {
     if (antiga) await limparAcessosDe(company.id, antiga, null, deps);
     const d = row.dados || {};
     if (d.acessos_permanentes !== undefined && d.acessos_permanentes !== null) {
@@ -700,37 +847,35 @@ async function promover({ company, payment }, deps = {}) {
         }, deps.db ? { db: deps.db } : {});
       }
     }
-    if (antiga) {
+  });
+  if (antiga) {
+    await passo('desconto', async () => {
       const lost = await subscriptionDiscount.loseDiscount(db, company.id, 'plan_change');
       if (lost) console.log('[BILLING] Desconto em andamento perdido na troca de assinatura — company=' + company.id);
-    }
+    });
+  }
+  await registrarCupomEDesconto(row, !!row.cupom_estava_reservado, adotar, company, deps);
 
-    await registrarCupomEDesconto(row, !!row.cupom_estava_reservado, adotar, company, deps);
-
-    let cancelamento = 'sem_antiga';
-    let recriacao = null;
-    if (tardio && !adotar) {
-      recriacao = await recriarRecorrencia(row, company, pagoEm, deps);
-    } else if (antiga) {
-      cancelamento = await cancelarAntigaDaLinha(row, antiga, deps);
-    }
-    if (tardio) {
-      console.error('[BILLING] RECONCILIAR: pagamento ' + payment.id + ' da pendencia ' + row.id + ' (' + cand.status + ') aplicado como pagamento tardio — ' +
-        (viva ? 'assinatura viva adotada' : 'assinatura ja apagada, recorrencia ' + (recriacao && recriacao.ok ? 'recriada' : 'PENDENTE')));
+  if (!adotar) {
+    recriacao = await recriarRecorrencia(row, company, pagoEm, deps);
+  } else if (antiga) {
+    cancelamento = await cancelarAntigaDaLinha(row, antiga, deps);
+  }
+  if (tardio || !adotar) {
+    console.error('[BILLING] RECONCILIAR: pagamento ' + payment.id + ' da pendencia ' + row.id + ' (' + cand.status + ') aplicado — ' +
+      (adotar ? 'assinatura viva adotada' : 'assinatura ja apagada, recorrencia ' + (recriacao && recriacao.ok ? 'recriada' : 'PENDENTE')));
+    // Cartao sem recorrencia ja tem o proprio aviso (uma vez so).
+    if (!(recriacao && recriacao.motivo === 'cartao')) {
       await alertarEquipe({
         titulo: 'Pagamento tardio de troca de plano aplicado',
-        corpo: 'Loja ' + company.id + ': cobranca ' + payment.id + ' paga depois de a pendencia ser ' + cand.status + '. Plano ' + row.plano + ' aplicado; ' +
-          (viva ? 'assinatura viva adotada.' : (recriacao && recriacao.ok ? 'recorrencia recriada.' : 'recorrencia NAO recriada: conferir a assinatura da loja.')),
+        corpo: 'Loja ' + company.id + ': cobranca ' + payment.id + ' paga com a pendencia ' + cand.status + '. Plano ' + row.plano + ' aplicado; ' +
+          (adotar ? 'assinatura viva adotada.' : (recriacao && recriacao.ok ? 'recorrencia recriada.' : 'recorrencia NAO recriada: o job repete; conferir a assinatura da loja.')),
         chave: 'plano-pendente-tardio:' + row.id,
       }, deps);
     }
-
-    return { aplicada: row, tardio, antiga, cancelamento, recriacao };
-  } catch (err) {
-    console.error('[BILLING] RECONCILIAR: promocao da pendencia da loja ' + (company && company.id) +
-      ' (pagamento ' + (payment && payment.id) + ') falhou: ' + err.message);
-    return { erro: true, mensagem: err.message };
   }
+
+  return { aplicada: row, tardio, antiga, cancelamento, recriacao };
 }
 
 // Desconto de varios meses e resgate do cupom: so agora, com o pagamento.
@@ -769,40 +914,87 @@ async function registrarCupomEDesconto(row, reservado, comAssinatura, company, d
   }
 }
 
+const descricaoDaRecriada = (row) => 'Aura — recorrencia retomada (' + row.plano + ')';
+
+// Idempotencia da recriacao: a assinatura que uma tentativa anterior ja criou
+// (o POST passou e a gravacao nao). Mesmo cliente, mesma loja, mesma descricao,
+// ativa, e que nao e a recriada de outra troca. Lanca se a Asaas nao responder.
+async function acharRecriada(row, customerId, deps = {}) {
+  const { db, asaas } = resolver(deps);
+  const lista = await asaas('GET', '/subscriptions?customer=' + encodeURIComponent(customerId) +
+    '&status=ACTIVE&externalReference=' + encodeURIComponent(row.company_id) + '&limit=100');
+  if (!lista || !Array.isArray(lista.data)) throw new Error('lista de assinaturas sem resposta');
+  const usadas = await db.query(
+    `SELECT dados ->> 'recriada_como' AS sub FROM plano_pendencias
+      WHERE company_id = $1 AND id <> $2 AND dados ->> 'recriada_como' IS NOT NULL`,
+    [row.company_id, row.id]
+  );
+  const deOutras = ((usadas && usadas.rows) || []).map((l) => l.sub);
+  return lista.data.find((s) => s && s.id && assinaturaAtiva(s) && s.externalReference === row.company_id &&
+    s.description === descricaoDaRecriada(row) && !deOutras.includes(s.id)) || null;
+}
+
 // A assinatura da pendencia ja foi apagada e o pagamento chegou: a loja
 // precisa terminar com recorrencia no valor do plano pago. Recria com o mesmo
 // valor, proximo vencimento um ciclo a frente do pagamento. Cartao nao da (o
-// token nao fica guardado): vira alerta para a equipe. Falha fica na linha
-// (recriar_pendente) e o job repete.
+// token nao fica guardado): avisa a equipe uma vez e sai da fila. Falha fica
+// na linha (recriar_pendente) e o job repete.
 async function recriarRecorrencia(row, company, pagoEm, deps = {}) {
   const { db, asaas } = resolver(deps);
   try {
     if (row.billing_type !== 'PIX') {
-      await db.query(`UPDATE plano_pendencias SET recriar_pendente = TRUE, ultimo_erro = $2, updated_at = NOW() WHERE id = $1`,
-        [row.id, 'recorrencia do cartao nao pode ser recriada sem o cartao']);
       await alertarEquipe({
         titulo: 'Troca paga sem recorrencia (cartao)',
         corpo: 'Loja ' + row.company_id + ': a cobranca de ' + row.plano + ' foi aprovada depois de a assinatura ser apagada e o cartao nao esta guardado. Criar a recorrencia na Asaas.',
         chave: 'plano-pendente-recriar:' + row.id,
       }, deps);
+      await db.query(
+        `UPDATE plano_pendencias SET recriar_pendente = FALSE, ultimo_erro = $2, proxima_tentativa_em = NULL, updated_at = NOW() WHERE id = $1`,
+        [row.id, 'recorrencia do cartao nao pode ser recriada sem o cartao: equipe avisada']
+      );
       return { ok: false, motivo: 'cartao' };
     }
     const emp = await db.query('SELECT asaas_customer_id, asaas_subscription_id FROM companies WHERE id = $1', [row.company_id]);
     const e = emp && emp.rows && emp.rows[0];
     if (!e || !e.asaas_customer_id) throw new Error('loja sem cliente na Asaas');
-    const proximo = subscriptionDiscount.addMonthsIso(pagoEm || hojeBrt(), 1);
+    const existente = await acharRecriada(row, e.asaas_customer_id, deps);
+
+    // Uma troca mais nova entrou enquanto esta esperava: a recorrencia e a dela.
+    if (await haTrocaMaisNova(row.id, deps)) {
+      if (existente && existente.id !== e.asaas_subscription_id) {
+        await encerrarAssinaturaNova({
+          companyId: row.company_id, subscriptionId: existente.id, plano: row.plano, ciclo: row.ciclo,
+          billingType: row.billing_type, valor: row.valor, motivo: 'recriada_sem_uso',
+        }, deps);
+      }
+      await db.query(`UPDATE plano_pendencias SET recriar_pendente = FALSE, ultimo_erro = $2, updated_at = NOW() WHERE id = $1`,
+        [row.id, 'troca mais nova aplicada: recorrencia nao recriada']);
+      return { ok: false, motivo: 'troca_mais_nova' };
+    }
+
+    let proximo = subscriptionDiscount.addMonthsIso(dataIso(pagoEm) || hojeBrt(), 1);
+    const amanha = new Date(Date.now() - 3 * 3600000 + DIA_MS).toISOString().slice(0, 10);
+    if (proximo < amanha) proximo = amanha; // a Asaas recusa vencimento no passado
     const d = row.dados || {};
-    const corpo = {
+    const nova = existente || await asaas('POST', '/subscriptions', {
       customer: e.asaas_customer_id, billingType: 'PIX', value: row.valor != null ? Number(row.valor) : undefined,
       nextDueDate: proximo, cycle: 'MONTHLY', endDate: d.end_date || undefined,
-      description: 'Aura — recorrencia retomada (' + row.plano + ')', externalReference: row.company_id,
-    };
-    const nova = await asaas('POST', '/subscriptions', corpo);
+      description: descricaoDaRecriada(row), externalReference: row.company_id,
+    });
     const antiga = e.asaas_subscription_id && e.asaas_subscription_id !== nova.id ? e.asaas_subscription_id : null;
-    await db.query(
-      `UPDATE companies SET asaas_subscription_id = $1, next_billing_date = $2::date, updated_at = NOW() WHERE id = $3`,
-      [nova.id, nova.nextDueDate || proximo, row.company_id]
+    const gravou = await db.query(
+      `UPDATE companies SET asaas_subscription_id = $1, next_billing_date = $2::date, updated_at = NOW()
+        WHERE id = $3 AND asaas_subscription_id IS NOT DISTINCT FROM $4::text RETURNING id`,
+      [nova.id, dataIso(nova.nextDueDate) || proximo, row.company_id, e.asaas_subscription_id || null]
     );
+    if (!gravou || !gravou.rows || !gravou.rows.length) {
+      // A assinatura da loja mudou no meio: a recem-criada nao pode ficar cobrando.
+      await encerrarAssinaturaNova({
+        companyId: row.company_id, subscriptionId: nova.id, plano: row.plano, ciclo: row.ciclo,
+        billingType: row.billing_type, valor: row.valor, motivo: 'recriada_sem_uso',
+      }, deps);
+      throw new Error('a assinatura da loja mudou durante a recriacao');
+    }
     await db.query(
       `UPDATE plano_pendencias SET recriar_pendente = FALSE, antiga_subscription_id = $2, ultimo_erro = NULL,
               dados = dados || $3::jsonb, updated_at = NOW() WHERE id = $1`,
@@ -810,7 +1002,7 @@ async function recriarRecorrencia(row, company, pagoEm, deps = {}) {
     );
     if (company && typeof company === 'object') company.asaas_subscription_id = nova.id;
     if (antiga) await cancelarAntigaDaLinha({ ...row, antiga_subscription_id: antiga }, antiga, deps);
-    return { ok: true, assinatura: nova.id };
+    return { ok: true, assinatura: nova.id, adotada: !!existente };
   } catch (err) {
     console.error('[BILLING] RECONCILIAR: recorrencia da loja ' + row.company_id + ' nao recriada: ' + err.message);
     try {
@@ -840,70 +1032,222 @@ async function cancelarAntigaDaLinha(row, antiga, deps = {}) {
   return 'falhou';
 }
 
+// Troca imediata numa instrucao so: grava companies E a linha 'aplicada' /
+// 'troca_imediata', com a assinatura que a loja tinha NAQUELE instante (FOR
+// UPDATE: nao a lida no comeco do /subscribe). A linha existe antes do DELETE
+// da antiga, entao a vencida dela ja nao conta como atraso quando o webhook da
+// cobranca chega no meio, e a promocao de um Pix mais velho ve a troca.
+const TROCA_IMEDIATA_SQL = `
+  WITH atual AS (
+    SELECT c.id, c.asaas_subscription_id AS antes FROM companies c WHERE c.id = $1 FOR UPDATE
+  ), emp AS (
+    UPDATE companies c
+       SET plan = $2::text::plan_type, billing_cycle = $3, billing_status = $4,
+           asaas_subscription_id = COALESCE($5::text, c.asaas_subscription_id),
+           asaas_pending_payment_id = CASE WHEN $6::boolean THEN $7::text ELSE c.asaas_pending_payment_id END,
+           last_payment_date = COALESCE($8::date, c.last_payment_date),
+           next_billing_date = COALESCE($9::date, c.next_billing_date),
+           trial_ends_at = COALESCE($10::date, c.trial_ends_at), updated_at = NOW()
+      FROM atual
+     WHERE c.id = atual.id
+    RETURNING c.id
+  ), linha AS (
+    INSERT INTO plano_pendencias
+      (company_id, status, plano, ciclo, billing_type, valor, asaas_subscription_id, asaas_payment_id,
+       proximo_vencimento, expira_em, antiga_subscription_id, motivo, aplicada_em, encerrada_em,
+       proxima_tentativa_em, dados)
+    SELECT atual.id, 'aplicada', $2::text, $11::text, $12::text, $13::numeric,
+           COALESCE($5::text, atual.antes, 'sem_assinatura'), $14::text, $9::date, NOW(),
+           CASE WHEN $5::text IS NOT NULL THEN NULLIF(atual.antes, $5::text) END,
+           'troca_imediata', NOW(), NOW(),
+           CASE WHEN $5::text IS NOT NULL AND atual.antes IS NOT NULL THEN NOW() + INTERVAL '5 minutes' END, $15::jsonb
+      FROM atual JOIN emp ON emp.id = atual.id
+    RETURNING *
+  )
+  SELECT * FROM linha`;
+
 /**
- * Trocas imediatas (cartao aprovado, cupom de dias gratis): a nova ja existe e
- * ja foi gravada em companies; agora cancela a antiga. Se a Asaas recusar, a
- * troca vale e fica uma linha 'aplicada' para o job repetir.
- * @returns {Promise<'ok'|'falhou'|'sem_antiga'>}
+ * Trocas imediatas (cartao aprovado, cupom de dias gratis): grava a empresa e a
+ * linha. `subscriptionId` nulo = cartao capturado sem recorrencia nova (a
+ * assinatura da loja segue a mesma). Lanca se nada foi gravado.
+ * @returns {Promise<object>} a linha (antiga_subscription_id = a cancelar)
  */
-async function cancelarAntigaAposTroca({ companyId, antigaId, novaId, plano, ciclo, billingType, valor }, deps = {}) {
+async function aplicarTrocaImediata(t, deps = {}) {
   const { db } = resolver(deps);
-  if (!antigaId || antigaId === novaId) return 'sem_antiga';
-  const r = await cancelarNaAsaas(antigaId, { companyId }, deps);
-  if (r.ok) return 'ok';
-  console.error('[BILLING] RECONCILIAR: plano novo valendo, mas a assinatura antiga ' + antigaId + ' da loja ' + companyId +
-    ' nao foi cancelada na Asaas: ' + r.erro + ' — o job repete; ate la as duas cobram');
-  try {
-    await db.query(
-      `INSERT INTO plano_pendencias
-         (company_id, status, plano, ciclo, billing_type, valor, asaas_subscription_id, expira_em,
-          antiga_subscription_id, motivo, aplicada_em, encerrada_em, tentativas, ultimo_erro, proxima_tentativa_em)
-       VALUES ($1, 'aplicada', $2, $3, $4, $5, $6, NOW(), $7, 'troca_imediata', NOW(), NOW(), 1, $8, NOW() + INTERVAL '5 minutes')`,
-      [companyId, plano, ciclo, billingType, valor != null ? valor : null, novaId, antigaId, r.erro]
-    );
-  } catch (err) {
-    console.error('[BILLING] RECONCILIAR: cancelamento da antiga ' + antigaId + ' nao ficou registrado para repeticao: ' + err.message);
-  }
-  return 'falhou';
+  const r = await db.query(TROCA_IMEDIATA_SQL, [
+    t.companyId, t.plano, t.ciclo, t.billingStatus, t.subscriptionId || null,
+    t.pendingPaymentId !== undefined, t.pendingPaymentId || null, t.pagoEm || null, t.proximoVencimento || null,
+    t.trialAte || null, t.ciclo, t.billingType, t.valor != null ? t.valor : null, t.paymentId || null,
+    JSON.stringify({ status_da_troca: t.billingStatus, trial_ate: t.trialAte || null }),
+  ]);
+  const linha = r && r.rows && r.rows[0];
+  if (!linha) throw new Error('a troca nao foi gravada na empresa');
+  return linha;
 }
 
-// ── fora do webhook (job, substituicao) ─────────────────────────
+/**
+ * Depois da troca imediata gravada: cancela a antiga (a linha ja esta na fila
+ * do job se a Asaas recusar) e recompoe status e vencimento, que um webhook
+ * entregue no meio pode ter escrito pela assinatura antiga. Nunca lanca.
+ * @returns {Promise<'ok'|'falhou'|'sem_antiga'>}
+ */
+async function concluirTrocaImediata(linha, deps = {}) {
+  const antiga = linha && linha.antiga_subscription_id;
+  let r = 'sem_antiga';
+  try {
+    if (antiga) r = await cancelarAntigaDaLinha(linha, antiga, deps);
+    if (linha) await recomporStatusDaLoja(linha.company_id, deps, linha);
+  } catch (err) {
+    console.error('[BILLING] RECONCILIAR: troca imediata ' + (linha && linha.id) + ' gravada, conclusao falhou: ' + err.message);
+  }
+  return r;
+}
+
+// ── fora do webhook (job, substituicao, /subscribe) ─────────────
+
+// O que o webhook libera com o pagamento: status, data, filiais, acessos e o
+// WhatsApp (mesmo gancho). Idempotente. Outra vencida de verdade no espelho
+// mantem a loja em atraso, como no webhook.
+async function liberarDepoisDoPagamento(company, row, real, deps = {}) {
+  const { db, asaas } = resolver(deps);
+  const data = dataDoPagamento(real) || hojeBrt();
+  let vencida = null;
+  try {
+    const ign = await ignoradasDaEmpresa(company.id, deps);
+    const v = await db.query(
+      `SELECT to_char(MIN(o.due_date), 'YYYY-MM-DD') AS venc FROM assinatura_cobrancas o
+        WHERE o.company_id = $1 AND o.status = 'OVERDUE' AND o.asaas_payment_id <> $2
+          AND (o.asaas_subscription_id IS NULL OR o.asaas_subscription_id <> ALL($3::text[]))
+          AND o.asaas_payment_id <> ALL($4::text[])`,
+      [company.id, String(real.id), ign.subs, ign.pays]
+    );
+    vencida = (v && v.rows && v.rows[0] && v.rows[0].venc) || null;
+  } catch (err) {
+    if (!err || (err.code !== '42P01' && err.code !== '42703')) throw err;
+  }
+  // Dois passos: o trigger da 393 age sobre last_payment_date (soma o ciclo e
+  // marca 'active'); status e vencimento certos vem depois, sem tocar nela.
+  await db.query(
+    `UPDATE companies SET last_payment_date = GREATEST($2::date, last_payment_date), updated_at = NOW() WHERE id = $1`,
+    [company.id, data]
+  );
+  const sub = company.asaas_subscription_id || null;
+  const proximo = await proximoVencimento(asaas, sub);
+  let nextDue = proximo ? proximo.data : null;
+  if (!nextDue && row.billing_type === 'CREDIT_CARD') nextDue = dataIso(row.proximo_vencimento); // ja e o mes seguinte
+  if (vencida && (!nextDue || vencida < nextDue)) nextDue = vencida;
+  const status = vencida ? 'overdue' : 'active';
+  await db.query(
+    `UPDATE companies SET billing_status = $2, next_billing_date = COALESCE($3::date, next_billing_date), updated_at = NOW() WHERE id = $1`,
+    [company.id, status, nextDue]
+  );
+  if (company.is_primary) {
+    await db.query(
+      `UPDATE companies SET billing_status = $2, updated_at = NOW()
+        WHERE billing_owner_company_id = $1 AND id <> $1 AND is_active = true`,
+      [company.id, status]
+    );
+  }
+  await acessosPendentes.aplicarPendenciaDoPagamento({ companyId: company.id, payment: real }, deps.db ? { db: deps.db } : {});
+  try {
+    await require('./waEssencial').aoConfirmarPagamento(db, company.id);
+  } catch (err) {
+    console.error('[planoPendente] acordar WhatsApp falhou: ' + String((err && err.message) || err).slice(0, 120));
+  }
+}
 
 /**
  * Promove uma pendencia cuja cobranca a Asaas diz que esta paga sem o webhook
- * ter chegado (ou sem ter dado certo). Alem de plano/assinatura, ativa a loja:
- * billing_status 'active' e last_payment_date (o trigger 393 soma o ciclo).
+ * ter chegado (ou sem ter dado certo) e libera o que o webhook libera. A marca
+ * entra antes e so sai quando tudo foi feito: queda no meio = o job repete.
  */
 async function promoverForaDoWebhook(row, real, deps = {}) {
   const { db } = resolver(deps);
   const emp = await db.query('SELECT id, asaas_subscription_id, is_primary FROM companies WHERE id = $1', [row.company_id]);
   const company = emp && emp.rows && emp.rows[0];
   if (!company) return null;
-  const r = await promover({ company, payment: real }, deps);
-  if (!r || r.erro || r.sobreposto) return r;
-  const data = dataDoPagamento(real) || hojeBrt();
-  await db.query(
-    `UPDATE companies SET billing_status = 'active', last_payment_date = GREATEST($2::date, last_payment_date), updated_at = NOW() WHERE id = $1`,
-    [company.id, data]
-  );
-  if (company.is_primary) {
-    await db.query(
-      `UPDATE companies SET billing_status = 'active', updated_at = NOW()
-        WHERE billing_owner_company_id = $1 AND id <> $1 AND is_active = true`,
-      [company.id]
-    );
+  await marcarPromocaoPendente(row, real && real.id, deps);
+  let r = null;
+  if (PROMOVIVEIS.includes(row.status)) {
+    r = await promover({ company, payment: real, linha: row }, deps);
+    if (r && r.erro) {
+      await marcarFalha(row, r.mensagem, 'Troca paga e nao aplicada', deps);
+      return r;
+    }
+    if (r && r.sobreposto) return r;
   }
-  return r;
+  if (!r) {
+    // Ja aplicada por outra entrega: so libera, a menos que seja a sobreposta.
+    const l = await db.query('SELECT status, motivo FROM plano_pendencias WHERE id = $1', [row.id]);
+    const atual = l && l.rows && l.rows[0];
+    if (!atual || atual.status !== 'aplicada' || /^pago_tardio_sobreposto/.test(atual.motivo || '')) {
+      await limparMarcaDePromocao(row.id, deps);
+      return null;
+    }
+    const re = await db.query('SELECT asaas_subscription_id FROM companies WHERE id = $1', [company.id]);
+    company.asaas_subscription_id = (re && re.rows && re.rows[0] && re.rows[0].asaas_subscription_id) || null;
+  }
+  try {
+    await liberarDepoisDoPagamento(company, row, real, deps);
+    await limparMarcaDePromocao(row.id, deps);
+  } catch (err) {
+    console.error('[BILLING] RECONCILIAR: troca ' + row.id + ' aplicada, liberacao falhou: ' + err.message + ' — o job repete');
+    await marcarFalha(row, 'liberacao: ' + err.message, 'Troca paga aplicada, acesso nao liberado', deps);
+    return { erro: true, mensagem: err.message, aplicada: (r && r.aplicada) || row };
+  }
+  return r || { aplicada: row, jaAplicada: true };
+}
+
+/**
+ * /subscribe, ANTES de cobrar ou criar qualquer coisa: a troca pendente da loja
+ * (ou uma paga que ficou por promover) ja foi paga e o webhook nao chegou?
+ * Promove e quem chama responde isso, sem cobrar de novo.
+ * @returns {Promise<null | { indisponivel: true } | { erro: true, linha } | { aplicada }>}
+ */
+async function promoverSePaga(companyId, deps = {}) {
+  const { db } = resolver(deps);
+  const r = await db.query(
+    `SELECT * FROM plano_pendencias
+      WHERE company_id = $1 AND status IN ('pendente', 'substituida', 'expirada')
+        AND (status = 'pendente' OR promocao_pendente_em IS NOT NULL)
+      ORDER BY created_at DESC LIMIT 5`,
+    [companyId]
+  );
+  for (const row of (r && r.rows) || []) {
+    const pid = row.promocao_payment_id || row.asaas_payment_id;
+    if (!pid) continue;
+    const c = await lerCobranca(pid, deps);
+    if (c.erro) return { indisponivel: true };
+    if (!c.status || !PAGOS.includes(c.status)) continue;
+    const p = await promoverForaDoWebhook(row, c.real, deps);
+    if (p && p.sobreposto) continue;
+    if (p && p.erro && !p.aplicada) return { erro: true, linha: row };
+    return { aplicada: (p && p.aplicada) || row };
+  }
+  return null;
 }
 
 // Depois de a antiga ser cancelada, a loja que estava em atraso por causa
-// dela volta a 'active' (so se nada mais esta vencido no espelho).
-async function recomporStatusDaLoja(companyId, deps = {}) {
+// dela volta ao status da troca (so se nada mais esta vencido no espelho), e o
+// vencimento que sobrou da antiga da lugar ao da assinatura nova. `linha` = a
+// troca aplicada.
+async function recomporStatusDaLoja(companyId, deps = {}, linha = null) {
   const { db } = resolver(deps);
   try {
+    const hoje = hojeBrt();
+    const prox = linha ? dataIso(linha.proximo_vencimento) : null;
+    if (prox && prox >= hoje && linha.asaas_subscription_id) {
+      await db.query(
+        `UPDATE companies SET next_billing_date = $2::date, updated_at = NOW()
+          WHERE id = $1 AND asaas_subscription_id = $3 AND (next_billing_date IS NULL OR next_billing_date < $2::date)`,
+        [companyId, prox, linha.asaas_subscription_id]
+      );
+    }
+    const d = (linha && linha.dados) || {};
+    const alvo = d.status_da_troca === 'trial' && d.trial_ate && d.trial_ate >= hoje ? 'trial' : 'active';
     const ign = await ignoradasDaEmpresa(companyId, deps);
     const r = await db.query(
-      `UPDATE companies c SET billing_status = 'active', updated_at = NOW()
+      `UPDATE companies c SET billing_status = $4, updated_at = NOW()
         WHERE c.id = $1 AND c.billing_status = 'overdue'
           AND NOT EXISTS (
             SELECT 1 FROM assinatura_cobrancas o
@@ -911,13 +1255,16 @@ async function recomporStatusDaLoja(companyId, deps = {}) {
                AND (o.asaas_subscription_id IS NULL OR o.asaas_subscription_id <> ALL($2::text[]))
                AND o.asaas_payment_id <> ALL($3::text[]))
         RETURNING c.id, c.is_primary`,
-      [companyId, ign.subs, ign.pays]
+      [companyId, ign.subs, ign.pays, alvo]
     );
     const l = r && r.rows && r.rows[0];
-    if (l && l.is_primary) {
+    if (alvo === 'active') {
+      // As filiais seguem a primaria: um atraso propagado no meio da troca sai.
       await db.query(
-        `UPDATE companies SET billing_status = 'active', updated_at = NOW()
-          WHERE billing_owner_company_id = $1 AND id <> $1 AND is_active = true AND billing_status = 'overdue'`,
+        `UPDATE companies f SET billing_status = 'active', updated_at = NOW()
+           FROM companies c
+          WHERE c.id = $1 AND c.is_primary AND c.billing_status = 'active'
+            AND f.billing_owner_company_id = c.id AND f.id <> c.id AND f.is_active = true AND f.billing_status = 'overdue'`,
         [companyId]
       );
     }
@@ -932,7 +1279,7 @@ async function recomporStatusDaLoja(companyId, deps = {}) {
 
 async function manutencao({ agora = new Date() } = {}, deps = {}) {
   const { db } = resolver(deps);
-  const resumo = { expiradas: 0, promovidasPeloJob: 0, pagasSemWebhook: 0, mortasEncerradas: 0, antigasCanceladas: 0, recorrenciasRecriadas: 0, falhas: 0 };
+  const resumo = { expiradas: 0, promovidasPeloJob: 0, pagasSemWebhook: 0, semRecorrencia: 0, mortasEncerradas: 0, antigasCanceladas: 0, recorrenciasRecriadas: 0, falhas: 0 };
   const agoraIso = agora.toISOString();
 
   // 1. Pendentes: paga na Asaas e nao aplicada = promove; passou do prazo sem pagar = expira.
@@ -940,7 +1287,7 @@ async function manutencao({ agora = new Date() } = {}, deps = {}) {
     const visto = new Date(agora.getTime() - ESPERA_MINIMA_DO_JOB_MS).toISOString();
     const corte = agora.getTime() - FOLGA_EXPIRACAO_MS;
     const { rows } = await db.query(
-      `SELECT * FROM plano_pendencias WHERE status = 'pendente' AND created_at < $1 ORDER BY created_at LIMIT 50`,
+      `SELECT * FROM plano_pendencias WHERE status = 'pendente' AND promocao_pendente_em IS NULL AND created_at < $1 ORDER BY created_at LIMIT 50`,
       [visto]
     );
     for (const row of rows || []) {
@@ -967,11 +1314,44 @@ async function manutencao({ agora = new Date() } = {}, deps = {}) {
     else return resumo;
   }
 
+  // 1b. Pagas que a promocao nao conseguiu gravar (ou gravou e nao liberou):
+  // pendente, substituida ou expirada, pela marca que o webhook deixou.
+  try {
+    const { rows } = await db.query(
+      `SELECT * FROM plano_pendencias
+        WHERE promocao_pendente_em IS NOT NULL
+          AND (proxima_tentativa_em IS NULL OR proxima_tentativa_em <= $1)
+        ORDER BY updated_at LIMIT 50`,
+      [agoraIso]
+    );
+    for (const row of rows || []) {
+      try {
+        const c = await lerCobranca(row.promocao_payment_id || row.asaas_payment_id, deps);
+        if (c.erro) { resumo.falhas += 1; continue; }
+        if (c.status && PAGOS.includes(c.status)) {
+          const r = await promoverForaDoWebhook(row, c.real, deps);
+          if (r && !r.erro) resumo.promovidasPeloJob += 1; else { resumo.pagasSemWebhook += 1; resumo.falhas += 1; }
+          continue;
+        }
+        if (c.status && EM_ANALISE.includes(c.status)) continue;
+        // Estornada, apagada ou de volta a pendente: nao ha o que promover.
+        await limparMarcaDePromocao(row.id, deps);
+      } catch (err) {
+        resumo.falhas += 1;
+        console.error('[planoPendente] repeticao da promocao ' + row.id + ': ' + err.message);
+      }
+    }
+  } catch (err) {
+    resumo.falhas += 1;
+    console.error('[planoPendente] manutencao (promocoes): ' + (err && err.message));
+  }
+
   // 2. Assinaturas de pendencias mortas ainda vivas na Asaas (espera crescente, sem teto).
   try {
     const { rows } = await db.query(
       `SELECT * FROM plano_pendencias
         WHERE status IN ('expirada', 'substituida') AND subscription_ended_at IS NULL
+          AND promocao_pendente_em IS NULL
           AND (proxima_tentativa_em IS NULL OR proxima_tentativa_em <= $1)
         ORDER BY updated_at LIMIT 50`,
       [agoraIso]
@@ -987,6 +1367,14 @@ async function manutencao({ agora = new Date() } = {}, deps = {}) {
 
   // 3. Antiga que o cancelamento recusou depois de o plano novo valer (sem teto).
   try {
+    // A antiga que voltou a ser a assinatura da loja nao e mais antiga: a
+    // vencida dela volta a contar e ela nunca e cancelada.
+    await db.query(
+      `UPDATE plano_pendencias p
+          SET antiga_subscription_id = NULL, ultimo_erro = 'a antiga voltou a ser a assinatura da loja', updated_at = NOW()
+         FROM companies c
+        WHERE c.id = p.company_id AND p.status = 'aplicada' AND p.antiga_subscription_id = c.asaas_subscription_id`
+    );
     const { rows } = await db.query(
       `SELECT p.*, c.asaas_subscription_id AS atual
          FROM plano_pendencias p JOIN companies c ON c.id = p.company_id
@@ -998,14 +1386,11 @@ async function manutencao({ agora = new Date() } = {}, deps = {}) {
     );
     for (const row of rows || []) {
       // Nunca cancela a assinatura que a loja usa hoje.
-      if (row.atual && row.atual === row.antiga_subscription_id) {
-        await db.query(`UPDATE plano_pendencias SET antiga_cancelada_em = NOW(), ultimo_erro = 'antiga e a atual: nada a cancelar', updated_at = NOW() WHERE id = $1`, [row.id]);
-        continue;
-      }
+      if (row.atual && row.atual === row.antiga_subscription_id) continue;
       const r = await cancelarAntigaDaLinha(row, row.antiga_subscription_id, deps);
       if (r === 'ok') {
         resumo.antigasCanceladas += 1;
-        await recomporStatusDaLoja(row.company_id, deps);
+        await recomporStatusDaLoja(row.company_id, deps, row);
       } else resumo.falhas += 1;
     }
   } catch (err) {
@@ -1013,18 +1398,21 @@ async function manutencao({ agora = new Date() } = {}, deps = {}) {
     console.error('[planoPendente] manutencao (antigas): ' + (err && err.message));
   }
 
-  // 4. Troca paga cuja recorrencia ainda nao foi recriada (Pix).
+  // 4. Troca paga cuja recorrencia ainda nao foi recriada. Pix: recria. Cartao:
+  // nao ha token guardado; recriarRecorrencia avisa a equipe e tira da fila.
   try {
     const { rows } = await db.query(
       `SELECT * FROM plano_pendencias
-        WHERE status = 'aplicada' AND recriar_pendente = TRUE AND billing_type = 'PIX'
+        WHERE status = 'aplicada' AND recriar_pendente = TRUE
           AND (proxima_tentativa_em IS NULL OR proxima_tentativa_em <= $1)
         ORDER BY updated_at LIMIT 20`,
       [agoraIso]
     );
     for (const row of rows || []) {
-      const r = await recriarRecorrencia(row, { id: row.company_id }, row.pago_em ? String(row.pago_em).slice(0, 10) : null, deps);
-      if (r && r.ok) resumo.recorrenciasRecriadas += 1; else resumo.falhas += 1;
+      const r = await recriarRecorrencia(row, { id: row.company_id }, dataIso(row.pago_em), deps);
+      if (r && r.ok) resumo.recorrenciasRecriadas += 1;
+      else if (r && r.motivo) resumo.semRecorrencia += 1;
+      else resumo.falhas += 1;
     }
   } catch (err) {
     if (!err || (err.code !== '42P01' && err.code !== '42703')) { resumo.falhas += 1; console.error('[planoPendente] manutencao (recorrencia): ' + (err && err.message)); }
@@ -1052,9 +1440,13 @@ module.exports = {
   encerrarPendenteDaEmpresa,
   promover,
   promoverForaDoWebhook,
-  cancelarAntigaAposTroca,
+  promoverSePaga,
+  marcarPromocaoPendente,
+  aplicarTrocaImediata,
+  concluirTrocaImediata,
   recomporStatusDaLoja,
   manutencao,
   jaNaoExiste,
+  dataIso,
   marcarFalhaParaTeste: marcarFalha,
 };

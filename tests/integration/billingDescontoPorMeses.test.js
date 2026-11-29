@@ -65,6 +65,10 @@ function arrangeDb({ company = companyRow(), coupon = couponRow(), tableMissing 
     }
     if (s.includes('FROM subscription_discounts WHERE company_id')) return { rows: discountRow ? [discountRow] : [] };
     if (s.includes('INSERT INTO subscription_discounts')) return { rows: [{ id: 'd1' }] };
+    if (s.includes('WITH atual AS (')) { // E3: troca imediata (empresa e linha juntas)
+      return { rows: [{ id: 'pend-t', company_id: params[0], status: 'aplicada', motivo: 'troca_imediata', plano: params[1],
+        asaas_subscription_id: params[4], antiga_subscription_id: company.asaas_subscription_id || null, dados: {} }], rowCount: 1 };
+    }
     if (s.includes('INSERT INTO plano_pendencias')) {
       return { rows: [{ id: 'pend-1', status: 'pendente', plano: params[1], ciclo: params[2], billing_type: params[3],
         asaas_subscription_id: params[5], asaas_payment_id: params[6], expira_em: params[8], dados: JSON.parse(params[13]) }], rowCount: 1 };

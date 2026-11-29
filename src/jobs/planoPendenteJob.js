@@ -2,6 +2,8 @@
 // Troca de plano pendente (E3; services/planoPendente.js).
 //
 // A cada 10 minutos:
+//   0. promove e libera a troca paga que o webhook nao conseguiu gravar
+//      (plano_pendencias.promocao_pendente_em), seja qual for o estado;
 //   1. expira a pendencia cujo Pix venceu sem pagar e o evento da Asaas nao
 //      chegou (a Asaas e consultada antes: cobranca paga nunca expira);
 //   2. encerra na Asaas a assinatura de pendencia morta (substituida ou
@@ -31,7 +33,7 @@ async function runOnce(agora = new Date(), deps = {}) {
   _running = true;
   try {
     const resumo = await planoPendente.manutencao({ agora }, deps);
-    const mexeu = resumo.expiradas || resumo.pagasSemWebhook || resumo.mortasEncerradas || resumo.antigasCanceladas || resumo.falhas;
+    const mexeu = resumo.expiradas || resumo.promovidasPeloJob || resumo.recorrenciasRecriadas || resumo.pagasSemWebhook || resumo.mortasEncerradas || resumo.antigasCanceladas || resumo.falhas;
     if (mexeu) console.log('[planoPendente] ' + JSON.stringify(resumo));
     return resumo;
   } catch (e) {

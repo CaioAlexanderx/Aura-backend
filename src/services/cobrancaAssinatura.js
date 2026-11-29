@@ -137,10 +137,14 @@ async function datasDoAtraso({ db, companyId, billingStatus, now = Date.now() })
           WHERE c.id = $1 AND o.status = 'OVERDUE'
             AND NOT EXISTS (
               SELECT 1 FROM plano_pendencias pp
+                JOIN companies pg ON pg.id = pp.company_id
                WHERE pp.company_id = o.company_id
                  AND ((pp.status IN ('expirada', 'substituida')
-                       AND (pp.asaas_subscription_id = o.asaas_subscription_id OR pp.asaas_payment_id = o.asaas_payment_id))
-                   OR (pp.status = 'aplicada' AND pp.antiga_subscription_id = o.asaas_subscription_id)))`,
+                       AND (pp.asaas_payment_id = o.asaas_payment_id
+                            OR (pp.asaas_subscription_id = o.asaas_subscription_id
+                                AND o.asaas_subscription_id IS DISTINCT FROM pg.asaas_subscription_id)))
+                   OR (pp.status = 'aplicada' AND pp.antiga_subscription_id = o.asaas_subscription_id
+                       AND o.asaas_subscription_id IS DISTINCT FROM pg.asaas_subscription_id)))`,
         [companyId]
       );
       desde = (r && r.rows && r.rows[0] && r.rows[0].desde) || null;

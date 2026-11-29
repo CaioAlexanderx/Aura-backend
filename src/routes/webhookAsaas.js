@@ -639,11 +639,13 @@ router.post('/', async function(req, res) {
     if (!isNeutral && (isPaid || newStatus === 'overdue')) {
       var cobrancaDaTroca = await planoPendente.acharDaCobranca(company.id, payment);
       if (cobrancaDaTroca && isPaid) {
-        trocaDePlano = await planoPendente.promover({ company: company, payment: payment });
+        trocaDePlano = await planoPendente.promover({ company: company, payment: payment, linha: cobrancaDaTroca });
         // A troca nao foi gravada: nada de 'active' com plano velho e nada de
-        // log de deduplicacao. 500 faz a Asaas reenviar; o job tambem promove.
+        // log de deduplicacao. 200 (erro em fila interrompe a integracao na
+        // Asaas); a linha fica marcada e o job promove e libera a loja.
         if (trocaDePlano && trocaDePlano.erro) {
-          return res.status(500).json({ received: true, error: true, plan_change_failed: true });
+          await planoPendente.marcarPromocaoPendente(cobrancaDaTroca, payment.id);
+          return res.status(200).json({ received: true, handled: false, plan_change_pending: true });
         }
       } else if (cobrancaDaTroca) {
         await planoPendente.encerrarSeVencida(cobrancaDaTroca, 'nao_pago', undefined, { pagamento: payment });
@@ -685,9 +687,7 @@ router.post('/', async function(req, res) {
     // que entrou e fica registrado, mas nao diz nada sobre a situacao de HOJE.
     // Nao muda billing_status (uma loja 'overdue' continua 'overdue') nem
     // propaga para as filiais. Pagamento novo ou loja sem data: fluxo normal.
-    // E3: pagamento sem paymentDate (cartao, ainda em confirmacao): usa a data da confirmacao.
-    var paymentDateEfetiva = payment.paymentDate || payment.confirmedDate || payment.clientPaymentDate || null;
-    var dataPagamento = paymentDateEfetiva ? String(paymentDateEfetiva).slice(0, 10) : null;
+    var dataPagamento = payment.paymentDate ? String(payment.paymentDate).slice(0, 10) : null;
     var ultimoPagamento = null;
     if (isPaid && dataPagamento) {
       var ult = await db.query('SELECT last_payment_date::text AS last_payment_text FROM companies WHERE id = $1', [company.id]);
@@ -760,7 +760,7 @@ router.post('/', async function(req, res) {
               next_billing_date = COALESCE($4, next_billing_date),
               updated_at        = NOW()
         WHERE id = $5`,
-      [newStatus, isPaid, paymentDateEfetiva, nextDue, company.id]
+      [newStatus, isPaid, payment.paymentDate || null, nextDue, company.id]
     );
 
     // Segundo UPDATE, so com a data da Asaas e sem tocar em last_payment_date
@@ -826,7 +826,7 @@ router.post('/', async function(req, res) {
       next_billing_date: nextDue,
       propagated_to_children: propagated,
     };
-    if (trocaDePlano) corpo.plan_change_applied = trocaDePlano.aplicada.plano;
+    if (trocaDePlano && !trocaDePlano.sobreposto) corpo.plan_change_applied = trocaDePlano.aplicada.plano;
     if (acessosLiberados && acessosLiberados.aplicado) {
       corpo.extra_seats_applied = acessosLiberados.extra_seats_granted;
     }

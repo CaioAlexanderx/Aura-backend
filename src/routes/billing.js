@@ -308,6 +308,8 @@ const MSG_PIX_INDISPONIVEL =
 const MSG_TROCA_FALHOU =
   'Não foi possível concluir a troca de plano agora. Nada mudou na sua assinatura; tente de novo em instantes.';
 
+const nomeDoPlano = (p) => (PLANS[p] && PLANS[p].name) || p;
+
 function addDaysIso(days) {
   const d = new Date();
   d.setDate(d.getDate() + days);
@@ -875,6 +877,33 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
       });
     }
 
+    // E3: ANTES de cobrar ou criar qualquer coisa (Pix, cartao ou dias gratis):
+    // a troca pendente desta loja ja foi paga e o webhook nao chegou? Promove e
+    // responde isso; nunca cobra de novo. Sem resposta da Asaas, nao arrisca.
+    const jaPaga = await planoPendente.promoverSePaga(company.id);
+    if (jaPaga && jaPaga.indisponivel) {
+      return res.status(502).json({ error: MSG_TROCA_FALHOU, stage: 'pending_check' });
+    }
+    if (jaPaga && jaPaga.erro) {
+      return res.status(202).json({
+        already_paid: true, confirmed: false, pending: true, charged_now: 0,
+        pending_change: planoPendente.descreverPendencia(jaPaga.linha),
+        payment_id: jaPaga.linha.asaas_payment_id, subscription_id: jaPaga.linha.asaas_subscription_id,
+        message: 'Já recebemos o pagamento da sua troca de plano e estamos confirmando. Não é preciso pagar de novo.',
+      });
+    }
+    if (jaPaga) {
+      const paga = jaPaga.aplicada;
+      console.log('[BILLING] Troca pendente ' + paga.id + ' ja estava paga — company=' + company.id + ', promovida sem nova cobranca');
+      return res.status(200).json({
+        already_paid: true, confirmed: true, charged_now: 0,
+        plan: paga.plano, cycle: paga.ciclo, billing_type: paga.billing_type, plan_change_applied: paga.plano,
+        payment_id: paga.asaas_payment_id, subscription_id: paga.asaas_subscription_id,
+        message: 'O pagamento do plano ' + nomeDoPlano(paga.plano) + ' já foi confirmado e ele está ativo. ' +
+          'Nada foi cobrado agora; para trocar de plano, é só escolher de novo.',
+      });
+    }
+
     const { rows: users } = await db.query('SELECT * FROM users WHERE id=$1', [req.user.id]);
     const user = users[0];
 
@@ -1026,12 +1055,12 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
       const subscription = await asaas('POST', '/subscriptions', subscriptionBody);
       novaNoAr = { companyId: company.id, id: subscription.id, plan, cycle, billingType: 'CREDIT_CARD', valor: value };
 
-      await db.query(
-        `UPDATE companies SET plan=$1, asaas_subscription_id=$2, billing_status='trial',
-           billing_cycle=$3, trial_ends_at=$4, next_billing_date=$5, updated_at=NOW()
-         WHERE id=$6`,
-        [plan, subscription.id, cycle, trialEndsStr, subscription.nextDueDate || trialEndsStr, company.id]
-      );
+      // Empresa e linha 'troca_imediata' (com a antiga) juntas, antes do DELETE.
+      const troca = await planoPendente.aplicarTrocaImediata({
+        companyId: company.id, plano: plan, ciclo: cycle, billingType: 'CREDIT_CARD', valor: value,
+        billingStatus: 'trial', subscriptionId: subscription.id, trialAte: trialEndsStr,
+        proximoVencimento: subscription.nextDueDate || trialEndsStr,
+      });
       novaNoAr = null; trocaAmarrada = true;
       await planoPendente.encerrarPendenteDaEmpresa(company.id, 'trocada');
       // E3: a nova existe e esta gravada; so agora a antiga perde o desconto e e cancelada.
@@ -1059,10 +1088,7 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
       });
       reservedCouponId = null; // resgate concluido — nao liberar
 
-      await planoPendente.cancelarAntigaAposTroca({
-        companyId: company.id, antigaId: company.asaas_subscription_id, novaId: subscription.id,
-        plano: plan, ciclo: cycle, billingType: 'CREDIT_CARD', valor: value,
-      });
+      await planoPendente.concluirTrocaImediata(troca);
 
       return res.status(201).json({
         subscription_id: subscription.id,
@@ -1179,15 +1205,19 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
           if (reservedCouponId) { await releaseCoupon(reservedCouponId); reservedCouponId = null; }
           return res.status(502).json({ error: MSG_TROCA_FALHOU, stage: 'subscription' });
         }
-        // Paga e sem recorrencia nova: o dinheiro entrou, o plano vale e a
-        // assinatura que a loja tinha segue viva (nao e cancelada: sem ela nao
+        // Paga e sem recorrencia nova: o dinheiro entrou, o plano vale (com
+        // linha, para um Pix mais velho nao sobrescrever) e a assinatura que a
+        // loja tinha segue viva (nao e cancelada: sem ela nao
         // restaria cobranca nenhuma). Reconciliacao manual.
-        await db.query(
-          `UPDATE companies SET plan=$1, asaas_pending_payment_id=$2, billing_status=$3,
-             billing_cycle=$4, last_payment_date=$5, updated_at=NOW() WHERE id=$6`,
-          [plan, firstPayment.id, isPaid ? 'active' : 'pending', cycle,
-           isPaid ? todayStr : null, company.id]
-        );
+        // Se nem isto gravar: PAGAMENTO_RECEBIDO (catch), nunca um erro que convide a pagar de novo.
+        recuperarCartaoPago = async () => { throw new Error('cartao capturado sem assinatura nova: ' + firstPayment.id); };
+        await planoPendente.aplicarTrocaImediata({
+          companyId: company.id, plano: plan, ciclo: cycle, billingType: 'CREDIT_CARD', valor: value,
+          billingStatus: 'active', subscriptionId: null, paymentId: firstPayment.id,
+          pendingPaymentId: firstPayment.id, pagoEm: todayStr,
+        });
+        recuperarCartaoPago = null; trocaAmarrada = true;
+        await planoPendente.encerrarPendenteDaEmpresa(company.id, 'trocada');
         // p-106: sem assinatura, a pendencia fica presa a 1a cobranca (avulsa).
         await registrarPendencia(company, acessos, { paymentId: firstPayment.id });
         // O cupom FOI usado (a cobranca com desconto passou) — registra e nao libera.
@@ -1207,7 +1237,7 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
           });
           reservedCouponId = null;
         }
-        return res.status(isPaid ? 201 : 202).json({
+        return res.status(201).json({
           payment_id: firstPayment.id,
           subscription_id: null,
           payment_status: firstPayment.status,
@@ -1310,12 +1340,13 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
         });
       }
 
-      await db.query(
-        `UPDATE companies SET plan=$1, asaas_subscription_id=$2, billing_status=$3,
-           billing_cycle=$4, asaas_pending_payment_id=$5, last_payment_date=$6,
-           next_billing_date=$7, updated_at=NOW() WHERE id=$8`,
-        [plan, subscription.id, 'active', cycle, null, todayStr, subscription.nextDueDate, company.id]
-      );
+      // Empresa e linha 'troca_imediata' (com a antiga) juntas, antes do DELETE:
+      // a vencida da antiga ja nao conta quando o webhook desta cobranca chegar.
+      const troca = await planoPendente.aplicarTrocaImediata({
+        companyId: company.id, plano: plan, ciclo: cycle, billingType: 'CREDIT_CARD', valor: value,
+        billingStatus: 'active', subscriptionId: subscription.id, paymentId: firstPayment.id,
+        pendingPaymentId: null, pagoEm: todayStr, proximoVencimento: subscription.nextDueDate || subStartStr,
+      });
       novaNoAr = null; recuperarCartaoPago = null; trocaAmarrada = true;
       await planoPendente.encerrarPendenteDaEmpresa(company.id, 'trocada');
       await perderDescontoNaTroca(company);
@@ -1344,10 +1375,7 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
       console.log('[BILLING] Subscription ' + subscription.id + ' criada — billing_status=active (payment_status=' + firstPayment.status + ')');
 
       // E3: aprovada e gravada; so agora a assinatura antiga e cancelada.
-      await planoPendente.cancelarAntigaAposTroca({
-        companyId: company.id, antigaId: company.asaas_subscription_id, novaId: subscription.id,
-        plano: plan, ciclo: cycle, billingType: 'CREDIT_CARD', valor: value,
-      });
+      await planoPendente.concluirTrocaImediata(troca);
 
       return res.status(201).json({
         payment_id: firstPayment.id,
@@ -1423,14 +1451,11 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
     // ── PIX com cupom de dias gratis: nao ha o que pagar agora, a troca vale
     // ja (como o cartao com dias gratis). A antiga so sai depois de gravar.
     if (trialDays > 0) {
-      await db.query(
-        `UPDATE companies SET plan=$1, asaas_subscription_id=$2, billing_status='trial',
-           billing_cycle=$3, next_billing_date=$4,
-           trial_ends_at = CASE WHEN $5::date IS NOT NULL THEN $5::date ELSE trial_ends_at END,
-           updated_at=NOW()
-         WHERE id=$6`,
-        [plan, subscription.id, cycle, subscription.nextDueDate || pixFirstDue, trialEndsStr, company.id]
-      );
+      const troca = await planoPendente.aplicarTrocaImediata({
+        companyId: company.id, plano: plan, ciclo: cycle, billingType: 'PIX', valor: value,
+        billingStatus: 'trial', subscriptionId: subscription.id, paymentId: firstPaymentId, trialAte: trialEndsStr,
+        proximoVencimento: subscription.nextDueDate || pixFirstDue,
+      });
       novaNoAr = null; trocaAmarrada = true;
       await planoPendente.encerrarPendenteDaEmpresa(company.id, 'trocada');
       await perderDescontoNaTroca(company);
@@ -1448,10 +1473,7 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
         paymentId: firstPaymentId, subscriptionId: subscription.id,
       });
       reservedCouponId = null;
-      await planoPendente.cancelarAntigaAposTroca({
-        companyId: company.id, antigaId: company.asaas_subscription_id, novaId: subscription.id,
-        plano: plan, ciclo: cycle, billingType: 'PIX', valor: value,
-      });
+      await planoPendente.concluirTrocaImediata(troca);
       return res.status(201).json({
         subscription_id: subscription.id,
         plan, cycle, value, billing_type: 'PIX',
