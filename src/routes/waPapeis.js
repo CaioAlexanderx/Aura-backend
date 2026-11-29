@@ -1,0 +1,43 @@
+// ============================================================
+// AURA — WhatsApp: PAPEIS DA LOJA com QR (E5, 29/11/2026). Montado em /companies/:id. Contrato: contrato-e4-e5.md.
+//
+//   GET /whatsapp/papeis -> { cupom:{ligado,sai,motivo}, carne:{ligado,sai,motivo},
+//                             cartaz:{disponivel,motivo,url,telefone,loja,cor,crediario} }
+//   PUT /whatsapp/papeis { cupom?:bool, carne?:bool } -> o mesmo corpo do GET
+//
+// Mesmos guards da E4: login + acesso a loja; dojo 403 RESPOSTAS_INDISPONIVEL; sem WhatsApp no plano 403; schema 409.
+// O QR em si e impresso pelo servidor (routes/print.js, ?wa_qr=1): aqui so os interruptores e o cartaz.
+// ============================================================
+'use strict';
+
+const router = require('express').Router({ mergeParams: true });
+const { requireAuth, requireCompanyAccess } = require('../middleware/auth');
+const respostas = require('../services/waRespostasAura');
+const papeis = require('../services/waQrPapeis');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const guard = [requireAuth, requireCompanyAccess({})];
+
+function responderErro(res, e, rotulo) {
+  if (e instanceof respostas.ErroRespostas || e instanceof papeis.ErroPapeis) return res.status(e.status).json({ error: e.message, code: e.code });
+  if (e && (e.code === '42P01' || e.code === '42703')) {
+    return res.status(409).json({ error: 'Esta função ainda está sendo preparada.', code: 'SCHEMA_PENDENTE' });
+  }
+  console.error(`[waPapeis] ${rotulo}:`, e && e.message);
+  return res.status(500).json({ error: 'Não foi possível concluir agora.', code: 'ERRO_INTERNO' });
+}
+
+const porta = async (req, res, next) => {
+  if (!UUID_RE.test(String(req.params.id || ''))) return res.status(404).json({ error: 'Loja não encontrada.', code: 'EMPRESA_NAO_ENCONTRADA' });
+  try { await respostas.exigirRespostas(req.params.id); return next(); } catch (e) { return responderErro(res, e, 'porta'); }
+};
+
+router.get('/whatsapp/papeis', ...guard, porta, async (req, res) => {
+  try { return res.json(await papeis.estado(req.params.id)); } catch (e) { return responderErro(res, e, 'ler'); }
+});
+
+router.put('/whatsapp/papeis', ...guard, porta, async (req, res) => {
+  try { return res.json(await papeis.salvar(req.params.id, req.body)); } catch (e) { return responderErro(res, e, 'salvar'); }
+});
+
+module.exports = router;
