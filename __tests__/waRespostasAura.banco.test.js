@@ -396,7 +396,7 @@ describe('parcelas e Pix', () => {
     // a mesma parcela, de novo, dentro de 10 min: nao repete
     const de_novo = await falar('loja', FONE(13), 'pix', { quando: new Date(Date.now() + 1000) });
     expect(de_novo).toMatchObject({ resultado: 'IGNORADA', motivo: 'REPETIDA' });
-    expect(await outboxDaConversa(r.convId)).toHaveLength(2);
+    expect(await outboxDaConversa(r.convId)).toHaveLength(1);
   });
 
   it('aceite: "ok" em ate 30 min manda o Pix da parcela oferecida; em 31 min, nao; "ok obrigada" nunca', async () => {
