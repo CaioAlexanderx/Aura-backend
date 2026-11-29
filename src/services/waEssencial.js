@@ -123,7 +123,7 @@ function dentroDaJanelaDoEmail(bonusFim, agora) {
   return partesSP(agora).hora >= HORA_EMAIL_SP;
 }
 
-// Marcos do teste: liberou (1a venda), ligou (numero conectado), usou (a Aura
+// Marcos do teste: liberou (a equipe liberou a loja: module_overrides.whatsapp), ligou (numero conectado), usou (a Aura
 // mandou ao menos 1 mensagem). Quem ainda esta em teste pela MESMA conta do
 // waSaldo (emTeste: data de fim, ou created_at + 14 dias sem data; sem
 // sandbox nem equipe), filtrada em JS para nao duplicar a regra no SQL. Filial
@@ -135,8 +135,8 @@ const SQL_TESTE = `
          ${SANDBOX_EF} AS is_sandbox,
          (COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false)
           OR COALESCE((SELECT u.is_staff FROM users u WHERE u.id = m.owner_id), false)) AS dono_staff,
-         (c.trial_started_by_sale_at IS NOT NULL OR m.trial_started_by_sale_at IS NOT NULL
-          OR EXISTS (SELECT 1 FROM sales s WHERE s.company_id IN (c.id, m.id))) AS liberou,
+         (COALESCE(to_jsonb(c) -> 'module_overrides' ->> 'whatsapp', '') = 'true'
+          OR COALESCE(to_jsonb(m) -> 'module_overrides' ->> 'whatsapp', '') = 'true') AS liberou,
          (c.wa_phone_number_id IS NOT NULL) AS ligou,
          (c.wa_phone_number_id IS NOT NULL
           AND (EXISTS (SELECT 1 FROM hub_messages hm
@@ -161,7 +161,7 @@ async function marcosDoTeste(db, agora = new Date()) {
   let n = 0;
   for (const r of rows) {
     if (!emTeste(r, agora)) continue;
-    if (r.liberou && await registrarEvento(db, { companyId: r.id, action: 'wa.teste.liberou', detail: 'WhatsApp liberado no teste (1a venda)' })) n++;
+    if (r.liberou && await registrarEvento(db, { companyId: r.id, action: 'wa.teste.liberou', detail: 'WhatsApp liberado no teste (pela equipe)' })) n++;
     if (r.ligou && await registrarEvento(db, { companyId: r.id, action: 'wa.teste.ligou', detail: 'Ligou o numero no teste' })) n++;
     if (r.usou) {
       if (await registrarEvento(db, { companyId: r.id, action: 'wa.teste.usou', detail: 'Usou o WhatsApp no teste (a Aura mandou mensagem)' })) n++;

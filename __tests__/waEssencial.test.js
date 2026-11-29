@@ -153,7 +153,7 @@ describe('trava propria WA_ESSENCIAL_14D_LIGADO', () => {
     expect(r.trava14d).toBe('so_sandbox');
     expect(r.marcos).toBe(0);
     const sqls = db.query.mock.calls.map((c) => String(c[0]));
-    expect(sqls.some((x) => /trial_started_by_sale_at IS NOT NULL OR m\.trial_started_by_sale_at/.test(x))).toBe(false); // SQL_TESTE nao rodou
+    expect(sqls.some((x) => /AS liberou/.test(x))).toBe(false); // SQL_TESTE nao rodou
     // todas as consultas que escrevem ou escolhem lojas carregam o filtro de sandbox
     // (acordar fica de fora de proposito: sempre seguro, roda sem a trava)
     const comEscolha = sqls.filter((x) => /UPDATE wa_essencial e|FROM wa_essencial e/.test(x) && !/AS addon_pago/.test(x));
@@ -171,7 +171,7 @@ describe('trava propria WA_ESSENCIAL_14D_LIGADO', () => {
     const r = await waEssencial.tick({ db });
     expect(r.trava14d).toBe('ligada');
     const sqls = db.query.mock.calls.map((c) => String(c[0]));
-    expect(sqls.some((x) => /m\.trial_started_by_sale_at/.test(x))).toBe(true); // SQL_TESTE rodou
+    expect(sqls.some((x) => /AS liberou/.test(x))).toBe(true); // SQL_TESTE rodou
   });
 });
 

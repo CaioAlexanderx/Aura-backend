@@ -88,6 +88,7 @@ beforeAll(async () => {
   waOutbox = require('../src/services/waOutbox');
   // As colunas wa_* de companies nascem em src/migrations/039 (fora do schema de teste do CI,
   // que so aplica migrations/*.sql). Mesmo caminho do whatsapp.ecoCelular.banco.test.js.
+  await q("ALTER TABLE companies ADD COLUMN IF NOT EXISTS module_overrides JSONB DEFAULT '{}'::jsonb");
   await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_waba_id VARCHAR(50)');
   await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_phone_number_id VARCHAR(50)');
   await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS wa_phone_display VARCHAR(20)');
@@ -204,6 +205,14 @@ describe('marcos do teste e "usou" = a Aura mandou mensagem', () => {
     expect((await usou(ID.semData)).usou_em).not.toBeNull();
     const ev = await q(`SELECT action FROM audit_log WHERE company_id = $1`, [ID.testeIn]);
     expect(ev.rows.map((r) => r.action)).toEqual(expect.arrayContaining(['wa.teste.ligou', 'wa.teste.usou']));
+  });
+
+  test('wa.teste.liberou so com a liberacao da equipe (module_overrides.whatsapp), nao com a venda', async () => {
+    const liberou = async (id) => (await q(`SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'wa.teste.liberou'`, [id])).rowCount;
+    expect(await liberou(ID.testeIn)).toBe(0);
+    await q(`UPDATE companies SET module_overrides = '{"whatsapp": true}' WHERE id = $1`, [ID.testeIn]);
+    await waEssencial.marcosDoTeste(pool);
+    expect(await liberou(ID.testeIn)).toBe(1);
   });
 
   test('multi-CNPJ: a filial (nasce active) segue a matriz que esta em teste', async () => {
