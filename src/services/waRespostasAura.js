@@ -768,5 +768,5 @@ module.exports = {
   SOURCE, OPCOES, ESPERA_LOJISTA_MIN, LIMITE_POR_DIA, IDADE_MAX_MIN, OFERTA_MIN, REPETICAO_MIN, VENDA_DIAS,
   ErroRespostas, lerConfig, estado, salvar, exigirRespostas, motivoSemRespostas,
   tratar, lojistaFalouRecente, motivoDeNaoEnviar, metadadosDoEnvio, aoNaoSair,
-  clientePorTelefone, parcelasEmAberto, ultimaVenda, dadosDaVenda, pixDaParcela,
+  clientePorTelefone, parcelasEmAberto, ultimaVenda, dadosDaVenda, pixDaParcela, dadosDaLoja,
 };

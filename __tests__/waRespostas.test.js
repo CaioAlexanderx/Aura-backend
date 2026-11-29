@@ -46,7 +46,7 @@ describe('varredura de src/: nenhuma mensagem sem template sai da Cloud API sem 
 
   test('a varredura enxerga os pontos conhecidos (nao passa em vazio)', () => {
     const comMessages = todos.filter((f) => !IGNORAR.has(f.rel) && /\$\{[^}]+\}\/messages/.test(f.txt)).map((f) => f.rel).sort();
-    expect(comMessages).toEqual(['services/hubProdutoGrade.js', 'services/hubWhatsappEnvio.js', 'services/hubWhatsappMidia.js', 'services/waRespostasAura.js']);
+    expect(comMessages).toEqual(['services/hubDocumentos.js', 'services/hubProdutoGrade.js', 'services/hubWhatsappEnvio.js', 'services/hubWhatsappMidia.js', 'services/waRespostasAura.js']);
     const texto = todos.filter((f) => !IGNORAR.has(f.rel) && /\b(wa|whatsapp)\.sendText\(/.test(f.txt)).map((f) => f.rel);
     expect(texto).toContain('services/waOutbox.js');
   });

@@ -645,6 +645,24 @@ const EVENTS = Object.freeze({
     ctaLabel: 'Ver as conversas',
     ctaRoute: () => '/whatsapp',
   },
+  // ── WhatsApp: a conversa passou para outra pessoa (29/11/2026, E6) ──────
+  // Disparado quando alguem da loja responde (ou toca em "Passar para mim") numa conversa que estava com
+  // OUTRA pessoa. Vai SO para quem estava com ela (opts.apenas): nao existe sino por usuario, entao o aviso
+  // e um push para os navegadores dessa pessoa e nao cria linha no sino da loja (que todos veriam).
+  loja_wa_conversa_passou: {
+    severity: 'info',
+    defaultOn: true,
+    push: true,
+    orderless: true,
+    soPush: true,
+    label: 'Conversa do WhatsApp passou para outra pessoa',
+    hint: 'Avisa quem estava com a conversa quando outra pessoa da loja responde nela.',
+    title: () => 'A conversa passou para outra pessoa',
+    body:  (o) => `${o.nome || 'Alguém da loja'} está com a conversa de ${o.cliente || 'uma cliente'}.`,
+    ctaLabel: 'Ver as conversas',
+    ctaRoute: () => '/whatsapp',
+    tag: (o) => `wa-conversa:${o.conversa || ''}`,
+  },
   loja_wa_precisa_reconectar: {
     severity: 'atencao',
     defaultOn: true,
@@ -837,6 +855,7 @@ async function loadOrder(ref) {
  * @param {string} [opts.exceto]       (tipos com `destinatarios`) quem causou o
  *                                     evento: não recebe o push.
  * @param {string[]} [opts.incluir]    (idem) quem recebe mesmo fora da regra.
+ * @param {string[]} [opts.apenas]     so estes usuarios recebem o push (aviso pessoal; ignora a regra).
  * @returns {Promise<object|null>} a linha criada, ou null (desligado, dedup, falha).
  *                                 Tipo `soPush` devolve { id: null, so_push: true }.
  */
@@ -929,6 +948,8 @@ async function enviarPush(type, spec, payload, opts = {}) {
     tag: spec.tag ? spec.tag(payload) : (entityOf(spec, payload).ref || type),
     type,
   };
+  // opts.apenas: aviso pessoal (E6) — so os navegadores desses usuarios, nunca a loja toda.
+  if (Array.isArray(opts.apenas)) return webPush.notifyCompany(companyId, aviso, { userIds: opts.apenas });
   if (!spec.destinatarios) return webPush.notifyCompany(companyId, aviso);
 
   const regra = spec.destinatarios;
