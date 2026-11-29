@@ -21,7 +21,8 @@
 //   7. intencao por palavras
 //   8. nao reconheceu: nao responde
 //
-// Trava por conversa: o claim + a decisao rodam sob pg_advisory_xact_lock da conversa; duas mensagens seguidas
+// Trava por conversa: a decisao e a folga saem ANTES (pelo pool); sob pg_advisory_xact_lock da conversa ficam so claim, 10 min,
+// limite do dia, oferta e repetida (tudo no client); duas mensagens seguidas
 // da cliente nunca respondem duas vezes a mesma coisa (a segunda ve a "processando" da primeira).
 //
 // Envio: texto pela fila do hub (source_type 'resposta_aura', source_id = a linha de wa_respostas_aura; o despacho
@@ -368,10 +369,10 @@ async function decidir({ companyId, msg, texto, conv, cfg, agora, ultimaResposta
   }
 
   // 6. aceite da oferta do Pix
-  let intencao = null; let ofertaRef = null;
+  let intencao = null; let ofertaRef = null; let viaAceite = false;
   if (G.ehAceite(texto) && ultimaResposta && ultimaResposta.oferta_ref_id
       && agora.getTime() - new Date(ultimaResposta.created_at).getTime() <= OFERTA_MIN * MIN) {
-    intencao = 'pix'; ofertaRef = ultimaResposta.oferta_ref_id;
+    intencao = 'pix'; ofertaRef = ultimaResposta.oferta_ref_id; viaAceite = true;
   }
   // 7. palavras
   if (!intencao) {
@@ -414,7 +415,7 @@ async function decidir({ companyId, msg, texto, conv, cfg, agora, ultimaResposta
   // pix: a mais antiga, ou a que a Aura ofereceu (se ainda esta em aberto)
   const alvo = ofertaRef ? parcelas.find((p) => p.id === ofertaRef) : parcelas[0];
   if (!alvo) return { ignorar: 'OFERTA_SEM_PARCELA' };
-  return { tipo: 'pix', ref: alvo.id, clienteId: cli.id };
+  return { tipo: 'pix', ref: alvo.id, clienteId: cli.id, viaAceite };
 }
 
 async function planoPorCodigo({ companyId, conv, cfg, codigo }) {
@@ -483,9 +484,32 @@ async function tratarInterno({ companyId, msg, conversationId, agora }) {
   if (conv0.status === 'resolvida') return { resultado: 'IGNORADA', motivo: 'RESOLVIDA' };
   if (await contatoBloqueado(companyId, conv0.external_id)) return { resultado: 'IGNORADA', motivo: 'OPT_OUT' };
 
-  // ── Fase A: claim + decisao, sob a trava da conversa ──
+  // ── Antes da trava: a decisao (le o banco pelo pool) e a folga. Nada disso segura um client em transacao:
+  // o webhook dispara sem await e uma rajada nao pode esgotar o pool. ──
+  const { rows: [conv] } = await db.query(
+    `-- waaura:conversa-decisao
+     SELECT id, external_id, status, last_inbound_at, aguardando_resposta_desde FROM hub_conversations WHERE id = $1`,
+    [conversationId]
+  );
+  const ultimaDe = async (runner) => (await runner.query(
+    `-- waaura:ultima-resposta
+     SELECT id, oferta_ref_id, created_at FROM wa_respostas_aura
+      WHERE conversation_id = $1 AND tipo IS NOT NULL AND resultado IN ('processando', 'respondeu')
+      ORDER BY created_at DESC LIMIT 1`,
+    [conversationId]
+  )).rows[0] || null;
+  let plano = null; let motivo = null;
+  const ultimaAntes = await ultimaDe(db);
+  if (await waRespostas.recusaSincrona(companyId, { agora, extra: 1 })) {
+    motivo = 'SEM_FOLGA';
+  } else {
+    const r = await decidir({ companyId, msg, texto, conv, cfg, agora, ultimaResposta: ultimaAntes });
+    if (r.ignorar) motivo = r.ignorar; else plano = { ...r, aceiteDe: r.viaAceite ? (ultimaAntes && ultimaAntes.id) : null };
+  }
+
+  // ── Fase A: so claim, 10 min, limite do dia, repetida e a releitura da oferta, tudo no client, sob a trava ──
   const client = await db.connect();
-  let respostaId = null; let plano = null; let conv = null; let motivo = null;
+  let respostaId = null;
   try {
     await client.query('BEGIN');
     await client.query("SET LOCAL lock_timeout = '15s'");
@@ -503,18 +527,12 @@ async function tratarInterno({ companyId, msg, conversationId, agora }) {
     if (!claim.rows.length) { await client.query('COMMIT'); return { resultado: 'DUPLICADA' }; }
     respostaId = claim.rows[0].id;
 
-    const { rows: [c] } = await client.query(
-      `-- waaura:conversa-lock
-       SELECT id, external_id, status, last_inbound_at, aguardando_resposta_desde FROM hub_conversations WHERE id = $1`,
-      [conversationId]
-    );
-    conv = c;
-
-    // 2. a lojista falou ha menos de 10 min
-    if (await lojistaFalouRecente(conversationId, agora, client)) motivo = 'LOJISTA_FALOU';
-
-    // 3. cinco respostas hoje
-    if (!motivo) {
+    if (plano) {
+      // 2. a lojista falou ha menos de 10 min
+      if (await lojistaFalouRecente(conversationId, agora, client)) { motivo = 'LOJISTA_FALOU'; plano = null; }
+    }
+    if (plano) {
+      // 3. cinco respostas hoje
       const inicio = new Date(`${R.hojeBRT(agora)}T00:00:00-03:00`).toISOString();
       const { rows: [n] } = await client.query(
         `-- waaura:conta-dia
@@ -523,25 +541,13 @@ async function tratarInterno({ companyId, msg, conversationId, agora }) {
             AND created_at >= $2::timestamptz`,
         [conversationId, inicio]
       );
-      if (n.n >= LIMITE_POR_DIA) motivo = 'LIMITE_DIA';
+      if (n.n >= LIMITE_POR_DIA) { motivo = 'LIMITE_DIA'; plano = null; }
     }
-
-    // 4. folga nas 980
-    if (!motivo && await waRespostas.recusaSincrona(companyId, { agora, extra: 1 })) motivo = 'SEM_FOLGA';
-
-    // 5 a 8
-    if (!motivo) {
-      const { rows: [ultima] } = await client.query(
-        `-- waaura:ultima-resposta
-         SELECT oferta_ref_id, created_at FROM wa_respostas_aura
-          WHERE conversation_id = $1 AND tipo IS NOT NULL AND resultado IN ('processando', 'respondeu')
-          ORDER BY created_at DESC LIMIT 1`,
-        [conversationId]
-      );
-      const r = await decidir({ companyId, msg, texto, conv, cfg, agora, ultimaResposta: ultima || null });
-      if (r.ignorar) motivo = r.ignorar; else plano = r;
+    if (plano && plano.aceiteDe) {
+      // o aceite vale para a ultima oferta que o decidir viu: se outra resposta entrou no meio, ignora
+      const agoraUltima = await ultimaDe(client);
+      if (!agoraUltima || agoraUltima.id !== plano.aceiteDe) { motivo = 'OFERTA_MUDOU'; plano = null; }
     }
-
     // a mesma coisa nao se responde duas vezes seguidas (duas mensagens em 1 s, ou a cliente repetindo)
     if (plano) {
       const corte = new Date(agora.getTime() - REPETICAO_MIN * MIN).toISOString();
@@ -554,8 +560,6 @@ async function tratarInterno({ companyId, msg, conversationId, agora }) {
       );
       if (rep.length) { motivo = 'REPETIDA'; plano = null; }
     }
-    // o Pix sao duas mensagens (explicacao + codigo): folga para as duas
-    if (plano && plano.tipo === 'pix' && await waRespostas.recusaSincrona(companyId, { agora, extra: 2 })) { motivo = 'SEM_FOLGA'; plano = null; }
 
     if (plano) {
       await client.query(
@@ -567,7 +571,7 @@ async function tratarInterno({ companyId, msg, conversationId, agora }) {
     } else {
       await client.query(
         `-- waaura:ignorou
-       UPDATE wa_respostas_aura SET resultado = 'ignorada', motivo = $2, updated_at = NOW() WHERE id = $1`,
+         UPDATE wa_respostas_aura SET resultado = 'ignorada', motivo = $2, updated_at = NOW() WHERE id = $1`,
         [respostaId, motivo]
       );
     }
@@ -653,11 +657,9 @@ async function enviar({ companyId, msg, conv, plano, respostaId, quando, agora }
       await marcarRespondeu(respostaId, c, quando);
       const a = await enfileirar({
         companyId, conv: c, respostaId, msgId: msg.id, sufixo: 'a',
-        texto: G.textoPix({ numero: pix.inst.installment_number, total: pix.inst.total_installments, valor: pix.valor, comEncargos: pix.comEncargos }),
+        texto: G.textoPix({ numero: pix.inst.installment_number, total: pix.inst.total_installments, valor: pix.valor, comEncargos: pix.comEncargos, codigo: pix.codigo }),
       });
       if (!a.ok) { await encerrar(respostaId, c, antes, 'recusada', a.motivo); return { resultado: 'RECUSADA', motivo: a.motivo }; }
-      const b = await enfileirar({ companyId, conv: c, texto: pix.codigo, respostaId, msgId: msg.id, sufixo: 'b' });
-      if (!b.ok) { await encerrar(respostaId, c, antes, 'recusada', b.motivo); return { resultado: 'RECUSADA', motivo: b.motivo }; }
       return { resultado: 'RESPONDEU', tipo: 'pix' };
     }
 

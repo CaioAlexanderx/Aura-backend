@@ -377,7 +377,7 @@ describe('parcelas e Pix', () => {
     expect(linhas[6]).toBe('Quer o Pix da parcela 1?');
   });
 
-  it('Pix pedido: a parcela mais antiga, o MESMO codigo e valor do botao "Quero o Pix", em duas mensagens', async () => {
+  it('Pix pedido: a parcela mais antiga, o MESMO codigo e valor do botao "Quero o Pix", em UMA mensagem', async () => {
     await ligar('loja', { pix: true });
     const cli = await cliente('loja', { nome: 'Carla', fone: FONE(13) });
     const p1 = await parcela('loja', cli, { dias: 5, n: 1, total: 3 });
@@ -388,9 +388,9 @@ describe('parcelas e Pix', () => {
     const aviso = await collectionNotice.composeNotice({ companyId: ID.loja, template: 'lembrete', row: inst });
     expect(aviso.pix_copia_cola).toMatch(/^000201/);
     const fila = await outboxDaConversa(r.convId);
+    // UMA mensagem (uma vaga): valor + "Pix copia e cola:" + o codigo do botao
     expect(fila.map((f) => f.text_body)).toEqual([
-      G.textoPix({ numero: 1, total: 3, valor: aviso.total_due, comEncargos: false }),
-      aviso.pix_copia_cola,
+      G.textoPix({ numero: 1, total: 3, valor: aviso.total_due, comEncargos: false, codigo: aviso.pix_copia_cola }),
     ]);
     expect((await linhasDaAura(r.convId))[0]).toMatchObject({ tipo: 'pix', ref_id: p1, resultado: 'respondeu' });
     // a mesma parcela, de novo, dentro de 10 min: nao repete
@@ -417,12 +417,11 @@ describe('parcelas e Pix', () => {
     const ok = await falar('loja', FONE(20), 'ok', agora());
     expect(ok).toMatchObject({ resultado: 'RESPONDEU', tipo: 'pix' });
     const filaA = await outboxDaConversa(a.r.convId);
-    expect(filaA).toHaveLength(3);
-    expect(filaA[1].text_body).toMatch(/^Pix da parcela 3 de 5 · R\$ 89,90/);
-    expect(filaA[2].text_body).toMatch(/^000201/);
+    expect(filaA).toHaveLength(2);
+    expect(filaA[1].text_body).toMatch(/^Pix da parcela 3 de 5 · R\$ 89,90\nPix copia e cola:\n000201/);
     // a oferta foi consumida: outro "quero" nao manda nada
     expect((await falar('loja', FONE(20), 'quero', { quando: new Date(Date.now() + 4000) })).resultado).toBe('IGNORADA');
-    expect(await outboxDaConversa(a.r.convId)).toHaveLength(3);
+    expect(await outboxDaConversa(a.r.convId)).toHaveLength(2);
 
     // 31 min: nao manda
     const b = await prepara(21, 'Eva');
@@ -723,7 +722,7 @@ describe('limites e a vez da lojista', () => {
     expect(b).toMatchObject({ resultado: 'RESPONDEU', tipo: 'horario' });
   });
 
-  it('sem folga nas 980: texto nao responde; o Pix (duas mensagens) pede folga para as duas', async () => {
+  it('sem folga nas 980: texto e Pix nao respondem; o Pix e UMA vaga (979 ainda passa, e a fila conta)', async () => {
     await ligar('limite', { parcelas: true, pix: true, horario: true });
     try {
       const cli = await cliente('limite', { nome: 'Uma', fone: FONE(76) });
@@ -733,13 +732,15 @@ describe('limites e a vez da lojista', () => {
       expect(cheio).toMatchObject({ resultado: 'IGNORADA', motivo: 'SEM_FOLGA' });
       expect(await outboxDaConversa(cheio.convId)).toHaveLength(0);
       expect((await conversa(cheio.convId)).aguardando_resposta_desde).not.toBeNull();
+      expect((await falar('limite', FONE(76), 'me manda o pix', { quando: new Date(Date.now() + 1000) })).motivo).toBe('SEM_FOLGA');
 
       await usadas('limite', 979);
       const pix = await falar('limite', FONE(76), 'me manda o pix', { quando: new Date(Date.now() + 2000) });
-      expect(pix).toMatchObject({ resultado: 'IGNORADA', motivo: 'SEM_FOLGA' });
-      const uma = await falar('limite', FONE(76), 'quanto devo', { quando: new Date(Date.now() + 4000) });
-      expect(uma.resultado).toBe('RESPONDEU');
-      expect(await outboxDaConversa(uma.convId)).toHaveLength(1);
+      expect(pix).toMatchObject({ resultado: 'RESPONDEU', tipo: 'pix' });
+      expect(await outboxDaConversa(pix.convId)).toHaveLength(1);
+      // 979 usadas + 1 na fila: a proxima nao cabe
+      const outra = await falar('limite', FONE(76), 'quanto devo', { quando: new Date(Date.now() + 4000) });
+      expect(outra).toMatchObject({ resultado: 'IGNORADA', motivo: 'SEM_FOLGA' });
     } finally { await liberar('limite'); }
   });
 });

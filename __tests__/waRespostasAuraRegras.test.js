@@ -43,8 +43,46 @@ describe('reconhecer: o que a cliente pediu', () => {
     ['que horas fecham', 'horario'],
     ['qual o endereço', 'horario'],
     ['onde fica a loja', 'horario'],
-    ['me manda a localização', 'horario'],
+    ['me manda a localização', null],
+    ['qual a localização da loja', 'horario'],
+    ['me passa o endereço', 'horario'],
+    ['endereço de vocês?', 'horario'],
     ['fecha que horas?', 'horario'],
+    // aperta o falso positivo (duvida = nao responde)
+    ['devo', 'parcelas'],
+    ['quanto devo', 'parcelas'],
+    ['devo quanto', 'parcelas'],
+    ['o que eu devo?', 'parcelas'],
+    ['estou devendo?', 'parcelas'],
+    ['devo levar documento?', null],
+    ['devo ir hoje?', null],
+    ['meu carne', 'parcelas'],
+    ['o carne ta em aberto?', 'parcelas'],
+    ['carnê', 'parcelas'],
+    ['tem carne?', null],
+    ['vende carne?', null],
+    ['parcela em quantas vezes?', null],
+    ['posso parcelar em 3 vezes', null],
+    ['parcelam no cartão?', null],
+    ['tem juros na parcela?', null],
+    ['vocês aceitam pix?', null],
+    ['aceita pix', null],
+    ['pix tem desconto?', null],
+    ['posso parcelar no pix', null],
+    ['fecha', null],
+    ['vocês fecham?', null],
+    ['fecham hoje?', 'horario'],
+    ['fecha amanhã?', 'horario'],
+    ['fecham às 18h?', 'horario'],
+    ['qual o endereço', 'horario'],
+    ['endereço da loja', 'horario'],
+    ['endereço', null],
+    ['meu endereço é rua x', null],
+    ['qual o endereço de entrega?', null],
+    ['quero marcar um horário', null],
+    ['posso agendar? qual o horário', null],
+    ['localização da loja', 'horario'],
+    ['localização', null],
     // nao reconhece
     ['oi', null],
     ['bom dia', null],
@@ -73,7 +111,7 @@ describe('reconhecer: o que a cliente pediu', () => {
     ['parcelas e comprovante', null],
     ['quanto devo e que horas vocês fecham', null],
     ['pix e horário', null],
-    ['comprovante e endereço', null],
+    ['comprovante e onde fica', null],
     ['quanto devo, qual o pix e o comprovante', null],
   ];
   it.each(tabela)('%j -> %j', (texto, esperado) => {
@@ -160,10 +198,11 @@ describe('textos das parcelas', () => {
 });
 
 describe('texto do Pix e legenda do comprovante', () => {
-  it('Pix: parcela, valor e, com atraso, os encargos', () => {
-    expect(G.textoPix({ numero: 3, total: 5, valor: 89.9, comEncargos: false }))
-      .toBe('Pix da parcela 3 de 5 · R$ 89,90\nCopie o código da próxima mensagem e cole no app do seu banco, em Pix > Pix copia e cola.');
-    expect(G.textoPix({ numero: 3, total: 5, valor: 93.2, comEncargos: true })).toContain('R$ 93,20 (com os encargos do atraso)');
+  it('Pix em UMA mensagem: parcela, valor, (encargos) e o copia e cola', () => {
+    expect(G.textoPix({ numero: 3, total: 5, valor: 89.9, comEncargos: false, codigo: '000201ABC' }))
+      .toBe('Pix da parcela 3 de 5 · R$ 89,90\nPix copia e cola:\n000201ABC');
+    expect(G.textoPix({ numero: 3, total: 5, valor: 93.2, comEncargos: true, codigo: 'X' }))
+      .toBe('Pix da parcela 3 de 5 · R$ 93,20 (com os encargos do atraso)\nPix copia e cola:\nX');
   });
 
   it('legenda: a data da compra em Sao Paulo (23h de 30/11 em SP e ja 01/12 em UTC)', () => {

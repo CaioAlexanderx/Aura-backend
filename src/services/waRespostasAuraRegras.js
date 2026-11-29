@@ -28,11 +28,15 @@ function normalizar(texto) {
 const tem = (n, frase) => ` ${n} `.includes(` ${frase} `);
 const temAlguma = (n, frases) => frases.some((f) => tem(n, f));
 
+// Duvida = nao responde: cada palavra e estreita de proposito (o falso positivo constrange a loja).
 const PALAVRAS = Object.freeze({
-  parcelas: ['devo', 'devendo', 'parcela', 'parcelas', 'quanto falta', 'falta pagar', 'em aberto', 'crediario', 'carne'],
+  // "devo" so como pergunta de divida; "carne" sem acento so no masculino (carnê com acento vale em reconhecer()).
+  parcelas: ['devendo', 'parcela', 'parcelas', 'quanto devo', 'quanto eu devo', 'devo quanto', 'o que devo', 'o que eu devo',
+    'to devendo', 'estou devendo', 'quanto falta', 'falta pagar', 'em aberto', 'crediario', 'meu carne', 'o carne', 'do carne', 'no carne'],
   pix: ['pix', 'copia e cola'],
   comprovante: ['comprovante', 'recibo', 'cupom da compra'],
-  horario: ['que horas', 'horario', 'horarios', 'abre hoje', 'abrem hoje', 'aberto hoje', 'fecha', 'fecham', 'endereco', 'onde fica', 'localizacao'],
+  // fecha/fecham e endereco/localizacao tem regra propria (ver horarioPedido)
+  horario: ['que horas', 'horario', 'horarios', 'abre hoje', 'abrem hoje', 'aberto hoje', 'onde fica'],
 });
 
 // Quem manda comprovante, reclama ou quer trocar nao esta pedindo nada: parcelas/pix/comprovante ficam mudos.
@@ -44,6 +48,24 @@ function temNegativa(n) {
   return n.split(' ').some((t) => NEGATIVAS_PREFIXOS.some((p) => t.startsWith(p)));
 }
 
+// Perguntas sobre parcelamento de compra (nao sobre a divida): "parcela em quantas vezes?", "parcelam no cartao?"
+function temVetoParcelamento(n) {
+  if (/\bem \d+ vezes\b/.test(n) || temAlguma(n, ['quantas vezes', 'vezes', 'cartao', 'juros'])) return true;
+  return n.split(' ').some((t) => ['parcelam', 'parcelar', 'parcelado', 'parcelo'].includes(t));
+}
+const temVetoPix = (n) => temAlguma(n, ['aceita', 'aceitam', 'desconto']);
+
+// Horario so como pergunta da loja
+function horarioPedido(n) {
+  if (temAlguma(n, PALAVRAS.horario)) return true;
+  if (temAlguma(n, ['fecha', 'fecham']) && temAlguma(n, ['hoje', 'amanha', 'as', 'que horas'])) return true;
+  return temAlguma(n, ['qual o endereco', 'qual e o endereco', 'qual endereco', 'endereco da loja', 'endereco de voces',
+    'me manda o endereco', 'me passa o endereco', 'manda o endereco', 'passa o endereco', 'localizacao da loja', 'localizacao de voces']);
+}
+function temVetoHorario(n) {
+  return temAlguma(n, ['meu endereco', 'marcar']) || n.split(' ').some((t) => t.startsWith('entreg') || t.startsWith('agend'));
+}
+
 /**
  * O que a cliente pediu, pelas palavras.
  * { intencao: 'parcelas'|'pix'|'comprovante'|'horario'|null, motivo }
@@ -53,13 +75,24 @@ function reconhecer(texto) {
   const n = normalizar(texto);
   if (!n) return { intencao: null, motivo: 'VAZIO' };
   if (n.length > MAX_LETRAS) return { intencao: null, motivo: 'LONGO' };
-  const achadas = INTENCOES.filter((k) => temAlguma(n, PALAVRAS[k]));
+  const comAcento = String(texto).normalize('NFC').toLowerCase().includes('carnê');
+  const achadas = INTENCOES.filter((k) => {
+    if (k === 'horario') return horarioPedido(n);
+    if (k === 'parcelas') {
+      // "devo" sozinho so quando a mensagem inteira e "devo"; "carnê" com acento vale
+      return comAcento || n === 'devo' || temAlguma(n, PALAVRAS.parcelas);
+    }
+    return temAlguma(n, PALAVRAS[k]);
+  });
   if (!achadas.length) return { intencao: null, motivo: 'SEM_PALAVRA' };
   let intencao = null;
   if (achadas.length === 1) intencao = achadas[0];
   else if (achadas.length === 2 && achadas.includes('parcelas') && achadas.includes('pix')) intencao = 'pix';
   else return { intencao: null, motivo: 'AMBIGUA' };
-  if (intencao !== 'horario' && temNegativa(n)) return { intencao: null, motivo: 'NEGATIVA' };
+  if (intencao === 'horario') return temVetoHorario(n) ? { intencao: null, motivo: 'VETO_HORARIO' } : { intencao, motivo: null };
+  if (temNegativa(n)) return { intencao: null, motivo: 'NEGATIVA' };
+  if ((achadas.includes('parcelas') || achadas.includes('pix')) && temVetoParcelamento(n)) return { intencao: null, motivo: 'VETO_PARCELAMENTO' };
+  if (achadas.includes('pix') && temVetoPix(n)) return { intencao: null, motivo: 'VETO_PIX' };
   return { intencao, motivo: null };
 }
 
@@ -93,10 +126,11 @@ function textoParcelas({ nome, loja, parcelas, hoje, oferecePix }) {
   return linhas.join('\n');
 }
 
-/** Primeira mensagem do Pix (a segunda e o codigo sozinho, para copiar com um toque). */
-function textoPix({ numero, total, valor, comEncargos }) {
-  return `Pix da parcela ${numero} de ${total} · ${reais(valor)}${comEncargos ? ' (com os encargos do atraso)' : ''}\n`
-    + 'Copie o código da próxima mensagem e cole no app do seu banco, em Pix > Pix copia e cola.';
+/** O Pix em UMA mensagem (uma vaga): "Pix da parcela 3 de 5 · R$ 89,90" + copia e cola. */
+function textoPix({ numero, total, valor, comEncargos, codigo }) {
+  return `Pix da parcela ${numero} de ${total} · ${reais(valor)}${comEncargos ? ' (com os encargos do atraso)' : ''}
+Pix copia e cola:
+${codigo}`;
 }
 
 function legendaComprovante({ quando, loja }) {

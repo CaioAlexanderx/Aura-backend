@@ -136,7 +136,7 @@ async function gerar(dados) {
   }
 
   y += 14; linha(); y += 16;
-  const rodape = await bloco('Comprovante sem valor fiscal. Obrigada pela preferência!', { tam: 18, cor: COR.suave, alinhar: 'center' });
+  const rodape = await bloco('Comprovante sem valor fiscal. Agradecemos a preferência.', { tam: 18, cor: COR.suave, alinhar: 'center' });
   poe(rodape, Math.round((LARGURA - rodape.w) / 2)); y += rodape.h + 32;
 
   const altura = Math.ceil(y);
