@@ -252,9 +252,19 @@ router.post('/', async (req, res) => {
               const toPhone = waOutbox.normalizePhone(echo.to) || echo.to;
               const content = echo.text?.body || echo.caption || `[${echo.type || 'mensagem'}]`;
               try {
+                // Envio da própria fila (waOutbox) volta como eco e já tem a
+                // sua linha em wa_messages: não grava de novo nem conta como humano.
+                const { rows: own } = await db.query(
+                  `SELECT 1 FROM wa_outbox WHERE company_id = $1 AND wa_message_id = $2 LIMIT 1`,
+                  [companyId, echo.id]
+                );
+                if (own.length) continue;
+                // Eco reentregue: o índice único (477) + WHERE NOT EXISTS evitam a linha repetida.
                 await db.query(
                   `INSERT INTO wa_messages (company_id, direction, wa_message_id, to_phone, content, status, metadata)
-                   VALUES ($1,'outbound',$2,$3,$4,'sent',$5)`,
+                   SELECT $1,'outbound',$2,$3,$4,'sent',$5
+                   WHERE NOT EXISTS (SELECT 1 FROM wa_messages WHERE company_id = $1 AND wa_message_id = $2)
+                   ON CONFLICT DO NOTHING`,
                   [companyId, echo.id, toPhone, content, JSON.stringify({ source: 'smb_app' })]
                 );
               } catch (e) {
