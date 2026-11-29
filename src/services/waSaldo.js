@@ -193,7 +193,7 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
      SELECT c.billing_owner_company_id, c.created_at, c.plan, c.vertical_active, c.vertical,
             c.wa_marketing_quota, c.wa_quality_rating, c.wa_paused_reason,
             c.trial_ends_at, c.billing_status, c.asaas_subscription_id,
-            c.trial_started_by_sale_at, c.custom_subscription_value, c.is_sandbox,
+            c.trial_started_by_sale_at, c.custom_subscription_value, c.is_sandbox, c.wa_coexistence,
             COALESCE((SELECT u.is_staff FROM users u WHERE u.id = c.owner_id), false) AS dono_staff,
             EXISTS (SELECT 1 FROM sales sv WHERE sv.company_id = c.id) AS tem_venda,
             EXISTS (SELECT 1 FROM company_addons a
@@ -253,6 +253,8 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   return {
     renova: origemFinal !== 'essencial' && origemFinal !== 'teste' && origemFinal !== 'bonus',
     origem: origemFinal,
+    // Numero de hoje (coexistencia, continua no celular) ou numero novo (so API).
+    coexistencia: r.wa_coexistence === true,
     bonusFim: origemFinal === 'bonus' && ess ? new Date(ess.bonus_fim).toISOString() : null,
     encerrada: origem === 'essencial' && !!(ess && ess.bonus_fim) && origemFinal === 'essencial',
     // Teste: o saldo so existe depois da 1a venda concluida no Caixa.
@@ -277,7 +279,10 @@ function liberacaoDe(empresa) {
   else if (empresa.origem === 'bonus') fase = 'bonus';
   else if (empresa.origem === 'teste') fase = empresa.primeiraVenda ? 'teste' : 'teste_aguardando_venda';
   else if (empresa.encerrada) fase = 'encerrado';
-  return { liberado, fase, teste_ate: empresa.testeAte || null, bonus_ate: empresa.bonusFim || null };
+  return {
+    liberado, fase, teste_ate: empresa.testeAte || null, bonus_ate: empresa.bonusFim || null,
+    coexistencia: empresa.coexistencia === true,
+  };
 }
 
 function franquiaTotal(bucket, empresa) {

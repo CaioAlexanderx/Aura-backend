@@ -73,7 +73,7 @@ describe('liberacaoDe', () => {
     expect(waSaldo.liberacaoDe({ origem: 'teste', primeiraVenda: false }))
       .toMatchObject({ liberado: false, fase: 'teste_aguardando_venda' });
     expect(waSaldo.liberacaoDe({ origem: 'teste', primeiraVenda: true, testeAte: '2026-12-10T12:00:00.000Z' }))
-      .toEqual({ liberado: true, fase: 'teste', teste_ate: '2026-12-10T12:00:00.000Z', bonus_ate: null });
+      .toEqual({ liberado: true, fase: 'teste', teste_ate: '2026-12-10T12:00:00.000Z', bonus_ate: null, coexistencia: false });
   });
   test('Negocio (plano, add-on, vertical) segue liberado por plano', () => {
     for (const origem of ['plano', 'addon', 'vertical']) {

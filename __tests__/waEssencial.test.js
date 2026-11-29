@@ -75,9 +75,17 @@ describe('estaAdormecida', () => {
   });
 });
 
+describe('liberacao traz o tipo do numero (para a faixa dos 14 dias)', () => {
+  test('coexistencia true so quando a loja tem o numero de hoje', () => {
+    expect(waSaldo.liberacaoDe({ origem: 'bonus', coexistencia: true }).coexistencia).toBe(true);
+    expect(waSaldo.liberacaoDe({ origem: 'bonus', coexistencia: false }).coexistencia).toBe(false);
+    expect(waSaldo.liberacaoDe({ origem: 'bonus' }).coexistencia).toBe(false);
+  });
+});
+
 describe('fases do Essencial', () => {
   test('bonus libera, encerrado e fechado nao', () => {
-    expect(waSaldo.liberacaoDe({ origem: 'bonus', bonusFim: '2026-12-12T00:00:00.000Z' })).toEqual({ liberado: true, fase: 'bonus', teste_ate: null, bonus_ate: '2026-12-12T00:00:00.000Z' });
+    expect(waSaldo.liberacaoDe({ origem: 'bonus', bonusFim: '2026-12-12T00:00:00.000Z' })).toEqual({ liberado: true, fase: 'bonus', teste_ate: null, bonus_ate: '2026-12-12T00:00:00.000Z', coexistencia: false });
     expect(waSaldo.liberacaoDe({ origem: 'essencial', encerrada: true })).toMatchObject({ liberado: false, fase: 'encerrado' });
     expect(waSaldo.liberacaoDe({ origem: 'essencial' })).toMatchObject({ liberado: false, fase: 'fechado' });
   });
