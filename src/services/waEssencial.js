@@ -9,6 +9,8 @@
 //             como se estivesse ligada, para a prova ao vivo na Aura sandbox. (O
 //             e-mail em si nao chega a sandbox: o destinatario da cobranca
 //             recusa conta sandbox; o status fica em wa_essencial.email_fim_status.)
+//             Vale so a PROPRIA loja sandbox (filial real de matriz sandbox nao roda).
+//             ACORDAR nao depende da trava: loja paga adormecida sempre acorda.
 //   usou      ligou o numero e a Aura MANDOU ao menos 1 mensagem (saida), ainda
 //             no TESTE (o job grava wa_essencial.usou_em enquanto a loja
 //             esta em teste; mensagem de depois da assinatura nao conta).
@@ -73,9 +75,10 @@ const SQL_ADDON_PAGO = `EXISTS (SELECT 1 FROM company_addons a
           WHERE a.company_id IN (c.id, m.id) AND a.addon_key = 'whatsapp_auto' AND a.status = 'active'
             AND COALESCE(a.price_cents, 0) > 0 AND COALESCE(a.source, '') <> 'trial')`;
 
-// Escopo da trava: ligada = todas as lojas; desligada = so sandbox.
+// Escopo da trava: ligada = todas as lojas; desligada = so a PROPRIA loja sandbox
+// (filial real de matriz sandbox nao roda; o waSaldo segue herdando a matriz).
 function escopo(env = process.env) {
-  return ligado14d(env) ? '' : `AND ${SANDBOX_EF}`;
+  return ligado14d(env) ? '' : 'AND COALESCE(c.is_sandbox, false)';
 }
 
 // ── Eventos (audit_log), uma vez por loja e acao ───────────────
@@ -426,6 +429,8 @@ async function encerrar(db, { agora = new Date(), enviar } = {}) {
 }
 
 // ── Subiu para o Negocio (ou add-on pago): acorda e conta ───────
+// SEMPRE seguro: roda sem o escopo da trava. Se a trava for ligada e depois desligada
+// como recuo, a loja paga que estava adormecida nao pode ficar sem WhatsApp.
 async function acordar(db, { agora = new Date() } = {}) {
   const { rows } = await db.query(
     `SELECT e.company_id, e.bonus_fim, e.adormecida_em, c.wa_waba_id,
@@ -438,7 +443,7 @@ async function acordar(db, { agora = new Date() } = {}) {
         AND ((${ef('plan')}::text IN ('negocio', 'expansao')
               AND (${ef('asaas_subscription_id')} IS NOT NULL OR ${ef('billing_status')} = 'active'))
              OR ${SQL_ADDON_PAGO})
-        ${escopo()}`
+        `
   );
   let n = 0;
   for (const r of rows) {

@@ -19,7 +19,7 @@ const ID = {
   subiu: uuid(), addon: uuid(), retry: uuid(), teste: uuid(), testeIn: uuid(), semData: uuid(), acorda: uuid(),
   tarde: uuid(), vinte3: uuid(),
   matriz: uuid(), filial: uuid(), matrizTeste: uuid(), filialTeste: uuid(),
-  real: uuid(), sandbox: uuid(), realTeste: uuid(),
+  real: uuid(), sandbox: uuid(), realTeste: uuid(), matrizSbx: uuid(), filialSbx: uuid(),
 };
 const EMPRESAS = Object.keys(ID).filter((k) => k !== 'dono').map((k) => ID[k]);
 
@@ -112,8 +112,13 @@ beforeAll(async () => {
   await q(
     `INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, wa_phone_number_id, wa_coexistence, billing_owner_company_id)
      VALUES ($1, $2, 'Filial Essencial', 'Filial Essencial', 'essencial', 'active', $3, true, $4)`, [ID.filial, ID.dono, `pn_${ID.filial}`, ID.matriz]);
+  // Matriz SANDBOX com uma filial REAL (is_sandbox so da matriz): com a trava desligada a filial nao roda.
+  await loja(ID.matrizSbx, 'Matriz Sandbox', { sandbox: true });
+  await q(
+    `INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, wa_phone_number_id, wa_coexistence, billing_owner_company_id)
+     VALUES ($1, $2, 'Filial Real de Sandbox', 'Filial Real de Sandbox', 'essencial', 'active', $3, true, $4)`, [ID.filialSbx, ID.dono, `pn_${ID.filialSbx}`, ID.matrizSbx]);
   // "usou" foi marcado ainda no teste.
-  for (const id of [ID.usou, ID.zero, ID.sobe, ID.novo, ID.subiu, ID.addon, ID.retry, ID.acorda, ID.tarde, ID.vinte3, ID.real, ID.sandbox, ID.filial]) {
+  for (const id of [ID.filialSbx, ID.usou, ID.zero, ID.sobe, ID.novo, ID.subiu, ID.addon, ID.retry, ID.acorda, ID.tarde, ID.vinte3, ID.real, ID.sandbox, ID.filial]) {
     await q('INSERT INTO wa_essencial (company_id, usou_em) VALUES ($1, NOW())', [id]);
   }
   // Lojas em TESTE (marcos): uma so com mensagem de entrada, uma com saida pela Aura,
@@ -138,7 +143,7 @@ afterAll(async () => { await limpar(); await pool.end(); });
 describe('trava propria WA_ESSENCIAL_14D_LIGADO (desligada por padrao; sandbox roda)', () => {
   afterEach(() => { process.env.WA_ESSENCIAL_14D_LIGADO = '1'; });
 
-  test('desligada: nao concede, nao adormece, nao manda e-mail e nao grava marco para loja real; sandbox roda', async () => {
+  test('desligada: nao concede, nao adormece, nao manda e-mail e nao grava marco para loja real (nem filial real de matriz sandbox); sandbox roda; acordar roda sempre', async () => {
     delete process.env.WA_ESSENCIAL_14D_LIGADO;
     expect(waEssencial.ligado14d()).toBe(false);
     // marcos: nada para loja real em teste
@@ -150,22 +155,25 @@ describe('trava propria WA_ESSENCIAL_14D_LIGADO (desligada por padrao; sandbox r
     await waEssencial.conceder(pool);
     expect((await statusDe(ID.real)).bonus_fim).toBeNull();
     expect((await statusDe(ID.sandbox)).bonus_fim).not.toBeNull();
+    // filial REAL de matriz sandbox: so a propria loja sandbox roda, entao ela nao concede
+    expect((await statusDe(ID.filialSbx)).bonus_fim).toBeNull();
     // fim: so a sandbox adormece e a loja real nao recebe e-mail
-    await q(`UPDATE wa_essencial SET bonus_inicio = NOW() - INTERVAL '20 days', bonus_fim = NOW() - INTERVAL '1 hour' WHERE company_id = ANY($1)`, [[ID.real, ID.sandbox]]);
+    await q(`UPDATE wa_essencial SET bonus_inicio = NOW() - INTERVAL '20 days', bonus_fim = NOW() - INTERVAL '1 hour' WHERE company_id = ANY($1)`, [[ID.real, ID.sandbox, ID.filialSbx]]);
     const enviar = jest.fn().mockResolvedValue({ id: 'x' });
     await waEssencial.encerrar(pool, { agora: new Date(), enviar });
     expect((await statusDe(ID.real)).adormecida_em).toBeNull();
     expect((await statusDe(ID.sandbox)).adormecida_em).not.toBeNull();
+    expect((await statusDe(ID.filialSbx)).adormecida_em).toBeNull();
     expect(emailsDoFim(enviar)).toHaveLength(0);
-    // acordar: so a sandbox
+    // acordar: SEMPRE seguro, mesmo com a trava desligada (recuo da trava nao deixa loja paga sem WhatsApp)
     await q(`UPDATE wa_essencial SET adormecida_em = NOW(), bonus_inicio = NOW() - INTERVAL '20 days' WHERE company_id = $1`, [ID.real]);
     await q(`UPDATE companies SET plan = 'negocio' WHERE id = ANY($1)`, [[ID.real, ID.sandbox]]);
     await waEssencial.acordar(pool);
-    expect((await statusDe(ID.real)).adormecida_em).not.toBeNull();
+    expect((await statusDe(ID.real)).adormecida_em).toBeNull();
     expect((await statusDe(ID.sandbox)).adormecida_em).toBeNull();
     await q(`UPDATE companies SET plan = 'essencial' WHERE id = ANY($1)`, [[ID.real, ID.sandbox]]);
-    await q('UPDATE wa_essencial SET adormecida_em = NULL, bonus_inicio = NULL, bonus_fim = NULL WHERE company_id = ANY($1)', [[ID.real, ID.sandbox]]);
-    await q('DELETE FROM wa_saldo_lancamentos WHERE company_id = ANY($1)', [[ID.real, ID.sandbox]]);
+    await q('UPDATE wa_essencial SET adormecida_em = NULL, bonus_inicio = NULL, bonus_fim = NULL WHERE company_id = ANY($1)', [[ID.real, ID.sandbox, ID.filialSbx]]);
+    await q('DELETE FROM wa_saldo_lancamentos WHERE company_id = ANY($1)', [[ID.real, ID.sandbox, ID.filialSbx]]);
   });
 
   test('ligada: a loja real tambem concede e o marco e gravado', async () => {

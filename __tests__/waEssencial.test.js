@@ -136,6 +136,9 @@ describe('trava propria WA_ESSENCIAL_14D_LIGADO', () => {
   test('desligada, todo SQL que concede, adormece ou manda e-mail fica restrito a sandbox; ligada, nao', () => {
     const off = {}; const on = { WA_ESSENCIAL_14D_LIGADO: '1' };
     expect(waEssencial.escopo(off)).toMatch(/is_sandbox/);
+    // so a PROPRIA loja sandbox: a matriz (m) nao entra no escopo
+    expect(waEssencial.escopo(off)).toBe('AND COALESCE(c.is_sandbox, false)');
+    expect(waEssencial.escopo(off)).not.toMatch(/m\./);
     expect(waEssencial.escopo(on)).toBe('');
     expect(waEssencial.sqlElegiveis(off)).toMatch(/is_sandbox/);
     expect(waEssencial.sqlElegiveis(on)).not.toMatch(/is_sandbox/);
@@ -152,9 +155,13 @@ describe('trava propria WA_ESSENCIAL_14D_LIGADO', () => {
     const sqls = db.query.mock.calls.map((c) => String(c[0]));
     expect(sqls.some((x) => /trial_started_by_sale_at IS NOT NULL OR m\.trial_started_by_sale_at/.test(x))).toBe(false); // SQL_TESTE nao rodou
     // todas as consultas que escrevem ou escolhem lojas carregam o filtro de sandbox
-    const comEscolha = sqls.filter((x) => /UPDATE wa_essencial e|FROM wa_essencial e/.test(x));
+    // (acordar fica de fora de proposito: sempre seguro, roda sem a trava)
+    const comEscolha = sqls.filter((x) => /UPDATE wa_essencial e|FROM wa_essencial e/.test(x) && !/AS addon_pago/.test(x));
     expect(comEscolha.length).toBeGreaterThan(0);
     for (const x of comEscolha) expect(x).toMatch(/is_sandbox/);
+    const acordar = sqls.find((x) => /AS addon_pago/.test(x));
+    expect(acordar).toBeDefined();
+    expect(acordar).not.toMatch(/is_sandbox/);
   });
 
   test('ligada: o tick roda os marcos para todas as lojas', async () => {
