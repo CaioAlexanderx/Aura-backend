@@ -209,6 +209,27 @@ describe('espelho e datas do atraso (tq-86)', () => {
     expect(db.query.mock.calls.length).toBe(antes);
   });
 
+  test('E3: quem nunca pagou nao tem carencia (sem datas de pausa, regra do trial); quem ja pagou tem', async () => {
+    const nunca = banco({ billing_status: 'overdue', last_payment_date: null });
+    nunca.cobrancas.push({ asaas_payment_id: 'p1', company_id: EMP, status: 'OVERDUE', due_date: '2026-10-20' });
+    expect(await C.datasDoAtraso({ db: nunca, companyId: EMP, billingStatus: 'overdue', now: AGORA })).toEqual({
+      billing_overdue_since: '2026-10-20', billing_pause_screens_on: null, billing_pause_caixa_on: null,
+    });
+    const pagou = banco({ billing_status: 'overdue', last_payment_date: '2026-09-20' });
+    pagou.cobrancas.push({ asaas_payment_id: 'p1', company_id: EMP, status: 'OVERDUE', due_date: '2026-10-20' });
+    expect(await C.datasDoAtraso({ db: pagou, companyId: EMP, billingStatus: 'overdue', now: AGORA })).toMatchObject({
+      billing_pause_screens_on: '2026-10-27', billing_pause_caixa_on: '2026-11-03',
+    });
+  });
+
+  test('E3: a filial segue a carencia da pagadora (matriz que nunca pagou)', async () => {
+    const FILIAL = 'aaaaaaaa-0000-4000-8000-000000000002';
+    const db = banco({ billing_status: 'overdue', last_payment_date: null });
+    db.empresas.push({ id: FILIAL, owner_id: DONO, billing_owner_company_id: EMP, billing_status: 'overdue' });
+    db.cobrancas.push({ asaas_payment_id: 'p1', company_id: EMP, status: 'OVERDUE', due_date: '2026-10-20' });
+    expect((await C.datasDoAtraso({ db, companyId: FILIAL, billingStatus: 'overdue', now: AGORA })).billing_pause_screens_on).toBeNull();
+  });
+
   test('filial herda as datas da matriz (billing_owner_company_id)', async () => {
     const FILIAL = 'aaaaaaaa-0000-4000-8000-000000000002';
     const db = banco({ billing_status: 'overdue' });

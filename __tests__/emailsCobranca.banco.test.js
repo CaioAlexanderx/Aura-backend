@@ -108,7 +108,7 @@ test('espelho: insere, não regride de PAID para OVERDUE, atualiza sem venciment
 test('backfill da 408: OVERDUE em webhook_logs sem pagamento posterior vira linha do espelho', async () => {
   const outra = uuid();
   await client.query(
-    `INSERT INTO companies (id, owner_id, legal_name, billing_status) VALUES ($1, $2, 'Backfill Fixture', 'overdue')`,
+    `INSERT INTO companies (id, owner_id, legal_name, billing_status, last_payment_date) VALUES ($1, $2, 'Backfill Fixture', 'overdue', '2026-09-20')`,
     [outra, dono]
   );
   const vencida = { id: 'pay_bf1', dueDate: '2026-10-20', value: 169.9, billingType: 'BOLETO', status: 'OVERDUE' };

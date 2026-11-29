@@ -57,6 +57,7 @@ function arrangeDb(company) {
     if (s.includes('AS subscription_discount')) return { rows: [{ ...company, subscription_discount: null }] };
     if (s.includes('SELECT * FROM companies WHERE id')) return { rows: [company] };
     if (s.includes('SELECT * FROM users WHERE id')) return { rows: [{ id: 'user-1', email: 'ana@loja.com', full_name: 'Ana' }] };
+    if (s.includes('INSERT INTO plano_pendencias')) return { rows: [{ id: 'pend-1', status: 'pendente', plano: 'negocio', ciclo: 'monthly', billing_type: 'PIX' }], rowCount: 1 };
     return { rows: [], rowCount: 0 };
   });
 }
