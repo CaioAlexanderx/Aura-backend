@@ -1,0 +1,332 @@
+// ============================================================
+// AURA — QR do WhatsApp nos papeis da loja (E5, 29/11/2026)
+// Contrato: contrato-e4-e5.md ("E5 · CORRECAO DE DESENHO" + "Ajustes da Nina"). Migration 485.
+//
+// O cupom e o carne sao HTML gerado pelo servidor (routes/print.js). Com `?wa_qr=1` a rota pede o bloco daqui; sem o
+// parametro nada daqui roda e o HTML e identico ao de antes, byte a byte (__tests__/waQrPapeis.ouro.test.js).
+//
+// O bloco entra so se, ao mesmo tempo: numero conectado e valido, WhatsApp liberado no plano, nao e dojo/federacao,
+// papel ligado (wa_papeis_config; padrao ligado) e a resposta correspondente ligada (cupom -> Comprovante;
+// carne -> Pix). Qualquer erro ou mais de 1,5 s = papel sem o bloco: o QR NUNCA atrasa nem impede a impressao.
+//
+// O codigo nasce aqui, ao imprimir (wa_qr_codigos): 6 de [A-Z2-9] sem I, L, O, aleatorio criptografico; a mesma venda
+// ou parcela reaproveita o codigo. Uma consulta + um INSERT em lote para todas as parcelas do carne (sem N+1).
+// A resposta pelo codigo e do waRespostasAuraCodigo (passo 5 da decisao da E4).
+//
+// QR em SVG inline (nada remoto), preto no branco, modulo inteiro em pontos da termica: 0,875 mm = 7 pontos a 203 dpi.
+// ============================================================
+'use strict';
+
+const crypto = require('crypto');
+const QRCode = require('qrcode');
+const db = require('../config/database');
+const { nomeDaLoja } = require('../utils/nomeDaLoja');
+
+const ALFABETO = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sem 0, O, 1, I, L
+const TAMANHO_CODIGO = 6;
+let TETO_MS = 1500;
+function definirTeto(ms) { TETO_MS = Number.isFinite(ms) && ms > 0 ? ms : 1500; }
+
+const MODULO_TERMICA_MM = 0.875;   // 7 pontos exatos a 203 dpi
+const MODULO_A4_MM = 0.635;        // 1/40 pol: inteiro a 600 dpi
+const SILENCIO_MODULOS = 4;        // zona de silencio do QR (4 modulos)
+const MIN_MM = 22;
+const MAX_TERMICA_MM = 46;         // cabe nos ~48 mm uteis da bobina de 58 mm
+const FRASE_CUPOM = 'Aponte a câmera e receba este comprovante no seu WhatsApp';
+const FRASE_CARNE = 'Pague pelo WhatsApp: aponte a câmera e receba o Pix desta parcela';
+const MOTIVO_CUPOM = 'Sai quando a resposta de comprovante estiver ligada.';
+const MOTIVO_CARNE = 'Sai quando a resposta de Pix da parcela estiver ligada.';
+const MOTIVO_SEM_NUMERO = 'Conecte o número da loja.';
+const TEXTO_CARTAZ = 'Oi! Vim pelo cartaz da loja.';
+
+const schemaMissing = (e) => !!e && (e.code === '42P01' || e.code === '42703');
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+class ErroPapeis extends Error {
+  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+}
+
+// ── codigo ───────────────────────────────────────────────────
+function gerarCodigo() {
+  let c = '';
+  for (let i = 0; i < TAMANHO_CODIGO; i++) c += ALFABETO[crypto.randomInt(ALFABETO.length)];
+  return c;
+}
+
+/**
+ * Garante um codigo para cada ref (venda ou parcela) da loja. Devolve Map ref_id -> codigo.
+ * Uma consulta + um INSERT em lote por volta; colisao de codigo ou criacao concorrente = volta a ler (ate 5 vezes),
+ * e quem perdeu a corrida le o codigo de quem ganhou.
+ */
+async function garantirCodigos(companyId, tipo, refs, runner = db) {
+  const todos = [...new Set((refs || []).map(String))].filter((r) => UUID_RE.test(r));
+  const mapa = new Map();
+  if (!todos.length) return mapa;
+  for (let volta = 0; volta < 5; volta++) {
+    const { rows } = await runner.query(
+      `-- waqr:le
+       SELECT ref_id, codigo FROM wa_qr_codigos WHERE company_id = $1 AND tipo = $2 AND ref_id = ANY($3::uuid[])`,
+      [companyId, tipo, todos]
+    );
+    for (const r of rows) mapa.set(String(r.ref_id), r.codigo);
+    const faltam = todos.filter((r) => !mapa.has(r));
+    if (!faltam.length) return mapa;
+    const usados = new Set();
+    const codigos = faltam.map(() => { let c; do { c = gerarCodigo(); } while (usados.has(c)); usados.add(c); return c; });
+    await runner.query(
+      `-- waqr:cria
+       INSERT INTO wa_qr_codigos (company_id, codigo, tipo, ref_id)
+       SELECT $1, t.codigo, $2, t.ref_id FROM unnest($3::text[], $4::uuid[]) AS t(codigo, ref_id)
+       ON CONFLICT DO NOTHING`,
+      [companyId, tipo, codigos, faltam]
+    );
+  }
+  throw new Error('nao deu para reservar o codigo do QR');
+}
+
+// ── mensagens e links ────────────────────────────────────────
+function diaMes(quando) {
+  const d = new Date(quando);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit' });
+}
+const mensagemDoCupom = (quando, codigo) => `Quero o comprovante da compra de ${diaMes(quando)} · ${codigo}`;
+const mensagemDaParcela = (numero, total, codigo) => `Quero pagar a parcela ${numero} de ${total} · ${codigo}`;
+
+/** "(11) 98765-0000" -> "5511987650000"; null se nao for telefone. */
+function numeroDoWhatsapp(display) {
+  const d = String(display == null ? '' : display).replace(/\D+/g, '');
+  if (d.length < 10) return null;
+  return d.length <= 11 ? `55${d}` : d;
+}
+const urlDoWhatsapp = (numero, texto) => `https://wa.me/${numero}?text=${encodeURIComponent(texto)}`;
+
+// ── QR em SVG ────────────────────────────────────────────────
+/**
+ * SVG inline do QR com zona de silencio, em modulos inteiros. Devolve { svg, larguraMm, simboloMm } ou null.
+ * Na termica tenta ECC M e cai para L se passar da bobina de 58 mm.
+ */
+function qrSvg(texto, { moduloMm = MODULO_TERMICA_MM, maxMm = MAX_TERMICA_MM } = {}) {
+  for (const ecc of ['M', 'L']) {
+    let qr;
+    try { qr = QRCode.create(String(texto), { errorCorrectionLevel: ecc }); } catch (_) { return null; }
+    const n = qr.modules.size;
+    const dim = n + SILENCIO_MODULOS * 2;
+    const larguraMm = Math.round(dim * moduloMm * 1000) / 1000;
+    const simboloMm = n * moduloMm;
+    if (larguraMm > maxMm && ecc === 'M') continue;
+    if (simboloMm < MIN_MM || larguraMm > maxMm) return null;
+    const data = qr.modules.data;
+    let path = '';
+    for (let y = 0; y < n; y++) {
+      let x = 0;
+      while (x < n) {
+        if (!data[y * n + x]) { x++; continue; }
+        let len = 0;
+        while (x + len < n && data[y * n + x + len]) len++;
+        path += `M${x + SILENCIO_MODULOS} ${y + SILENCIO_MODULOS}h${len}v1h-${len}z`;
+        x += len;
+      }
+    }
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="${larguraMm}mm" height="${larguraMm}mm"`
+      + ` style="display:block" shape-rendering="crispEdges" role="img" aria-label="QR Code do WhatsApp">`
+      + `<rect width="${dim}" height="${dim}" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
+    return { svg, larguraMm, simboloMm };
+  }
+  return null;
+}
+
+// Cupom (termica 58/80 e A4): bloco depois do rodape ("Obrigado..."). Depois dele de proposito: o app injeta o
+// vale-troca ANTES do rodape, entao os dois QRs ficam separados pelo texto do rodape (mais de 8 mm). Sem `footer`
+// no class, para a busca do app nao parar aqui.
+function htmlDoCupom(svg, larguraMm) {
+  return `<div data-wa-qr="1" style="text-align:center;margin:3mm 0 0;padding-top:2mm;page-break-inside:avoid;break-inside:avoid">`
+    + `<div style="width:${larguraMm}mm;max-width:100%;margin:0 auto">${svg}</div>`
+    + `<div style="font-size:10px;line-height:1.3;margin-top:1.5mm;overflow-wrap:anywhere">${FRASE_CUPOM}</div></div>`;
+}
+
+function htmlDaParcelaTermica(svg, larguraMm) {
+  return `<tr><td colspan="5" style="padding:4mm 4px 10px"><div data-wa-qr="1" style="text-align:center;page-break-inside:avoid;break-inside:avoid">`
+    + `<div style="width:${larguraMm}mm;max-width:100%;margin:0 auto">${svg}</div>`
+    + `<div style="font-size:10px;line-height:1.3;margin-top:1.5mm;overflow-wrap:anywhere">${FRASE_CARNE}</div></div></td></tr>`;
+}
+
+function htmlDaParcelaA4(svg) {
+  return `<div data-wa-qr="1" style="display:flex;gap:3mm;align-items:center;margin-top:2.5mm;padding-top:2mm;border-top:.2mm dashed #a1a1aa">`
+    + `<div style="flex:none">${svg}</div>`
+    + `<div style="font-size:8.5pt;font-weight:700;line-height:1.3">${FRASE_CARNE}</div></div>`;
+}
+
+// ── configuracao, ligacao e porta ────────────────────────────
+async function lerConfig(companyId) {
+  try {
+    const { rows } = await db.query(
+      `-- waqr:config
+       SELECT cupom, carne FROM wa_papeis_config WHERE company_id = $1`, [companyId]);
+    const r = rows[0];
+    return r ? { cupom: r.cupom !== false, carne: r.carne !== false } : { cupom: true, carne: true };
+  } catch (e) {
+    if (schemaMissing(e)) return { cupom: true, carne: true };
+    throw e;
+  }
+}
+
+/** O numero da loja: { conectado, numero, telefone }. Token recusado pela Meta (precisa reconectar) = nao conectado. */
+async function lerLigacao(companyId) {
+  let rows;
+  try {
+    ({ rows } = await db.query(
+      `-- waqr:ligacao
+       SELECT wa_phone_number_id, wa_phone_display, wa_access_token IS NOT NULL AS tem_token, wa_token_invalid_at
+         FROM companies WHERE id = $1 LIMIT 1`, [companyId]));
+  } catch (e) {
+    if (!schemaMissing(e)) throw e;
+    try {
+      ({ rows } = await db.query(
+        `-- waqr:ligacao-sem-invalido
+         SELECT wa_phone_number_id, wa_phone_display, wa_access_token IS NOT NULL AS tem_token, NULL AS wa_token_invalid_at
+           FROM companies WHERE id = $1 LIMIT 1`, [companyId]));
+    } catch (e2) {
+      if (!schemaMissing(e2)) throw e2;
+      return { conectado: false, numero: null, telefone: null };
+    }
+  }
+  const r = rows[0];
+  if (!r) return { conectado: false, numero: null, telefone: null };
+  const numero = numeroDoWhatsapp(r.wa_phone_display);
+  const conectado = !!(r.wa_phone_number_id && r.tem_token && !r.wa_token_invalid_at && numero);
+  return { conectado, numero: conectado ? numero : null, telefone: r.wa_phone_display || null };
+}
+
+function comTeto(fn) {
+  let timer;
+  const limite = new Promise((resolve) => { timer = setTimeout(() => resolve(null), TETO_MS); });
+  return Promise.race([
+    Promise.resolve().then(fn).catch((e) => { console.error('[waQrPapeis] papel sai sem QR:', e && e.message); return null; }),
+    limite,
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** O papel leva o QR? { numero } ou null. `papel`: 'cupom' | 'carne'. Qualquer erro sobe (quem chama usa comTeto). */
+async function podeImprimir(companyId, papel) {
+  const respostas = require('./waRespostasAura');
+  const [cfg, resp, lig, motivo] = await Promise.all([
+    lerConfig(companyId), respostas.lerConfig(companyId), lerLigacao(companyId), respostas.motivoSemRespostas(companyId),
+  ]);
+  if (motivo) return null;
+  if (!cfg[papel]) return null;
+  if (!(papel === 'cupom' ? resp.comprovante : resp.pix)) return null;
+  if (!lig.conectado) return null;
+  return { numero: lig.numero };
+}
+
+// ── o que as rotas de impressao chamam ───────────────────────
+/** HTML do bloco do cupom, ou '' (papel sem QR). Nunca lanca; no maximo TETO_MS. */
+async function blocoDoCupom(companyId, sale) {
+  const r = await comTeto(async () => {
+    if (!sale || !UUID_RE.test(String(sale.id))) return '';
+    const ok = await podeImprimir(companyId, 'cupom');
+    if (!ok) return '';
+    const codigos = await garantirCodigos(companyId, 'cupom', [sale.id]);
+    const codigo = codigos.get(String(sale.id));
+    if (!codigo) return '';
+    const qr = qrSvg(urlDoWhatsapp(ok.numero, mensagemDoCupom(sale.created_at, codigo)));
+    return qr ? htmlDoCupom(qr.svg, qr.larguraMm) : '';
+  });
+  return r || '';
+}
+
+/**
+ * Blocos das parcelas EM ABERTO do carne: Map parcela_id -> HTML, ou null (papel sem QR). Uma consulta para todas.
+ * `parcelas`: [{ id, installment_number, total_installments }]. `a4`: bloco do A4 (dentro do cupom da parcela).
+ */
+async function blocosDasParcelas(companyId, parcelas, { a4 = false } = {}) {
+  return comTeto(async () => {
+    if (!Array.isArray(parcelas) || !parcelas.length) return null;
+    const ok = await podeImprimir(companyId, 'carne');
+    if (!ok) return null;
+    const codigos = await garantirCodigos(companyId, 'parcela', parcelas.map((p) => p.id));
+    const out = new Map();
+    for (const p of parcelas) {
+      const codigo = codigos.get(String(p.id));
+      if (!codigo) continue;
+      const url = urlDoWhatsapp(ok.numero, mensagemDaParcela(p.installment_number, p.total_installments, codigo));
+      const qr = a4 ? qrSvg(url, { moduloMm: MODULO_A4_MM, maxMm: 60 }) : qrSvg(url);
+      if (qr) out.set(String(p.id), a4 ? htmlDaParcelaA4(qr.svg) : htmlDaParcelaTermica(qr.svg, qr.larguraMm));
+    }
+    return out.size ? out : null;
+  });
+}
+
+// ── GET / PUT /whatsapp/papeis ───────────────────────────────
+async function lerLojaDoCartaz(companyId) {
+  let nome = 'nossa loja'; let cor = null; let crediario = false;
+  try {
+    const { rows } = await db.query(
+      `-- waqr:loja
+       SELECT c.trade_name, c.legal_name, d.primary_color
+         FROM companies c LEFT JOIN digital_channel_config d ON d.company_id = c.id WHERE c.id = $1 LIMIT 1`, [companyId]);
+    const r = rows[0] || {};
+    nome = nomeDaLoja(r, 'nossa loja');
+    cor = /^#[0-9a-fA-F]{3,8}$/.test(String(r.primary_color || '')) ? r.primary_color : null;
+  } catch (e) { if (!schemaMissing(e)) throw e; }
+  try {
+    const { rows } = await db.query(
+      `-- waqr:crediario
+       SELECT EXISTS (SELECT 1 FROM credit_installments WHERE company_id = $1) AS usa`, [companyId]);
+    crediario = !!(rows[0] && rows[0].usa);
+  } catch (e) { if (!schemaMissing(e)) throw e; }
+  return { nome, cor, crediario };
+}
+
+async function estado(companyId) {
+  const respostas = require('./waRespostasAura');
+  const [cfg, lig, op, loja] = await Promise.all([
+    lerConfig(companyId), lerLigacao(companyId), respostas.estado(companyId), lerLojaDoCartaz(companyId),
+  ]);
+  const papel = (ligado, ligadaResposta, motivoResposta) => {
+    const sai = ligado && lig.conectado && ligadaResposta;
+    let motivo = null;
+    if (ligado && !sai) motivo = !lig.conectado ? MOTIVO_SEM_NUMERO : motivoResposta;
+    return { ligado, sai, motivo };
+  };
+  return {
+    cupom: papel(cfg.cupom, op.opcoes.comprovante.ligada, MOTIVO_CUPOM),
+    carne: papel(cfg.carne, op.opcoes.pix.ligada, MOTIVO_CARNE),
+    cartaz: {
+      disponivel: lig.conectado,
+      motivo: lig.conectado ? null : MOTIVO_SEM_NUMERO,
+      url: lig.conectado ? urlDoWhatsapp(lig.numero, TEXTO_CARTAZ) : null,
+      telefone: lig.conectado ? lig.telefone : null,
+      loja: loja.nome,
+      cor: loja.cor,
+      crediario: loja.crediario,
+    },
+  };
+}
+
+async function salvar(companyId, corpo) {
+  const b = corpo && typeof corpo === 'object' ? corpo : {};
+  const pedido = {};
+  for (const k of ['cupom', 'carne']) {
+    if (b[k] === undefined) continue;
+    if (typeof b[k] !== 'boolean') throw new ErroPapeis(400, 'DADOS_INVALIDOS', `"${k}" precisa ser verdadeiro ou falso.`);
+    pedido[k] = b[k];
+  }
+  if (!Object.keys(pedido).length) throw new ErroPapeis(400, 'DADOS_INVALIDOS', 'Diga quais papéis ligar ou desligar.');
+  const atual = { ...(await lerConfig(companyId)), ...pedido };
+  await db.query(
+    `-- waqr:salva
+     INSERT INTO wa_papeis_config (company_id, cupom, carne) VALUES ($1, $2, $3)
+     ON CONFLICT (company_id) DO UPDATE SET cupom = EXCLUDED.cupom, carne = EXCLUDED.carne, updated_at = NOW()`,
+    [companyId, atual.cupom, atual.carne]
+  );
+  return estado(companyId);
+}
+
+module.exports = {
+  ALFABETO, TAMANHO_CODIGO, FRASE_CUPOM, FRASE_CARNE, MODULO_TERMICA_MM, MODULO_A4_MM, MIN_MM,
+  ErroPapeis, definirTeto, gerarCodigo, garantirCodigos, mensagemDoCupom, mensagemDaParcela,
+  numeroDoWhatsapp, urlDoWhatsapp, qrSvg, lerConfig, lerLigacao, podeImprimir,
+  blocoDoCupom, blocosDasParcelas, estado, salvar,
+};

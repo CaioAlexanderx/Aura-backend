@@ -74,6 +74,7 @@ router.use('/companies/:id', require('./waAutomaticas'));
 router.use('/companies/:id', require('./waFilaDoDia'));
 // Respostas da Aura (29/11/2026): parcelas, Pix, comprovante e horario sem a lojista digitar.
 router.use('/companies/:id', require('./waRespostasAura'));
+router.use('/companies/:id', require('./waPapeis'));
 
 router.use('/admin', require('./admin'));
 router.use('/admin', require('./adminAccessCodes'));

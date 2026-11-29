@@ -56,6 +56,9 @@ const {
   dadosDoPapel, blocoDaBobina, comPapelDeEntrega, documentoDoPapel, temEnderecoNoPapel,
 } = require('../utils/buildDeliverySlipHtml');
 
+// E5 (29/11/2026): QR do WhatsApp no cupom e no carne, so com ?wa_qr=1 (services/waQrPapeis.js).
+const waQr = require('../services/waQrPapeis');
+
 const NUVEM_URL = process.env.NUVEM_FISCAL_URL || 'https://api.sandbox.nuvemfiscal.com.br';
 
 function fmt(v) { return parseFloat(v || 0).toFixed(2); }
@@ -116,7 +119,7 @@ function trocaCreditoHTML(trocaCredito) {
 }
 
 function receiptHTML({ company, sale, items, payments, installments = [], trocaCredito = null, options = {} }) {
-  const { autoprint = false, width80 = true } = options;
+  const { autoprint = false, width80 = true, waQr: waQrHtml = '' } = options;
   const date = new Date(sale.created_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 
   const itemsHTML = items.map(i => {
@@ -275,7 +278,7 @@ function receiptHTML({ company, sale, items, payments, installments = [], trocaC
   ${installmentsHTML}
   <div class="divider"></div>
   ${sale.notes ? `<div style="font-size:10px">Obs: ${sale.notes}</div><div class="divider"></div>` : ''}
-  <div class="footer">Obrigado pela preferencia!<br>${nomeDaLoja(company)}<br><small>Powered by Aura. - getaura.com.br</small></div>
+  <div class="footer">Obrigado pela preferencia!<br>${nomeDaLoja(company)}<br><small>Powered by Aura. - getaura.com.br</small></div>${waQrHtml}
   <br><button onclick="window.print()" style="width:100%;padding:8px;margin-top:8px;cursor:pointer">Imprimir</button>
   ${autoprint ? (logoUrl ? autoPrintScript({ bailMs: 2000 }) : autoPrintScript()) : ''}
 </body>
@@ -456,13 +459,20 @@ async function _cupomComEntrega(html, data) {
   }
 }
 
+// E5: bloco do QR do WhatsApp so com ?wa_qr=1 (e so se a loja pode: numero, plano, papel e resposta ligados).
+// Sem o parametro nem toca no banco: '' e o cupom e o de sempre, byte a byte. Nunca lanca e nunca passa de 1,5 s.
+async function _waQrCupom(req, data) {
+  if (String(req.query.wa_qr) !== '1') return '';
+  return waQr.blocoDoCupom(req.params.id, data.sale);
+}
+
 // GET /print/receipt/:saleId
 router.get('/receipt/:saleId', requireAuth, async (req, res) => {
   try {
     const data = await _loadSaleData(req.params.saleId, req.params.id);
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    const html = receiptHTML({ ...data, options: { autoprint: false } });
+    const html = receiptHTML({ ...data, options: { autoprint: false, waQr: await _waQrCupom(req, data) } });
     res.send(req.query.entrega === '1' ? await _cupomComEntrega(html, data) : html);
   } catch (err) { console.error('[print] receipt error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
@@ -473,7 +483,7 @@ router.get('/receipt/:saleId/preview', requireAuth, async (req, res) => {
     const data = await _loadSaleData(req.params.saleId, req.params.id);
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    const html = receiptHTML({ ...data, options: { autoprint: true } });
+    const html = receiptHTML({ ...data, options: { autoprint: true, waQr: await _waQrCupom(req, data) } });
     res.send(req.query.entrega === '1' ? await _cupomComEntrega(html, data) : html);
   } catch (err) { console.error('[print] preview error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
@@ -505,7 +515,7 @@ router.get('/receipt/:saleId/a4', requireAuth, async (req, res) => {
     const data = await _loadSaleData(req.params.saleId, req.params.id);
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(receiptHTML({ ...data, options: { autoprint: false, width80: false } }));
+    res.send(receiptHTML({ ...data, options: { autoprint: false, width80: false, waQr: await _waQrCupom(req, data) } }));
   } catch (err) { console.error('[print] a4 error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
 
@@ -1148,6 +1158,16 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
       });
     }
 
+    // E5: QR do WhatsApp por parcela em aberto (so com ?wa_qr=1 e Pix da loja). Uma consulta para todas as parcelas.
+    // Qualquer falha ou mais de 1,5 s = carne sem QR (Map null).
+    let waQrMap = null;
+    if (String(req.query.wa_qr) === '1' && pixSetup) {
+      const abertas = [];
+      for (const key of orderedKeys) abertas.push(...classifyInstallments(groups[key]).open);
+      waQrMap = await waQr.blocosDasParcelas(companyId, abertas, { a4: formatA4 });
+    }
+    const waQrDaParcela = (inst) => (waQrMap && waQrMap.get(String(inst.id))) || '';
+
     // ── Formato A4: a rota só consulta e despacha (builder puro) ──
     if (formatA4) {
       // Marca do lojista: mesma fonte da OS e da vitrine. Best-effort.
@@ -1173,7 +1193,7 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
           installments: groups[key].map((inst) => {
             const remaining = Math.max(0, parseFloat(inst.amount_due) - parseFloat(inst.covered_amount || 0));
             const aberta = inst.status !== 'paid' && remaining > 0.005;
-            return { ...inst, pix_payload: aberta ? installmentPix(inst, remaining) : null };
+            return { ...inst, pix_payload: aberta ? installmentPix(inst, remaining) : null, wa_qr_html: aberta ? waQrDaParcela(inst) : '' };
           }),
         };
       });
@@ -1304,7 +1324,7 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
             <td style="padding:3px 4px;text-align:right">R$${fmt(inst.amount_due)}</td>
             <td style="padding:3px 4px;text-align:right">R$${fmt(remaining)}</td>
             <td style="padding:3px 4px;text-align:center">${statusLabel(inst)}</td>
-          </tr>${pixRow}`;
+          </tr>${pixRow}${waQrDaParcela(inst)}`;
         }).join('');
 
         const aPagarHTML = openList.length

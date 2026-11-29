@@ -291,6 +291,8 @@ function buildCarneA4Html({ company, brand = {}, customer, groups = [], carneNam
       s += '<div class="lbl" style="margin-top:2mm">Pix copia e cola</div>';
       s += `<div class="emv">${escapeHtml(payload)}</div>`;
     }
+    // E5: QR do WhatsApp (HTML pronto do servico, so com ?wa_qr=1). Na coluna do meio, longe do QR do Pix.
+    if (comPix && inst.wa_qr_html) s += inst.wa_qr_html;
     s += '</div>';
     if (comPix) s += `<div class="qr">${qr}<span>Pague com Pix</span></div>`;
     s += '</div>';
