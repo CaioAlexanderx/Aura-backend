@@ -168,6 +168,7 @@ function asaasDeMentira({ cartao = 'CONFIRMED' } = {}) {
       const sub = subs[decodeURIComponent(path.split('/')[2])];
       return sub ? { ...sub } : { id: path.split('/')[2], status: 'ACTIVE', value: 0, billingType: 'PIX' };
     }
+    if (method === 'GET' && /^\/payments\/[^/?]+$/.test(path)) return { id: path.split('/')[2], status: 'PENDING' };
     if (method === 'GET' && path.startsWith('/payments?customer=')) return { data: [] };
     if (method === 'PUT' && path.startsWith('/subscriptions/')) {
       const sub = subs[path.split('/')[2]];

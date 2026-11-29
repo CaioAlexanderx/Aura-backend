@@ -161,7 +161,7 @@ test('pagamento tardio de pendencia expirada: aplica o plano pago e deixa log, s
   const { nova } = await planoPendente.criarPendencia(base(id), { db: client });
   await planoPendente.encerrarSeVencida(nova, 'nao_pago', { db: client, asaas: asaasOk() });
   const r = await planoPendente.promover(
-    { company: { id }, payment: { id: 'pay_nova', subscription: 'sub_nova' } }, { db: client, asaas: asaasOk() }
+    { company: { id }, payment: { id: 'pay_nova', subscription: 'sub_nova' } }, { db: client, asaas: asaasOk(), notificar: jest.fn() }
   );
   expect(r).toMatchObject({ tardio: true });
   expect(await loja(id)).toMatchObject({ plan: 'negocio', sub: 'sub_antiga' });
@@ -183,5 +183,130 @@ test('carencia (E3): quem nunca pagou fica sem datas de pausa; quem ja pagou man
   });
   expect(await datasDoAtraso({ db: client, companyId: pagou, billingStatus: 'overdue' })).toEqual({
     billing_overdue_since: '2026-11-10', billing_pause_screens_on: '2026-11-17', billing_pause_caixa_on: '2026-11-24',
+  });
+});
+
+// ── revisao adversaria (itens 1, 2, 3, 4, 8, 9) ─────────────────────────
+
+async function linhaDe(id) {
+  return (await client.query(`SELECT * FROM plano_pendencias WHERE id = $1`, [id])).rows[0];
+}
+
+test('item 1: troca invalida nao deixa a linha aplicada (claim e empresa numa instrucao so)', async () => {
+  const id = await novaLoja();
+  const { nova } = await planoPendente.criarPendencia(base(id, { plano: 'plano_que_nao_existe' }), { db: client });
+  await client.query('SAVEPOINT atomica');
+  const r = await planoPendente.promover(
+    { company: { id }, payment: { id: 'pay_nova', subscription: 'sub_nova' } }, { db: client, asaas: asaasOk() }
+  );
+  expect(r).toMatchObject({ erro: true });
+  await client.query('ROLLBACK TO SAVEPOINT atomica');
+  expect((await linhaDe(nova.id)).status).toBe('pendente');
+  expect((await loja(id)).plan).toBe('essencial');
+});
+
+test('item 1 e 9: dois eventos do mesmo pagamento aplicam uma vez so; a data usa o fallback da confirmacao', async () => {
+  const id = await novaLoja();
+  await planoPendente.criarPendencia(base(id), { db: client });
+  const asaas = asaasOk();
+  const pagamento = { id: 'pay_nova', subscription: 'sub_nova', confirmedDate: '2026-11-29' };
+  const a = await planoPendente.promover({ company: { id }, payment: pagamento }, { db: client, asaas });
+  const b = await planoPendente.promover({ company: { id }, payment: pagamento }, { db: client, asaas });
+  expect(a).toMatchObject({ tardio: false });
+  expect(b).toBeNull();
+  const { rows } = await client.query(`SELECT to_char(pago_em, 'YYYY-MM-DD') AS pago FROM plano_pendencias WHERE company_id = $1`, [id]);
+  expect(rows[0].pago).toBe('2026-11-29');
+});
+
+test('itens 2 e 8: cobranca da assinatura antiga trocada e de pendencia morta nao contam como atraso', async () => {
+  const id = await novaLoja({ status: 'overdue' });
+  const morta = await planoPendente.criarPendencia(base(id), { db: client });
+  await planoPendente.encerrarSeVencida(morta.nova, 'nao_pago', { db: client, asaas: asaasOk() }, { semChecar: true });
+  const aplicada = await planoPendente.criarPendencia(base(id, { subscriptionId: 'sub_n2', paymentId: 'pay_n2' }), { db: client });
+  await planoPendente.promover({ company: { id }, payment: { id: 'pay_n2', subscription: 'sub_n2' } }, { db: client, asaas: asaasOk() });
+  expect(aplicada.nova.id).toBeTruthy();
+  await client.query(
+    `INSERT INTO assinatura_cobrancas (company_id, asaas_payment_id, asaas_subscription_id, status, due_date, valor)
+     VALUES ($1, 'pay_nova', 'sub_nova', 'OVERDUE', '2026-11-25', 169), ($1, 'pay_da_antiga', 'sub_antiga', 'OVERDUE', '2026-10-20', 89)`, [id]
+  );
+  const ign = await planoPendente.ignoradasDaEmpresa(id, { db: client });
+  expect(ign.subs).toEqual(expect.arrayContaining(['sub_nova', 'sub_antiga']));
+  expect(ign.pays).toContain('pay_nova');
+  await client.query(`UPDATE companies SET next_billing_date = '2099-01-01' WHERE id = $1`, [id]);
+  const datas = await datasDoAtraso({ db: client, companyId: id, billingStatus: 'overdue' });
+  expect(datas.billing_overdue_since).toBeNull(); // nada que realmente atrase a loja
+});
+
+test('item 8: encerrar a pendencia tira a cobranca do espelho de atraso', async () => {
+  const id = await novaLoja({ status: 'active' });
+  const { nova } = await planoPendente.criarPendencia(base(id), { db: client });
+  await client.query(
+    `INSERT INTO assinatura_cobrancas (company_id, asaas_payment_id, asaas_subscription_id, status, due_date, valor)
+     VALUES ($1, 'pay_nova', 'sub_nova', 'OVERDUE', '2026-11-25', 169)`, [id]
+  );
+  await planoPendente.encerrarSeVencida(nova, 'nao_pago', { db: client, asaas: asaasOk() }, { semChecar: true });
+  const { rows } = await client.query(`SELECT status FROM assinatura_cobrancas WHERE asaas_payment_id = 'pay_nova'`);
+  expect(rows[0].status).toBe('DELETED');
+});
+
+test('item 3: pendencia morta paga, assinatura ja apagada: aplica e recria a recorrencia (valor da pendencia, um ciclo a frente)', async () => {
+  const id = await novaLoja();
+  await client.query(`UPDATE companies SET asaas_customer_id = 'cus_e3' WHERE id = $1`, [id]);
+  const { nova } = await planoPendente.criarPendencia(base(id, { valor: 169.9 }), { db: client });
+  await planoPendente.encerrarSeVencida(nova, 'nao_pago', { db: client, asaas: asaasOk() }, { semChecar: true });
+  await client.query(`UPDATE plano_pendencias SET subscription_ended_at = NOW() WHERE id = $1`, [nova.id]);
+  const asaas = jest.fn(async (metodo, caminho) => (metodo === 'POST' && caminho === '/subscriptions' ? { id: 'sub_recriada', nextDueDate: '2026-12-29' } : {}));
+  const r = await planoPendente.promover(
+    { company: { id }, payment: { id: 'pay_nova', subscription: 'sub_nova', paymentDate: '2026-11-29' } },
+    { db: client, asaas, notificar: jest.fn() }
+  );
+  expect(r).toMatchObject({ tardio: true });
+  const corpo = asaas.mock.calls.find((c) => c[1] === '/subscriptions')[2];
+  expect(corpo).toMatchObject({ value: 169.9, nextDueDate: '2026-12-29', billingType: 'PIX' });
+  expect(await loja(id)).toMatchObject({ plan: 'negocio', sub: 'sub_recriada' });
+  expect(asaas).toHaveBeenCalledWith('DELETE', '/subscriptions/sub_antiga');
+  const l = await linhaDe(nova.id);
+  expect(l.recriar_pendente).toBe(false);
+  expect(l.dados.recriada_como).toBe('sub_recriada');
+});
+
+test('item 3: troca mais nova ja aplicada: o tardio so registra, o plano da loja nao muda', async () => {
+  const id = await novaLoja();
+  const velha = await planoPendente.criarPendencia(base(id), { db: client });
+  await planoPendente.criarPendencia(base(id, { plano: 'expansao', subscriptionId: 'sub_2', paymentId: 'pay_2' }), { db: client });
+  await client.query(`UPDATE plano_pendencias SET subscription_ended_at = NOW(), created_at = created_at - INTERVAL '1 hour' WHERE id = $1`, [velha.nova.id]);
+  await planoPendente.promover({ company: { id }, payment: { id: 'pay_2', subscription: 'sub_2' } }, { db: client, asaas: asaasOk() });
+  expect((await loja(id)).plan).toBe('expansao');
+  const r = await planoPendente.promover(
+    { company: { id }, payment: { id: 'pay_nova', subscription: 'sub_nova' } }, { db: client, asaas: asaasOk(), notificar: jest.fn() }
+  );
+  expect(r).toMatchObject({ sobreposto: true });
+  expect((await loja(id)).plan).toBe('expansao');
+  expect((await linhaDe(velha.nova.id)).motivo).toBe('pago_tardio_sobreposto');
+});
+
+test('item 4: a falha marca espera crescente (teto de 1 dia), sem teto de tentativas, e alerta a partir da 5a', async () => {
+  const id = await novaLoja();
+  const { nova } = await planoPendente.criarPendencia(base(id), { db: client });
+  await client.query(`UPDATE plano_pendencias SET tentativas = 60 WHERE id = $1`, [nova.id]);
+  const notificar = jest.fn();
+  const n = await planoPendente.marcarFalhaParaTeste(nova, 'Asaas error 500', 'teste', { db: client, notificar });
+  expect(n).toBe(61);
+  const l = await linhaDe(nova.id);
+  const espera = new Date(l.proxima_tentativa_em).getTime() - Date.now();
+  expect(espera).toBeGreaterThan(23 * 3600000);
+  expect(espera).toBeLessThanOrEqual(24 * 3600000 + 5000);
+  expect(notificar).toHaveBeenCalled();
+});
+
+test('item 9: "nunca pagou" exige last_payment_date nulo E nenhuma cobranca paga no espelho', async () => {
+  const comPago = await novaLoja({ status: 'overdue', ultimo: null });
+  await client.query(
+    `INSERT INTO assinatura_cobrancas (company_id, asaas_payment_id, status, due_date, valor) VALUES
+       ($1, 'pay_pg_' || substr($1::text, 1, 6), 'PAID', '2026-09-10', 169),
+       ($1, 'pay_vc_' || substr($1::text, 1, 6), 'OVERDUE', '2026-11-10', 169)`, [comPago]
+  );
+  expect(await datasDoAtraso({ db: client, companyId: comPago, billingStatus: 'overdue' })).toMatchObject({
+    billing_pause_screens_on: '2026-11-17', billing_pause_caixa_on: '2026-11-24',
   });
 });

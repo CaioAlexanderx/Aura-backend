@@ -279,11 +279,15 @@ var NEUTRAL_ONLY_WITH_COMPANY = {
 // espelho, fora a cobrança informada. null sem linha ou sem a tabela.
 async function vencidaMaisAntigaEmAberto(companyId, paymentId) {
   try {
+    // E3: cobranca da assinatura antiga trocada e de pendencia morta nao e atraso da loja.
+    var ign = await planoPendente.ignoradasDaEmpresa(companyId);
     var r = await db.query(
       `SELECT to_char(MIN(due_date), 'YYYY-MM-DD') AS venc
          FROM assinatura_cobrancas
-        WHERE company_id = $1 AND status = 'OVERDUE' AND asaas_payment_id <> $2`,
-      [companyId, String(paymentId || '')]
+        WHERE company_id = $1 AND status = 'OVERDUE' AND asaas_payment_id <> $2
+          AND (asaas_subscription_id IS NULL OR asaas_subscription_id <> ALL($3::text[]))
+          AND asaas_payment_id <> ALL($4::text[])`,
+      [companyId, String(paymentId || ''), ign.subs, ign.pays]
     );
     var v = r && r.rows && r.rows[0] && r.rows[0].venc;
     return (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) ? v : null;
@@ -326,13 +330,17 @@ async function outrasVencidasDaEmpresa(company, payment) {
       ? '/subscriptions/' + encodeURIComponent(assinatura) + '/payments?status=OVERDUE&limit=100'
       : null;
   var asaasFalhou = false;
+  // E3: cobranca da assinatura antiga trocada e de pendencia morta nao e atraso.
+  var ign = await planoPendente.ignoradasDaEmpresa(company.id);
+  var ignSubs = ign.subs; var ignPays = ign.pays;
   if (caminho) {
     try {
       var lista = await asaas('GET', caminho);
       if (!lista || !Array.isArray(lista.data)) throw new Error('resposta sem lista de cobrancas');
       var daAsaas = lista.data
         .filter(function(p) {
-          return p && !p.deleted && p.status === 'OVERDUE' && p.id && p.id !== pago && ehCobrancaDoPlano(p);
+          return p && !p.deleted && p.status === 'OVERDUE' && p.id && p.id !== pago && ehCobrancaDoPlano(p) &&
+            ignPays.indexOf(p.id) < 0 && !(p.subscription && ignSubs.indexOf(p.subscription) >= 0);
         })
         .map(function(p) {
           var v = p.dueDate ? String(p.dueDate).slice(0, 10) : null;
@@ -352,8 +360,10 @@ async function outrasVencidasDaEmpresa(company, payment) {
       `SELECT asaas_payment_id AS id, to_char(due_date, 'YYYY-MM-DD') AS vencimento
          FROM assinatura_cobrancas
         WHERE company_id = $1 AND status = 'OVERDUE' AND asaas_payment_id <> $2
+          AND (asaas_subscription_id IS NULL OR asaas_subscription_id <> ALL($3::text[]))
+          AND asaas_payment_id <> ALL($4::text[])
         ORDER BY due_date`,
-      [company.id, pago]
+      [company.id, pago, ignSubs, ignPays]
     );
     var linhas = (r && Array.isArray(r.rows)) ? r.rows : [];
     return {
@@ -630,13 +640,25 @@ router.post('/', async function(req, res) {
       var cobrancaDaTroca = await planoPendente.acharDaCobranca(company.id, payment);
       if (cobrancaDaTroca && isPaid) {
         trocaDePlano = await planoPendente.promover({ company: company, payment: payment });
+        // A troca nao foi gravada: nada de 'active' com plano velho e nada de
+        // log de deduplicacao. 500 faz a Asaas reenviar; o job tambem promove.
+        if (trocaDePlano && trocaDePlano.erro) {
+          return res.status(500).json({ received: true, error: true, plan_change_failed: true });
+        }
       } else if (cobrancaDaTroca) {
-        await planoPendente.encerrarSeVencida(cobrancaDaTroca, 'nao_pago');
+        await planoPendente.encerrarSeVencida(cobrancaDaTroca, 'nao_pago', undefined, { pagamento: payment });
         await logWebhookEvent(company.id, event, payment);
         console.log('[WEBHOOK] Company ' + company.id + ' — Pix da troca de plano vencido sem pagamento (' + payment.id +
           '): pendencia encerrada, plano e billing_status preservados em ' + prevStatus);
         return res.status(200).json({
           received: true, handled: true, status_changed: false, status: prevStatus, pending_change_closed: true,
+        });
+      } else if (await planoPendente.ehDaAntigaTrocada(company.id, payment)) {
+        // Vencimento da assinatura ANTIGA que a troca ja substituiu (o cancelamento
+        // dela ainda pode estar na fila do job): nao atrasa a loja.
+        await logWebhookEvent(company.id, event, payment);
+        return res.status(200).json({
+          received: true, handled: true, status_changed: false, status: prevStatus, old_subscription_ignored: true,
         });
       }
     }
@@ -663,7 +685,9 @@ router.post('/', async function(req, res) {
     // que entrou e fica registrado, mas nao diz nada sobre a situacao de HOJE.
     // Nao muda billing_status (uma loja 'overdue' continua 'overdue') nem
     // propaga para as filiais. Pagamento novo ou loja sem data: fluxo normal.
-    var dataPagamento = payment.paymentDate ? String(payment.paymentDate).slice(0, 10) : null;
+    // E3: pagamento sem paymentDate (cartao, ainda em confirmacao): usa a data da confirmacao.
+    var paymentDateEfetiva = payment.paymentDate || payment.confirmedDate || payment.clientPaymentDate || null;
+    var dataPagamento = paymentDateEfetiva ? String(paymentDateEfetiva).slice(0, 10) : null;
     var ultimoPagamento = null;
     if (isPaid && dataPagamento) {
       var ult = await db.query('SELECT last_payment_date::text AS last_payment_text FROM companies WHERE id = $1', [company.id]);
@@ -736,7 +760,7 @@ router.post('/', async function(req, res) {
               next_billing_date = COALESCE($4, next_billing_date),
               updated_at        = NOW()
         WHERE id = $5`,
-      [newStatus, isPaid, payment.paymentDate || null, nextDue, company.id]
+      [newStatus, isPaid, paymentDateEfetiva, nextDue, company.id]
     );
 
     // Segundo UPDATE, so com a data da Asaas e sem tocar em last_payment_date

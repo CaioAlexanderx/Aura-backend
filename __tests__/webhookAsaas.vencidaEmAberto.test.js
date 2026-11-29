@@ -179,7 +179,7 @@ describe('pagamento confirmado e outras cobranças vencidas', () => {
 
     expect(res.body).toMatchObject({ status: 'overdue', overdue_remaining: 1, overdue_source: 'espelho' });
     const [, params] = banco.espelho()[0];
-    expect(params).toEqual([EMPRESA, 'pay_setembro']);
+    expect(params).toEqual([EMPRESA, 'pay_setembro', [], []]); // E3: sem assinaturas ignoradas
     expect(banco.update()[1][0]).toBe('overdue');
   });
 

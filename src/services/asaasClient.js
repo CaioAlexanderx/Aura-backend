@@ -31,7 +31,13 @@ async function asaas(method, path, body) {
   if (body) opts.body = JSON.stringify(body);
   const resp = await fetch(ASAAS_URL + path, opts);
   const data = await resp.json();
-  if (!resp.ok) throw new Error(data.errors?.[0]?.description || 'Asaas error ' + resp.status);
+  if (!resp.ok) {
+    // E3: o chamador precisa distinguir "ja nao existe" (404) de erro de verdade.
+    const err = new Error(data.errors?.[0]?.description || 'Asaas error ' + resp.status);
+    err.asaasStatus = resp.status;
+    err.asaasCode = data.errors?.[0]?.code || null;
+    throw err;
+  }
   return data;
 }
 

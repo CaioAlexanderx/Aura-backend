@@ -15,6 +15,9 @@
 --                       tentado de novo ate dar certo (job).
 --   subscription_ended_at  quando a assinatura da pendencia morta foi
 --                       encerrada na Asaas (nulo = ainda por encerrar).
+--   proxima_tentativa_em   espera crescente (5 min * 2^n, teto 1 dia) do job.
+--   recriar_pendente       troca paga depois de a assinatura ser apagada: a
+--                       recorrencia ainda precisa ser recriada.
 --
 -- Aditiva e idempotente; sem CONCURRENTLY. Plano e ciclo em TEXT (companies.plan
 -- e enum). Caminho de volta:
@@ -41,6 +44,9 @@ CREATE TABLE IF NOT EXISTS plano_pendencias (
   subscription_ended_at   TIMESTAMPTZ,
   tentativas              INTEGER     NOT NULL DEFAULT 0,
   ultimo_erro             TEXT,
+  proxima_tentativa_em    TIMESTAMPTZ,
+  recriar_pendente        BOOLEAN     NOT NULL DEFAULT FALSE,
+  pago_em                 DATE,
   coupon_id               UUID,
   coupon_code             TEXT,
   coupon_reservado        BOOLEAN     NOT NULL DEFAULT FALSE,

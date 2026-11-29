@@ -782,6 +782,15 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
 
   // Cupom reservado — precisa ser liberado se qualquer coisa falhar depois.
   let reservedCouponId = null;
+  // E3: o que existe na Asaas sem estar amarrado a nada ainda. Se uma excecao
+  // (banco, por exemplo) estourar nessa janela, o catch encerra a assinatura
+  // nova (ou, com cartao ja capturado, grava a pendencia para o webhook/job
+  // aplicar) e a tela nunca recebe um erro que convide a tentar de novo e
+  // cobrar outra vez.
+  let novaNoAr = null;          // { companyId, id, plan, cycle, billingType, valor }
+  let recuperarCartaoPago = null; // async () => { nova, substituidas } — cartao ja capturado
+  let anteriorLiberada = null;  // pendente cujo cupom foi devolvido para validar o novo
+  let trocaAmarrada = false;    // a troca nova ja esta gravada (pendencia ou empresa)
 
   try {
     const { rows: companies } = await db.query('SELECT * FROM companies WHERE id=$1', [req.params.id]);
@@ -889,8 +898,12 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
     // reservou volta antes de validar o novo (cupom de uso unico nao pode
     // ficar preso na propria loja); se ela for paga mesmo assim, o resgate
     // reserva de novo ao confirmar.
-    const pendenteAnterior = await planoPendente.buscarPendente(company.id);
-    if (pendenteAnterior) await planoPendente.liberarCupomDaPendencia(pendenteAnterior);
+    // So quando ha cupom novo a validar; se a troca nova nao andar, o `finally`
+    // religa a reserva (nunca fica a pendente anterior sem o uso do cupom).
+    if (access_code) {
+      const pendenteAnterior = await planoPendente.buscarPendente(company.id);
+      if (pendenteAnterior && await planoPendente.liberarCupomDaPendencia(pendenteAnterior)) anteriorLiberada = pendenteAnterior;
+    }
 
     let coupon = null;
     if (access_code) {
@@ -1011,6 +1024,7 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
       if (cardHolderInfo) subscriptionBody.creditCardHolderInfo = cardHolderInfo;
 
       const subscription = await asaas('POST', '/subscriptions', subscriptionBody);
+      novaNoAr = { companyId: company.id, id: subscription.id, plan, cycle, billingType: 'CREDIT_CARD', valor: value };
 
       await db.query(
         `UPDATE companies SET plan=$1, asaas_subscription_id=$2, billing_status='trial',
@@ -1018,6 +1032,8 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
          WHERE id=$6`,
         [plan, subscription.id, cycle, trialEndsStr, subscription.nextDueDate || trialEndsStr, company.id]
       );
+      novaNoAr = null; trocaAmarrada = true;
+      await planoPendente.encerrarPendenteDaEmpresa(company.id, 'trocada');
       // E3: a nova existe e esta gravada; so agora a antiga perde o desconto e e cancelada.
       await perderDescontoNaTroca(company);
       // p-106: acessos liberam na 1a cobranca paga desta assinatura (D+N).
@@ -1229,6 +1245,23 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
         discount_amount: discountAmount,
       } : null;
 
+      novaNoAr = { companyId: company.id, id: subscription.id, plan, cycle, billingType: 'CREDIT_CARD', valor: value };
+      dadosDoCupom.acessos_permanentes = acessos.escolhido ? acessos.permanentes : null;
+      dadosDoCupom.end_date = end_date || null;
+      if (isPaid) {
+        // Cartao ja capturado: se o banco falhar daqui ate gravar a troca, a
+        // pendencia fica gravada (o webhook/job aplicam) e nada e cobrado de novo.
+        recuperarCartaoPago = () => planoPendente.criarPendencia({
+          companyId: company.id, plano: plan, ciclo: cycle, billingType: 'CREDIT_CARD', valor: value,
+          subscriptionId: subscription.id, paymentId: firstPayment.id,
+          proximoVencimento: subscription.nextDueDate || null,
+          expiraEm: new Date(Date.now() + 2 * 86400000),
+          antigaSubscriptionId: company.asaas_subscription_id || null,
+          couponId: coupon ? coupon.id : null, couponCode: coupon ? coupon.code : null,
+          couponReservado: !!reservedCouponId, dados: dadosDoCupom,
+        });
+      }
+
       if (!isPaid) {
         let pend;
         try {
@@ -1253,6 +1286,7 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
           return res.status(502).json({ error: MSG_TROCA_FALHOU, stage: 'pending_change' });
         }
         reservedCouponId = null; // o uso do cupom agora e da pendencia
+        novaNoAr = null; trocaAmarrada = true;
         await planoPendente.encerrarMortas(pend.substituidas);
         // p-106: so com escolha de acessos; sem escolha nao ha o que limpar (a antiga segue viva).
         if (acessos.escolhido) {
@@ -1282,6 +1316,8 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
            next_billing_date=$7, updated_at=NOW() WHERE id=$8`,
         [plan, subscription.id, 'active', cycle, null, todayStr, subscription.nextDueDate, company.id]
       );
+      novaNoAr = null; recuperarCartaoPago = null; trocaAmarrada = true;
+      await planoPendente.encerrarPendenteDaEmpresa(company.id, 'trocada');
       await perderDescontoNaTroca(company);
       // p-106: mesmo com o cartao ja aprovado, os acessos so entram pelo
       // webhook da 1a cobranca (avulsa) ou de uma cobranca da assinatura.
@@ -1357,11 +1393,13 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
     };
 
     const subscription = await asaas('POST', '/subscriptions', subscriptionBody);
+    novaNoAr = { companyId: company.id, id: subscription.id, plan, cycle, billingType: 'PIX', valor: value };
 
     // A partir daqui a assinatura nova existe na Asaas. Se a troca nao andar,
     // ela e encerrada (senao cobraria e mandaria e-mail de atraso) e o cupom
     // volta; a loja segue exatamente como estava.
     const desfazerNova = async (motivo) => {
+      novaNoAr = null;
       await planoPendente.encerrarAssinaturaNova({
         companyId: company.id, subscriptionId: subscription.id, plano: plan, ciclo: cycle,
         billingType: 'PIX', valor: value, motivo,
@@ -1393,6 +1431,8 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
          WHERE id=$6`,
         [plan, subscription.id, cycle, subscription.nextDueDate || pixFirstDue, trialEndsStr, company.id]
       );
+      novaNoAr = null; trocaAmarrada = true;
+      await planoPendente.encerrarPendenteDaEmpresa(company.id, 'trocada');
       await perderDescontoNaTroca(company);
       // p-106: Pix gerado nao libera nada — os acessos entram quando a Asaas
       // confirmar a 1a cobranca desta assinatura.
@@ -1458,10 +1498,16 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
         });
       }
     }
-    try {
-      pixData = await asaas('GET', '/payments/' + firstPaymentId + '/pixQrCode');
-    } catch (err) {
-      console.error('[BILLING] Pix QR falhou:', err.message);
+    // O QR as vezes vem vazio na 1a leitura: 3 tentativas com espera curta antes de desistir.
+    for (let tentativa = 0; tentativa < 3; tentativa += 1) {
+      try {
+        pixData = await asaas('GET', '/payments/' + firstPaymentId + '/pixQrCode');
+      } catch (err) {
+        pixData = null;
+        console.error('[BILLING] Pix QR falhou (tentativa ' + (tentativa + 1) + '):', err.message);
+      }
+      if (pixData && (pixData.payload || pixData.encodedImage)) break;
+      if (tentativa < 2) await new Promise((resolve) => setTimeout(resolve, 400));
     }
     if (!pixData || !(pixData.payload || pixData.encodedImage)) {
       await desfazerNova('pix_sem_qr');
@@ -1488,6 +1534,8 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
           discount_amount: discountAmount, recurring_discount: recurringDiscount,
           first_full_due_date: pixFirstFullDueDate, charged_upfront: 0,
           recurring_value: value, charged_value: firstValue,
+          acessos_permanentes: acessos.escolhido ? acessos.permanentes : null,
+          end_date: end_date || null,
         },
       });
     } catch (pendErr) {
@@ -1497,6 +1545,7 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
       return res.status(502).json({ error: MSG_PIX_INDISPONIVEL, stage: 'pending_change' });
     }
     reservedCouponId = null; // o uso do cupom agora e da pendencia
+    novaNoAr = null; trocaAmarrada = true;
     // Gerar outro Pix substitui o anterior: a assinatura pendente de antes e encerrada.
     await planoPendente.encerrarMortas(pend.substituidas);
     // p-106: Pix gerado nao libera nada — os acessos entram quando a Asaas
@@ -1533,6 +1582,34 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
     res.status(201).json(response);
   } catch (err) {
     console.error('[BILLING] Subscribe error:', err.message);
+    // E3: cartao ja capturado e a troca nao foi gravada: grava a pendencia (o
+    // webhook/job aplicam) em vez de devolver um erro que faca a loja pagar de novo.
+    if (recuperarCartaoPago) {
+      try {
+        const pend = await recuperarCartaoPago();
+        reservedCouponId = null; novaNoAr = null; trocaAmarrada = true;
+        await planoPendente.encerrarMortas(pend.substituidas);
+        return res.status(202).json({
+          confirmed: false, pending: true, pending_change: planoPendente.descreverPendencia(pend.nova),
+          payment_id: pend.nova.asaas_payment_id, subscription_id: pend.nova.asaas_subscription_id,
+          message: 'Pagamento recebido. Estamos confirmando seu plano; nao e preciso pagar de novo.',
+        });
+      } catch (recErr) {
+        console.error('[BILLING] RECONCILIAR: cartao capturado e troca nao gravada (' + recErr.message + '); loja ' + req.params.id);
+        reservedCouponId = null; novaNoAr = null;
+        return res.status(500).json({
+          error: 'Recebemos o pagamento, mas nao conseguimos concluir a troca agora. Nao pague de novo: fale com a gente que resolvemos.',
+          code: 'PAGAMENTO_RECEBIDO', stage: 'pending_change',
+        });
+      }
+    }
+    if (novaNoAr) {
+      await planoPendente.encerrarAssinaturaNova({
+        companyId: novaNoAr.companyId, subscriptionId: novaNoAr.id, plano: novaNoAr.plan, ciclo: novaNoAr.cycle,
+        billingType: novaNoAr.billingType, valor: novaNoAr.valor, motivo: 'excecao_apos_criar',
+      });
+      novaNoAr = null;
+    }
     // Qualquer falha depois da reserva: devolve o uso do cupom.
     if (reservedCouponId) { await releaseCoupon(reservedCouponId); reservedCouponId = null; }
     // Falta/invalidez de CPF/CNPJ: erro que a tela sabe resolver (abre o campo),
@@ -1544,6 +1621,9 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
       return res.status(400).json({ error: TAX_ID_REQUIRED_MSG, stage: 'cpf_cnpj', detail: err.message });
     }
     res.status(500).json({ error: err.message || 'Erro ao criar assinatura' });
+  } finally {
+    // A troca nova nao andou: a pendente anterior volta a ter o uso do cupom reservado.
+    if (anteriorLiberada && !trocaAmarrada) await planoPendente.religarCupomDaPendencia(anteriorLiberada);
   }
 });
 
@@ -1565,6 +1645,8 @@ router.post('/cancel', requireAuth, requireRole('client', 'admin'), async (req, 
     // Cancelou durante o desconto de varios meses: perde o que faltava, e o
     // mesmo cupom nao vale de novo para esta empresa (checkoutCoupon).
     await subscriptionDiscount.loseDiscount(db, req.params.id, 'cancelled');
+    // E3: Pix de troca de plano em aberto nao vale depois de cancelar (antes confere se nao foi pago).
+    await planoPendente.encerrarPendenteDaEmpresa(req.params.id, 'cancelamento');
     res.json({ message: 'Assinatura cancelada', cancelled_at: new Date().toISOString() });
   } catch (err) { res.status(500).json({ error: 'Erro ao cancelar' }); }
 });

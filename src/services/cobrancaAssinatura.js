@@ -128,12 +128,17 @@ async function datasDoAtraso({ db, companyId, billingStatus, now = Date.now() })
   try {
     let desde = null;
     try {
+      // E3: vencida da assinatura antiga trocada ou de pendencia morta nao e atraso
+      // (require tardio: planoPendente -> assinaturasAsaas -> este modulo).
+      const ign = await require('./planoPendente').ignoradasDaEmpresa(companyId, { db });
       const r = await db.query(
         `SELECT to_char(MIN(o.due_date), 'YYYY-MM-DD') AS desde
            FROM companies c
            JOIN assinatura_cobrancas o ON o.company_id = COALESCE(c.billing_owner_company_id, c.id)
-          WHERE c.id = $1 AND o.status = 'OVERDUE'`,
-        [companyId]
+          WHERE c.id = $1 AND o.status = 'OVERDUE'
+            AND (o.asaas_subscription_id IS NULL OR o.asaas_subscription_id <> ALL($2::text[]))
+            AND o.asaas_payment_id <> ALL($3::text[])`,
+        [companyId, ign.subs, ign.pays]
       );
       desde = (r && r.rows && r.rows[0] && r.rows[0].desde) || null;
     } catch (err) {
@@ -159,7 +164,8 @@ async function datasDoAtraso({ db, companyId, billingStatus, now = Date.now() })
     // duvida (consulta falhou, linha ausente) mantem o comportamento de antes.
     try {
       const r = await db.query(
-        `SELECT (p.last_payment_date IS NOT NULL) AS pagou
+        `SELECT (p.last_payment_date IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM assinatura_cobrancas x WHERE x.company_id = p.id AND x.status = 'PAID')) AS pagou
            FROM companies c
            JOIN companies p ON p.id = COALESCE(c.billing_owner_company_id, c.id)
           WHERE c.id = $1`,

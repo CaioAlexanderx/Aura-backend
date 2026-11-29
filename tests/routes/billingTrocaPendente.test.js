@@ -95,6 +95,7 @@ function mundo({ company = empresa(), codes = {} } = {}) {
     if (s.includes('INSERT INTO coupon_redemptions')) { estado.resgates.push(params); return { rows: [], rowCount: 1 }; }
 
     // /subscribe: gravacao imediata (cartao aprovado, dias gratis)
+    if (estado.falharEmpresa && s.startsWith('UPDATE companies SET plan=$1')) throw new Error('falha injetada ao gravar a empresa');
     if (s.startsWith('UPDATE companies SET plan=$1, asaas_subscription_id=$2, billing_status=$3')) {
       Object.assign(c, { plan: params[0], asaas_subscription_id: params[1], billing_status: params[2], billing_cycle: params[3] });
       return { rows: [], rowCount: 1 };
@@ -112,6 +113,13 @@ function mundo({ company = empresa(), codes = {} } = {}) {
         pending_extra_seats: params[1], pending_extra_seats_subscription_id: params[2],
         pending_extra_seats_payment_id: params[3], pending_extra_seats_at: params[1] === null ? null : 'agora',
       });
+      return { rows: [], rowCount: 1 };
+    }
+
+    // POST /cancel
+    if (s.startsWith('SELECT asaas_subscription_id FROM companies WHERE id=$1')) return { rows: [{ asaas_subscription_id: c.asaas_subscription_id }] };
+    if (s.startsWith("UPDATE companies SET billing_status='cancelled'")) {
+      c.billing_status = 'cancelled'; c.asaas_subscription_id = null;
       return { rows: [], rowCount: 1 };
     }
 
@@ -163,8 +171,8 @@ function mundo({ company = empresa(), codes = {} } = {}) {
 }
 
 // Asaas: assinaturas criadas, DELETEs e falhas injetaveis.
-function asaasDeMentira({ cartao = 'CONFIRMED', falhar = {} } = {}) {
-  const feito = { deletes: [], subs: {}, n: 0, ordem: [] };
+function asaasDeMentira({ cartao = 'CONFIRMED', falhar = {}, pagamentos = {}, vencidas = [], qrVazioVezes = 0 } = {}) {
+  const feito = { deletes: [], subs: {}, n: 0, ordem: [], qr: 0 };
   asaas.mockImplementation(async (method, path, body) => {
     feito.ordem.push(method + ' ' + path);
     if (falhar[method + ' ' + path]) throw new Error(falhar[method + ' ' + path]);
@@ -179,9 +187,15 @@ function asaasDeMentira({ cartao = 'CONFIRMED', falhar = {} } = {}) {
       return { data: [{ id: 'pay_pix_' + path.split('/')[2].slice(4) }] };
     }
     if (method === 'GET' && path.endsWith('/pixQrCode')) {
+      feito.qr += 1;
+      if (feito.qr <= qrVazioVezes) return {};
       return { encodedImage: 'img', payload: 'pix-copia', expirationDate: '2099-01-01 23:59:59' };
     }
-    if (method === 'GET' && path.startsWith('/payments?customer=')) return { data: [] };
+    if (method === 'GET' && /^\/payments\/[^/?]+$/.test(path)) {
+      const id = path.split('/')[2];
+      return pagamentos[id] || { id, status: 'PENDING' };
+    }
+    if (method === 'GET' && path.startsWith('/payments?customer=')) return { data: vencidas };
     if (method === 'GET' && /^\/subscriptions\/[^/?]+\/payments/.test(path)) return { data: [] };
     if (method === 'GET' && /^\/subscriptions\/[^/?]+$/.test(path)) return { id: path.split('/')[2], status: 'ACTIVE', nextDueDate: '2026-12-30', value: 0, billingType: 'PIX' };
     if (method === 'DELETE') { feito.deletes.push(path); return {}; }
@@ -385,21 +399,39 @@ describe('(b) Pix vencido sem pagar e Pix substituido', () => {
     expect(m.company).toMatchObject({ plan: 'essencial', asaas_subscription_id: 'sub_ativa' });
   });
 
-  test('pagamento tardio de um Pix ja substituido: o plano pago vale, a assinatura da loja fica e sobra log de conferencia', async () => {
+  test('pagamento tardio de Pix substituido cuja assinatura ja foi apagada: plano pago vale e a recorrencia e recriada', async () => {
     const m = mundo();
     const feito = asaasDeMentira();
     await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
     await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly' });
+    expect(feito.deletes).toEqual(['/subscriptions/sub_1']);
 
     const wh = await webhook('PAYMENT_RECEIVED', pagamento({ id: 'pay_pix_1', subscription: 'sub_1' }));
     expect(wh.status).toBe(200);
     expect(wh.body.plan_change_applied).toBe('negocio');
-    expect(m.company).toMatchObject({ plan: 'negocio', asaas_subscription_id: 'sub_ativa', billing_status: 'active' });
+    // plano pago aplicado e recorrencia nova (sub_3) no lugar da antiga, que e cancelada
+    expect(m.company).toMatchObject({ plan: 'negocio', asaas_subscription_id: 'sub_3', billing_status: 'active' });
+    expect(feito.deletes).toEqual(['/subscriptions/sub_1', '/subscriptions/sub_ativa']);
+    const corpo = asaas.mock.calls.filter((c) => c[0] === 'POST' && c[1] === '/subscriptions').pop()[2];
+    expect(corpo.value).toBe(169);
+    expect(corpo.nextDueDate).toBe('2026-12-29'); // um ciclo a frente do pagamento (29/11)
     expect(m.pend.rows.find((r) => r.asaas_subscription_id === 'sub_1')).toMatchObject({ status: 'aplicada', motivo: 'pago_tardio' });
     expect(m.audit.some((a) => a.action === 'plano_pendente.pagamento_tardio')).toBe(true);
-    expect(feito.deletes.filter((d) => d === '/subscriptions/sub_ativa')).toHaveLength(0);
     // a pendencia mais nova segue valendo
     expect(pendentes(m)[0]).toMatchObject({ plano: 'expansao' });
+  });
+
+  test('pagamento tardio com a assinatura da pendencia ainda VIVA: e adotada como a da loja (nada e recriado)', async () => {
+    const m = mundo();
+    const feito = asaasDeMentira({ falhar: { 'DELETE /subscriptions/sub_1': 'Asaas error 500' } });
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly' }); // encerrar a sub_1 falha: segue viva
+    expect(m.pend.rows.find((r) => r.asaas_subscription_id === 'sub_1').subscription_ended_at).toBeNull();
+
+    const wh = await webhook('PAYMENT_RECEIVED', pagamento({ id: 'pay_pix_1', subscription: 'sub_1' }));
+    expect(wh.body.plan_change_applied).toBe('negocio');
+    expect(m.company).toMatchObject({ plan: 'negocio', asaas_subscription_id: 'sub_1' });
+    expect(feito.ordem.filter((o) => o === 'POST /subscriptions')).toHaveLength(2); // so as duas dos Pix
   });
 
   test('Pix substituido que venceu: OVERDUE dele tambem nao vira atraso', async () => {
@@ -525,7 +557,7 @@ describe('cartao', () => {
 
     // a Asaas volta: o job cancela e marca
     asaasDeMentira();
-    const resumo = await planoPendente.manutencao({ agora: new Date() });
+    const resumo = await planoPendente.manutencao({ agora: new Date(Date.now() + 3 * 3600000) });
     expect(resumo.antigasCanceladas).toBe(1);
     expect(m.pend.rows[0].antiga_cancelada_em).toBeTruthy();
     expect(feito.deletes).toEqual([]);
@@ -590,7 +622,7 @@ describe('(d) erro da Asaas na troca nunca e ignorado', () => {
     expect(m.pend.rows).toHaveLength(1);
     expect(m.pend.rows[0]).toMatchObject({ status: 'expirada', asaas_subscription_id: 'sub_1', tentativas: 1 });
     const feito = asaasDeMentira();
-    const resumo = await planoPendente.manutencao({ agora: new Date() });
+    const resumo = await planoPendente.manutencao({ agora: new Date(Date.now() + 3 * 3600000) });
     expect(resumo.mortasEncerradas).toBe(1);
     expect(feito.deletes).toEqual(['/subscriptions/sub_1']);
   });
@@ -617,7 +649,7 @@ describe('(d) erro da Asaas na troca nunca e ignorado', () => {
     expect(m.pend.rows[0]).toMatchObject({ status: 'aplicada', antiga_subscription_id: 'sub_ativa', tentativas: 1 });
     expect(m.pend.rows[0].ultimo_erro).toMatch(/500/);
     const feito = asaasDeMentira();
-    const resumo = await planoPendente.manutencao({ agora: new Date() });
+    const resumo = await planoPendente.manutencao({ agora: new Date(Date.now() + 3 * 3600000) });
     expect(resumo.antigasCanceladas).toBe(1);
     expect(feito.deletes).toEqual(['/subscriptions/sub_ativa']);
   });
@@ -629,7 +661,7 @@ describe('(d) erro da Asaas na troca nunca e ignorado', () => {
       tentativas: 1, plano: 'negocio', ciclo: 'monthly', billing_type: 'PIX', asaas_subscription_id: 'sub_y',
     });
     const feito = asaasDeMentira();
-    await planoPendente.manutencao({ agora: new Date() });
+    await planoPendente.manutencao({ agora: new Date(Date.now() + 3 * 3600000) });
     expect(feito.deletes).toEqual([]);
     expect(m.pend.rows[0].antiga_cancelada_em).toBeTruthy();
   });
@@ -659,16 +691,20 @@ describe('job: pendencia que ficou sem evento', () => {
     expect(m.company.plan).toBe('essencial');
   });
 
-  test('a Asaas diz que FOI paga: nunca expira (dinheiro), vira alerta de conferencia', async () => {
+  test('a Asaas diz que FOI paga e o webhook nao aplicou: o job promove de verdade (plano, assinatura, status)', async () => {
     const m = mundo();
     m.pend.rows.push(velha());
+    const feito = asaasDeMentira();
     asaas.mockImplementation(async (method, path) => {
-      if (method === 'GET' && path === '/payments/pay_pix_1') return { id: 'pay_pix_1', status: 'RECEIVED' };
+      if (method === 'GET' && path === '/payments/pay_pix_1') return { id: 'pay_pix_1', status: 'RECEIVED', confirmedDate: '2026-11-29', subscription: 'sub_1' };
+      if (method === 'DELETE') { feito.deletes.push(path); return {}; }
       throw new Error('inesperado ' + method + path);
     });
     const resumo = await planoPendente.manutencao({ agora: new Date('2026-11-29T12:00:00Z') });
-    expect(resumo.pagasSemWebhook).toBe(1);
-    expect(m.pend.rows[0].status).toBe('pendente');
+    expect(resumo.promovidasPeloJob).toBe(1);
+    expect(m.pend.rows[0].status).toBe('aplicada');
+    expect(m.company).toMatchObject({ plan: 'negocio', asaas_subscription_id: 'sub_1', billing_status: 'active', last_payment_date: '2026-11-29' });
+    expect(feito.deletes).toEqual(['/subscriptions/sub_ativa']);
   });
 
   test('a Asaas nao responde: tenta de novo na proxima volta, nada expira', async () => {
@@ -744,5 +780,346 @@ describe('migration 482 pendente', () => {
     expect(res.body.code).toBe('MIGRATION_PENDING');
     expect(asaas).not.toHaveBeenCalled();
     expect(m.company.plan).toBe('essencial');
+  });
+});
+
+// ============================================================
+// Rodada de correcao da revisao adversaria (itens 1 a 10)
+// ============================================================
+describe('revisao: item 1 — promocao que falha se recupera', () => {
+  test('falha ao gravar a troca: 500, nada de active nem de log que deduplique; o reenvio aplica', async () => {
+    const m = mundo({ company: empresa({ billing_status: 'trial', last_payment_date: null }) });
+    asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    m.pend.falharPromocao = true;
+    const wh = await webhook('PAYMENT_RECEIVED', pagamento());
+    expect(wh.status).toBe(500);
+    expect(m.company).toMatchObject({ plan: 'essencial', billing_status: 'trial' }); // nada de active com plano velho
+    expect(m.logs).toHaveLength(0);                                                  // nenhum log que deduplique
+    expect(pendentes(m)).toHaveLength(1);
+
+    m.pend.falharPromocao = false;
+    const de = await webhook('PAYMENT_RECEIVED', pagamento());
+    expect(de.status).toBe(200);
+    expect(de.body.duplicate).toBeUndefined();
+    expect(m.company).toMatchObject({ plan: 'negocio', billing_status: 'active', asaas_subscription_id: 'sub_1' });
+  });
+
+  test('o job promove a pendencia paga na Asaas que o webhook nao aplicou', async () => {
+    const m = mundo({ company: empresa({ billing_status: 'trial', last_payment_date: null }) });
+    const feito = asaasDeMentira({ pagamentos: { pay_pix_1: { id: 'pay_pix_1', status: 'RECEIVED', paymentDate: '2026-11-29', subscription: 'sub_1' } } });
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    m.pend.rows[0].created_at = '2026-11-01T00:00:00.000Z';
+    const resumo = await planoPendente.manutencao({ agora: new Date() });
+    expect(resumo.promovidasPeloJob).toBe(1);
+    expect(m.company).toMatchObject({ plan: 'negocio', billing_status: 'active', asaas_subscription_id: 'sub_1' });
+    expect(feito.deletes).toEqual(['/subscriptions/sub_ativa']);
+  });
+});
+
+describe('revisao: itens 2 e 8 — loja em atraso que paga a troca nao volta a overdue', () => {
+  const velha = { id: 'pay_velha', status: 'OVERDUE', subscription: 'sub_ativa', dueDate: '2026-10-20' };
+
+  test('a vencida da assinatura ANTIGA nao conta; next_billing_date nao recebe a data vencida', async () => {
+    const m = mundo({ company: empresa({ billing_status: 'overdue', next_billing_date: '2026-10-20' }) });
+    asaasDeMentira({ vencidas: [velha] });
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    const wh = await webhook('PAYMENT_RECEIVED', pagamento());
+    expect(wh.body.overdue_remaining).toBeUndefined();
+    expect(m.company).toMatchObject({ plan: 'negocio', billing_status: 'active', next_billing_date: '2026-12-30' });
+  });
+
+  test('vencida de pendencia/assinatura morta tambem nao conta', async () => {
+    const m = mundo({ company: empresa({ billing_status: 'overdue', next_billing_date: '2026-10-20' }) });
+    asaasDeMentira({ vencidas: [{ id: 'pay_pix_1', status: 'OVERDUE', subscription: 'sub_1', dueDate: '2026-11-25' }] });
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly' }); // sub_1 morre
+    const wh = await webhook('PAYMENT_RECEIVED', pagamento({ id: 'pay_pix_2', subscription: 'sub_2' }));
+    expect(wh.body.overdue_remaining).toBeUndefined();
+    expect(m.company.billing_status).toBe('active');
+  });
+
+  test('uma vencida que NAO e da antiga nem de pendencia morta continua contando', async () => {
+    const m = mundo({ company: empresa({ billing_status: 'overdue', next_billing_date: '2026-10-20' }) });
+    asaasDeMentira({ vencidas: [{ id: 'pay_outra', status: 'OVERDUE', subscription: 'sub_de_outra', dueDate: '2026-10-10' }] });
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    const wh = await webhook('PAYMENT_RECEIVED', pagamento());
+    expect(wh.body.overdue_remaining).toBe(1);
+    expect(m.company.billing_status).toBe('overdue');
+  });
+
+  test('o OVERDUE da assinatura antiga (cancelamento ainda na fila) nao atrasa a loja', async () => {
+    const m = mundo();
+    asaasDeMentira({ falhar: { 'DELETE /subscriptions/sub_ativa': 'Asaas error 500' } });
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await webhook('PAYMENT_RECEIVED', pagamento());
+    expect(m.company.asaas_subscription_id).toBe('sub_1');
+    const wh = await webhook('PAYMENT_OVERDUE', pagamento({ id: 'pay_antiga', subscription: 'sub_ativa', status: 'OVERDUE', paymentDate: null }));
+    expect(wh.body.old_subscription_ignored).toBe(true);
+    expect(m.company.billing_status).toBe('active');
+  });
+
+  test('quando o job cancela a antiga, a loja que estava em atraso por causa dela volta a active', async () => {
+    const m = mundo({ company: empresa({ billing_status: 'overdue' }) });
+    m.pend.rows.push({
+      id: 'pend-9', company_id: cid, status: 'aplicada', antiga_subscription_id: 'sub_ativa', antiga_cancelada_em: null,
+      plano: 'negocio', ciclo: 'monthly', billing_type: 'PIX', asaas_subscription_id: 'sub_1', tentativas: 1, dados: {},
+    });
+    m.company.asaas_subscription_id = 'sub_1';
+    m.pend.espelho = [{ status: 'OVERDUE', asaas_subscription_id: 'sub_ativa', asaas_payment_id: 'pay_antiga' }];
+    asaasDeMentira();
+    await planoPendente.manutencao({ agora: new Date() });
+    expect(m.company.billing_status).toBe('active');
+  });
+});
+
+describe('revisao: item 3 — pagamento tardio', () => {
+  test('antes de substituir, confere a cobranca: paga = promove, a assinatura dela nao e apagada', async () => {
+    const m = mundo();
+    const feito = asaasDeMentira({ pagamentos: { pay_pix_1: { id: 'pay_pix_1', status: 'RECEIVED', paymentDate: '2026-11-29', subscription: 'sub_1' } } });
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly' });
+    expect(m.pend.rows.find((r) => r.asaas_subscription_id === 'sub_1')).toMatchObject({ status: 'aplicada' });
+    expect(m.company).toMatchObject({ plan: 'negocio', asaas_subscription_id: 'sub_1' });
+    expect(feito.deletes).not.toContain('/subscriptions/sub_1');
+  });
+
+  test('tardio nunca sobrescreve uma troca mais nova ja aplicada', async () => {
+    const m = mundo();
+    const feito = asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly' });
+    await webhook('PAYMENT_RECEIVED', pagamento({ id: 'pay_pix_2', subscription: 'sub_2', value: 269 }));
+    expect(m.company.plan).toBe('expansao');
+    const recorrencias = feito.ordem.filter((o) => o === 'POST /subscriptions').length;
+
+    const wh = await webhook('PAYMENT_RECEIVED', pagamento({ id: 'pay_pix_1', subscription: 'sub_1' }));
+    expect(wh.status).toBe(200);
+    expect(m.company).toMatchObject({ plan: 'expansao', asaas_subscription_id: 'sub_2' });
+    expect(m.pend.rows.find((r) => r.asaas_subscription_id === 'sub_1')).toMatchObject({ status: 'aplicada', motivo: 'pago_tardio_sobreposto' });
+    expect(feito.ordem.filter((o) => o === 'POST /subscriptions')).toHaveLength(recorrencias); // nada recriado
+  });
+
+  test('assinatura apagada e a Asaas recusa recriar: fica em estado que o job repete, com aviso no sino da equipe', async () => {
+    const m = mundo();
+    const notificar = jest.spyOn(require('../../src/services/appNotifications'), 'notifyCompany').mockResolvedValue(null);
+    asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly' });
+    // a recriacao falha (a Asaas recusa so o POST seguinte)
+    const base = asaas.getMockImplementation();
+    let recusar = true;
+    asaas.mockImplementation(async (method, path, body) => {
+      if (recusar && method === 'POST' && path === '/subscriptions') throw new Error('Asaas error 500');
+      return base(method, path, body);
+    });
+    const wh = await webhook('PAYMENT_RECEIVED', pagamento({ id: 'pay_pix_1', subscription: 'sub_1' }));
+    expect(wh.status).toBe(200);
+    expect(m.company.plan).toBe('negocio');
+    const linha = m.pend.rows.find((r) => r.asaas_subscription_id === 'sub_1');
+    expect(linha).toMatchObject({ status: 'aplicada', recriar_pendente: true });
+    expect(notificar).toHaveBeenCalled();
+
+    recusar = false;
+    const resumo = await planoPendente.manutencao({ agora: new Date(Date.now() + 3 * 3600000) });
+    expect(resumo.recorrenciasRecriadas).toBe(1);
+    expect(linha.recriar_pendente).toBe(false);
+    expect(m.company.asaas_subscription_id).toMatch(/^sub_\d+$/);
+    expect(m.company.asaas_subscription_id).not.toBe('sub_ativa');
+  });
+
+  test('acessos escolhidos nao se perdem: o tardio devolve a escolha da propria troca', async () => {
+    const m = mundo();
+    asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly', extra_seats: 2 });
+    expect(m.company.pending_extra_seats).toBe(2);
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' }); // sem escolha: a velha e limpa
+    expect(m.company.pending_extra_seats).toBeNull();
+
+    await webhook('PAYMENT_RECEIVED', pagamento({ id: 'pay_pix_1', subscription: 'sub_1' }));
+    expect(m.company.pending_extra_seats).toBe(2);
+    expect(m.company.pending_extra_seats_payment_id).toBe('pay_pix_1');
+  });
+});
+
+describe('revisao: item 4 — repeticao com espera, alerta e "ja cancelada" so por 404', () => {
+  test('so o status 404 vale como assinatura ja cancelada; texto "removida" num erro 500 nao', async () => {
+    mundo();
+    const e404 = Object.assign(new Error('qualquer texto'), { asaasStatus: 404 });
+    const e500 = Object.assign(new Error('Assinatura removida do sistema'), { asaasStatus: 500 });
+    expect(planoPendente.jaNaoExiste(e404)).toBe(true);
+    expect(planoPendente.jaNaoExiste(e500)).toBe(false);
+    expect(planoPendente.jaNaoExiste(new Error('Asaas error 404'))).toBe(false);
+    asaas.mockRejectedValue(e500);
+    expect(await planoPendente.cancelarNaAsaas('sub_x', { companyId: cid })).toMatchObject({ ok: false });
+    asaas.mockRejectedValue(e404);
+    expect(await planoPendente.cancelarNaAsaas('sub_x', { companyId: cid })).toMatchObject({ ok: true, jaNaoExistia: true });
+  });
+
+  test('sem teto: segue tentando com espera crescente (ate 1 dia) e alerta a partir da 5a falha', async () => {
+    const m = mundo({ company: empresa({ asaas_subscription_id: 'sub_1' }) });
+    const notificar = jest.spyOn(require('../../src/services/appNotifications'), 'notifyCompany').mockResolvedValue(null);
+    m.pend.rows.push({
+      id: 'pend-9', company_id: cid, status: 'aplicada', antiga_subscription_id: 'sub_ativa', antiga_cancelada_em: null,
+      plano: 'negocio', ciclo: 'monthly', billing_type: 'PIX', asaas_subscription_id: 'sub_1', tentativas: 48, dados: {},
+    });
+    asaas.mockRejectedValue(Object.assign(new Error('Asaas error 500'), { asaasStatus: 500 }));
+    let agora = Date.now();
+    for (let i = 0; i < 6; i += 1) {
+      const antes = asaas.mock.calls.length;
+      await planoPendente.manutencao({ agora: new Date(agora) });
+      expect(asaas.mock.calls.length).toBeGreaterThan(antes); // acima de 48 tentativas ainda tenta
+      const espera = new Date(m.pend.rows[0].proxima_tentativa_em).getTime() - Date.now();
+      expect(espera).toBeLessThanOrEqual(24 * 3600000 + 1000);
+      // antes da hora marcada, nao insiste
+      const chamadas = asaas.mock.calls.length;
+      await planoPendente.manutencao({ agora: new Date(Date.now() + 60000) });
+      expect(asaas.mock.calls.length).toBe(chamadas);
+      agora = new Date(m.pend.rows[0].proxima_tentativa_em).getTime() + 1000;
+    }
+    expect(m.pend.rows[0].tentativas).toBe(54);
+    expect(notificar).toHaveBeenCalled();
+  });
+});
+
+describe('revisao: item 5 — cartao em analise', () => {
+  test('substituir um cartao pendente (nao em analise de risco) apaga a cobranca avulsa e encerra a assinatura', async () => {
+    const m = mundo();
+    const feito = asaasDeMentira({ cartao: 'PENDING' });
+    await subscribe({ plan: 'negocio', billing_type: 'CREDIT_CARD', cycle: 'monthly', credit_card_token: 'tok' });
+    await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly' });
+    expect(feito.deletes).toEqual(expect.arrayContaining(['/payments/pay_cartao', '/subscriptions/sub_1']));
+    expect(m.pend.rows.find((r) => r.billing_type === 'CREDIT_CARD')).toMatchObject({ status: 'substituida' });
+  });
+
+  test('AWAITING_RISK_ANALYSIS: o job nao expira, a substituicao nao cancela, e aprovado depois vira pagamento tardio (assinatura viva adotada)', async () => {
+    const m = mundo();
+    const feito = asaasDeMentira({ cartao: 'PENDING', pagamentos: { pay_cartao: { id: 'pay_cartao', status: 'AWAITING_RISK_ANALYSIS' } } });
+    await subscribe({ plan: 'negocio', billing_type: 'CREDIT_CARD', cycle: 'monthly', credit_card_token: 'tok' });
+    const cartao = m.pend.rows[0];
+    cartao.created_at = '2026-11-01T00:00:00.000Z';
+    cartao.expira_em = '2026-11-02T00:00:00.000Z';
+    const r1 = await planoPendente.manutencao({ agora: new Date() });
+    expect(r1.expiradas).toBe(0);
+    expect(cartao.status).toBe('pendente');
+
+    await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly' });
+    expect(cartao.status).toBe('substituida');
+    expect(feito.deletes).not.toContain('/payments/pay_cartao');
+    expect(feito.deletes).not.toContain('/subscriptions/sub_1');
+    expect(cartao.subscription_ended_at).toBeNull();
+
+    const wh = await webhook('PAYMENT_CONFIRMED', pagamento({ id: 'pay_cartao', subscription: null, billingType: 'CREDIT_CARD', status: 'CONFIRMED' }));
+    expect(wh.body.plan_change_applied).toBe('negocio');
+    expect(m.company).toMatchObject({ plan: 'negocio', asaas_subscription_id: 'sub_1' });
+  });
+});
+
+describe('revisao: item 6 — excecao depois de criar a assinatura nova', () => {
+  test('Pix com dias gratis: o banco falha ao gravar a empresa e a assinatura nova e encerrada', async () => {
+    const m = mundo({ codes: { INDICA30: cupom({ id: 'ac-30', code: 'INDICA30', discount_pct: 0, trial_days: 30, max_uses: 10 }) } });
+    m.falharEmpresa = true;
+    const feito = asaasDeMentira();
+    const res = await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly', access_code: 'INDICA30' });
+    expect(res.status).toBe(500);
+    expect(feito.deletes).toEqual(['/subscriptions/sub_1']);
+    expect(m.codes.INDICA30.uses).toBe(0);
+  });
+
+  test('cartao ja capturado e o banco falha: grava a pendencia, nao devolve erro e NAO recaptura', async () => {
+    const m = mundo();
+    m.falharEmpresa = true;
+    const feito = asaasDeMentira();
+    const res = await subscribe({ plan: 'negocio', billing_type: 'CREDIT_CARD', cycle: 'monthly', credit_card_token: 'tok' });
+    expect(res.status).toBe(202);
+    expect(res.body).toMatchObject({ confirmed: false, pending: true });
+    expect(res.body.pending_change).toMatchObject({ plan: 'negocio', payment_id: 'pay_cartao' });
+    expect(feito.ordem.filter((o) => o === 'POST /payments')).toHaveLength(1);
+    expect(feito.deletes).toEqual([]);
+    expect(pendentes(m)).toHaveLength(1);
+
+    m.falharEmpresa = false;
+    await webhook('PAYMENT_CONFIRMED', pagamento({ id: 'pay_cartao', subscription: null, billingType: 'CREDIT_CARD', status: 'CONFIRMED' }));
+    expect(m.company).toMatchObject({ plan: 'negocio', asaas_subscription_id: 'sub_1' });
+  });
+});
+
+describe('revisao: item 7 — cartao aprovado, dias gratis e /cancel encerram o Pix pendente', () => {
+  test('cartao aprovado', async () => {
+    const m = mundo();
+    const feito = asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await subscribe({ plan: 'expansao', billing_type: 'CREDIT_CARD', cycle: 'monthly', credit_card_token: 'tok' });
+    expect(pendentes(m)).toHaveLength(0);
+    expect(m.pend.rows.find((r) => r.billing_type === 'PIX')).toMatchObject({ status: 'expirada', motivo: 'trocada' });
+    expect(feito.deletes).toContain('/subscriptions/sub_1');
+    expect(m.company.plan).toBe('expansao');
+  });
+
+  test('dias gratis', async () => {
+    const m = mundo({ codes: { INDICA30: cupom({ id: 'ac-30', code: 'INDICA30', discount_pct: 0, trial_days: 30, max_uses: 10 }) } });
+    const feito = asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await subscribe({ plan: 'expansao', billing_type: 'PIX', cycle: 'monthly', access_code: 'INDICA30' });
+    expect(pendentes(m)).toHaveLength(0);
+    expect(feito.deletes).toContain('/subscriptions/sub_1');
+  });
+
+  test('/cancel', async () => {
+    const m = mundo();
+    const feito = asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    const res = await request(app).post(`/api/v1/companies/${cid}/billing/cancel`).set(auth);
+    expect(res.status).toBe(200);
+    expect(pendentes(m)).toHaveLength(0);
+    expect(feito.deletes).toEqual(expect.arrayContaining(['/subscriptions/sub_ativa', '/subscriptions/sub_1']));
+  });
+
+  test('com a checagem do item 3: se o Pix ja estava pago, promove em vez de encerrar', async () => {
+    const m = mundo();
+    asaasDeMentira({ pagamentos: { pay_pix_1: { id: 'pay_pix_1', status: 'RECEIVED', paymentDate: '2026-11-29', subscription: 'sub_1' } } });
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await request(app).post(`/api/v1/companies/${cid}/billing/cancel`).set(auth);
+    expect(m.pend.rows[0]).toMatchObject({ status: 'aplicada', motivo: 'pago' });
+  });
+});
+
+describe('revisao: item 9 — data do pagamento', () => {
+  test('sem paymentDate, o webhook grava last_payment_date com a data da confirmacao', async () => {
+    const m = mundo({ company: empresa({ billing_status: 'trial', last_payment_date: null }) });
+    asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    await webhook('PAYMENT_CONFIRMED', pagamento({ status: 'CONFIRMED', paymentDate: null, confirmedDate: '2026-11-28' }));
+    expect(m.company.last_payment_date).toBe('2026-11-28');
+  });
+});
+
+describe('revisao: QR vazio e cupom da pendente anterior', () => {
+  test('QR vazio na 1a leitura: tenta 3 vezes antes do 502', async () => {
+    const m = mundo();
+    const feito = asaasDeMentira({ qrVazioVezes: 2 });
+    const res = await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    expect(res.status).toBe(201);
+    expect(feito.ordem.filter((o) => o.endsWith('/pixQrCode'))).toHaveLength(3);
+    expect(pendentes(m)).toHaveLength(1);
+
+    const m2 = mundo();
+    const f2 = asaasDeMentira({ qrVazioVezes: 99 });
+    const r2 = await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly' });
+    expect(r2.status).toBe(502);
+    expect(f2.ordem.filter((o) => o.endsWith('/pixQrCode'))).toHaveLength(3);
+    expect(f2.deletes).toEqual(['/subscriptions/sub_1']);
+    expect(pendentes(m2)).toHaveLength(0);
+  });
+
+  test('o cupom da pendente anterior volta a ficar reservado se a troca nova nao andar', async () => {
+    const m = mundo({ codes: { UNICO50: cupom() } });
+    asaasDeMentira();
+    await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly', access_code: 'UNICO50' });
+    expect(m.codes.UNICO50.uses).toBe(1);
+    const res = await subscribe({ plan: 'negocio', billing_type: 'PIX', cycle: 'monthly', access_code: 'NAO_EXISTE' });
+    expect(res.status).toBe(400);
+    expect(pendentes(m)[0]).toMatchObject({ coupon_reservado: true });
+    expect(m.codes.UNICO50.uses).toBe(1);
   });
 });
