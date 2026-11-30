@@ -50,7 +50,7 @@ async function limpar() {
   try { await q('DELETE FROM users WHERE id = $1', [ID.dono]); } catch (_) { /* idem */ }
 }
 
-const restante = async (companyId) => (await waSaldo.getSaldos(companyId)).saldos.aurinha.restante;
+const restante = async (companyId, agora) => (await waSaldo.getSaldos(companyId, { agora })).saldos.aurinha.restante;
 let seqTel = 0;
 const novaConversa = async (companyId) => {
   const id = uuid();
@@ -106,13 +106,15 @@ describe('atender: o que gasta', () => {
   test('passadas 24 h o cliente volta e e uma conversa nova: gasta mais 1', async () => {
     const conv = uuid();
     const t0 = new Date();
+    // O saldo e do mes: le no mes da volta, que no ultimo dia ja e o seguinte.
+    const volta = new Date(t0.getTime() + 25 * 3600000);
     await aurinha.atender({ companyId: ID.loja, conversationId: conv, agora: t0 });
-    const antes = await restante(ID.loja);
+    const antes = await restante(ID.loja, volta);
     const dentro = await aurinha.atender({ companyId: ID.loja, conversationId: conv, agora: new Date(t0.getTime() + 23 * 3600000) });
     expect(dentro.jaContada).toBe(true);
-    const fora = await aurinha.atender({ companyId: ID.loja, conversationId: conv, agora: new Date(t0.getTime() + 25 * 3600000) });
+    const fora = await aurinha.atender({ companyId: ID.loja, conversationId: conv, agora: volta });
     expect(fora.reservou).toBe(true);
-    expect(await restante(ID.loja)).toBe(antes - 1);
+    expect(await restante(ID.loja, volta)).toBe(antes - 1);
   });
 
   test('mensagens da mesma conversa ao mesmo tempo gastam 1 so', async () => {
