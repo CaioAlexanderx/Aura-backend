@@ -173,6 +173,11 @@ const blocos = (html) => (html.match(/data-wa-qr="1"/g) || []).length;
 const svgs = (html) => html.match(/<svg[^>]*aria-label="QR Code do WhatsApp"[\s\S]*?<\/svg>/g) || [];
 const urlDe = (txt) => ({ numero: txt.match(/wa\.me\/(\d+)/)[1], texto: decodeURIComponent(txt.split('?text=')[1]) });
 
+// E10: a trava das Respostas da Aura sai desligada; este teste exercita a funcao ligada (restaura no fim).
+const TRAVA_ANTES = process.env.WA_RESPOSTAS_AURA_LIBERADA;
+beforeAll(() => { process.env.WA_RESPOSTAS_AURA_LIBERADA = '1'; });
+afterAll(() => { if (TRAVA_ANTES === undefined) delete process.env.WA_RESPOSTAS_AURA_LIBERADA; else process.env.WA_RESPOSTAS_AURA_LIBERADA = TRAVA_ANTES; });
+
 beforeEach(() => {
   jest.clearAllMocks(); db.query.mockReset(); reiniciar(); despachar(); waQr.definirTeto(1500); codigo.zerarTentativas();
   jest.spyOn(console, 'error').mockImplementation(() => {});

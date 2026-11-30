@@ -193,6 +193,11 @@ const usadas = (chave, qtd) => q(
    ON CONFLICT (phone_number_id, periodo) DO UPDATE SET qtd = $4`, [PN(chave), periodo(), ID[chave], qtd]);
 const liberar = (chave) => q('DELETE FROM wa_respostas_mes WHERE company_id = $1', [ID[chave]]);
 
+// E10: a trava das Respostas da Aura sai desligada; este teste exercita a funcao ligada (restaura no fim).
+const TRAVA_ANTES = process.env.WA_RESPOSTAS_AURA_LIBERADA;
+beforeAll(() => { process.env.WA_RESPOSTAS_AURA_LIBERADA = '1'; });
+afterAll(() => { if (TRAVA_ANTES === undefined) delete process.env.WA_RESPOSTAS_AURA_LIBERADA; else process.env.WA_RESPOSTAS_AURA_LIBERADA = TRAVA_ANTES; });
+
 beforeAll(async () => {
   pool = new Pool({ connectionString: CONN.replace('?family=4', ''), max: 12 });
   const db = require('../src/config/database');

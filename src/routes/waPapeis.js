@@ -16,6 +16,7 @@ const router = require('express').Router({ mergeParams: true });
 const { requireAuth, requireCompanyAccess } = require('../middleware/auth');
 const respostas = require('../services/waRespostasAura');
 const papeis = require('../services/waQrPapeis');
+const trava = require('../services/waRespostasAuraTrava');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const guard = [requireAuth, requireCompanyAccess({})];
@@ -38,7 +39,10 @@ router.get('/whatsapp/papeis', ...guard, porta, async (req, res) => {
   try { return res.json(await papeis.estado(req.params.id)); } catch (e) { return responderErro(res, e, 'ler'); }
 });
 
-router.put('/whatsapp/papeis', ...guard, porta, async (req, res) => {
+// E10: trava desligada = cupom/carne nao existem (PUT 404, nada gravado); o cartaz segue no GET
+const travada = (req, res, next) => (trava.ligada() ? next() : res.status(404).json({ error: 'Esta função não está disponível.', code: trava.CODIGO_404 }));
+
+router.put('/whatsapp/papeis', ...guard, travada, porta, async (req, res) => {
   try { return res.json(await papeis.salvar(req.params.id, req.body)); } catch (e) { return responderErro(res, e, 'salvar'); }
 });
 

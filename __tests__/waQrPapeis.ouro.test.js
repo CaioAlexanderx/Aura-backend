@@ -94,6 +94,11 @@ const ROTAS = {
 const congelar = (t) => t.replace(/Emitido em:? [^<]*/g, 'Emitido em X');
 const pegar = async (url) => congelar((await request(app).get(url)).text);
 
+// E10: a trava das Respostas da Aura sai desligada; este teste exercita a funcao ligada (restaura no fim).
+const TRAVA_ANTES = process.env.WA_RESPOSTAS_AURA_LIBERADA;
+beforeAll(() => { process.env.WA_RESPOSTAS_AURA_LIBERADA = '1'; });
+afterAll(() => { if (TRAVA_ANTES === undefined) delete process.env.WA_RESPOSTAS_AURA_LIBERADA; else process.env.WA_RESPOSTAS_AURA_LIBERADA = TRAVA_ANTES; });
+
 beforeEach(() => { jest.clearAllMocks(); db.query.mockReset(); despachar(); });
 
 if (process.env.GERAR_OURO_WAQR) {
@@ -115,6 +120,24 @@ if (process.env.GERAR_OURO_WAQR) {
         const sep = url.includes('?') ? '&' : '?';
         expect(await pegar(`${url}${sep}wa_qr=0`)).toBe(esperado);
         expect(await pegar(`${url}${sep}wa_qr=`)).toBe(esperado);
+      });
+    }
+  });
+}
+
+// E10: com a trava das Respostas da Aura DESLIGADA (padrao), ?wa_qr=1 devolve o papel byte a byte igual ao de antes,
+// sem tocar na config nem criar codigo de QR.
+if (!process.env.GERAR_OURO_WAQR) {
+  describe('trava desligada: wa_qr=1 e identico ao papel sem QR', () => {
+    beforeAll(() => { delete process.env.WA_RESPOSTAS_AURA_LIBERADA; });
+    afterAll(() => { process.env.WA_RESPOSTAS_AURA_LIBERADA = '1'; });
+    for (const [n, url] of Object.entries(ROTAS)) {
+      test(n, async () => {
+        const esperado = fs.readFileSync(path.join(FIX, `${n}.html`), 'utf8');
+        const sep = url.includes('?') ? '&' : '?';
+        expect(await pegar(`${url}${sep}wa_qr=1`)).toBe(esperado);
+        const sqls = db.query.mock.calls.map(([q]) => String(q)).join('\n');
+        expect(sqls).not.toMatch(/wa_qr_codigos|wa_papeis_config|wa_respostas_aura_config|wa_phone_display/);
       });
     }
   });

@@ -1266,6 +1266,12 @@ async function processBatch(limit = 20) {
       }
       // Resposta da Aura (E4): a lojista pode ter falado, o cliente pedido opt-out ou a conversa foi resolvida
       // enquanto a linha esperava na fila. A janela de 24 h ja foi conferida acima (windowOpenAt da conversa).
+      if (row.source_type === 'resposta_aura' && !hubConv && !require('./waRespostasAuraTrava').ligada()) {
+        // E10: sem conversa para conferir, a trava ainda vale (nada de resposta da Aura com a trava desligada)
+        await markRow(row.id, { status: 'skipped', skip_reason: 'RESPOSTAS_AURA_DESLIGADAS' });
+        out.skipped++;
+        continue;
+      }
       if (hubConv && row.source_type === 'resposta_aura') {
         const motivoAura = await require('./waRespostasAura').motivoDeNaoEnviar({ row, hubConv, contact });
         if (motivoAura) {
