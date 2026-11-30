@@ -66,10 +66,11 @@ router.get('/catalogo', async (req, res) => {
 
 // ── GET /hub/conversations/:convId/orcamentos ────────────────
 // Orçamentos em aberto da cliente desta conversa (Personalizados, com ou sem
-// link, e Materiais de construção), com o texto que ela recebe.
+// link, e Materiais de construção), com o texto que ela recebe. Sem ?v=2 (app
+// sem prévia): só Personalizados já enviado com link, como antes.
 router.get('/conversations/:convId/orcamentos', async (req, res) => {
   try {
-    res.json(await orcamentos.listar(req.params.id, req.params.convId));
+    res.json(await orcamentos.listar(req.params.id, req.params.convId, { previa: req.query.v === '2' }));
   } catch (e) {
     if (e && e.code && e.status) return res.status(e.status).json({ error: e.message, code: e.code });
     if (isMissingSchema(e)) return res.json({ cliente: false, quotes: [] });
@@ -79,7 +80,7 @@ router.get('/conversations/:convId/orcamentos', async (req, res) => {
 });
 
 // ── POST /hub/conversations/:convId/send ─────────────────────
-// { type: 'produto'|'orcamento'|'pix'|'link_loja', product_id|quote_id+complemento|amount }
+// { type: 'produto'|'orcamento'|'pix'|'link_loja', product_id|quote_id+conferencia+complemento|amount }
 router.post('/conversations/:convId/send', async (req, res) => {
   const { type, ...dados } = req.body || {};
   if (type === 'produto_grade') {

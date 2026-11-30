@@ -14,6 +14,8 @@
 // Só orçamento DESTA loja e da cliente DESTA conversa (cadastro ligado ou telefone, DDD + 8 finais): o resto é 404,
 // igual a inexistente. `conferencia` é o resumo do que a prévia mostrou: se o orçamento mudou entre a prévia e o
 // envio, 409 e nada sai. O servidor monta o texto; o app só manda ids e o complemento digitado.
+// App sem prévia (bundle antigo em cache: não manda v=2 nem conferencia): só o de antes, orçamento de Personalizados já
+// enviado com link, em texto. Rascunho e vídeo nunca saem sem a lojista ter visto a prévia.
 //
 // Vídeo que o WhatsApp não aceita (WebM) e vídeo mais velho que a peça (item regravado depois) ou que o pedido de
 // ajuste NÃO saem por aqui: a linha vem com envio='abrir' e o aviso.
@@ -31,8 +33,17 @@ const midia = require('./hubWhatsappMidia');
 const R = require('./waFilaRegras');
 const regras = require('./orcamentoEmVideo');
 const { marcarOrcamentoEnviado, diasDeValidade } = require('./studioOrcamentoEnviado');
+const validadeSP = require('../utils/validadeDoOrcamento');
+const { digitosNacionais } = require('../utils/telefone');
 
 const MAX_LINHAS = 10;
+/** Lê um pouco mais que a lista: o telefone é conferido de novo, dígito a dígito, depois do SQL. */
+const MAX_LIDAS = 30;
+/** O mesmo orçamento na mesma conversa, de novo, só depois disto (toque duplo, dois atendentes). */
+const REPETIDO_S = 60;
+const TIMEOUT_R2_MS = 20000;
+/** O app espera 90 s: passou disto sem sair, não sai mais (senão sairia depois do erro na tela). */
+const PRAZO_MS = 70000;
 /** Legenda do vídeo (limite do WhatsApp) e o texto sem vídeo (cabe no campo da conversa fechada). */
 const LIMITE_LEGENDA = 1024;
 const LIMITE_TEXTO = 1000;
@@ -65,8 +76,9 @@ function dataCurta(d) {
 function pct(v) { return String(round2(v)).replace('.', ','); }
 function qtdBR(v) { return String(Math.round((Number(v) || 0) * 1000) / 1000).replace('.', ','); }
 function corta(s, n) {
-  const t = String(s || '').replace(/\s+/g, ' ').trim();
-  return t.length > n ? `${t.slice(0, n - 1).trim()}…` : t;
+  // Por caractere, e não por unidade UTF-16: cortar emoji ao meio quebra o JSON do banco.
+  const t = Array.from(String(s || '').replace(/\s+/g, ' ').trim());
+  return t.length > n ? `${t.slice(0, n - 1).join('').trim()}…` : t.join('');
 }
 function primeiroNome(nome) {
   const p = String(nome || '').trim().split(/\s+/)[0] || '';
@@ -97,29 +109,46 @@ function sqlDaCliente(q) {
                WHERE k.id = ${q}.customer_id AND ${R.sqlChaveFone('k.phone')} = $3::text)) )`;
 }
 
+/** Mesmo telefone: igual, ou um dos dois sem o 9 de celular (só quando o resto é de celular). */
+function mesmoTelefone(a, b) {
+  const x = digitosNacionais(a); const y = digitosNacionais(b);
+  if (!R.chaveFone(a) || !R.chaveFone(b)) return false;
+  if (x === y) return true;
+  const [curto, longo] = x.length < y.length ? [x, y] : [y, x];
+  return curto.length === 10 && longo.length === 11 && longo[2] === '9' && /[6-9]/.test(curto[2])
+    && longo === `${curto.slice(0, 2)}9${curto.slice(2)}`;
+}
+function daCliente(q, conv) {
+  return (!!conv.customer_id && q.customer_id === conv.customer_id)
+    || mesmoTelefone(q.customer_phone, conv.external_id) || mesmoTelefone(q.cadastro_phone, conv.external_id);
+}
+const SQL_FONE_DO_CADASTRO = '(SELECT k.phone FROM customers k WHERE k.id = q.customer_id) AS cadastro_phone';
+
 // ── Leitura das duas frentes ─────────────────────────────────
 async function lerPersonalizados(companyId, conv, quoteId = null) {
   try {
     const { rows } = await db.query(
       `-- huborc:personalizados
-       SELECT q.*,
+       SELECT q.*, ${SQL_FONE_DO_CADASTRO},
               (SELECT COUNT(*)::int FROM studio_quotes x WHERE x.company_id = q.company_id AND x.created_at <= q.created_at) AS numero
          FROM studio_quotes q
         WHERE q.company_id = $1 AND ${sqlDaCliente('q')}
           AND ($4::uuid IS NULL OR q.id = $4::uuid)
           AND ($4::uuid IS NOT NULL OR (q.total > 0
-               AND (q.status = 'draft' OR (q.status = 'sent' AND (q.expires_at IS NULL OR q.expires_at > NOW())))))
-        ORDER BY q.created_at DESC LIMIT ${MAX_LINHAS}`,
+               AND (q.status = 'draft' OR (q.status = 'sent' AND (q.expires_at IS NULL
+                    OR (q.expires_at AT TIME ZONE 'America/Sao_Paulo')::date >= ${SP_TODAY})))))
+        ORDER BY q.created_at DESC LIMIT ${MAX_LIDAS}`,
       [companyId, conv.customer_id || null, R.chaveFone(conv.external_id), quoteId]
     );
-    if (!rows.length) return [];
+    const delas = rows.filter((r) => daCliente(r, conv)).slice(0, MAX_LINHAS);
+    if (!delas.length) return [];
     const { rows: itens } = await db.query(
       `-- huborc:personalizados-itens
        SELECT quote_id, description, quantity, unit_price, created_at
          FROM studio_quote_items WHERE quote_id = ANY($1::uuid[]) ORDER BY sort_order, created_at`,
-      [rows.map((r) => r.id)]
+      [delas.map((r) => r.id)]
     );
-    return rows.map((q) => ({ ...q, origem: 'personalizados', itens: itens.filter((i) => i.quote_id === q.id) }));
+    return delas.map((q) => ({ ...q, origem: 'personalizados', itens: itens.filter((i) => i.quote_id === q.id) }));
   } catch (e) {
     if (isMissingSchema(e)) return [];
     throw e;
@@ -130,7 +159,8 @@ async function lerMatcon(companyId, conv, quoteId = null) {
   try {
     const { rows } = await db.query(
       `-- huborc:matcon
-       SELECT q.id, q.company_id, q.number AS numero, q.status, q.customer_id, q.customer_name, q.public_token,
+       SELECT q.id, q.company_id, q.number AS numero, q.status, q.customer_id, q.customer_name, q.customer_phone,
+              q.public_token, ${SQL_FONE_DO_CADASTRO},
               q.items, q.total, q.sent_at, q.created_at, to_char(q.valid_until, 'YYYY-MM-DD') AS valid_until,
               (q.valid_until < ${SP_TODAY}) AS vencido
          FROM matcon_quotes q
@@ -138,10 +168,10 @@ async function lerMatcon(companyId, conv, quoteId = null) {
         WHERE q.company_id = $1 AND ${sqlDaCliente('q')}
           AND ($4::uuid IS NULL OR q.id = $4::uuid)
           AND ($4::uuid IS NOT NULL OR (q.status = 'open' AND q.valid_until >= ${SP_TODAY} AND q.total > 0))
-        ORDER BY q.created_at DESC LIMIT ${MAX_LINHAS}`,
+        ORDER BY q.created_at DESC LIMIT ${MAX_LIDAS}`,
       [companyId, conv.customer_id || null, R.chaveFone(conv.external_id), quoteId]
     );
-    return rows.map((q) => ({ ...q, origem: 'matcon' }));
+    return rows.filter((r) => daCliente(r, conv)).slice(0, MAX_LINHAS).map((q) => ({ ...q, origem: 'matcon' }));
   } catch (e) {
     if (isMissingSchema(e)) return [];
     throw e;
@@ -265,7 +295,8 @@ function montarMatcon(q) {
   return { video: 'sem', comVideo: false, antes, fecho, url, itens, desconto, total, condicoes: [], validade, limiteComplemento: MAX_COMPLEMENTO };
 }
 
-function montar(q, agora = new Date()) {
+function montar(q, agora = new Date(), { semVideo = false } = {}) {
+  if (semVideo) return montarPersonalizados({ ...q, video_key: null, video_gerado_em: null }, agora);
   return q.origem === 'matcon' ? montarMatcon(q) : montarPersonalizados(q, agora);
 }
 
@@ -314,13 +345,17 @@ function linha(q, agora = new Date()) {
 }
 
 // ── GET /orcamentos ──────────────────────────────────────────
-async function listar(companyId, conversationId) {
+/** Só o que o app sem prévia mandava: Personalizados, enviado e com link. */
+function deAntes(q) { return q.origem === 'personalizados' && q.status === 'sent' && !!q.token; }
+
+async function listar(companyId, conversationId, { previa = true } = {}) {
   const conv = await carregarConversa(companyId, conversationId);
   if (!conv) throw envio.erro('CONVERSA_NAO_ENCONTRADA', 'Conversa não encontrada', 404);
   if (conv.channel !== 'whatsapp') return { cliente: !!conv.customer_id, quotes: [] };
   const [a, b] = await Promise.all([lerPersonalizados(companyId, conv), lerMatcon(companyId, conv)]);
   const agora = new Date();
   const quotes = [...a, ...b]
+    .filter((x) => previa || deAntes(x))
     .sort((x, y) => new Date(y.created_at) - new Date(x.created_at))
     .slice(0, MAX_LINHAS)
     .map((q) => linha(q, agora));
@@ -339,7 +374,7 @@ async function acharOrcamento(companyId, conv, quoteId) {
 function conferirEnviavel(q, m) {
   const aberto = q.origem === 'matcon' ? q.status === 'open' : ['draft', 'sent'].includes(q.status);
   if (!aberto) throw envio.erro('ORCAMENTO_FECHADO', 'Este orçamento não está mais em aberto.', 422);
-  const vencido = q.origem === 'matcon' ? q.vencido : (q.status === 'sent' && q.expires_at && new Date(q.expires_at) < new Date());
+  const vencido = q.origem === 'matcon' ? q.vencido : (q.status === 'sent' && validadeSP.vencido(q.expires_at));
   if (vencido) throw envio.erro('ORCAMENTO_VENCIDO', 'Este orçamento já venceu.', 422);
   if (!(m.total > 0)) throw envio.erro('ORCAMENTO_VAZIO', 'Este orçamento ainda está sem valor. Complete antes de mandar.', 422);
   if (m.video === 'formato') throw envio.erro('VIDEO_FORMATO', AVISO.formato, 422);
@@ -355,70 +390,138 @@ function lerComplemento(bruto, limite) {
 }
 
 async function baixarVideo(q) {
-  const buffer = await r2.downloadFromR2(q.video_key);
+  let relogio;
+  const buffer = await Promise.race([
+    r2.downloadFromR2(q.video_key),
+    new Promise((ok) => { relogio = setTimeout(() => ok(null), TIMEOUT_R2_MS); }),
+  ]).finally(() => clearTimeout(relogio));
   if (!buffer || !buffer.length) throw envio.erro('VIDEO_INDISPONIVEL', 'Não consegui pegar o vídeo agora. Tente de novo.', 502);
   // "ftyp" no byte 4 = MP4 de verdade (o content-type do upload é o navegador que informa).
   if (buffer.length < 12 || buffer.toString('ascii', 4, 8) !== 'ftyp') throw envio.erro('VIDEO_FORMATO', AVISO.formato, 422);
   return buffer;
 }
 
-/** Só depois que a mensagem saiu. Nunca joga: falha aqui não pode virar "não enviou". */
+/** Só depois que a mensagem saiu. Nunca joga (falha aqui não pode virar "não enviou"); tenta duas vezes. */
 async function marcar(q, conv) {
-  try {
-    if (q.origem === 'matcon') {
-      await db.query(
-        `-- huborc:matcon-enviado
-         UPDATE matcon_quotes SET sent_at = NOW() WHERE id = $1 AND company_id = $2`,
-        [q.id, q.company_id]
-      );
+  // O orçamento achado pelo telefone passa a ser da cliente ligada à conversa (não cria cadastro repetido).
+  if (q.origem === 'personalizados' && !q.customer_id && conv.customer_id) {
+    await db.query(
+      `-- huborc:liga-cliente
+       UPDATE studio_quotes SET customer_id = $1 WHERE id = $2 AND company_id = $3 AND customer_id IS NULL`,
+      [conv.customer_id, q.id, q.company_id]
+    ).catch((e) => console.error('[HUB-ORC] cliente do orçamento não ligada: %s', e.message));
+  }
+  for (let vez = 1; vez <= 2; vez += 1) {
+    try {
+      if (q.origem === 'matcon') {
+        await db.query(
+          `-- huborc:matcon-enviado
+           UPDATE matcon_quotes SET sent_at = NOW() WHERE id = $1 AND company_id = $2`,
+          [q.id, q.company_id]
+        );
+      } else if (!(await marcarOrcamentoEnviado(q, CANAL))) {
+        console.warn('[HUB-ORC] orçamento %s saiu e já não estava em aberto', q.id);
+      }
       return;
+    } catch (e) {
+      console.error('[HUB-ORC] orçamento %s enviado e não marcado (tentativa %d): %s', q.id, vez, e.message);
     }
-    // O orçamento achado pelo telefone passa a ser da cliente ligada à conversa (não cria cadastro repetido).
-    if (!q.customer_id && conv.customer_id) {
-      await db.query(
-        `-- huborc:liga-cliente
-         UPDATE studio_quotes SET customer_id = $1 WHERE id = $2 AND company_id = $3 AND customer_id IS NULL`,
-        [conv.customer_id, q.id, q.company_id]
-      );
-    }
-    await marcarOrcamentoEnviado(q, CANAL);
-  } catch (e) {
-    console.error('[HUB-ORC] orçamento enviado e não marcado: %s', e.message);
   }
 }
 
-async function enviar({ companyId, conversationId, userId, dados = {} }) {
+/** A cópia do vídeo para a thread, depois que tudo já saiu e gravou. Nunca joga. */
+async function guardarCopia({ companyId, conversationId, wamid, buffer }) {
+  try {
+    const key = await midia.guardar({ companyId, conversationId, buffer, mime: 'video/mp4' });
+    if (!key || !wamid) return;
+    await db.query(
+      `-- huborc:video-da-thread
+       UPDATE hub_messages SET metadata = jsonb_set(metadata, '{media,key}', to_jsonb($3::text))
+        WHERE company_id = $1 AND channel = 'whatsapp' AND external_message_id = $2 AND metadata ? 'media'`,
+      [companyId, wamid, key]
+    );
+  } catch (e) {
+    console.error('[HUB-ORC] cópia do vídeo não guardada: %s', e.message);
+  }
+}
+
+/** O mesmo orçamento saiu nesta conversa agora há pouco? (toque duplo, dois atendentes, tela velha) */
+async function acabouDeSair(companyId, conversationId, quoteId) {
+  const { rows } = await db.query(
+    `-- huborc:repetido
+     SELECT 1 FROM hub_messages
+      WHERE company_id = $1 AND conversation_id = $2 AND direction = 'outbound'
+        AND created_at > NOW() - interval '${REPETIDO_S} seconds' AND metadata->>'quote_id' = $3 LIMIT 1`,
+    [companyId, conversationId, quoteId]
+  );
+  return rows.length > 0;
+}
+
+const saindo = new Set();
+
+async function enviar(args) {
+  const { dados = {} } = args;
   if (!dados.quote_id) throw envio.erro('DADOS_INCOMPLETOS', 'quote_id obrigatório', 400);
   if (!UUID_RE.test(String(dados.quote_id))) throw envio.erro('ORCAMENTO_NAO_ENCONTRADO', 'Orçamento não encontrado', 404);
+  const trava = String(dados.quote_id).toLowerCase();
+  if (saindo.has(trava)) throw envio.erro('ORCAMENTO_SAINDO', 'Este orçamento já está sendo mandado.', 409);
+  saindo.add(trava);
+  try {
+    return await enviarUm(args);
+  } finally {
+    saindo.delete(trava);
+  }
+}
+
+async function enviarUm({ companyId, conversationId, userId, dados }) {
+  const comecou = Date.now();
+  const quoteId = String(dados.quote_id);
+  const semPrevia = !dados.conferencia;
   // As mesmas guardas da conversa aberta, ANTES de qualquer leitura do orçamento: recusa = nada gravado.
   const { creds, phone } = await envio.prepararEnvio(companyId, conversationId);
   const conv = await carregarConversa(companyId, conversationId);
-  const q = await acharOrcamento(companyId, conv, dados.quote_id);
-  if (!q) throw envio.erro('ORCAMENTO_NAO_ENCONTRADO', 'Orçamento não encontrado', 404);
-  const m = montar(q);
-  conferirEnviavel(q, m);
-  if (dados.conferencia && String(dados.conferencia) !== conferenciaDe(q, m)) {
-    throw envio.erro('ORCAMENTO_MUDOU', 'O orçamento mudou agora há pouco. Confira de novo antes de mandar.', 409);
+
+  // Lê, confere que pode sair e que é o que a prévia mostrou.
+  const lerEConferir = async () => {
+    const q = await acharOrcamento(companyId, conv, quoteId);
+    if (!q) throw envio.erro('ORCAMENTO_NAO_ENCONTRADO', 'Orçamento não encontrado', 404);
+    const m = montar(q, new Date(), { semVideo: semPrevia && q.origem === 'personalizados' });
+    conferirEnviavel(q, m);
+    if (semPrevia && !deAntes(q)) throw envio.erro('SEM_PREVIA', 'Atualize a página para mandar este orçamento.', 409);
+    if (!semPrevia && String(dados.conferencia) !== conferenciaDe(q, m)) {
+      throw envio.erro('ORCAMENTO_MUDOU', 'O orçamento mudou agora há pouco. Confira de novo antes de mandar.', 409);
+    }
+    return { q, m };
+  };
+
+  let { q, m } = await lerEConferir();
+  if (await acabouDeSair(companyId, conversationId, q.id)) {
+    throw envio.erro('ORCAMENTO_REPETIDO', 'Este orçamento acabou de ser mandado nesta conversa.', 409);
   }
   const complemento = lerComplemento(dados.complemento, m.limiteComplemento);
-  const texto = juntar(m.antes, complemento, m.fecho);
 
-  let graph = { type: 'text', text: { body: texto, preview_url: !!m.url } };
   let media = null;
   let buffer = null;
   if (m.comVideo) {
     buffer = await baixarVideo(q);
     const mediaId = await midia.subirParaMeta(creds, buffer, 'video/mp4');
-    graph = { type: 'video', video: { id: mediaId, caption: texto } };
     media = { kind: 'video', mime: 'video/mp4', key: null, bytes: buffer.length, media_id: mediaId };
+    if (Date.now() - comecou > PRAZO_MS) throw envio.erro('VIDEO_INDISPONIVEL', 'O vídeo demorou demais e não saiu. Tente de novo.', 504);
+    // Baixar e subir leva segundos: confere de novo se ninguém mexeu no orçamento nesse meio.
+    const chaveDoVideo = q.video_key;
+    ({ q, m } = await lerEConferir());
+    if (q.video_key !== chaveDoVideo) throw envio.erro('ORCAMENTO_MUDOU', 'O orçamento mudou agora há pouco. Confira de novo antes de mandar.', 409);
   }
+  const texto = juntar(m.antes, complemento, m.fecho);
+  const graph = media
+    ? { type: 'video', video: { id: media.media_id, caption: texto } }
+    : { type: 'text', text: { body: texto, preview_url: !!m.url } };
   // Contador de respostas: a vaga é reservada ANTES da Meta; sem vaga, 409 LIMITE_RESPOSTAS e nada sai.
   const resp = await waRespostas.comVaga({ companyId }, () => wa.graphPost(`/${creds.phoneNumberId}/messages`, creds.accessToken, {
     messaging_product: 'whatsapp', to: phone, ...graph,
   }));
   const wamid = envio.wamidDe(resp);
   await marcar(q, conv);
-  if (media) media.key = await midia.guardar({ companyId, conversationId, buffer, mime: 'video/mp4' }).catch(() => null);
 
   const depois = await acharOrcamento(companyId, conv, q.id).catch(() => null);
   await envio.gravarNaThread({
@@ -441,6 +544,8 @@ async function enviar({ companyId, conversationId, userId, dados = {} }) {
       ...(media ? { media } : {}),
     },
   });
+  // Sem esperar: a mensagem já saiu e já está na conversa; o player aparece quando a cópia subir.
+  if (media) void guardarCopia({ companyId, conversationId, wamid, buffer });
   return { ok: true, wamid, orcamento: depois ? linha(depois) : null, respostas: await waRespostas.resumo(companyId) };
 }
 

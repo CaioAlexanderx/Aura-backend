@@ -80,7 +80,7 @@ async function criarLoja(chave, pdv = {}) {
 async function cliente(loja, fone) {
   return (await um('INSERT INTO customers (company_id, name, phone, is_active) VALUES ($1, \'Ana Fixture\', $2, true) RETURNING id', [ID[loja], fone])).id;
 }
-const novoFone = () => { seq += 1; return `119${String(50000000 + seq)}`; };
+const novoFone = () => { seq += 1; return `119${String(85000000 + seq)}`; };
 async function conversa(loja, fone, { cli = null, aberta = true } = {}) {
   const ult = aberta ? "NOW() - interval '1 hour'" : "NOW() - interval '30 hours'";
   return (await um(
@@ -115,8 +115,14 @@ async function matcon(loja, campos = {}) {
      VALUES ($1,$2,$3,$4,$5, COALESCE($6::date, (NOW() AT TIME ZONE 'America/Sao_Paulo')::date + 5), $7::jsonb, $8, $9, $10) RETURNING id, number, public_token`,
     [ID[loja], c.status, c.customer_id, c.customer_name, c.customer_phone, c.valid_until, JSON.stringify(c.items), c.subtotal, c.discount, c.total]);
 }
-const listar = (loja, conv) => request(app).get(`/companies/${ID[loja]}/hub/conversations/${conv}/orcamentos`);
-const enviar = (loja, conv, corpo) => request(app).post(`/companies/${ID[loja]}/hub/conversations/${conv}/send`).set('x-user', ID.julia).send({ type: 'orcamento', ...corpo });
+const listar = (loja, conv) => request(app).get(`/companies/${ID[loja]}/hub/conversations/${conv}/orcamentos?v=2`);
+const enviarCru = (loja, conv, corpo) => request(app).post(`/companies/${ID[loja]}/hub/conversations/${conv}/send`).set('x-user', ID.julia).send({ type: 'orcamento', ...corpo });
+// Como o app: lê a prévia e manda a conferência dela (fora da lista, uma qualquer).
+async function enviar(loja, conv, corpo) {
+  const l = ((await listar(loja, conv)).body.quotes || []).find((x) => x.id === corpo.quote_id);
+  return enviarCru(loja, conv, { conferencia: l ? l.conferencia : 'fora-da-lista', ...corpo });
+}
+const envelhecer = (conv) => q(`UPDATE hub_messages SET created_at = created_at - interval '2 minutes' WHERE conversation_id = $1`, [conv]);
 const ultimo = () => wa.graphPost.mock.calls[wa.graphPost.mock.calls.length - 1][2];
 const usadas = async (loja) => { const r = await um('SELECT qtd FROM wa_respostas_mes WHERE company_id = $1', [ID[loja]]); return r ? Number(r.qtd) : 0; };
 const mensagem = (conv) => esperar(() => um(`SELECT * FROM hub_messages WHERE conversation_id = $1 AND direction = 'outbound' ORDER BY created_at DESC LIMIT 1`, [conv]));
@@ -172,7 +178,7 @@ describe('GET /orcamentos', () => {
     const rasc = await orcamento('lume', { customer_phone: fone });
     const env = await orcamento('lume', { customer_phone: fone, status: 'sent', expires_at: emHoras(48) });
     const comLink = await orcamento('lume', { customer_phone: fone, status: 'sent', token: `tk-${fone}`, expires_at: emHoras(48) });
-    await orcamento('lume', { customer_phone: fone, status: 'sent', expires_at: emHoras(-1) });
+    await orcamento('lume', { customer_phone: fone, status: 'sent', expires_at: emHoras(-30) });
     await orcamento('lume', { customer_phone: fone, total: 0 });
     for (const status of ['accepted', 'converted', 'closed']) await orcamento('lume', { customer_phone: fone, status });
     const r = await listar('lume', conv);
@@ -283,13 +289,14 @@ describe('POST /send orcamento: Personalizados', () => {
     const m = await mensagem(conv);
     expect(m.content).toBe(legenda);
     expect(m.sent_by_user_id).toBe(ID.julia);
-    expect(m.metadata).toMatchObject({ tipo: 'orcamento', origem: 'personalizados', quote_id: id, url: null, media: { kind: 'video', mime: 'video/mp4', key: 'wa/copia.mp4' } });
+    expect(m.metadata).toMatchObject({ tipo: 'orcamento', origem: 'personalizados', quote_id: id, url: null, media: { kind: 'video', mime: 'video/mp4' } });
     expect(m.metadata.cartao).toMatchObject({
       total: 110, desconto: 10, url: null, complemento: 'Qualquer dúvida me chama!', versao: null,
       itens: [{ nome: 'Camiseta fixture', qtd: 10, valor: 12, subtotal: 120 }],
     });
     expect(m.metadata.cartao.condicoes).toHaveLength(5);
 
+    await esperar(async () => (await mensagem(conv)).metadata.media.key === 'wa/copia.mp4'); // a cópia sobe depois
     const lida = await request(app).get(`/companies/${ID.lume}/hub/conversations/${conv}/messages`);
     const msg = lida.body.messages.find((x) => x.tipo === 'orcamento');
     expect(msg.media).toEqual({ kind: 'video', mime: 'video/mp4', url: 'https://assinada.test/wa/copia.mp4' });
@@ -312,6 +319,7 @@ describe('POST /send orcamento: Personalizados', () => {
     expect(await studio(id)).toMatchObject({ status: 'sent', versao: 2, ajuste_pedido_em: null });
     expect((await mensagem(conv)).metadata.cartao.versao).toBe(2);
     // mandar de novo sem ajuste não sobe a versão
+    await envelhecer(conv);
     expect((await enviar('lume', conv, { quote_id: id })).status).toBe(200);
     expect((await studio(id)).versao).toBe(2);
   });
@@ -344,6 +352,7 @@ describe('POST /send orcamento: Personalizados', () => {
     expect(cap).toMatch(/e mais \d+ itens/);
     expect(cap).toMatch(/Total: R\$ 3\.000,00/);
     expect(cap).toContain('o'.repeat(280));
+    await envelhecer(conv);
     const demais = await enviar('lume', conv, { quote_id: id, complemento: 'x'.repeat(l.limite_complemento + 1) });
     expect(demais.status).toBe(400);
     expect(demais.body.code).toBe('TEXTO_LONGO');
@@ -366,6 +375,77 @@ describe('POST /send orcamento: Materiais de construção', () => {
     expect(msg.metadata.cartao).toMatchObject({ numero: m.number, desconto: 5, total: 80, condicoes: [] });
     expect(msg.metadata.cartao.itens[0]).toEqual({ nome: 'Areia lavada', qtd: 2.5, valor: 30, unidade: 'm³', subtotal: 75 });
     expect(msg.metadata.cartao.url).toMatch(new RegExp(`/orcamento/${m.public_token}$`));
+  });
+});
+
+describe('travas do envio', () => {
+  it('app sem prévia (sem v=2 e sem conferência): só o enviado com link, e em texto; rascunho e Materiais não saem', async () => {
+    const fone = novoFone();
+    const conv = await conversa('lume', fone);
+    const rasc = await orcamento('lume', { customer_phone: fone, ...video() });
+    const link = await orcamento('lume', { customer_phone: fone, status: 'sent', token: `tk3-${fone}`, expires_at: emHoras(48), ...video() });
+    const velho = await request(app).get(`/companies/${ID.lume}/hub/conversations/${conv}/orcamentos`);
+    expect(velho.body.quotes.map((x) => x.id)).toEqual([link]);
+    const r = await enviarCru('lume', conv, { quote_id: rasc });
+    expect([r.status, r.body.code]).toEqual([409, 'SEM_PREVIA']);
+    expect(wa.graphPost).not.toHaveBeenCalled();
+    expect((await enviarCru('lume', conv, { quote_id: link })).status).toBe(200);
+    expect(ultimo().type).toBe('text');
+    expect(mockBaixar).not.toHaveBeenCalled();
+    const convObra = await conversa('obra', fone);
+    const m = await matcon('obra', { customer_phone: fone });
+    expect((await enviarCru('obra', convObra, { quote_id: m.id })).body.code).toBe('SEM_PREVIA');
+  });
+
+  it('dois envios ao mesmo tempo, ou em seguida: sai um só', async () => {
+    const fone = novoFone();
+    const conv = await conversa('lume', fone);
+    const id = await orcamento('lume', { customer_phone: fone });
+    const antes = await usadas('lume');
+    const { conferencia } = (await listar('lume', conv)).body.quotes[0];
+    const rs = await Promise.all([1, 2, 3].map(() => enviarCru('lume', conv, { quote_id: id, conferencia })));
+    expect(rs.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(rs.filter((r) => r.status === 409).every((r) => ['ORCAMENTO_SAINDO', 'ORCAMENTO_REPETIDO'].includes(r.body.code))).toBe(true);
+    await mensagem(conv);
+    expect((await enviar('lume', conv, { quote_id: id })).body.code).toBe('ORCAMENTO_REPETIDO');
+    expect(wa.graphPost).toHaveBeenCalledTimes(1);
+    expect(await usadas('lume')).toBe(antes + 1);
+  });
+
+  it('preço mudado enquanto o vídeo subia: não sai', async () => {
+    const fone = novoFone();
+    const conv = await conversa('lume', fone);
+    const id = await orcamento('lume', { customer_phone: fone, ...video() });
+    const { conferencia } = (await listar('lume', conv)).body.quotes[0];
+    mockBaixar.mockImplementation(async () => { await q('UPDATE studio_quotes SET total = 150 WHERE id = $1', [id]); return MP4; });
+    const r = await enviarCru('lume', conv, { quote_id: id, conferencia });
+    expect([r.status, r.body.code]).toEqual([409, 'ORCAMENTO_MUDOU']);
+    expect(wa.graphPost).not.toHaveBeenCalled();
+    expect(await studio(id)).toMatchObject({ status: 'draft', sent_at: null });
+  });
+
+  it('emoji no corte do nome: a mensagem sai e grava', async () => {
+    const fone = novoFone();
+    const conv = await conversa('lume', fone);
+    const id = await orcamento('lume', { customer_phone: fone }, [[`${'a'.repeat(58)}🎂🎂${'b'.repeat(57)}🎂🎂🎂`, 1, 120]]);
+    expect((await enviar('lume', conv, { quote_id: id })).status).toBe(200);
+    expect(ultimo().text.body).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect((await mensagem(conv)).metadata.cartao.itens).toHaveLength(1);
+  });
+
+  it('vale até o fim do dia em São Paulo, como na página pública', async () => {
+    const fone = novoFone();
+    const conv = await conversa('lume', fone);
+    const hojeCedo = `${new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10)}T00:00:01-03:00`;
+    const id = await orcamento('lume', { customer_phone: fone, status: 'sent', expires_at: hojeCedo });
+    expect((await listar('lume', conv)).body.quotes.map((x) => x.id)).toEqual([id]);
+    expect((await enviar('lume', conv, { quote_id: id })).status).toBe(200);
+  });
+
+  it('telefone fixo com os mesmos 8 finais de um celular não é a mesma pessoa', async () => {
+    const conv = await conversa('lume', '11934561111');
+    await orcamento('lume', { customer_phone: '1134561111' });
+    expect((await listar('lume', conv)).body.quotes).toEqual([]);
   });
 });
 
@@ -468,7 +548,7 @@ describe('recusas: nada sai, nada é marcado, nada é gravado', () => {
     const caso = async (campos) => (await enviar('lume', conv, { quote_id: await orcamento('lume', { customer_phone: fone, ...campos }) })).body.code;
     expect(await caso({ status: 'converted' })).toBe('ORCAMENTO_FECHADO');
     expect(await caso({ total: 0 })).toBe('ORCAMENTO_VAZIO');
-    expect(await caso({ status: 'sent', expires_at: emHoras(-1) })).toBe('ORCAMENTO_VENCIDO');
+    expect(await caso({ status: 'sent', expires_at: emHoras(-30) })).toBe('ORCAMENTO_VENCIDO');
     expect(wa.graphPost).not.toHaveBeenCalled();
   });
 
