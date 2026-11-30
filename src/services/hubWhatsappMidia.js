@@ -36,6 +36,8 @@ const MAX_AUDIO = 16 * 1024 * 1024;
 const MAX_RECEBIDA = 16 * 1024 * 1024;
 const URL_VALIDADE_S = 3600;
 const TIMEOUT_MS = 15000;
+// O vídeo do orçamento tem até 12 MB.
+const TIMEOUT_VIDEO_MS = 60000;
 // A URL assinada só muda de meia em meia hora: a thread relê a cada 10 s e o
 // player/foto não pode recarregar a cada leitura. Vale 1 h a partir do começo
 // da meia hora, então sobram pelo menos 30 min.
@@ -46,6 +48,7 @@ const AUDIO_PASSA_DIRETO = new Set(['audio/ogg', 'audio/mp4', 'audio/aac', 'audi
 const EXTENSAO = {
   'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp',
   'audio/ogg': 'ogg', 'audio/mp4': 'm4a', 'audio/aac': 'aac', 'audio/mpeg': 'mp3', 'audio/amr': 'amr',
+  'video/mp4': 'mp4',
 };
 
 function isMissingSchema(e) { return e && (e.code === '42P01' || e.code === '42703'); }
@@ -93,7 +96,7 @@ async function subirParaMeta(creds, buffer, mime) {
   form.append('file', new Blob([buffer], { type: mime }), `arquivo.${EXTENSAO[mimeBase(mime)] || 'bin'}`);
   const resp = await fetch(`${GRAPH}/${creds.phoneNumberId}/media`, {
     method: 'POST', headers: { Authorization: `Bearer ${creds.accessToken}` }, body: form,
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal: AbortSignal.timeout(mimeBase(mime).startsWith('video/') ? TIMEOUT_VIDEO_MS : TIMEOUT_MS),
   });
   const data = await resp.json();
   if (data.error || !data.id) throw wa.graphError(data, resp.status);

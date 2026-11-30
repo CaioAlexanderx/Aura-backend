@@ -14,6 +14,7 @@ const envio = require('../services/hubWhatsappEnvio');
 const waRespostas = require('../services/waRespostas');
 const produtoGrade = require('../services/hubProdutoGrade');
 const documentos = require('../services/hubDocumentos');
+const orcamentos = require('../services/hubOrcamentos');
 const { pedidoLiberado } = require('../services/pedidoBalcao');
 const { condicionalLiberada } = require('../services/condicional');
 const { camposDoProduto, colunasPromo, colunasPromoNulas, comColunasPromo } = require('../services/precoEfetivo');
@@ -64,39 +65,21 @@ router.get('/catalogo', async (req, res) => {
 });
 
 // ── GET /hub/conversations/:convId/orcamentos ────────────────
-// Orçamentos já enviados (com link) para o cliente desta conversa: pelo
-// cadastro ligado ("É ela") ou pelo telefone.
+// Orçamentos em aberto da cliente desta conversa (Personalizados, com ou sem
+// link, e Materiais de construção), com o texto que ela recebe.
 router.get('/conversations/:convId/orcamentos', async (req, res) => {
-  const cid = req.params.id;
   try {
-    const { rows: conv } = await db.query(
-      `SELECT customer_id, external_id FROM hub_conversations WHERE id = $1 AND company_id = $2 LIMIT 1`,
-      [req.params.convId, cid]
-    );
-    if (!conv.length) return res.status(404).json({ error: 'Conversa não encontrada' });
-    const fone = String(conv[0].external_id || '').replace(/\D+/g, '');
-    const { rows } = await db.query(
-      `-- hub:orcamentos-da-conversa
-       SELECT id, status, total, expires_at, customer_name, sent_at
-         FROM studio_quotes
-        WHERE company_id = $1 AND status = 'sent' AND token IS NOT NULL
-          AND (expires_at IS NULL OR expires_at > NOW())
-          AND ( ($2::uuid IS NOT NULL AND customer_id = $2::uuid)
-             OR ($3 <> '' AND RIGHT(regexp_replace(COALESCE(customer_phone,''), '\\D', '', 'g'), 11) = RIGHT($3, 11)) )
-        ORDER BY sent_at DESC NULLS LAST
-        LIMIT 10`,
-      [cid, conv[0].customer_id || null, fone]
-    );
-    res.json({ quotes: rows });
+    res.json(await orcamentos.listar(req.params.id, req.params.convId));
   } catch (e) {
-    if (isMissingSchema(e)) return res.json({ quotes: [] });
+    if (e && e.code && e.status) return res.status(e.status).json({ error: e.message, code: e.code });
+    if (isMissingSchema(e)) return res.json({ cliente: false, quotes: [] });
     console.error('[HUB] orcamentos error:', e.message);
     res.status(500).json({ error: 'Erro ao buscar orçamentos' });
   }
 });
 
 // ── POST /hub/conversations/:convId/send ─────────────────────
-// { type: 'produto'|'orcamento'|'pix'|'link_loja', product_id|quote_id|amount }
+// { type: 'produto'|'orcamento'|'pix'|'link_loja', product_id|quote_id+complemento|amount }
 router.post('/conversations/:convId/send', async (req, res) => {
   const { type, ...dados } = req.body || {};
   if (type === 'produto_grade') {
@@ -120,8 +103,18 @@ router.post('/conversations/:convId/send', async (req, res) => {
       return responderErro(res, e, `send ${type}`, req.params.id);
     }
   }
+  if (type === 'orcamento') {
+    try {
+      const r = await orcamentos.enviar({
+        companyId: req.params.id, conversationId: req.params.convId, userId: req.user && req.user.id, dados,
+      });
+      return res.json({ ok: true, wamid: r.wamid, orcamento: r.orcamento, respostas: r.respostas });
+    } catch (e) {
+      return responderErro(res, e, 'send orcamento', req.params.id);
+    }
+  }
   if (!envio.TIPOS.includes(type)) {
-    return res.status(400).json({ error: `type inválido (${[...envio.TIPOS, 'produto_grade', ...documentos.TIPOS].join(', ')})` });
+    return res.status(400).json({ error: `type inválido (${[...envio.TIPOS, 'orcamento', 'produto_grade', ...documentos.TIPOS].join(', ')})` });
   }
   try {
     const r = await envio.enviarSessao({
