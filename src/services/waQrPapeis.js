@@ -225,6 +225,8 @@ function comTeto(fn) {
 
 /** O papel leva o QR? { numero } ou null. `papel`: 'cupom' | 'carne'. Qualquer erro sobe (quem chama usa comTeto). */
 async function podeImprimir(companyId, papel) {
+  // E10: o QR promete a resposta da Aura; trava desligada = papel igual a sem wa_qr (nenhum codigo e criado)
+  if (!require('./waRespostasAuraTrava').ligada()) return null;
   const respostas = require('./waRespostasAura');
   const [cfg, resp, lig, motivo] = await Promise.all([
     lerConfig(companyId), respostas.lerConfig(companyId), lerLigacao(companyId), respostas.motivoSemRespostas(companyId),
@@ -316,6 +318,7 @@ async function lerLojaDoCartaz(companyId) {
 
 async function estado(companyId) {
   const respostas = require('./waRespostasAura');
+  const liberada = require('./waRespostasAuraTrava').ligada();
   const [cfg, lig, op, loja] = await Promise.all([
     lerConfig(companyId), lerLigacao(companyId), respostas.estado(companyId), lerLojaDoCartaz(companyId),
   ]);
@@ -329,8 +332,9 @@ async function estado(companyId) {
     return { ligado, sai, motivo, texto: proprio || PADRAO[nome], texto_padrao: PADRAO[nome], personalizado: !!proprio };
   };
   return {
-    cupom: papel('cupom', op.opcoes.comprovante.ligada, MOTIVO_CUPOM),
-    carne: papel('carne', op.opcoes.pix.ligada, MOTIVO_CARNE),
+    // E10: trava desligada = sem interruptores de cupom/carne (null); o cartaz segue
+    cupom: liberada ? papel('cupom', op.opcoes.comprovante.ligada, MOTIVO_CUPOM) : null,
+    carne: liberada ? papel('carne', op.opcoes.pix.ligada, MOTIVO_CARNE) : null,
     cartaz: {
       disponivel: lig.conectado,
       motivo: lig.conectado ? null : MOTIVO_SEM_NUMERO,
@@ -357,6 +361,8 @@ function validarTexto(campo, v) {
 }
 
 async function salvar(companyId, corpo) {
+  // E10: trava desligada = nada gravado
+  if (!require('./waRespostasAuraTrava').ligada()) throw new ErroPapeis(404, require('./waRespostasAuraTrava').CODIGO_404, 'Esta função não está disponível.');
   const b = corpo && typeof corpo === 'object' ? corpo : {};
   const pedido = {};
   for (const k of ['cupom', 'carne']) {

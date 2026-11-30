@@ -47,6 +47,7 @@ const R = require('./waFilaRegras');
 const G = require('./waRespostasAuraRegras');
 const comprovante = require('./waComprovanteImagem');
 const codigoQr = require('./waRespostasAuraCodigo');
+const trava = require('./waRespostasAuraTrava');
 
 const SOURCE = 'resposta_aura';
 const ESPERA_LOJISTA_MIN = 10;
@@ -146,6 +147,8 @@ async function estado(companyId) {
 
 /** PUT { parcelas?, pix?, comprovante?, horario? }: ligar o que nao esta disponivel e 422. Desligar sempre pode. */
 async function salvar(companyId, corpo) {
+  // E10: trava desligada = nada gravado (a linha da loja fica como esta)
+  if (!trava.ligada()) throw new ErroRespostas(404, trava.CODIGO_404, 'Esta função não está disponível.');
   const b = corpo && typeof corpo === 'object' ? corpo : {};
   const pedido = {};
   for (const k of OPCOES) {
@@ -453,6 +456,8 @@ async function planoPorCodigo({ companyId, conv, cfg, codigo }) {
  * resultado: IGNORADA (nao roda/nao respondeu) | RESPONDEU | RECUSADA | FALHOU | DUPLICADA | ERRO
  */
 async function tratar({ companyId, msg, conversationId, agora = new Date() }) {
+  // E10: trava desligada = sai no comeco, sem ler nem gravar nada; a conversa segue "Para responder"
+  if (!trava.ligada()) return { resultado: 'IGNORADA', motivo: trava.MOTIVO };
   try {
     return await tratarInterno({ companyId, msg, conversationId, agora });
   } catch (e) {
@@ -685,6 +690,8 @@ async function enviar({ companyId, msg, conv, plano, respostaId, quando, agora }
 }
 
 async function enviarImagem({ companyId, conv, buffer, legenda, respostaId, agora }) {
+  // E10: defesa extra, a imagem do comprovante nunca sai com a trava desligada
+  if (!trava.ligada()) throw Object.assign(new Error('Respostas da Aura desligadas.'), { code: trava.MOTIVO });
   // janela de 24 h, telefone recusado, pausa, credenciais e folga nas 980 (as mesmas guardas da conversa)
   const { creds, phone } = await envio.prepararEnvio(companyId, conv.id);
   // reconfere os 10 min na hora de falar com a Meta
@@ -720,6 +727,7 @@ async function enviarImagem({ companyId, conv, buffer, legenda, respostaId, agor
  * o despacho ja confere para todo texto do hub.
  */
 async function motivoDeNaoEnviar({ row, hubConv, contact, agora = new Date() }) {
+  if (!trava.ligada()) return trava.MOTIVO;
   if (contact && contact.opted_out_at) return 'OPT_OUT';
   if (hubConv && hubConv.status === 'resolvida') return 'CONVERSA_NAO_IA';
   if (row.hub_conversation_id && await lojistaFalouRecente(row.hub_conversation_id, agora)) return 'HUMANO_RESPONDEU';
@@ -767,6 +775,6 @@ async function aoNaoSair(outboxId) {
 module.exports = {
   SOURCE, OPCOES, ESPERA_LOJISTA_MIN, LIMITE_POR_DIA, IDADE_MAX_MIN, OFERTA_MIN, REPETICAO_MIN, VENDA_DIAS,
   ErroRespostas, lerConfig, estado, salvar, exigirRespostas, motivoSemRespostas,
-  tratar, lojistaFalouRecente, motivoDeNaoEnviar, metadadosDoEnvio, aoNaoSair,
+  trava, tratar, enviarImagem, lojistaFalouRecente, motivoDeNaoEnviar, metadadosDoEnvio, aoNaoSair,
   clientePorTelefone, parcelasEmAberto, ultimaVenda, dadosDaVenda, pixDaParcela, dadosDaLoja,
 };

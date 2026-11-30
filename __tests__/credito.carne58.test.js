@@ -43,6 +43,11 @@ const PARCELAS = [
 ];
 
 let pix;
+// E10: a trava das Respostas da Aura sai desligada; este teste exercita a funcao ligada (restaura no fim).
+const TRAVA_ANTES = process.env.WA_RESPOSTAS_AURA_LIBERADA;
+beforeAll(() => { process.env.WA_RESPOSTAS_AURA_LIBERADA = '1'; });
+afterAll(() => { if (TRAVA_ANTES === undefined) delete process.env.WA_RESPOSTAS_AURA_LIBERADA; else process.env.WA_RESPOSTAS_AURA_LIBERADA = TRAVA_ANTES; });
+
 beforeEach(() => {
   jest.clearAllMocks();
   db.query.mockReset();

@@ -161,6 +161,11 @@ async function decodificar(svg) {
 }
 const textoDoQr = (url) => decodeURIComponent(url.split('?text=')[1]);
 
+// E10: a trava das Respostas da Aura sai desligada; este teste exercita a funcao ligada (restaura no fim).
+const TRAVA_ANTES = process.env.WA_RESPOSTAS_AURA_LIBERADA;
+beforeAll(() => { process.env.WA_RESPOSTAS_AURA_LIBERADA = '1'; });
+afterAll(() => { if (TRAVA_ANTES === undefined) delete process.env.WA_RESPOSTAS_AURA_LIBERADA; else process.env.WA_RESPOSTAS_AURA_LIBERADA = TRAVA_ANTES; });
+
 beforeAll(async () => {
   pool = new Pool({ connectionString: CONN.replace('?family=4', ''), max: 12 });
   const db = require('../src/config/database');
