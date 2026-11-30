@@ -11,6 +11,7 @@
 'use strict';
 
 const R = require('./waFilaRegras');
+const { nomeNaFrase } = require('../utils/nomeDaLoja');
 
 const MAX_LETRAS = 160;
 const INTENCOES = Object.freeze(['parcelas', 'pix', 'comprovante', 'horario']);
@@ -135,7 +136,7 @@ ${codigo}`;
 
 function legendaComprovante({ quando, loja }) {
   const iso = R.dataBRT(quando);
-  return `Comprovante da sua compra de ${iso ? R.dataCurta(iso) : ''} na ${loja}.`;
+  return `Comprovante da sua compra de ${iso ? R.dataCurta(iso) : ''} na ${nomeNaFrase(loja)}.`;
 }
 
 // ── horario ──────────────────────────────────────────────────
