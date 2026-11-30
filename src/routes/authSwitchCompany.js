@@ -18,6 +18,7 @@ const { logAuditAction } = require('../middleware/auditLog');
 const { datasDoAtraso } = require('../services/cobrancaAssinatura');
 const { buscarEmpresaComAcesso } = require('../services/empresaComAcesso');
 const { nomeDaLoja } = require('../utils/nomeDaLoja');
+const waSaldo = require('../services/waSaldo');
 
 const env = validateRuntimeEnv();
 const JWT_SECRET = env.JWT_SECRET;
@@ -58,6 +59,18 @@ router.get('/companies', requireAuth, async (req, res) => {
     const currentCompanyId = req.user.company || null;
     const consolidated = !!req.user.consolidated_view;
 
+    // 29/11/2026: no consolidado o app escolhe a loja do WhatsApp por aqui.
+    // Mesmo campo do /auth/me, lido em lote. Sem lancar: erro = campo ausente
+    // = o app segue pelo plano da loja.
+    let liberacoes = null;
+    try {
+      liberacoes = await waSaldo.lerLiberacoes(rows.map((c) => c.id));
+    } catch (_) { /* campo ausente */ }
+    const whatsappDaLoja = (id) => {
+      const wl = liberacoes ? liberacoes.get(String(id)) : null;
+      return wl ? { whatsapp_loja: wl } : {};
+    };
+
     res.json({
       companies: rows.map((c) => ({
         id: c.id,
@@ -75,6 +88,7 @@ router.get('/companies', requireAuth, async (req, res) => {
           c.trial_ends_at && new Date(c.trial_ends_at) > new Date(),
         role: c.role,
         is_current: c.id === currentCompanyId,
+        ...whatsappDaLoja(c.id),
       })),
       current_company_id: currentCompanyId,
       consolidated_view: consolidated,

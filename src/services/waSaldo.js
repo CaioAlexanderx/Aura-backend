@@ -232,10 +232,7 @@ async function assinaturaEmDia(_runner, companyId, billingStatus, agora = new Da
 
 // module_overrides vem por to_jsonb(c): a coluna nasce fora de migrations/ (o CI
 // nao a tem); sem ela o valor e nulo em vez de erro 42703 dentro da transacao.
-async function lerEmpresa(runner, companyId, agora = new Date()) {
-  const { rows } = await runner.query(
-    `-- wa:saldo-empresa
-     SELECT c.billing_owner_company_id, c.created_at, c.plan, c.vertical_active, c.vertical,
+const COLUNAS_EMPRESA = `c.billing_owner_company_id, c.created_at, c.plan, c.vertical_active, c.vertical,
             c.wa_marketing_quota, c.wa_quality_rating, c.wa_paused_reason,
             c.trial_ends_at, c.billing_status, c.asaas_subscription_id,
             to_jsonb(c) -> 'module_overrides' AS module_overrides, c.custom_subscription_value, c.is_sandbox, c.wa_coexistence,
@@ -245,17 +242,75 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
                      WHERE a.company_id = c.id AND a.addon_key = 'whatsapp_auto'
                        AND a.status = 'active'
                        AND COALESCE(a.price_cents, 0) > 0
-                       AND COALESCE(a.source, '') <> 'trial') AS addon
+                       AND COALESCE(a.source, '') <> 'trial') AS addon`;
+
+// De onde a regra le UMA loja: consulta a consulta (reservar, /auth/me) ou do lote do seletor.
+function leitorDoBanco(runner) {
+  return {
+    empresa: async (id) => {
+      const { rows } = await runner.query(
+        `-- wa:saldo-empresa
+     SELECT ${COLUNAS_EMPRESA}
        FROM companies c WHERE c.id = $1 LIMIT 1`,
-    [companyId]
+        [id]
+      );
+      return rows[0] || null;
+    },
+    matriz: (id) => lerLinhaDaMatriz(runner, id),
+    essencial: (id) => lerEssencial(runner, id),
+  };
+}
+
+// Leitor do lote (GET /auth/companies): UMA consulta traz as lojas e as matrizes delas, e no maximo
+// mais uma traz os 15 dias (so se alguma loja precisar, uma vez para todas).
+async function leitorDoLote(runner, ids) {
+  const { rows } = await runner.query(
+    `-- wa:saldo-empresas
+     SELECT c.id, ${COLUNAS_EMPRESA}
+       FROM companies c
+      WHERE c.id = ANY($1::uuid[])
+         OR c.id IN (SELECT f.billing_owner_company_id FROM companies f WHERE f.id = ANY($1::uuid[]))`,
+    [ids]
   );
-  let r = rows[0];
+  const empresas = new Map(rows.map((r) => [String(r.id), r]));
+  let essenciais = null;
+  const lerEssenciais = async () => {
+    try {
+      const { rows: linhas } = await runner.query(
+        `-- wa:essencial-ler-lote
+         SELECT company_id, bonus_inicio, bonus_fim, adormecida_em FROM wa_essencial WHERE company_id = ANY($1::uuid[])`,
+        [ids]
+      );
+      return new Map(linhas.map((l) => [String(l.company_id), l]));
+    } catch (e) {
+      if (schemaMissing(e)) return new Map();
+      throw e;
+    }
+  };
+  return {
+    empresa: async (id) => empresas.get(String(id)) || null,
+    matriz: async (id) => empresas.get(String(id)) || null,
+    essencial: async (id) => {
+      if (!essenciais) essenciais = lerEssenciais();
+      return (await essenciais).get(String(id)) || null;
+    },
+  };
+}
+
+function lerEmpresa(runner, companyId, agora = new Date()) {
+  return montarEmpresa(leitorDoBanco(runner), companyId, agora);
+}
+
+// A regra, igual para os dois leitores. A carencia de quem esta nos 15 dias E em atraso continua lida
+// por loja (assinaturaEmDia).
+async function montarEmpresa(leitor, companyId, agora = new Date()) {
+  let r = await leitor.empresa(companyId);
   if (!r) throw Object.assign(new Error('empresa nao encontrada'), { code: 'EMPRESA_AUSENTE' });
   // Filial cobrada pela matriz (billing_owner_company_id, ex.: segundo CNPJ
   // com 50%): herda a SITUACAO da matriz (plano, teste, assinatura, add-on);
   // numero, qualidade, cota e vendas continuam os da propria loja.
   if (r.billing_owner_company_id && String(r.billing_owner_company_id) !== String(companyId)) {
-    const m = await lerLinhaDaMatriz(runner, r.billing_owner_company_id);
+    const m = await leitor.matriz(r.billing_owner_company_id);
     if (m) {
       r = {
         ...r,
@@ -282,7 +337,7 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   // quem estava no bonus dos 15 dias NAO vira Negocio ate pagar; mantem o que tinha (bonus ou fechado).
   let trocaPendente = false;
   if (String(r.billing_status || '').toLowerCase() === 'pending' && plan && PLANOS_COM_FRANQUIA.has(plan) && !r.addon) {
-    const e0 = await lerEssencial(runner, companyId);
+    const e0 = await leitor.essencial(companyId);
     trocaPendente = !!(e0 && e0.bonus_inicio);
   }
   if (r.addon) origem = 'addon';
@@ -301,13 +356,13 @@ async function lerEmpresa(runner, companyId, agora = new Date()) {
   let ess = null;
   let origemFinal = origem;
   if (origem === 'essencial') {
-    ess = await lerEssencial(runner, companyId);
+    ess = await leitor.essencial(companyId);
     if (ess && ess.bonus_fim) {
       // `false` da equipe fecha tambem os dias de bonus.
       origemFinal = new Date(ess.bonus_fim) > agora && waOverride !== false ? 'bonus' : 'essencial';
       // Conta pausada por falta de pagamento (ou cancelada/estornada): o WhatsApp para junto, sem
       // perder os dias ja concedidos nem adormecer; regularizou dentro do prazo, volta.
-      if (origemFinal === 'bonus' && !trocaPendente && !(await assinaturaEmDia(runner, companyId, r.billing_status, agora))) {
+      if (origemFinal === 'bonus' && !trocaPendente && !(await assinaturaEmDia(null, companyId, r.billing_status, agora))) {
         origemFinal = 'essencial';
       }
     }
@@ -451,13 +506,37 @@ async function getSaldos(companyId, { agora = new Date(), runner = db } = {}) {
 // e o app cai no comportamento por plano.
 async function lerLiberacao(companyId, { agora = new Date(), runner = db } = {}) {
   try {
-    const lib = liberacaoDe(await lerEmpresa(runner, companyId, agora));
-    // A propria Aura (AURA_COMPANY_ID): hub liberado e sem freio, como a conta da equipe.
-    if (isento(companyId)) return { ...lib, liberado: true, fase: 'plano', pago_liberado: true };
-    return lib;
+    return liberacaoDaLoja(companyId, await lerEmpresa(runner, companyId, agora));
   } catch (_) {
     return null;
   }
+}
+
+function liberacaoDaLoja(companyId, empresa) {
+  const lib = liberacaoDe(empresa);
+  // A propria Aura (AURA_COMPANY_ID): hub liberado e sem freio, como a conta da equipe.
+  if (isento(companyId)) return { ...lib, liberado: true, fase: 'plano', pago_liberado: true };
+  return lib;
+}
+
+// A liberacao de VARIAS lojas (seletor de empresas), no mesmo formato e regra de `lerLiberacao`, sem
+// uma consulta por loja. Devolve Map(id -> liberacao); loja que nao deu para ler fica fora do mapa.
+// Nunca lanca.
+async function lerLiberacoes(companyIds, { agora = new Date(), runner = db } = {}) {
+  const saida = new Map();
+  const ids = [...new Set((companyIds || []).filter(Boolean).map(String))];
+  if (!ids.length) return saida;
+  try {
+    const leitor = await leitorDoLote(runner, ids);
+    for (const id of ids) {
+      try {
+        saida.set(id, liberacaoDaLoja(id, await montarEmpresa(leitor, id, agora)));
+      } catch (_) { /* esta loja fica sem o campo */ }
+    }
+  } catch (e) {
+    console.error('[waSaldo] liberacao do lote nao lida:', (e && (e.code || e.message)) || '');
+  }
+  return saida;
 }
 
 // ── Nada pago sai (contrato da E1a) ─────────────────────────
@@ -677,6 +756,6 @@ module.exports = {
   CODE_NUMERO_NOVO, MSG_NUMERO_NOVO, foraDaRegraDoNumero,
   MSG_INDISPONIVEL, CODE_INDISPONIVEL, indisponivel, CODE_ENVIO_PAGO, MSG_ENVIO_PAGO, pagoLiberado, bloqueioDeEnvioPago,
   BUCKETS, FRANQUIA_MENSAL, lerEssencial, PACOTES, SOURCE_BUCKET, FORA_DO_SALDO, FUSO,
-  ativo, isento, assinaturaEmDia, overrideWhatsapp, emTeste, testeVencido, jaPagou, fimDoTeste, liberacaoDe, lerLiberacao, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
+  ativo, isento, assinaturaEmDia, overrideWhatsapp, emTeste, testeVencido, jaPagou, fimDoTeste, liberacaoDe, lerLiberacao, lerLiberacoes, bucketDaOrigem, foraDoSaldo, periodoDe, renovaEmDe,
   getSaldos, lerEmpresa, restante, reservar, reservarAvulso, devolver,
 };
