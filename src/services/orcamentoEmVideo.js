@@ -169,6 +169,7 @@ module.exports = {
   LIMITE_DO_AJUSTE,
   lerCondicoes,
   lerPedidoDeAjuste,
+  reais,
   valoresDasCondicoes,
   notasDoPedidoAprovado,
   novaExpiracao,
