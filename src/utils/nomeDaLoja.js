@@ -68,4 +68,18 @@ function nomeFantasiaParaGravar(v) {
   return s === '' ? null : s;
 }
 
-module.exports = { nomeDaLoja, razaoSocialDaLoja, sqlNomeDaLoja, nomeFantasiaParaGravar };
+const PONTUA_DEPOIS = /^[.,;:!?]/;
+
+/**
+ * O nome da loja para dentro de uma frase. Nome gravado com ponto final ("Loja.") vira "Loja" quando o texto
+ * já pontua logo depois (nada de "Loja.."). `depois` = o texto que vem após o nome; sem ele, o ponto sai sempre.
+ * Fim de texto não conta como "pontua depois": o ponto do nome fica como o fecho da frase.
+ */
+function nomeNaFrase(nome, depois) {
+  const s = nome === null || nome === undefined ? '' : String(nome);
+  if (depois !== undefined && !PONTUA_DEPOIS.test(String(depois || ''))) return s;
+  const sem = s.replace(/[\s.]+$/, '');
+  return sem === '' ? s : sem;
+}
+
+module.exports = { nomeDaLoja, razaoSocialDaLoja, sqlNomeDaLoja, nomeFantasiaParaGravar, nomeNaFrase };

@@ -6,6 +6,8 @@
 // ============================================================
 'use strict';
 
+const { nomeNaFrase } = require('../utils/nomeDaLoja');
+
 const TETO_DIA = 30;
 const HORA_MONTAGEM = 8;
 const DIAS_PARCELA_ATRASO = 5;
@@ -209,9 +211,12 @@ function validarTexto(bruto, campos, max = MAX_TEXTO_FILA) {
 
 /** Texto final: troca {Campo} pelo valor. Campo sem valor some (com o espaco que sobra). */
 function preencher(texto, valores) {
-  return String(texto).replace(TOKEN_RE, (_, n) => {
+  return String(texto).replace(TOKEN_RE, (m, n, pos, todo) => {
     const v = valores[n.trim()];
-    return v === undefined || v === null ? '' : String(v);
+    if (v === undefined || v === null) return '';
+    // Nome da loja com ponto final ("Loja.") sem ".." quando o texto já pontua depois.
+    if (n.trim() === 'Nome da loja') return nomeNaFrase(String(v), todo.slice(pos + m.length));
+    return String(v);
   }).replace(/[ \t]{2,}/g, ' ').replace(/ +([.,;:!?])/g, '$1').trim();
 }
 

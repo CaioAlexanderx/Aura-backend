@@ -51,6 +51,7 @@ const condicionalService = require('../services/condicional');
 const { buildCondicionalHtml } = require('../utils/buildCondicionalHtml');
 const { buildWarrantyHtml } = require('../utils/buildWarrantyHtml');
 const { buildCarneA4Html, classifyInstallments } = require('../utils/buildCarneA4Html');
+const { buildCarne58Html } = require('../utils/buildCarne58Html');
 const { purchasesByGroup, NO_ACCOUNT_KEY } = require('../services/credit/carnePurchases');
 const {
   dadosDoPapel, blocoDaBobina, comPapelDeEntrega, documentoDoPapel, temEnderecoNoPapel,
@@ -882,11 +883,16 @@ router.get('/danfe/devolucao/:saleId', requireAuth, async (req, res) => {
 //     aberto" do carnê e ganhava até bloco Pix (status != 'paid').
 //   - "Atrasada" passa a sair da DATA (vencimento < hoje em São Paulo), não
 //     do status persistido, que fica congelado (services/credit/overdue.js).
+//
+// 29/11/2026: ?format=58 -> bobina de 58 mm (utils/buildCarne58Html.js). A tabela
+//   de 5 colunas não cabe nela e a página saía encolhida. Sem o parâmetro a
+//   bobina de sempre não muda um byte.
 // ============================================================
 router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
   const companyId  = req.params.id;
   const customerId = req.params.cid;
   const formatA4   = String(req.query.format || '').toLowerCase() === 'a4';
+  const format58   = String(req.query.format || '') === '58';
 
   try {
     // 1. Dados da empresa (companies NÃO tem coluna `name`)
@@ -1213,6 +1219,31 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
         carneName: onlyAccount && onlyAccount.key !== NO_ACCOUNT_KEY ? onlyAccount.name : null,
         // Como o térmico: abre direto no diálogo. ?autoprint=0 só mostra.
         autoprint: req.query.autoprint !== '0',
+      }));
+    }
+
+    // ── Bobina de 58 mm: idem. Mesmos dados e os mesmos copia-e-cola da bobina de sempre ──
+    if (format58) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(buildCarne58Html({
+        company,
+        customer,
+        totalBalance,
+        pixPayload,
+        avulso: !!onlyAccount,
+        waQrHtml: waQrBobina,
+        groups: orderedKeys.map((key) => {
+          const acc = key === NO_ACCOUNT_KEY ? null : accountMap[key];
+          return {
+            name: acc ? acc.name : 'Sem carne',
+            closed: !!acc && acc.status === 'closed',
+            purchases: purchases[key] || null,
+            installments: groups[key].map((inst) => {
+              const { open } = classifyInstallments([inst]);
+              return { ...inst, pix_payload: open.length ? installmentPix(inst, open[0].remaining) : null };
+            }),
+          };
+        }),
       }));
     }
 
