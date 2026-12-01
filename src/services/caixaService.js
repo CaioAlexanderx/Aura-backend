@@ -632,6 +632,54 @@ async function listarTrocasDaSessao(companyId, sessaoId) {
   }
 }
 
+// ── Vendas com outra data (01/12/2026) ─────────────────────────────────────
+// A venda lançada hoje com data anterior entra no caixa aberto (dinheiro de
+// hoje) e, na DRE e em Vendas, no dia da venda. Os dois estão certos; o
+// fechamento só passa a dizer quanto é, para a conta com a DRE bater. Nenhum
+// total muda. Fora do snapshot, como as trocas.
+//
+// "Outra data" = due_date da receita da venda (a data que a DRE usa) diferente
+// do dia em que ela foi lançada e do dia em que o caixa abriu (caixa aberto
+// por mais de um dia). A receita ter nascido dentro da sessão e o
+// teto em t.amount deixam de fora o recebimento de crediário de venda antiga,
+// que também grava sale_payments na venda original.
+async function listarVendasDeOutraData(companyId, sessaoId, openedAt, closedAt) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT v.dia, COUNT(*)::int AS quantidade, SUM(v.valor)::numeric(12,2) AS total
+         FROM (
+           SELECT to_char(t.due_date, 'YYYY-MM-DD') AS dia,
+                  LEAST(SUM(sp.amount), t.amount) AS valor
+             FROM sale_payments sp
+             JOIN sales s ON s.id = sp.sale_id
+             JOIN transactions t
+               ON t.company_id = sp.company_id
+              AND t.idempotency_key = 'pdv-sale-' || s.id::text
+            WHERE sp.company_id = $1
+              AND sp.sessao_id = $2
+              AND COALESCE(s.status, 'completed') <> 'cancelled'
+              AND COALESCE(s.type, 'sale') <> 'troca'
+              AND t.type = 'income'
+              AND t.status = 'confirmed'
+              AND t.created_at >= $3::timestamptz
+              AND t.created_at < $4::timestamptz
+              AND t.due_date <> (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date
+              AND t.due_date <> ($3::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date
+            GROUP BY t.id, t.due_date, t.amount
+         ) v
+        WHERE v.valor > 0
+        GROUP BY v.dia
+        ORDER BY v.dia`,
+      [companyId, sessaoId, openedAt, closedAt || new Date()]
+    );
+    return rows.map((r) => ({ data: r.dia, quantidade: r.quantidade, total: r2(r.total) }));
+  } catch (err) {
+    // Informativo: nunca derruba o fechamento já gravado nem o detalhe.
+    console.error('[caixa] vendas de outra data:', err.message);
+    return [];
+  }
+}
+
 // ── Operações públicas ────────────────────────────────────────────────────
 
 /**
@@ -718,6 +766,8 @@ async function getStatus(companyId) {
  *   - closed_at (timestamp de fechamento)
  *   - trocas / trocas_resumo (16/11/2026): trocas e devoluções da sessão,
  *     vazio quando não houve. Fora do snapshot.
+ *   - vendas_outras_datas (01/12/2026): o que entrou nesta sessão de vendas
+ *     com outra data, por dia. Só informa, fora do snapshot.
  */
 async function fechar(companyId, userId, dinheiroContado, observacao = null) {
   await assertCaixaEnabled(companyId);
@@ -805,6 +855,9 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
   // explicarem a diferença entre Vendas e Entradas. Best-effort, como as
   // métricas: nunca derruba o fechamento já gravado.
   const { trocas, trocas_resumo } = await listarTrocasDaSessao(companyId, sessao.id);
+  const vendas_outras_datas = await listarVendasDeOutraData(
+    companyId, sessao.id, sessao.opened_at, closedAt
+  );
 
   // Placar do dia no WhatsApp do dono (13/10/2026). Fire-and-forget: o
   // fechamento ja esta gravado e a resposta nao espera a fila. Desligado por
@@ -829,6 +882,7 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
     total_suprimentos: mov.suprimentos,
     trocas,
     trocas_resumo,
+    vendas_outras_datas,
   };
 }
 
@@ -1042,12 +1096,13 @@ async function getSessao(companyId, sessaoId) {
 async function relatorioDaSessaoFechada(companyId, sessao) {
   if (!sessao || sessao.status !== 'fechada' || !sessao.closed_at) return {};
   const sessao_label = '#' + String(sessao.id).replace(/-/g, '').slice(0, 5).toUpperCase();
-  const [metricas, trocas, devolucoes] = await Promise.all([
+  const [metricas, trocas, devolucoes, vendasOutrasDatas] = await Promise.all([
     calcularMetricas(companyId, sessao.id, sessao.opened_at, sessao.closed_at),
     listarTrocasDaSessao(companyId, sessao.id),
     calcularTotais(companyId, sessao.id, sessao.opened_at, sessao.closed_at)
       .then((t) => t.devolucoes)
       .catch(() => null),
+    listarVendasDeOutraData(companyId, sessao.id, sessao.opened_at, sessao.closed_at),
   ]);
   const out = {
     sessao_label,
@@ -1056,6 +1111,7 @@ async function relatorioDaSessaoFechada(companyId, sessao) {
     total_vendas: metricas.total_vendas,
     trocas: trocas.trocas,
     trocas_resumo: trocas.trocas_resumo,
+    vendas_outras_datas: vendasOutrasDatas,
   };
   if (devolucoes != null) out.total_devolucoes = devolucoes;
   return out;

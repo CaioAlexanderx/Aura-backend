@@ -79,3 +79,24 @@ test('uma conta falha: o detalhe abre e o resto vem', async () => {
   expect(s.total_vendas).toBe(0);
   expect(s.sales_count).toBe(7);
 });
+
+test('vendas de outra data: na janela da sessão; se a consulta falha, o detalhe abre com a lista vazia', async () => {
+  banco(FECHADA);
+  const DE_OUTRA_DATA = /'pdv-sale-' \|\| s\.id/;
+  const base = pool.query.getMockImplementation();
+  pool.query.mockImplementation((sql, p) => (DE_OUTRA_DATA.test(String(sql))
+    ? Promise.resolve({ rows: [{ dia: '2026-11-21', quantidade: 1, total: '20.00' }] })
+    : base(sql, p)));
+  const s = await caixaService.getSessao(EMPRESA, FECHADA.id);
+  expect(s.vendas_outras_datas).toEqual([{ data: '2026-11-21', quantidade: 1, total: 20 }]);
+  expect(chamadas(DE_OUTRA_DATA)[0][1]).toEqual([EMPRESA, FECHADA.id, ABRIU, FECHOU]);
+
+  const erro = jest.spyOn(console, 'error').mockImplementation(() => {});
+  pool.query.mockImplementation((sql, p) => (DE_OUTRA_DATA.test(String(sql))
+    ? Promise.reject(new Error('caiu'))
+    : base(sql, p)));
+  const s2 = await caixaService.getSessao(EMPRESA, FECHADA.id);
+  expect(s2.vendas_outras_datas).toEqual([]);
+  expect(s2.sales_count).toBe(7);
+  erro.mockRestore();
+});
