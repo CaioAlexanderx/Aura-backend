@@ -11,10 +11,10 @@ const crypto = require('crypto');
 const bannerIndicacao = require('../services/bannerIndicacaoTrial');
 
 // 13/10/2026 (decisao do Caio): quem entra por indicacao recebe o mesmo teste
-// do cadastro self-service (Negocio, 7 dias corridos, trial_mode fixo) e 20%
+// do cadastro self-service (Negocio, 15 dias corridos desde o cadastro) e 20%
 // no primeiro pagamento. Antes: Essencial, sem teste.
 const REFERRAL_PLANO = 'negocio';
-const REFERRAL_TRIAL_DIAS = 7;
+const REFERRAL_TRIAL_DIAS = 15;
 const REFERRAL_VALIDADE_DIAS = 90;
 
 // POST /auth/validate-code
