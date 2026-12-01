@@ -1,26 +1,28 @@
 // ============================================================
-// AURA. — Regra do trial (13/10/2026)
+// AURA. — Regra do trial (13/10/2026; revista em 01/12/2026, b-mk-48)
 //
-// Por quê: o self-service converteu 0 de 21 contas em 120 dias. O trial de
-// 7 dias corridos do cadastro acabava antes de a loja sentir valor — 8 de 12
-// trials ativos só tinham carregado estoque quando o muro chegou.
+// Regra (única fonte das constantes):
 //
-// Regra (única fonte das constantes; migration 379):
+//   O teste grátis dura 15 dias corridos desde o cadastro, sempre. A primeira
+//   venda NÃO muda o fim: até 30/11/2026 ela encurtava o teste para 7 dias
+//   (migration 379); isso acabou.
 //
 //   Cadastro self-service → trial_mode = 'primeira_venda' e
-//     trial_ends_at = created_at + 15 dias (o TETO).
-//   Primeira venda do Caixa → trial_started_by_sale_at = agora e
-//     trial_ends_at = min(agora + 7 dias, created_at + 15 dias).
+//     trial_ends_at = created_at + 15 dias (TETO_DIAS).
+//   Primeira venda do Caixa → só grava trial_started_by_sale_at = agora, para
+//     o Painel e o CS saberem quando a loja vendeu. trial_ends_at não é tocado.
 //
-//   Ou seja: os 7 dias começam na primeira venda, mas nunca passam de 15 dias
-//   corridos do cadastro. Quem nunca vende bate no teto.
+//   O valor 'primeira_venda' de trial_mode segue no banco: é o gancho da
+//   venda (SQL_INICIAR) e quem lê clients360, trials_degrau e relacionamento.
+//   Contas antigas ficam com o trial_ends_at que já têm (inclusive as que
+//   tiveram o fim encurtado por uma venda antes de 01/12).
 //
 //   Todo o resto é 'fixo' (trial_ends_at vale como está): conta por código de
 //   acesso, convite, Gestão Aura, dojô, e qualquer conta em que alguém
 //   escreveu trial_ends_at depois — estender trial, cupom de dias grátis
 //   (inclusive quem resgatou o PRIMEIROMES, campanha removida em 19/10, cuja
-//   data segue valendo). Quem escreve trial_ends_at chama marcarTrialFixo, senão a
-//   primeira venda encurtaria a data que o cupom acabou de dar.
+//   data segue valendo). Quem escreve trial_ends_at chama marcarTrialFixo, para
+//   a conta deixar de ser tratada como 'primeira_venda' no Painel.
 //
 //   Venda depois do vencimento não reinicia nada (Caixa vivo, app#1043: trial
 //   vencido continua vendendo, e só isso).
@@ -37,11 +39,7 @@
 
 const db = require('../config/database');
 
-const DIAS_APOS_PRIMEIRA_VENDA = 7;
 const TETO_DIAS = 15;
-// Cadastro sem as colunas da 379 (deploy antes da migration) e dojô: o trial
-// de sempre.
-const DIAS_FIXO_LEGADO = 7;
 
 const MODO_FIXO = 'fixo';
 const MODO_PRIMEIRA_VENDA = 'primeira_venda';
@@ -57,51 +55,36 @@ const resolvidas = new Set();
 let semColunaAte = 0;
 let avisado = false;
 
-function tetoDe(createdAt) {
-  if (!createdAt) return null;
-  const t = new Date(createdAt).getTime();
-  return Number.isFinite(t) ? new Date(t + TETO_DIAS * DIA_MS) : null;
-}
-
-// Fim do trial quando a primeira venda acontece em `agora`.
-function fimPelaPrimeiraVenda(createdAt, agora = new Date()) {
-  const seteDias = new Date(new Date(agora).getTime() + DIAS_APOS_PRIMEIRA_VENDA * DIA_MS);
-  const teto = tetoDe(createdAt);
-  return teto && teto < seteDias ? teto : seteDias;
-}
-
-// O bloco `trial` do /auth/me. Antes da primeira venda o relógio "não anda" na
-// comunicação: o app mostra "seu teste começa na primeira venda; termina no
-// máximo em dd/mm" (teto_em) em vez de contar dias.
+// O bloco `trial` do /auth/me, do cadastro e dos e-mails. A data é fixa
+// (cadastro + 15 dias) e a venda não a muda, então o bloco sai sempre como
+// mode 'fixo' e sem "aguardando primeira venda": o app já publicado mostra
+// "termina em N dias" e nunca "começa na primeira venda" nem "7 dias".
+// started_by_sale_at segue real (só informativo); teto_em vai null e
+// dias_apos_primeira_venda deixou de existir.
 function montarTrial(company, agora = new Date()) {
   if (!company) return null;
-  const mode = company.trial_mode === MODO_PRIMEIRA_VENDA ? MODO_PRIMEIRA_VENDA : MODO_FIXO;
   const ends = company.trial_ends_at ? new Date(company.trial_ends_at) : null;
-  const started = mode === MODO_PRIMEIRA_VENDA && company.trial_started_by_sale_at
+  const started = company.trial_mode === MODO_PRIMEIRA_VENDA && company.trial_started_by_sale_at
     ? new Date(company.trial_started_by_sale_at) : null;
-  const teto = mode === MODO_PRIMEIRA_VENDA ? tetoDe(company.created_at) : null;
   const restante = ends ? ends.getTime() - new Date(agora).getTime() : null;
   return {
-    mode,
+    mode: MODO_FIXO,
     ends_at: ends ? ends.toISOString() : null,
     started_by_sale_at: started ? started.toISOString() : null,
     dias_restantes: restante === null ? null : Math.max(0, Math.ceil(restante / DIA_MS)),
-    teto_em: teto ? teto.toISOString() : null,
-    aguardando_primeira_venda: mode === MODO_PRIMEIRA_VENDA && !started && restante !== null && restante > 0,
-    dias_apos_primeira_venda: DIAS_APOS_PRIMEIRA_VENDA,
+    teto_em: null,
+    aguardando_primeira_venda: false,
   };
 }
 
-// Um UPDATE só, atômico: duas vendas simultâneas não iniciam o trial duas
-// vezes (a segunda não casa o `trial_started_by_sale_at IS NULL`).
+// Um UPDATE só, atômico: duas vendas simultâneas não registram a primeira
+// venda duas vezes (a segunda não casa o `trial_started_by_sale_at IS NULL`).
 //   - trial_ends_at > NOW(): venda depois do vencimento não reinicia nada;
 //   - sem assinatura e sem billing 'active': quem já assinou não tem trial
 //     para iniciar (e next_billing_date é que manda).
 const SQL_INICIAR = `
   UPDATE companies
      SET trial_started_by_sale_at = NOW(),
-         trial_ends_at = LEAST(NOW() + $2::int * INTERVAL '1 day',
-                               created_at + $3::int * INTERVAL '1 day'),
          updated_at = NOW()
    WHERE id = $1
      AND trial_mode = '${MODO_PRIMEIRA_VENDA}'
@@ -119,10 +102,10 @@ async function iniciarTrialPelaPrimeiraVenda(companyId, { conn = db, agora = Dat
   if (resolvidas.has(companyId)) return { iniciou: false };
   if (agora < semColunaAte) return { iniciou: false };
   try {
-    const { rows } = await conn.query(SQL_INICIAR, [companyId, DIAS_APOS_PRIMEIRA_VENDA, TETO_DIAS]);
+    const { rows } = await conn.query(SQL_INICIAR, [companyId]);
     resolvidas.add(companyId);
     if (rows && rows.length) {
-      console.log('[trial] primeira venda: company=' + companyId + ' trial ate ' +
+      console.log('[trial] primeira venda registrada: company=' + companyId + ' trial segue ate ' +
                   new Date(rows[0].trial_ends_at).toISOString());
       return {
         iniciou: true,
@@ -163,9 +146,10 @@ async function marcarTrialFixo(companyId, { conn = db } = {}) {
   }
 }
 
-// Cadastro self-service: liga o modo e troca os 7 dias fixos pelo teto.
+// Cadastro self-service: liga o modo e garante cadastro + 15 dias (o INSERT
+// já nasce com 15; códigos COMECAR/REF- antigos traziam menos).
 // Roda DENTRO da transação do cadastro, atrás de um SAVEPOINT — sem as
-// colunas da 379 o INSERT com 7 dias fixos fica valendo e o cadastro segue.
+// colunas da 379 o INSERT com os dias de antes fica valendo e o cadastro segue.
 // Retorna a linha atualizada ou null.
 const SQL_LIGAR_NO_CADASTRO = `
   UPDATE companies
@@ -212,15 +196,11 @@ function _resetForTests() {
 }
 
 module.exports = {
-  DIAS_APOS_PRIMEIRA_VENDA,
   TETO_DIAS,
-  DIAS_FIXO_LEGADO,
   MODO_FIXO,
   MODO_PRIMEIRA_VENDA,
   SQL_INICIAR,
   SQL_LIGAR_NO_CADASTRO,
-  tetoDe,
-  fimPelaPrimeiraVenda,
   montarTrial,
   iniciarTrialPelaPrimeiraVenda,
   marcarTrialFixo,

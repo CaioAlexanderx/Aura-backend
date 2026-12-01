@@ -88,7 +88,8 @@ describe('tq-80 boas-vindas', () => {
     const m = enviar.mock.calls[0][0];
     expect(m.to).toBe('maria@exemplo.com');
     expect(m.subject).toBe('Oi, Maria, bem-vindo à Aura');
-    expect(m.text).toContain('termina no máximo em 08/11');
+    expect(m.text).toContain('O seu teste grátis vai até 08/11.');
+    expect(m.text).not.toMatch(/primeira venda e|7 dias/);
     expect(m.headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
     expect(m.text).toContain('Abrir minha conta: https://app.getaura.com.br/?empresa=emp-1');
     expect([...db.chaves]).toEqual(['boas-vindas:u1']);
@@ -138,7 +139,7 @@ describe('tq-80 boas-vindas', () => {
     }
   });
 
-  test('código (7 dias fixos): a data do fim, não "7 dias"', async () => {
+  test('conta fixa: a data do fim, não "7 dias"', async () => {
     const db = banco({ dono: donoPadrao({ trial_mode: 'fixo', trial_ends_at: '2026-10-31T12:00:00Z' }) });
     const enviar = enviarOk();
     await R.aoConfirmarEmail('u1', { db, enviar, env: {}, now: AGORA });

@@ -511,14 +511,13 @@ router.post('/register', async (req, res) => {
     }
 
     // Cadastro self-service (site /comecar e app /cadastro): sem codigo de acesso,
-    // trial padrao Negocio 7 dias. Cadastros internos (sem a flag) seguem essencial.
-    // 13/10/2026: o trial do self-service passa a contar da PRIMEIRA VENDA
-    // (services/trialRegra). O INSERT abaixo ainda nasce com os 7 dias fixos;
-    // logo depois ligarPrimeiraVendaNoCadastro troca pelo teto de 15 dias e
-    // liga trial_mode='primeira_venda'. Codigo de acesso, convite e dojo
-    // seguem 'fixo'.
+    // trial padrao Negocio 15 dias corridos. Cadastros internos (sem a flag) seguem essencial.
+    // 01/12/2026 (b-mk-48): o trial do self-service e de 15 dias corridos do
+    // cadastro (services/trialRegra); a venda nao muda o fim. O INSERT ja nasce
+    // com 15 dias e ligarPrimeiraVendaNoCadastro so liga trial_mode='primeira_venda'
+    // (gancho da venda). Codigo de acesso, convite e dojo seguem 'fixo'.
     if (!access_code && isSelfServe) {
-      plan = 'negocio'; trialDays = trialRegra.DIAS_FIXO_LEGADO; codeType = 'self_serve';
+      plan = 'negocio'; trialDays = trialRegra.TETO_DIAS; codeType = 'self_serve';
     }
     // 17/10/2026 (t1-14): o cadastro do site manda COMECAR ou REF- (indicacao).
     // Plano, desconto e dias do codigo ficam como o codigo deu; so o relogio
@@ -670,8 +669,8 @@ router.post('/register', async (req, res) => {
       }
 
       // 13/10/2026: self-service sem codigo (e que nao e dojo) entra no modo
-      // primeira_venda. Sem as colunas da migration 379 volta null e os 7
-      // dias fixos do INSERT ficam valendo.
+      // primeira_venda. Sem as colunas da migration 379 volta null e os 15
+      // dias do INSERT ficam valendo.
       if ((codeType === 'self_serve' || codigoNaPrimeiraVenda) && !isDojoSignup) {
         const modo = await trialRegra.ligarPrimeiraVendaNoCadastro(client, company.id);
         if (modo) {
@@ -747,7 +746,7 @@ router.post('/register', async (req, res) => {
 
     // E-mail de follow-up pra CS quando uma conta self-service e criada (best-effort, nao bloqueia).
     // 13/10/2026: cadastro por codigo de indicacao (REF-) tambem avisa a CS:
-    // ele agora entra com teste de Negocio de 7 dias, como o COMECAR.
+    // ele entra com teste de Negocio de 15 dias, como o COMECAR.
     if (isNewCompany && trialDays > 0 && (isSelfServe || codeType === 'trial' || codeType === 'referral')) {
       sendSelfServeSignupNotification({
         name: user.name,
