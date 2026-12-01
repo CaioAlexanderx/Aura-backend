@@ -86,7 +86,8 @@ function recusaDoCancelamento(orderId) {
 }
 
 function erro(statusCode, code, message, extra) {
-  return Object.assign(new Error(message), { statusCode, code, ...(extra || {}) });
+  // `extra` vai no corpo da resposta (o catch do handleSale espalha e.extra).
+  return Object.assign(new Error(message), { statusCode, code, ...(extra || {}), extra: extra || undefined });
 }
 
 /**
@@ -189,7 +190,7 @@ function valoresDaConclusao({ pedido, totalAmount, payment_method, payments, cus
       `O crediário (${brl(creditAmount)}) passou do que falta pagar (${brl(saldo)}). O sinal de ${brl(sinal)} já foi pago.`,
       { falta: saldo, sinal });
   }
-  const creditoCliente = creditoDaCliente.valorPedido({ payment_method, payments, totalAmount: saldo });
+  const creditoCliente = Math.max(0, creditoDaCliente.valorPedido({ payment_method, payments, totalAmount: saldo }));
   const cashAmount = round2(saldo - creditAmount - creditoCliente);
 
   if (lista && !(creditoCliente > 0)) {

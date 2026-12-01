@@ -269,7 +269,9 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
   // Sem este filtro, o caixa fechado contaria o recebimento DUAS vezes
   // (uma via sale_payments por método, outra via total_outros).
   const { rows: txRows } = await pool.query(
-    `SELECT COALESCE(SUM(amount), 0)::numeric(12,2) AS total
+    `SELECT COALESCE(SUM(amount), 0)::numeric(12,2) AS total,
+            -- B4b: loja sem pedido do balcao nao faz consulta a mais.
+            EXISTS (SELECT 1 FROM digital_orders d WHERE d.company_id = $1 AND d.origem = 'balcao') AS tem_pedido_do_balcao
      FROM transactions t
      WHERE company_id = $1
        AND type = 'income'
@@ -399,8 +401,10 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
 
   // 17/11/2026 (B4b): o sinal do pedido do balcão na forma em que foi pago, e
   // a devolução dele em dinheiro. null = a sessão não teve nenhum (a loja sem
-  // pedido não passa por nada daqui além das duas leituras).
-  const sinais = await calcularSinaisDoPedido(companyId, sessaoId, openedAt, until);
+  // pedido do balcão nem consulta).
+  const sinais = txRows[0] && txRows[0].tem_pedido_do_balcao
+    ? await calcularSinaisDoPedido(companyId, sessaoId, openedAt, until)
+    : null;
   if (sinais) {
     totais.dinheiro       += sinais.dinheiro - sinais.devolvido_dinheiro;
     totais.pix            += sinais.pix - sinais.devolvido_pix;
@@ -466,48 +470,40 @@ async function calcularSinaisDoPedido(companyId, sessaoId, openedAt, until) {
     if (err.code !== '42P01' && err.code !== '42703') throw err;
   }
   try {
+    // O sinal e a devolucao numa ida so (cada linha diz o que e).
     const { rows } = await pool.query(
-      `SELECT COALESCE(sp.forma, CASE sp.method WHEN 'pix' THEN 'pix' WHEN 'card' THEN 'cartao' WHEN 'cash' THEN 'dinheiro' END) AS forma,
+      `SELECT 'sinal' AS tipo,
+              COALESCE(sp.forma, CASE sp.method WHEN 'pix' THEN 'pix' WHEN 'card' THEN 'cartao' WHEN 'cash' THEN 'dinheiro' END) AS forma,
+              NULL::text AS forma_sinal,
               COALESCE(SUM(t.amount), 0)::numeric(12,2) AS total
          FROM transactions t
-         JOIN studio_payments sp
-           ON t.idempotency_key = 'pedido-sinal-' || sp.order_id::text
-          AND sp.company_id = t.company_id
-          AND sp.kind = 'deposit' AND sp.status = 'paid'
          JOIN digital_orders o
-           ON o.id = sp.order_id AND o.company_id = t.company_id AND o.origem = 'balcao'
+           ON t.idempotency_key = 'pedido-sinal-' || o.id::text
+          AND o.company_id = t.company_id AND o.origem = 'balcao'
+         JOIN LATERAL (
+           SELECT forma, method FROM studio_payments p
+            WHERE p.order_id = o.id AND p.company_id = o.company_id
+              AND p.kind = 'deposit' AND p.status = 'paid' AND p.forma IS NOT NULL
+            ORDER BY p.paid_at NULLS LAST LIMIT 1
+         ) sp ON TRUE
         WHERE t.company_id = $1
           AND t.type = 'income'
           AND t.status = 'confirmed'
           AND t.idempotency_key LIKE 'pedido-sinal-%'
           AND t.paid_at >= $2
           AND t.paid_at < $3
-        GROUP BY 1`,
-      [companyId, openedAt, until]
-    );
-    for (const row of rows) {
-      const v = r2(row.total);
-      if (!(v > 0)) continue;
-      if (row.forma === 'pix') { s.pix = r2(s.pix + v); houve = true; }
-      else if (row.forma === 'cartao') { s.cartao_credito = r2(s.cartao_credito + v); houve = true; }
-      else if (row.forma === 'debito') { s.cartao_debito = r2(s.cartao_debito + v); houve = true; }
-      // dinheiro: pelo movimento da sessão (acima).
-    }
-  } catch (err) {
-    if (err.code !== '42P01' && err.code !== '42703') throw err;
-  }
-  try {
-    const { rows } = await pool.query(
-      `SELECT o.refund_kind,
-              (SELECT COALESCE(sp.forma, CASE sp.method WHEN 'card' THEN 'cartao' END)
-                 FROM studio_payments sp
-                WHERE sp.order_id = o.id AND sp.kind = 'deposit' AND sp.status = 'paid'
-                ORDER BY sp.paid_at NULLS LAST LIMIT 1) AS forma_sinal,
-              COALESCE(SUM(t.amount), 0)::numeric(12,2) AS total
+        GROUP BY 1, 2, 3
+       UNION ALL
+       SELECT 'devolucao', to_jsonb(o)->>'refund_kind',
+              (SELECT p.forma
+                 FROM studio_payments p
+                WHERE p.order_id = o.id AND p.kind = 'deposit' AND p.status = 'paid' AND p.forma IS NOT NULL
+                ORDER BY p.paid_at NULLS LAST LIMIT 1),
+              COALESCE(SUM(t.amount), 0)::numeric(12,2)
          FROM transactions t
          JOIN digital_orders o
            ON t.idempotency_key = 'pedido-devolucao-' || o.id::text
-          AND o.company_id = t.company_id
+          AND o.company_id = t.company_id AND o.origem = 'balcao'
         WHERE t.company_id = $1
           AND t.type = 'expense'
           AND t.status = 'confirmed'
@@ -515,14 +511,21 @@ async function calcularSinaisDoPedido(companyId, sessaoId, openedAt, until) {
           AND to_jsonb(o)->>'refund_kind' IN ('pix', 'estorno')
           AND t.paid_at >= $2
           AND t.paid_at < $3
-        GROUP BY 1, 2`,
+        GROUP BY 1, 2, 3`,
       [companyId, openedAt, until]
     );
     for (const row of rows) {
       const v = r2(row.total);
       if (!(v > 0)) continue;
+      if (row.tipo === 'sinal') {
+        if (row.forma === 'pix') { s.pix = r2(s.pix + v); houve = true; }
+        else if (row.forma === 'cartao') { s.cartao_credito = r2(s.cartao_credito + v); houve = true; }
+        else if (row.forma === 'debito') { s.cartao_debito = r2(s.cartao_debito + v); houve = true; }
+        // dinheiro: pelo movimento da sessão (acima).
+        continue;
+      }
       houve = true;
-      if (row.refund_kind === 'pix') s.devolvido_pix = r2(s.devolvido_pix + v);
+      if (row.forma === 'pix') s.devolvido_pix = r2(s.devolvido_pix + v);
       else if (row.forma_sinal === 'debito') s.devolvido_cartao_debito = r2(s.devolvido_cartao_debito + v);
       else s.devolvido_cartao_credito = r2(s.devolvido_cartao_credito + v);
     }
@@ -1247,12 +1250,7 @@ async function getSessao(companyId, sessaoId) {
   // 30/10/2026 (422): as movimentações da sessão, para o detalhe e o PDF.
   const movimentos = await listarMovimentosDaSessao(rows[0].id);
   const relatorio = await relatorioDaSessaoFechada(companyId, rows[0]);
-  // B4b: os sinais de pedido da sessão (já somados nas formas do snapshot).
-  // Só aparece quando houve: a sessão sem pedido responde como antes.
-  const sinais = await calcularSinaisDoPedido(
-    companyId, rows[0].id, rows[0].opened_at, rows[0].closed_at || new Date()
-  );
-  return { ...rows[0], movimentos, ...relatorio, ...(sinais ? { sinais_pedido: sinais } : {}) };
+  return { ...rows[0], movimentos, ...relatorio };
 }
 
 /**
@@ -1267,11 +1265,10 @@ async function getSessao(companyId, sessaoId) {
 async function relatorioDaSessaoFechada(companyId, sessao) {
   if (!sessao || sessao.status !== 'fechada' || !sessao.closed_at) return {};
   const sessao_label = '#' + String(sessao.id).replace(/-/g, '').slice(0, 5).toUpperCase();
-  const [metricas, trocas, devolucoes, vendasOutrasDatas] = await Promise.all([
+  const [metricas, trocas, totais, vendasOutrasDatas] = await Promise.all([
     calcularMetricas(companyId, sessao.id, sessao.opened_at, sessao.closed_at),
     listarTrocasDaSessao(companyId, sessao.id),
     calcularTotais(companyId, sessao.id, sessao.opened_at, sessao.closed_at)
-      .then((t) => t.devolucoes)
       .catch(() => null),
     listarVendasDeOutraData(companyId, sessao.id, sessao.opened_at, sessao.closed_at),
   ]);
@@ -1284,7 +1281,10 @@ async function relatorioDaSessaoFechada(companyId, sessao) {
     trocas_resumo: trocas.trocas_resumo,
     vendas_outras_datas: vendasOutrasDatas,
   };
-  if (devolucoes != null) out.total_devolucoes = devolucoes;
+  if (totais && totais.devolucoes != null) out.total_devolucoes = totais.devolucoes;
+  // B4b: os sinais de pedido da sessão (já somados nas formas do snapshot).
+  // Só aparece quando houve: a sessão sem pedido responde como antes.
+  if (totais && totais.sinais_pedido) out.sinais_pedido = totais.sinais_pedido;
   return out;
 }
 

@@ -373,6 +373,14 @@ async function handleSale(req, res, opts = {}) {
     return res.status(e.statusCode).json({ error: e.message, code: e.code });
   }
 
+  // A conclusao e de hoje: data anterior pularia o caixa aberto e o estoque e
+  // poderia deixar a venda antes do sinal.
+  if (orderIdDaVenda && sale_date) {
+    return res.status(422).json({
+      error: 'O pedido é concluído com a data de hoje. Tire a data da venda e conclua de novo.',
+      code: 'PEDIDO_COM_OUTRO_VINCULO',
+    });
+  }
   // A condicional tambem fecha outra coisa: nao cabe na venda de um pedido.
   if (orderIdDaVenda && condPedido) {
     return res.status(422).json({
