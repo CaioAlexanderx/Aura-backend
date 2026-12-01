@@ -84,6 +84,9 @@ const comandaSaleHooks = require('../services/comandaSaleHooks');
 // C11 (26/11/2026): cobrar peças de uma condicional na venda (services/condicionalVenda.js).
 const condicionalVenda = require('../services/condicionalVenda');
 const { condicionalLiberada } = require('../services/condicional');
+// 17/11/2026 (B5a / p-62c): venda com `order_id` conclui o pedido do balcao.
+// Sem order_id nada do gancho roda (venda de hoje, byte a byte).
+const pedidoSaleHooks = require('../services/pedidoSaleHooks');
 // 06/10/2026: chave "vender sem estoque" — ver cabecalho do util.
 const { vendaSemEstoqueLiberada, lerVendaSemEstoque } = require('../utils/vendaSemEstoque');
 const { productVisibilityWhere } = require('../utils/companyGroup');
@@ -360,6 +363,32 @@ async function handleSale(req, res, opts = {}) {
     console.warn('[pdv] nfse_tomador ignorado na venda:', nfseTomador.aviso, { companyId: req.params.id });
   }
 
+  // 17/11/2026 (B5a): order_id = a venda conclui um pedido do balcao. null =
+  // venda comum (o caminho de sempre, sem nenhuma consulta a mais). Com
+  // comanda, orcamento ou sinal junto: 422; trava desligada: 404.
+  let orderIdDaVenda = null;
+  try {
+    orderIdDaVenda = pedidoSaleHooks.pedidoDoCorpo(req, { signalSale: !!opts.signalSale });
+  } catch (e) {
+    return res.status(e.statusCode).json({ error: e.message, code: e.code });
+  }
+
+  // A conclusao e de hoje: data anterior pularia o caixa aberto e o estoque e
+  // poderia deixar a venda antes do sinal.
+  if (orderIdDaVenda && sale_date) {
+    return res.status(422).json({
+      error: 'O pedido é concluído com a data de hoje. Tire a data da venda e conclua de novo.',
+      code: 'PEDIDO_COM_OUTRO_VINCULO',
+    });
+  }
+  // A condicional tambem fecha outra coisa: nao cabe na venda de um pedido.
+  if (orderIdDaVenda && condPedido) {
+    return res.status(422).json({
+      error: 'A venda que conclui um pedido não pode cobrar uma condicional ao mesmo tempo. Conclua o pedido sozinho.',
+      code: 'PEDIDO_COM_OUTRO_VINCULO',
+    });
+  }
+
   // 17/10/2026 (tq-15): null = venda sem chave, exatamente como antes.
   const idemKey = await vendaIdempotente.chaveDaVenda(req);
 
@@ -437,6 +466,19 @@ async function handleSale(req, res, opts = {}) {
     if (condPedido) {
       condCtx = await condicionalVenda.travar(client, { companyId: req.params.id, pedido: condPedido, items });
     }
+    // B5a: trava o pedido (FOR UPDATE: mesma loja, aberto) e le o sinal pago,
+    // do servidor. Venda sem order_id nao passa aqui.
+    let pedidoDaVenda = null;
+    let clienteDoPedido = false;
+    if (orderIdDaVenda) {
+      pedidoDaVenda = await pedidoSaleHooks.travarPedido(client, { companyId: req.params.id, orderId: orderIdDaVenda });
+      // A venda e da cliente do pedido quando o Caixa nao mandou outra (a
+      // mesma conferencia de dono do customer_id do corpo).
+      if (!customerId && !req.body?.customer && !req.body?.customer_name && pedidoDaVenda.customer_id) {
+        const doPedido = await findOwnerScopedCustomer(client, req.params.id, pedidoDaVenda.customer_id);
+        if (doPedido) { customerId = doPedido.id; clienteDoPedido = true; }
+      }
+    }
     // F2: resolvido DENTRO da transacao -- se a venda falhar adiante, o
     // cadastro criado aqui volta atras junto. Antes do cupom, que precisa
     // do dono pra validar cupom nominal.
@@ -448,7 +490,7 @@ async function handleSale(req, res, opts = {}) {
     // 16/09/2026: o customer_id sozinho tambem passa aqui. Antes ele ia
     // direto pro INSERT sem conferencia nenhuma -- um id de cliente de outro
     // dono virava venda (e divida no crediario) desta loja.
-    if (opts.signalSale || customerId || req.body?.customer || req.body?.customer_name) {
+    if (!clienteDoPedido && (opts.signalSale || customerId || req.body?.customer || req.body?.customer_name)) {
       customerId = await resolveInlineCustomer(client, req.params.id, req.body, {
         required: !!opts.signalSale,
       });
@@ -614,7 +656,14 @@ async function handleSale(req, res, opts = {}) {
     // nunca de um valor mandado pelo cliente -- assim `sinal + saldo = total`
     // por construcao. Sem piso de sinal (decisao de produto): so 0 < sinal < total.
     let creditAmount;
-    if (opts.signalSale) {
+    // B5a: os valores da conclusao do pedido (o sinal vem do servidor).
+    let valoresDoPedido = null;
+    if (pedidoDaVenda) {
+      valoresDoPedido = pedidoSaleHooks.valoresDaConclusao({
+        pedido: pedidoDaVenda, totalAmount, payment_method, payments, customerId,
+      });
+      creditAmount = valoresDoPedido.creditAmount;
+    } else if (opts.signalSale) {
       if (!(signalAmount > 0) || signalAmount >= totalAmount) {
         await client.query('ROLLBACK');
         return res.status(422).json({
@@ -643,13 +692,16 @@ async function handleSale(req, res, opts = {}) {
     // A venda continua pelo valor cheio; o que entra hoje (sale_payments e a
     // receita pdv-sale) e so o resto. Sem a forma no corpo, creditoUsado e 0
     // e nada aqui consulta o banco: a venda e a de sempre.
-    const creditoPedido = creditoDaCliente.valorPedido({ payment_method, payments, totalAmount });
+    // B5a: na conclusao do pedido o credito (e o dinheiro) pagam o SALDO: o
+    // sinal ja entrou. Venda comum: aPagarHoje e o totalAmount de sempre.
+    const aPagarHoje = valoresDoPedido ? valoresDoPedido.saldo : totalAmount;
+    const creditoPedido = creditoDaCliente.valorPedido({ payment_method, payments, totalAmount: aPagarHoje });
     let creditoUsado = 0;
     let creditoSaldoAntes = 0;
     let creditoConferido = null;
     if (creditoPedido > 0) {
       creditoConferido = await creditoDaCliente.conferir(client, {
-        companyId: req.params.id, customerId, amount: creditoPedido, totalAmount,
+        companyId: req.params.id, customerId, amount: creditoPedido, totalAmount: aPagarHoje,
         crediarioAmount: creditAmount, payments, signalSale: !!opts.signalSale,
       });
       creditoUsado = creditoConferido.amount;
@@ -664,7 +716,7 @@ async function handleSale(req, res, opts = {}) {
         restante: creditoConferido ? parseFloat((creditoConferido.saldoAntes - creditoUsado).toFixed(2)) : undefined,
       });
     }
-    const cashAmount = parseFloat((totalAmount - creditAmount - creditoUsado).toFixed(2));
+    const cashAmount = parseFloat((aPagarHoje - creditAmount - creditoUsado).toFixed(2));
     // Revisao da Celia (17/11): o credito de TROCA ja saiu como despesa
     // ("Troca - Devolucao") quando nasceu, entao a parte da venda paga com ele
     // entra na receita pdv-sale. O de devolucao do crediario nao saiu (so
@@ -1041,6 +1093,15 @@ async function handleSale(req, res, opts = {}) {
     if (condCtx) {
       condResumo = await condicionalVenda.gravar(client, { companyId: req.params.id, userId: req.user?.id || null, sale, ctx: condCtx });
     }
+
+    // B5a: o pedido vira 'delivered' com a venda, a venda leva o order_id e a
+    // conta a receber vai a 'cancelled' (quitada pela venda). Sem pedido,
+    // nada.
+    const pedidoResult = pedidoDaVenda
+      ? await pedidoSaleHooks.afterSaleInsert(client, {
+        companyId: req.params.id, sale, pedido: pedidoDaVenda, valores: valoresDoPedido,
+      })
+      : null;
     timing.etapa('ganchos');
 
     await client.query('COMMIT');
@@ -1144,6 +1205,8 @@ async function handleSale(req, res, opts = {}) {
           saldo_depois: parseFloat((creditoSaldoAntes - creditoUsado).toFixed(2)),
         },
       } : {}),
+      // B5a: so aparece quando a venda concluiu um pedido do balcao.
+      ...(pedidoResult ? { pedido: pedidoResult } : {}),
     };
     // tq-15: a repeticao da mesma chave devolve este mesmo corpo.
     if (idemKey) vendaIdempotente.guardarResposta({ companyId: req.params.id, saleId: sale.id, corpo });
@@ -1425,13 +1488,18 @@ router.delete('/sale/:saleId', async (req, res) => {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `SELECT id, customer_id, employee_id, total_amount, coupon_id, status
+      `SELECT id, customer_id, employee_id, total_amount, coupon_id, status,
+              to_jsonb(sales)->>'order_id' AS order_id
        FROM sales WHERE id=$1 AND company_id=$2`,
       [req.params.saleId, req.params.id]
     );
     if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Venda nao encontrada' }); }
     const sale = rows[0];
     if (sale.status === 'cancelled') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Esta venda ja foi cancelada' }); }
+    // B5a (revisao da Celia): a venda que concluiu um pedido nao se cancela
+    // por aqui (o pedido ficaria entregue e o sinal sem destino). B5b reabre.
+    const recusaDoPedido = pedidoSaleHooks.recusaDoCancelamento(sale.order_id);
+    if (recusaDoPedido) { await client.query('ROLLBACK'); return res.status(409).json(recusaDoPedido); }
     // C11: condicional -> itens ANTES do estoque (a ordem da venda; evita deadlock).
     const condCtx = await condicionalVenda.travarAoCancelar(client, { companyId: req.params.id, saleId: req.params.saleId });
     const { rows: items } = await client.query(
