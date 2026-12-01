@@ -23,6 +23,7 @@ const router  = express.Router({ mergeParams: true });
 const db      = require('../config/database');
 const r2      = require('../utils/r2Storage');
 const regras  = require('../services/orcamentoEmVideo');
+const { marcarOrcamentoEnviado } = require('../services/studioOrcamentoEnviado');
 
 const LIMITE_DO_VIDEO = '12mb';
 
@@ -239,24 +240,9 @@ router.post('/quotes/:qid/marcar-enviado', async function(req, res) {
     if (!regras.STATUS_ABERTOS.includes(q.status)) {
       return res.status(400).json({ error: `Não é possível enviar orçamento com status '${q.status}'` });
     }
-    const vDays = Math.max(1, parseInt(q.validity_days, 10) || 7);
-    // Reenvio depois de "Cliente pediu ajuste" (362): a versão sobe e o
-    // selo sai. Sem ajuste pendente (ou sem a 362) nada disso é tocado.
-    const reenvioDeAjuste = q.ajuste_pedido_em != null;
-    const upd = await db.query(
-      `UPDATE studio_quotes
-          SET status      = 'sent',
-              sent_at     = NOW(),
-              expires_at  = NOW() + ($1 || ' days')::interval,
-              canal_envio = $2,${reenvioDeAjuste ? `
-              versao           = versao + 1,
-              ajuste_pedido_em = NULL,` : ''}
-              updated_at  = NOW()
-        WHERE id = $3 AND company_id = $4
-        RETURNING *`,
-      [String(vDays), canal, qid, cid]
-    );
-    res.json({ quote: upd.rows[0] });
+    const enviado = await marcarOrcamentoEnviado(q, canal);
+    if (!enviado) return res.status(409).json({ error: 'O orçamento mudou agora há pouco. Abra de novo.' });
+    res.json({ quote: enviado });
   } catch (err) {
     if (semColuna(err)) return res.status(503).json({ error: 'Orçamento em vídeo ainda não está disponível' });
     console.error('[studio/quotes/:qid/marcar-enviado]', err.message);

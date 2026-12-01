@@ -27,6 +27,8 @@
 // ============================================================
 const express = require('express');
 const { linkDoPosCompraDaEmpresa } = require('../services/marcaDaLoja');
+const { nomeDaLoja } = require('../utils/nomeDaLoja');
+const { textoDaAprovacao } = require('../utils/mensagemDaAprovacao');
 const router  = express.Router({ mergeParams: true });
 const crypto  = require('crypto');
 const db      = require('../config/database');
@@ -35,6 +37,10 @@ const creditLedger     = require('../services/creditLedger');
 // 10/11/2026 (migration 438): baixa do saldo da encomenda emite a NFS-e da venda com servico.
 const nfseAutomatica   = require('../services/nfseAutomatica');
 const pagamentoDoPedido = require('../services/pagamentoDoPedidoStudio');
+// 25/11/2026 (p-185): o que falta receber do pedido de orcamento.
+const financeiroDoOrcamento = require('../services/financeiroDoOrcamento');
+const tirarDaFila = require('../services/tirarDaFila');
+const entregaDoPedidoDeOrcamento = require('../services/entregaDoPedidoDeOrcamento');
 // QA final 28/09/2026 (LJ-33): pedido cancelado e etapa 'cancelled' tambem
 // na leitura — o cancelamento so mudava `status`, e o quadro lia a etapa.
 const { sqlDaEtapa, etapaDaProducao } = require('../services/cancelamentoDoPedido');
@@ -74,6 +80,8 @@ const VALID_PRODUCTION_STATUS = [
 // deposit_paid, migration 141) e outro mecanismo, sem parcela e sem id que os
 // endpoints de cobranca aceitem -- misturar os dois num campo so confundiria a
 // tela e a lojista.
+// p-185 (25/11/2026): o pedido de orcamento tem o seu "falta receber" em
+// campos proprios (orcamento_*), de services/financeiroDoOrcamento.js.
 const BALANCE_LATERAL = `
     LEFT JOIN LATERAL (
       SELECT ci.id AS installment_id,
@@ -511,6 +519,14 @@ router.get('/orders', async function(req, res) {
   const onlyWithBalance = with_balance === 'true' || with_balance === '1';
   const withBalance = await hasInstallmentsTable();
   const withPromised = await hasPromisedDate();
+  // C1 (26/11/2026): pedidos tirados da Fila (migration 471) saem da lista;
+  // ?tirados=true lista so os tirados (para devolver). A aba "A receber"
+  // nao filtra: saldo a cobrar nao some porque o item saiu da Fila.
+  const soTirados = req.query.tirados === 'true' || req.query.tirados === '1';
+  const filtraTirados = !onlyWithBalance && (await tirarDaFila.temTabela(db));
+  const filtroDeTirados = (alias) => (filtraTirados
+    ? (soTirados ? tirarDaFila.soOsTirados(alias) : tirarDaFila.semOsTirados(alias))
+    : '');
 
   // ── 1. Tentativa RICA: view completa com subselects (KDS precisa disso) ──
   try {
@@ -521,6 +537,7 @@ router.get('/orders', async function(req, res) {
       where += ` AND ${ETAPA_DO_PEDIDO} = $${params.length}`;
     }
     where += ` AND o.created_at >= NOW() - INTERVAL '${safeDays} days'`;
+    where += filtroDeTirados('o');
     // Aba "A receber": so o que tem saldo em aberto. Sem a tabela de parcelas
     // nao ha o que filtrar -- devolve vazio em vez de listar tudo, que daria a
     // impressao errada de que todo pedido tem saldo.
@@ -634,6 +651,19 @@ ${ITENS_E_APROVACAO_COLS}
     // Nunca lanca: falha deixa os quatro campos null.
     orders = await comItemEOrigem(db, cid, orders);
 
+    // 25/11/2026 (p-185): pedido de orcamento traz orcamento_recebido,
+    // orcamento_falta_receber e orcamento_pagamentos_pendentes (ids do
+    // mark-paid), para "Falta receber R$ X" ao entregar. Campos a parte do
+    // balance_* (saldo do crediario da venda do Caixa). Nunca lanca: falha
+    // deixa os tres null; pedido que nao e de orcamento tambem fica null.
+    orders = await financeiroDoOrcamento.comFaltaReceber(
+      db, cid, orders, (o) => (o.source === 'digital' ? o.digital_order_id : null)
+    );
+
+    // C1: fila_recebido / fila_tem_recebimento, para escolher entre "Tirar da
+    // fila" e o cancelamento. Nunca lanca.
+    orders = await tirarDaFila.comRecebimento(db, cid, orders);
+
     return res.json({ orders });
   } catch (errRich) {
     console.error('[studio/orders:GET][rich]', errRich.message, errRich.code, errRich.stack);
@@ -648,6 +678,7 @@ ${ITENS_E_APROVACAO_COLS}
       where += ` AND ${ETAPA_DO_PEDIDO} = $${params.length}`;
     }
     where += ` AND o.created_at >= NOW() - INTERVAL '${safeDays} days'`;
+    where += filtroDeTirados('o');
     params.push(safeLimit);
 
     const r = await db.query(
@@ -692,6 +723,7 @@ ${ITENS_E_APROVACAO_COLS}
       where += ` AND ${sqlDaEtapa('')} = $${params.length}`;
     }
     where += ` AND created_at >= NOW() - INTERVAL '${safeDays} days'`;
+    where += filtroDeTirados('digital_orders');
     params.push(safeLimit);
 
     const r = await db.query(
@@ -726,6 +758,46 @@ ${ITENS_E_APROVACAO_COLS}
   } catch (errRaw) {
     console.error('[studio/orders:GET][raw]', errRaw.message, errRaw.code, errRaw.stack);
     return res.json({ orders: [], degraded: 'empty', error_hint: errRaw.message });
+  }
+});
+
+// ─── POST /orders/:oid/tirar-da-fila | /devolver-a-fila ───────
+// C1 (26/11/2026): tira o pedido da Fila de producao sem apagar venda nem
+// dinheiro (services/tirarDaFila.js, migration 471). Pedido digital com valor
+// recebido recusa com 409 TEM_RECEBIMENTO: o caminho e o cancelamento.
+function responderErroDaFila(res, tag, err) {
+  if (err && err.status) {
+    const corpo = { error: err.message, code: err.code };
+    if (err.recebido !== undefined) corpo.recebido = err.recebido;
+    return res.status(err.status).json(corpo);
+  }
+  console.error(tag, err.message);
+  return res.status(500).json({ error: 'Erro ao atualizar a fila' });
+}
+
+router.post('/orders/:oid/tirar-da-fila', async function(req, res) {
+  try {
+    const r = await tirarDaFila.tirarDaFila(db, {
+      companyId: req.params.id,
+      orderId: req.params.oid,
+      userId: req.user && req.user.id,
+      motivo: req.body && req.body.motivo,
+    });
+    return res.json(r);
+  } catch (err) {
+    return responderErroDaFila(res, '[studio/orders/tirar-da-fila]', err);
+  }
+});
+
+router.post('/orders/:oid/devolver-a-fila', async function(req, res) {
+  try {
+    const r = await tirarDaFila.devolverAFila(db, {
+      companyId: req.params.id,
+      orderId: req.params.oid,
+    });
+    return res.json(r);
+  } catch (err) {
+    return responderErroDaFila(res, '[studio/orders/devolver-a-fila]', err);
   }
 });
 
@@ -819,6 +891,8 @@ router.get('/orders/:oid', async function(req, res) {
       try {
         order = { ...order, ...(await pagamentoDoPedido.entregaENotaDoPedido(db, req.params.id, head.digital_order_id)) };
       } catch (e) { console.error('[studio/orders/:oid][entrega]', e.message); }
+      // p-185: o que falta receber do pedido de orcamento (mesmos campos da lista).
+      [order] = await financeiroDoOrcamento.comFaltaReceber(db, req.params.id, [order], (o) => o.digital_order_id);
     }
 
     res.json({ order, items, approvals });
@@ -924,6 +998,14 @@ router.patch('/orders/:oid/production-status', async function(req, res) {
 
     let updated;
     if (head.source === 'digital') {
+      // B1b: entregar pedido de orcamento grava delivered_at e baixa o
+      // estoque (idempotente por stock_deducted). Antes da etapa: se falhar,
+      // a etapa nao muda. Nao marca pago: quem quita e o recebimento.
+      if (status === 'delivered') {
+        await entregaDoPedidoDeOrcamento.entregarPedidoDeOrcamento(db, {
+          companyId: req.params.id, orderId: head.digital_order_id,
+        });
+      }
       const r = await db.query(
         `UPDATE digital_orders
             SET studio_production_status = $1, updated_at = NOW()
@@ -1032,7 +1114,7 @@ router.post('/orders/:oid/approval', async function(req, res) {
   // A assinatura e o nome da LOJA, o que a cliente viu na vitrine (QA
   // 28/09/2026: saia "_Aura QA_", o nome da empresa). Sem loja
   // configurada, o da empresa, como antes.
-  const shopName = order.site_name || order.trade_name || order.legal_name || 'nossa loja';
+  const shopName = order.site_name || nomeDaLoja(order, 'nossa loja');
 
   let token = null;
   for (let i = 0; i < 5; i++) {
@@ -1054,7 +1136,9 @@ router.post('/orders/:oid/approval', async function(req, res) {
     `Oi ${customerFirstName}! A arte do seu pedido ficou pronta.\n\n` +
     `Dá uma olhada e me confirma se posso produzir:\n${approvalUrl}\n\n` +
     `_${shopName}_`;
-  const messageText = (custom_message && String(custom_message).trim()) || defaultMsg;
+  // O app manda {link} no lugar do link (que só nasce aqui): o texto guardado
+  // e o wa.me passam a ser o que de fato vai à cliente.
+  const messageText = textoDaAprovacao(custom_message, approvalUrl, defaultMsg);
 
   try {
     // Visual Engine F2: tenta gravar render_id (migration 209). Se a coluna

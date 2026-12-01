@@ -3,7 +3,7 @@
 //   • campos, ordem e Id (E0004) conferidos contra os XSD OFICIAIS pelo
 //     validador enxuto tests/helpers/xsdLite — um por ambiente:
 //       produção (tpAmb 1)          schemas/NFSe_v1.01 (v1.01-20260209)
-//       produção restrita (tpAmb 2) schemas/NFSe_v1.01_PRODREST_20261020
+//       produção restrita (tpAmb 2) schemas/NFSe_v1.01_PRODREST_20261124
 //                                   (NT 009: finNFSe em infDPS, cNBS antes
 //                                   de xDescServ);
 //   • regras do Anexo I que dependem de nós (Simples, pAliq, totTrib, xNome);
@@ -25,7 +25,7 @@ const { createValidator } = require('../helpers/xsdLite');
 const { gerarA1 } = require('../helpers/certA1Teste');
 
 const DIR_PROD = path.join(__dirname, '../../schemas/NFSe_v1.01');
-const DIR = path.join(__dirname, '../../schemas/NFSe_v1.01_PRODREST_20261020');
+const DIR = path.join(__dirname, '../../schemas/NFSe_v1.01_PRODREST_20261124');
 const NS = 'http://www.sped.fazenda.gov.br/nfse';
 const DPS_FILES = ['tiposSimples_v1.01.xsd', 'tiposComplexos_v1.01.xsd', 'DPS_v1.01.xsd'];
 const EVT_FILES = ['tiposSimples_v1.01.xsd', 'tiposEventos_v1.01.xsd', 'pedRegEvento_v1.01.xsd'];
@@ -161,14 +161,14 @@ describe('DPS — leiaute por ambiente (E1235 de 09/11/2026)', () => {
   });
 
   test('cada ambiente tem o seu leiaute', () => {
-    expect(leiauteDoAmbiente(2).id).toBe('v1.01-PRODREST-20261020');
+    expect(leiauteDoAmbiente(2).id).toBe('v1.01-PRODREST-20261124');
     expect(leiauteDoAmbiente(1).id).toBe('v1.01-20260209');
     expect(() => leiauteDoAmbiente(3)).toThrow(/tpAmb/);
   });
 
-  test('produção restrita: DPS da Aura (série 900, nº 2) valida no XSD PRODREST-20261020', () => {
+  test('produção restrita: DPS da Aura (série 900, nº 2) valida no XSD PRODREST-20261124', () => {
     const { xml, leiaute, idDps } = buildDps(aura());
-    expect(leiaute).toBe('v1.01-PRODREST-20261020');
+    expect(leiaute).toBe('v1.01-PRODREST-20261124');
     expect(dpsXsd.validate(xml, { rootNamespace: NS })).toEqual([]);
     expect(idDps).toBe(`DPS${JACAREI}2${CNPJ}00900000000000000002`);
     expect(xml).toContain(`<DPS xmlns="${NS}" versao="1.01">`);
@@ -180,6 +180,21 @@ describe('DPS — leiaute por ambiente (E1235 de 09/11/2026)', () => {
     const { xml } = buildDps(aura());
     const erros = dpsXsd.validate(xml.replace('<finNFSe>0</finNFSe>', ''));
     expect(erros.join(' ')).toMatch(/finNFSe/);
+  });
+
+  test('regressão 30/11: indDest=0 logo depois de toma, com e sem tomador; sem ele o XSD recusa (o E1235 recebido)', () => {
+    const semToma = buildDps(aura()).xml;
+    expect(semToma).toContain('</prest><indDest>0</indDest><serv>');
+    expect(dpsXsd.validate(semToma, { rootNamespace: NS })).toEqual([]);
+    const comToma = buildDps(aura({ tomador: { doc: CNPJ, nome: 'Tomador de Teste' } })).xml;
+    expect(comToma).toContain('</toma><indDest>0</indDest><serv>');
+    expect(dpsXsd.validate(comToma, { rootNamespace: NS })).toEqual([]);
+    expect(dpsXsd.validate(semToma.replace('<indDest>0</indDest>', '')).join(' ')).toMatch(/indDest/);
+  });
+
+  test('MEI (opSimpNac 2), como a nota de teste da loja: valida no esquema de 24/11', () => {
+    const { xml } = buildDps(aura({ prestador: { cnpj: CNPJ, im: null, opSimpNac: 2, regApTribSN: null, regEspTrib: 0 }, valores: { vServ: 1, tpRetISSQN: 1 } }));
+    expect(dpsXsd.validate(xml, { rootNamespace: NS })).toEqual([]);
   });
 
   test('finNFSe só aceita 0 (NFS-e regular) no esquema atual', () => {
@@ -198,6 +213,7 @@ describe('DPS — leiaute por ambiente (E1235 de 09/11/2026)', () => {
     expect(leiaute).toBe('v1.01-20260209');
     expect(dpsXsdProd.validate(xml, { rootNamespace: NS })).toEqual([]);
     expect(xml).not.toContain('<finNFSe>');
+    expect(xml).not.toContain('<indDest>');
     expect(xml).toContain(`<tpEmit>1</tpEmit><cLocEmi>${JACAREI}</cLocEmi>`);
     expect(xml).toContain('<cServ><cTribNac>010501</cTribNac><xDescServ>Licença</xDescServ><cNBS>115013000</cNBS></cServ>');
   });

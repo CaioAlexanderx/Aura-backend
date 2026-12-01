@@ -68,6 +68,7 @@
 
 const { pedidoLiberado } = require('./pedidoBalcao');
 const { CHAVE_A_RECEBER } = require('./sinalDoPedido');
+const creditoDaCliente = require('./creditoDaCliente');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ABERTOS = ['confirmed', 'preparing', 'ready'];
@@ -156,7 +157,10 @@ async function travarPedido(client, { companyId, orderId }) {
 /**
  * Os valores da venda que conclui o pedido. `totalAmount` e o total que o
  * servidor calculou (itens, cupom, desconto). Sem banco.
- * Devolve { sinal, saldo, creditAmount, cashAmount }.
+ * Devolve { sinal, saldo, creditAmount, creditoCliente, cashAmount }.
+ * O credito a favor da cliente (forma 'credito_cliente') abate o saldo como na
+ * venda comum; quem confere o limite dele e a soma dos pagamentos e o
+ * creditoDaCliente.conferir, que roda logo depois com o saldo do pedido.
  */
 function valoresDaConclusao({ pedido, totalAmount, payment_method, payments, customerId }) {
   const total = round2(totalAmount);
@@ -185,9 +189,10 @@ function valoresDaConclusao({ pedido, totalAmount, payment_method, payments, cus
       `O crediário (${brl(creditAmount)}) passou do que falta pagar (${brl(saldo)}). O sinal de ${brl(sinal)} já foi pago.`,
       { falta: saldo, sinal });
   }
-  const cashAmount = round2(saldo - creditAmount);
+  const creditoCliente = creditoDaCliente.valorPedido({ payment_method, payments, totalAmount: saldo });
+  const cashAmount = round2(saldo - creditAmount - creditoCliente);
 
-  if (lista) {
+  if (lista && !(creditoCliente > 0)) {
     let hoje = 0;
     for (const p of lista) {
       if (String((p && p.method) || '').toLowerCase() === 'crediario') continue;
@@ -201,7 +206,7 @@ function valoresDaConclusao({ pedido, totalAmount, payment_method, payments, cus
         { falta: cashAmount, pagamentos: hoje, sinal });
     }
   }
-  return { sinal, saldo, creditAmount, cashAmount };
+  return { sinal, saldo, creditAmount, cashAmount, ...(creditoCliente > 0 ? { creditoCliente } : {}) };
 }
 
 /**

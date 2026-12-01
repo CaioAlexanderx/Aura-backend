@@ -86,10 +86,13 @@ const { hasSaleNumberColumn, saleNumberSelect } = require('../utils/saleNumber')
 const { hasSaleHiddenColumn, visibleInListCond } = require('../utils/saleHidden');
 const matconSaleHooks = require('../services/matconSaleHooks');
 const comandaSaleHooks = require('../services/comandaSaleHooks');
+const condicionalVenda = require('../services/condicionalVenda');
 const editarVenda = require('../services/editarVenda');
 const { prazoDeCancelamento } = require('../services/nfcePrazoCancelamento');
 const nfceCancelamento = require('../services/nfceCancelamento');
 const { TEXTOS_PRAZO_NFCE } = require('../services/textosPrazoNfce');
+// 25/11/2026 (RA-10): Pix pelo Recebe na Aura da venda cancelada.
+const recebeVendaPix = require('../services/recebeVendaPix');
 // 17/11/2026 (B5a): a venda que concluiu um pedido do balcao nao se cancela.
 const { recusaDoCancelamento } = require('../services/pedidoSaleHooks');
 
@@ -489,7 +492,8 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
   const [formasRes, lastEdit] = await Promise.all([
     pool.query(
       "SELECT (SELECT COALESCE(json_agg(json_build_object('method', sp.method, 'amount', sp.amount, 'sessao_id', sp.sessao_id, 'created_at', sp.created_at) ORDER BY sp.created_at, sp.id), '[]'::json) FROM sale_payments sp WHERE sp.sale_id = $1) AS pagamentos, " +
-      "       (SELECT COALESCE(json_agg(json_build_object('id', d.id, 'account_id', d.account_id)), '[]'::json) FROM customer_credit_transactions d WHERE d.sale_id = $1 AND d.company_id = $2 AND d.type = 'debit') AS debitos, " +
+      "       (SELECT COALESCE(json_agg(json_build_object('id', d.id, 'account_id', d.account_id)), '[]'::json) FROM customer_credit_transactions d WHERE d.sale_id = $1 AND d.company_id = $2 AND d.type = 'debit' AND d.payment_method IS DISTINCT FROM 'credito_cliente') AS debitos, " +
+      "       (SELECT COALESCE(SUM(d.amount), 0) FROM customer_credit_transactions d WHERE d.sale_id = $1 AND d.company_id = $2 AND d.type = 'debit' AND d.payment_method = 'credito_cliente') AS credito_cliente, " +
       "       (SELECT COALESCE(json_agg(json_build_object('amount', t.amount, 'status', t.status, 'key', t.idempotency_key)), '[]'::json) FROM transactions t WHERE t.company_id = $2 AND t.idempotency_key >= 'pdv-credit-receivable-' || $1::text AND t.idempotency_key < 'pdv-credit-receivable-' || $1::text || 'z') AS recebiveis, " +
       "       (SELECT COALESCE(json_agg(json_build_object('total', ci.total_installments, 'due_date', to_char(ci.due_date, 'YYYY-MM-DD'), 'status', ci.status, 'covered', ci.covered_amount) ORDER BY ci.installment_number), '[]'::json) FROM credit_installments ci WHERE ci.sale_id = $1 AND ci.company_id = $2 AND ci.status <> 'cancelled') AS parcelas",
       [saleId, companyId]
@@ -501,6 +505,7 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
     const f = formasRes.rows[0];
     payments = editarVenda.derivarPagamentos({
       total: sale.total_amount, pagamentos: f.pagamentos, debitos: f.debitos, recebiveis: f.recebiveis, parcelas: f.parcelas,
+      creditoCliente: f.credito_cliente,
     }).lista;
   }
 
@@ -749,6 +754,7 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
   // 17/11/2026: so com pedido explicito da lojista (escolha no app).
   const cancelarNota = !!(req.body && (req.body.cancelar_nota === true || req.body.cancelar_nota === 'true'));
   let notaDaVenda = null;
+  let resposta = null;
 
   const client = await pool.connect();
   try {
@@ -816,6 +822,8 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
       }
     }
 
+    // C11: condicional -> itens ANTES do estoque (a ordem da venda; evita deadlock).
+    const condCtx = await condicionalVenda.travarAoCancelar(client, { companyId: companyId, saleId: saleId });
     // Repoe estoque dos itens da venda (na troca = itens NOVOS levados)
     const itemsRes = await client.query(
       'SELECT si.product_id, si.variant_id, si.quantity FROM sale_items si WHERE si.sale_id = $1',
@@ -981,6 +989,8 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     const matconUndo = await matconSaleHooks.afterSaleCancel(client, { companyId: companyId, saleId: saleId });
     // Comandas (368): a comanda que esta venda fechou volta a ficar aberta.
     await comandaSaleHooks.afterSaleCancel(client, { companyId: companyId, saleId: saleId });
+    // C11: pecas da condicional voltam a 'ficou' sem venda; a condicional reabre.
+    await condicionalVenda.voltarAoCancelar(client, { companyId: companyId, saleId: saleId, userId: req.user && req.user.id ? req.user.id : null, ctx: condCtx });
 
     await client.query('COMMIT');
 
@@ -991,7 +1001,7 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
       nota = await notaNoCancelamento(notaDaVenda, { cancelarNota, reason, companyId, userId: req.user && req.user.id });
     }
 
-    res.json({
+    resposta = {
       ok: true,
       sale_id: saleId,
       type: saleRes.rows[0].type,
@@ -1010,7 +1020,7 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
       nota: nota,
       devolucao_undo: devolucaoUndo,
       deliveries_cancelled: matconUndo.deliveries_cancelled,
-    });
+    };
   } catch (err) {
     await client.query('ROLLBACK');
     // Recusas com code (o handler global so repassa a mensagem).
@@ -1019,6 +1029,10 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
   } finally {
     client.release();
   }
+  // 25/11/2026 (RA-10): Pix pelo Recebe da venda, depois de devolver a
+  // conexão. Flag desligada: null sem banco e a resposta é a de sempre.
+  const recebePix = await recebeVendaPix.depoisDeCancelarVendaSemFalhar(companyId, saleId, req.user && req.user.id);
+  res.json({ ...resposta, ...(recebePix ? { recebe_pix: recebePix } : {}) });
 }));
 
 module.exports = router;

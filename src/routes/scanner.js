@@ -8,6 +8,7 @@ const router  = require('express').Router({ mergeParams: true });
 const db      = require('../config/database');
 const { requireAuth } = require('../middleware/auth');
 const { productVisibilityWhere } = require('../utils/companyGroup');
+const { sobEncomendaSql } = require('../utils/sobEncomenda');
 // p-85 (08/11/2026, migration 427): De/Por. Toda resposta do bipe traz
 // promo_price, promo_starts_at, promo_ends_at, em_promocao e preco_efetivo
 // (a regra unica de services/precoEfetivo.js). `price`, `price_override` e
@@ -25,11 +26,62 @@ const {
 // consulta nova e a resposta sai byte a byte igual a de antes.
 const { lerReservasSemFalhar, reservadoDoProduto, reservadoDaVariante } = require('../services/reservaDoPedido');
 const { pedidoLiberado } = require('../services/pedidoBalcao');
+// C3 (25/11/2026, migration 467): pecas "com clientes" (venda condicional).
+// A peca da condicional saiu da loja; a do pedido so esta separada. Livres =
+// estoque - out_qty - reserved_qty (no app). O bipe devolve out_qty no
+// produto (todas as variantes) e em cada variante, e variant_out_qty quando a
+// variante foi bipada. Nunca trava: o Caixa avisa ("Ver a condicional").
+// Atras da trava CONDICIONAL_LIBERADA: desligada, nenhuma consulta nova e
+// os campos nao aparecem (resposta igual a de antes). Falhou, 0.
+// C9 (26/11/2026, migration 468): pecas "para resolver" (voltaram com defeito
+// ou sem etiqueta) na mesma trava: resolver_qty no produto e nas variantes,
+// variant_resolver_qty na variante bipada. Nem livre, nem com clientes.
+const {
+  lerComClientesSemFalhar, lerParaResolverSemFalhar, comClientesDoProduto, comClientesDaVariante,
+} = require('../services/comClientes');
+const { condicionalLiberada } = require('../services/condicional');
 
 /** Reservas dos produtos do bipe, ou null quando o Pedido nao esta liberado. */
 function reservasDoBipe(req, companyId, ids) {
   if (!pedidoLiberado(req)) return Promise.resolve(null);
   return lerReservasSemFalhar(db, companyId, ids, 'scanner');
+}
+
+/** Pecas com clientes dos produtos do bipe, ou null quando a Condicional nao esta liberada. */
+function foraDoBipe(req, companyId, ids) {
+  if (!condicionalLiberada(req)) return Promise.resolve(null);
+  return lerComClientesSemFalhar(db, companyId, ids, 'scanner');
+}
+
+/** Pecas para resolver dos produtos do bipe, ou null quando a Condicional nao esta liberada. */
+function resolverDoBipe(req, companyId, ids) {
+  if (!condicionalLiberada(req)) return Promise.resolve(null);
+  return lerParaResolverSemFalhar(db, companyId, ids, 'scanner');
+}
+
+/** Reserva, pecas com clientes e para resolver, numa ida so (em paralelo). */
+function marcasDoBipe(req, companyId, ids) {
+  return Promise.all([
+    reservasDoBipe(req, companyId, ids), foraDoBipe(req, companyId, ids), resolverDoBipe(req, companyId, ids),
+  ]);
+}
+
+/**
+ * Poe out_qty (e resolver_qty) no produto e nas variantes dele. Sem o mapa
+ * (null), nada muda.
+ */
+function comFora(produto, fora, resolver = null) {
+  if (!produto || !fora) return produto;
+  produto.out_qty = comClientesDoProduto(fora, produto.id);
+  if (resolver) produto.resolver_qty = comClientesDoProduto(resolver, produto.id);
+  if (Array.isArray(produto.variants)) {
+    produto.variants = produto.variants.map((v) => ({
+      ...v,
+      out_qty: comClientesDaVariante(fora, produto.id, v.id),
+      ...(resolver ? { resolver_qty: comClientesDaVariante(resolver, produto.id, v.id) } : {}),
+    }));
+  }
+  return produto;
 }
 
 /** Poe reserved_qty no produto (e nas variantes dele). Sem reservas (null), nada muda. */
@@ -44,6 +96,8 @@ function comReservas(produto, reservas) {
 
 // Colunas promo_* no SELECT (ou nulas, na base sem a 427).
 const promoDe = (com, alias, prefixo = '') => `, ${com ? colunasPromo(alias, prefixo) : colunasPromoNulas(prefixo)}`;
+// Informativo: o Caixa vende igual; a Nova condicional usa para barrar.
+const SOB_ENCOMENDA = `, ${sobEncomendaSql('p.')}`;
 // As mesmas, dentro do json_build_object das variantes.
 const promoNoJson = (com) => (com
   ? `,
@@ -54,7 +108,7 @@ const promoNoJson = (com) => (com
 
 /** Produto do bipe com os campos De/Por (e as variantes, quando vierem). */
 function comPromo(row, agora) {
-  const out = { ...row, ...camposDoProduto(row, agora) };
+  const out = { ...row, ...camposDoProduto(row, agora), sob_encomenda: row.sob_encomenda === true };
   if (Array.isArray(row.variants)) {
     out.variants = row.variants.map((v) => ({ ...v, ...camposDaVariante(v, row, agora) }));
   }
@@ -116,7 +170,7 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
     let { rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
       `SELECT p.id, p.name, p.description, p.price, p.cost_price,
               p.stock_qty, p.barcode, p.barcode_format, p.category,
-              p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')},
+              p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA},
               COALESCE(json_agg(
                 json_build_object(
                   'id', pv.id, 'sku_suffix', pv.sku_suffix,
@@ -137,14 +191,14 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
       [company_id, alts]
     )));
     if (rows.length) {
-      const reservas = await reservasDoBipe(req, company_id, [rows[0].id]);
-      return res.json({ match: 'exact', source: 'barcode', product: comReservas(comPromo(rows[0], agora), reservas) });
+      const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, [rows[0].id]);
+      return res.json({ match: 'exact', source: 'barcode', product: comFora(comReservas(comPromo(rows[0], agora), reservas), fora, resolver) });
     }
 
     // 2. Match por barcode de variante
     const { rows: varRows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
       `SELECT p.id, p.name, p.price, p.cost_price, p.stock_qty,
-              p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')},
+              p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA},
               pv.id AS variant_id, pv.sku_suffix, pv.price_override,
               pv.stock_qty AS variant_stock${promoDe(com, 'pv', 'variant_')}
        FROM product_variants pv
@@ -160,12 +214,14 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
         price_override: linha.price_override,
         promo_price: variant_promo_price, promo_starts_at: variant_promo_starts_at, promo_ends_at: variant_promo_ends_at,
       }, linha, agora);
-      const reservas = await reservasDoBipe(req, company_id, [linha.id]);
+      const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, [linha.id]);
       return res.json({
         match: 'exact', source: 'variant_barcode',
-        product: comReservas(comPromo(linha, agora), reservas),
+        product: comFora(comReservas(comPromo(linha, agora), reservas), fora, resolver),
         variant_id: linha.variant_id,
         ...(reservas ? { variant_reserved_qty: reservadoDaVariante(reservas, linha.id, linha.variant_id) } : {}),
+        ...(fora ? { variant_out_qty: comClientesDaVariante(fora, linha.id, linha.variant_id) } : {}),
+        ...(resolver ? { variant_resolver_qty: comClientesDaVariante(resolver, linha.id, linha.variant_id) } : {}),
         effective_price: linha.price_override || linha.price,
         // 427: o preco que vale agora PARA A VARIANTE bipada (o do produto
         // esta em product.preco_efetivo).
@@ -176,20 +232,20 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
     // 3. Match por SKU
     ({ rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
       `SELECT p.id, p.name, p.price, p.cost_price, p.stock_qty,
-              p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}
+              p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
        FROM products p
        WHERE ${DA_LOJA_OU_DO_GRUPO} AND p.sku=$2 AND p.is_active=TRUE
        ORDER BY ${DA_LOJA_PRIMEIRO} LIMIT 1`,
       [company_id, cleanCode]
     ))));
     if (rows.length) {
-      const reservas = await reservasDoBipe(req, company_id, [rows[0].id]);
-      return res.json({ match: 'exact', source: 'sku', product: comReservas(comPromo(rows[0], agora), reservas) });
+      const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, [rows[0].id]);
+      return res.json({ match: 'exact', source: 'sku', product: comFora(comReservas(comPromo(rows[0], agora), reservas), fora, resolver) });
     }
 
     // 4. Busca textual por nome/SKU (retorna até 8 sugestões)
     ({ rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
-      `SELECT p.id, p.name, p.price, p.stock_qty, p.barcode, p.sku, p.category, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}
+      `SELECT p.id, p.name, p.price, p.stock_qty, p.barcode, p.sku, p.category, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
        FROM products p
        WHERE ${DA_LOJA_OU_DO_GRUPO} AND p.is_active=TRUE
          AND (p.name ILIKE $2 OR p.sku ILIKE $2)
@@ -197,11 +253,11 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
       [company_id, `%${cleanCode}%`]
     ))));
     if (rows.length) {
-      const reservas = await reservasDoBipe(req, company_id, rows.map((r) => r.id));
+      const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, rows.map((r) => r.id));
       return res.status(207).json({
         match: 'partial',
         message: 'Nenhum código exato encontrado. Sugestões:',
-        suggestions: rows.map((r) => comReservas(comPromo(r, agora), reservas)),
+        suggestions: rows.map((r) => comFora(comReservas(comPromo(r, agora), reservas), fora, resolver)),
       });
     }
 
@@ -220,15 +276,15 @@ router.post('/scan/batch', requireAuth, async (req, res) => {
   if (!codes?.length) return res.status(400).json({ error: 'codes obrigatório' });
   try {
     const { rows: linhas } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
-      `SELECT p.id, p.name, p.price, p.cost_price, p.stock_qty, p.barcode, p.sku, p.category, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}
+      `SELECT p.id, p.name, p.price, p.cost_price, p.stock_qty, p.barcode, p.sku, p.category, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
        FROM products p
        WHERE ${DA_LOJA_OU_DO_GRUPO} AND p.is_active=TRUE
          AND (p.barcode=ANY($2) OR p.sku=ANY($2))`,
       [req.params.id, codes]
     )));
     const agora = new Date();
-    const reservas = await reservasDoBipe(req, req.params.id, linhas.map((r) => r.id));
-    const rows = linhas.map((r) => comReservas(comPromo(r, agora), reservas));
+    const [reservas, fora, resolver] = await marcasDoBipe(req, req.params.id, linhas.map((r) => r.id));
+    const rows = linhas.map((r) => comFora(comReservas(comPromo(r, agora), reservas), fora, resolver));
     // Mesmo código na loja e num compartilhado do grupo: o da loja ganha.
     const byCode = {};
     const guardar = (code, p) => {

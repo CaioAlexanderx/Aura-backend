@@ -59,6 +59,8 @@ const collectionNotice = require('../services/credit/collectionNotice');
 const { avisarRecebimento } = require('../services/credit/avisoDeRecebimento');
 // 10/11/2026 (migration 438): recebimento emite a NFS-e da venda com servico.
 const nfseAutomatica = require('../services/nfseAutomatica');
+// 23/11/2026 (Looks Da Jenny): pagamento igual (cliente, valor, dia) pede confirmacao.
+const pagamentoRepetido = require('../services/credit/pagamentoRepetido');
 // Fase 6: a régua do crediário passa a poder enfileirar na fila paga do
 // WhatsApp (wa_outbox). Ligar isso é o único botão desta tela que gasta
 // dinheiro por clique — daí o gate próprio no PUT de regras.
@@ -832,6 +834,19 @@ router.patch('/installments/:iid/pay', async (req, res) => {
       return res.status(400).json({ error: 'Valor de pagamento deve ser > 0.' });
     }
 
+    // 23/11/2026: mesma regra do recebimento da ficha -- pagamento igual
+    // (cliente, valor, hoje) pede confirmar_repetido: true. Esta rota nao
+    // tem paid_at nem Idempotency-Key.
+    if (!pagamentoRepetido.confirmouRepetido(req.body)) {
+      const repetido = await pagamentoRepetido.acharPagamentoRepetido(client, {
+        companyId, customerId: ins.customer_id, amount: payAmount, paidAt: null,
+      });
+      if (repetido) {
+        await client.query('ROLLBACK');
+        return res.status(409).json(pagamentoRepetido.corpoDoRepetido(repetido));
+      }
+    }
+
     const result = await creditLedger.applyPayment(client, {
       companyId,
       customerId: ins.customer_id,
@@ -1353,6 +1368,9 @@ router.post('/collection/auto/run', async (req, res) => {
 async function triggerViaCloudApi(req, res, { companyId, installmentId, template }) {
   const client = await pool.connect();
   try {
+    // Nada pago sai (E1a): a cobranca pela Cloud API e template. 409 ENVIO_PAGO_INDISPONIVEL.
+    const bloqPago = await require('../services/waSaldo').bloqueioDeEnvioPago(companyId);
+    if (bloqPago) return res.status(bloqPago.status).json({ error: bloqPago.error, code: bloqPago.code });
     if (!(await addons.canAutoWhatsapp(companyId))) {
       return res.status(403).json({
         error: 'O envio automático por WhatsApp não está no seu plano. Fale com a Aura para ativar.',

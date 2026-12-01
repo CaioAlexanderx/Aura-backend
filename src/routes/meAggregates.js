@@ -60,7 +60,13 @@ const { hasSaleNumberColumn, saleNumberSelect } = require('../utils/saleNumber')
 const { hasSaleHiddenColumn, visibleInListCond } = require('../utils/saleHidden');
 const attribution = require('../services/marketingAttribution');
 const { addressFromRow, isMissingReferenceColumn } = require('../services/customerAddress');
+// 23/11/2026 (p-204): rg/gender/occupation, documento mascarado e o aviso
+// customer_fields -- mesmo contrato do per-company (customers.js).
+const {
+  isMissingOccupationColumn, mascararDocumento, customerFieldsAceitos, ocupacao,
+} = require('../services/customerDadosCompletos');
 const catSql = require('../utils/categoriaDoLancamento');
+const { nomeDaLoja } = require('../utils/nomeDaLoja');
 
 // 09/11/2026: address_reference e da migration 433. Sem ela, a lista
 // consolidada segue sem o ponto de referencia (mesmo contrato do
@@ -137,7 +143,7 @@ router.get('/dashboard', async (req, res) => {
 
     const companyIds = companies.map(c => c.id);
     const companyNameById = new Map(
-      companies.map(c => [c.id, c.trade_name || c.legal_name || 'Empresa'])
+      companies.map(c => [c.id, nomeDaLoja(c, 'Empresa')])
     );
 
     const [
@@ -264,7 +270,7 @@ router.get('/dashboard', async (req, res) => {
 
       return {
         company_id: c.id,
-        company_name: c.trade_name || c.legal_name || 'Empresa',
+        company_name: nomeDaLoja(c, 'Empresa'),
         is_primary: c.is_primary,
         revenue: inflow,
         expenses: exp,
@@ -516,7 +522,7 @@ router.get('/transactions', async (req, res) => {
         idempotency_key: r.idempotency_key,
         source: r.idempotency_key && /^pdv-sale-/i.test(r.idempotency_key) ? 'pdv' : 'manual',
         company_id: r.company_id,
-        company_name: c ? (c.trade_name || c.legal_name || 'Empresa') : 'Empresa',
+        company_name: c ? nomeDaLoja(c, 'Empresa') : 'Empresa',
       };
     });
 
@@ -530,7 +536,7 @@ router.get('/transactions', async (req, res) => {
       const expenses = parseFloat(s.expenses) || 0;
       return {
         company_id: c.id,
-        company_name: c.trade_name || c.legal_name || 'Empresa',
+        company_name: nomeDaLoja(c, 'Empresa'),
         is_primary: c.is_primary,
         income,
         expenses,
@@ -578,12 +584,13 @@ router.get('/customers', async (req, res) => {
       return res.json({
         customers: [], total: 0, limit, offset,
         plan_limit: planLimit, company_count: 0,
+        customer_fields: customerFieldsAceitos(),
       });
     }
 
     const companyIds = companies.map(c => c.id);
     const companyNameById = new Map(
-      companies.map(c => [c.id, c.trade_name || c.legal_name || 'Empresa'])
+      companies.map(c => [c.id, nomeDaLoja(c, 'Empresa')])
     );
 
     let where = 'WHERE company_id = ANY($1)';
@@ -609,22 +616,41 @@ router.get('/customers', async (req, res) => {
               total_purchases, total_spent, last_purchase_at, first_purchase_at,
               notes, is_active, created_at, company_id,
               zip_code, street, number, complement, neighborhood, city, state,
-              ${meReferenceColumnAvailable !== false ? 'address_reference' : 'NULL::text AS address_reference'}
+              ${meReferenceColumnAvailable !== false ? 'address_reference' : 'NULL::text AS address_reference'},
+              rg, gender, ${ocupacao.get() !== false ? 'occupation' : 'NULL::text AS occupation'}
          FROM customers ${where}
         ${orderBy}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    // Sem a 433 (address_reference) ou a 463 (occupation), a coluna sai e a
+    // lista segue.
     let dataRes;
-    try {
-      dataRes = await db.query(selectMeCustomers(), [...params, limit, offset]);
-    } catch (e) {
-      if (meReferenceColumnAvailable === false || !isMissingReferenceColumn(e)) throw e;
-      meReferenceColumnAvailable = false;
-      dataRes = await db.query(selectMeCustomers(), [...params, limit, offset]);
+    for (let tentativa = 0; tentativa < 3 && !dataRes; tentativa++) {
+      try {
+        dataRes = await db.query(selectMeCustomers(), [...params, limit, offset]);
+        if (ocupacao.get() === null) ocupacao.set(true);
+      } catch (e) {
+        if (meReferenceColumnAvailable !== false && isMissingReferenceColumn(e)) {
+          meReferenceColumnAvailable = false;
+          continue;
+        }
+        if (ocupacao.get() !== false && isMissingOccupationColumn(e)) {
+          ocupacao.set(false);
+          continue;
+        }
+        throw e;
+      }
     }
+    if (!dataRes) dataRes = await db.query(selectMeCustomers(), [...params, limit, offset]);
 
     const customers = dataRes.rows.map(r => ({
       id: r.id, name: r.name || '', email: r.email || '', phone: r.phone || '',
-      cpf_cnpj: r.cpf_cnpj || '',
+      // 23/11/2026 (p-204): documento mascarado na lista; inteiro no
+      // GET /companies/:id/customers/:cid.
+      cpf_cnpj: mascararDocumento(r.cpf_cnpj),
+      rg: r.rg ? mascararDocumento(r.rg) : null,
+      gender: r.gender || null,
+      occupation: r.occupation || null,
+      docs_masked: true,
       birthday: r.birth_date ? new Date(r.birth_date).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) : '',
       birth_date: r.birth_date,
       instagram: r.instagram_handle || '',
@@ -653,6 +679,7 @@ router.get('/customers', async (req, res) => {
       limit, offset,
       plan_limit: planLimit,
       company_count: companies.length,
+      customer_fields: customerFieldsAceitos(),
     });
   } catch (err) {
     console.error('[meAggregates] /customers error:', err.message, err.stack);
@@ -813,7 +840,7 @@ router.get('/sales', async (req, res) => {
       const b = breakdownMap.get(c.id) || {};
       return {
         company_id: c.id,
-        company_name: c.trade_name || c.legal_name || 'Empresa',
+        company_name: nomeDaLoja(c, 'Empresa'),
         is_primary: c.is_primary,
         total_sales: parseInt(b.total_sales) || 0,
         active_sales: parseInt(b.active_sales) || 0,
@@ -841,7 +868,7 @@ router.get('/sales', async (req, res) => {
         items_count: r.items_count,
         transaction_id: r.transaction_id,
         company_id: r.company_id,
-        company_name: c ? (c.trade_name || c.legal_name || 'Empresa') : 'Empresa',
+        company_name: c ? nomeDaLoja(c, 'Empresa') : 'Empresa',
       };
     });
 
@@ -1156,7 +1183,7 @@ router.get('/marketing/results', requirePlan('negocio', 'expansao'), async (req,
       rotulo: 'estimativa',
       breakdown: porEmpresa.map(({ company, resultado: r }) => ({
         company_id: company.id,
-        company_name: company.trade_name || company.legal_name,
+        company_name: nomeDaLoja(company, null),
         enviadas: r.enviadas, entregues: r.entregues, lidas: r.lidas,
         clientes_que_voltaram: r.clientes_que_voltaram,
         receita_total: r.receita_total,

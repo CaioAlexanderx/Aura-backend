@@ -473,3 +473,45 @@ describe('devolucao do sinal em Pix ou estorno: abate a forma na sessao em que a
     expect(s.totais_ao_vivo.sinais_pedido).toMatchObject({ devolvido_cartao_debito: 60, devolvido_cartao_credito: 40 });
   });
 });
+
+// 01/12/2026: o orcamento dos Personalizados (p-185) lanca o sinal com a MESMA
+// chave (pedido-sinal-<pedido>) e sem movimento de caixa. Ele continua em
+// "outras entradas", em qualquer forma: se saisse dali, o sinal em dinheiro
+// sumiria do fechamento.
+describe('sinal do orcamento dos Personalizados: o fechamento nao muda', () => {
+  async function sinalDeOrcamento(forma, valor, origem) {
+    const oid = uuid();
+    await q(`INSERT INTO digital_orders (id, company_id, order_number, customer_name, customer_phone, status, total, subtotal, origem)
+             VALUES ($1, $2, $3, 'Cliente Fixture', '11999999999', 'confirmed', 300, 300, $4)`,
+      [oid, ID.loja, `ORC-${oid.slice(0, 6)}`, origem]);
+    await q(`INSERT INTO studio_payments (company_id, order_id, kind, amount, status, method, forma, paid_at)
+             VALUES ($1, $2, 'deposit', $3, 'paid', $4, $5, NOW())`,
+      [ID.loja, oid, valor, forma === 'dinheiro' ? 'cash' : 'pix', forma]);
+    await q(`INSERT INTO transactions (company_id, type, status, amount, description, category, due_date, paid_at, idempotency_key)
+             VALUES ($1, 'income', 'confirmed', $2, 'Sinal do pedido', 'Sinal de pedido', CURRENT_DATE, NOW(), $3)`,
+      [ID.loja, valor, `pedido-sinal-${oid}`]);
+  }
+
+  test('dinheiro e Pix ficam em outros; sem sinais_pedido; nada some do total', async () => {
+    await abrirCaixa();
+    await sinalDeOrcamento('dinheiro', 80, null);
+    await sinalDeOrcamento('pix', 20, 'canal_digital');
+    const s = await status();
+    expect(s.totais_ao_vivo).toMatchObject({ dinheiro: 0, pix: 0, outros: 100, geral: 100 });
+    expect(s.totais_ao_vivo.sinais_pedido).toBeUndefined();
+    const f = await fechar(ID.loja, 50);
+    expect(Number(f.total_outros)).toBe(100);
+    expect(f.sinais_pedido).toBeUndefined();
+  });
+
+  test('junto com o sinal do balcao: cada um no seu lugar', async () => {
+    await abrirCaixa();
+    await sinalDeOrcamento('dinheiro', 80, null);
+    const oid = await pedidoSemSinal();
+    expect((await sinal(oid, { amount: 30, method: 'dinheiro' })).status).toBe(201);
+    const s = await status();
+    expect(s.totais_ao_vivo).toMatchObject({ dinheiro: 30, outros: 80, geral: 110 });
+    expect(s.totais_ao_vivo.sinais_pedido).toMatchObject({ dinheiro: 30, total: 30 });
+    expect(s.dinheiro_em_caixa).toBe(80); // troco 50 + sinal do balcao 30
+  });
+});

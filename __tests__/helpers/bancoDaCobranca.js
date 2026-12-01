@@ -8,7 +8,7 @@
 
 const norm = (s) => String(s).replace(/\s+/g, ' ').trim();
 
-function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAntigos = [] } = {}) {
+function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAntigos = [], notificationPrefs = [] } = {}) {
   const b = {
     empresas: empresas.map((e) => ({ is_active: true, is_sandbox: false, vertical: null, vertical_active: null, billing_status: 'active', ...e })),
     usuarios: usuarios.map((u) => ({ is_staff: false, ...u })),
@@ -16,6 +16,8 @@ function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAnt
     emailLog: [],
     auditoria: [],
     lembretesAntigos,
+    // company_notification_prefs: { company_id, event_type, enabled }
+    notificationPrefs,
     consultas: [],
   };
 
@@ -140,6 +142,11 @@ function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAnt
         })
         .map(comIso) };
     }
+    // ── exceção do Karatê (company_notification_prefs) ──
+    if (s.startsWith('SELECT 1 FROM company_notification_prefs')) {
+      const ok = b.notificationPrefs.some((x) => x.company_id === p[0] && x.event_type === p[1] && x.enabled === true);
+      return { rows: ok ? [{ '?column?': 1 }] : [] };
+    }
     if (s.startsWith('SELECT 1 FROM invoice_reminders')) {
       return { rows: b.lembretesAntigos.includes(p[0]) ? [{ '?column?': 1 }] : [] };
     }
@@ -155,6 +162,12 @@ function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAnt
       const pagadora = e.billing_owner_company_id || e.id;
       const datas = b.cobrancas.filter((c) => c.company_id === pagadora && c.status === 'OVERDUE').map((c) => c.due_date).sort();
       return { rows: [{ desde: datas[0] || null }] };
+    }
+    if (s.includes('AS pagou')) {
+      // E3: so last_payment_date null EXPLICITO conta como "nunca pagou".
+      const e = b.empresas.find((x) => x.id === p[0]);
+      const pagadora = e && b.empresas.find((x) => x.id === (e.billing_owner_company_id || e.id));
+      return { rows: pagadora ? [{ pagou: pagadora.last_payment_date !== null }] : [] };
     }
     if (s.includes('JOIN companies p ON p.id = COALESCE(c.billing_owner_company_id, c.id)')) {
       const e = b.empresas.find((x) => x.id === p[0]);

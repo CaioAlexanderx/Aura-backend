@@ -16,9 +16,11 @@
 // ============================================================
 'use strict';
 
+const crypto = require('crypto');
 const db = require('../config/database');
 const wa = require('./whatsapp');
 const quota = require('./marketing/marketingQuota');
+const waSaldo = require('./waSaldo');
 
 const MAX_ATTEMPTS = 5;
 const WINDOW_MS = 24 * 3600 * 1000;
@@ -140,7 +142,41 @@ async function isTemplateApproved(companyId, name, language) {
 
 // Motivo de pausa da fila (328) — 42703/42P01-safe: migration pendente
 // nunca pode travar quem já está enviando sem pausa nenhuma.
+// Guarda da fila: pausa OU "precisa reconectar" (token recusado pela
+// Meta, migration 309). Com a marca, nada é enfileirado como pendente e o
+// saldo não é reservado (28/11/2026). Mesma consulta da pausa (mesma
+// âncora) para não somar uma ida ao banco por item.
+// Loja ADORMECIDA (fim dos 15 dias do Essencial, services/waEssencial): nada sai
+// pela Aura, nem origem FORA_DO_SALDO. Vira PAUSADO (motivoDaGuarda). So consulta
+// com WA_SALDO_ATIVO ligado.
+async function lojaAdormecida(companyId) {
+  return require('./waEssencial').estaAdormecida(companyId);
+}
+
+async function loadGuardaDaConexao(companyId) {
+  if (await lojaAdormecida(companyId)) return 'LOJA_ADORMECIDA';
+  try {
+    const { rows } = await db.query(
+      `-- wa:guard-paused
+       SELECT wa_paused_reason, wa_token_invalid_at FROM companies WHERE id = $1 LIMIT 1`,
+      [companyId]
+    );
+    const r = rows[0] || {};
+    if (r.wa_token_invalid_at) return 'PRECISA_RECONECTAR';
+    return r.wa_paused_reason || null;
+  } catch (e) {
+    if (e.code === '42703' || e.code === '42P01') return loadPauseReason(companyId);
+    throw e;
+  }
+}
+
+function motivoDaGuarda(g) {
+  if (g === 'PRECISA_RECONECTAR' || g === 'QUALIDADE_BAIXA') return g;
+  return 'PAUSADO';
+}
+
 async function loadPauseReason(companyId) {
+  if (await lojaAdormecida(companyId)) return 'LOJA_ADORMECIDA';
   try {
     const { rows } = await db.query(
       `-- wa:guard-paused
@@ -167,6 +203,7 @@ async function countToday(companyId, { phone = null, sourceType = null } = {}) {
           AND ($2::text IS NULL OR to_phone = $2)
           AND ($3::text IS NULL OR source_type = $3)
           AND status NOT IN ('skipped','failed')
+          AND ($3::text IS NOT NULL OR COALESCE(source_type, '') NOT LIKE 'pix\\_sessao%')
           AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date
             = (NOW() AT TIME ZONE 'America/Sao_Paulo')::date`,
       [companyId, phone, sourceType]
@@ -292,7 +329,7 @@ async function markContactMarketingBlocked(companyId, phone, days = 30) {
 // Origens de marketing cujo source_id É o id do cliente (reativação e
 // aniversário gravam String(cliente.id)). Nas outras (otica_revisao usa
 // o id da receita) o despacho só conhece o telefone.
-const CUSTOMER_SOURCE_TYPES = new Set(['reativacao', 'aniversario']);
+const CUSTOMER_SOURCE_TYPES = new Set(['reativacao', 'aniversario', 'venda_mais', 'crediario_oferta']);
 
 function customerIdFromSource(sourceType, sourceId) {
   if (!sourceId || !CUSTOMER_SOURCE_TYPES.has(String(sourceType || ''))) return null;
@@ -328,7 +365,8 @@ async function marketingSkipReason(companyId, phone, { customerId = null } = {})
   // ninguém compra. Os dois devolvem LIMITE_MARKETING porque a UI
   // traduz uma lista fechada de motivos; o número que diferencia os
   // dois está no /whatsapp/status.usage.marketing.
-  if ((await quota.remainingThisMonth(companyId)) <= 0) return 'LIMITE_MARKETING';
+  // Com o saldo novo ligado (WA_SALDO_ATIVO), quem decide e o waSaldo.reservar.
+  if (!waSaldo.ativo() && (await quota.remainingThisMonth(companyId)) <= 0) return 'LIMITE_MARKETING';
   const hoje = await countMarketing(companyId, { todayOnly: true });
   if (hoje >= marketingDailyCap()) return 'LIMITE_MARKETING';
   return null;
@@ -464,6 +502,14 @@ async function touchInbound(companyId, phone, textBody) {
   return { row: rows[0] || null, opt_out: optOut, opt_in: optIn };
 }
 
+// Loja adormecida: o webhook descarta tudo, MENOS o opt-out do cliente ("parar",
+// "sair"...), que continua valendo. Nao grava mais nada.
+async function registrarOptOutSomente(companyId, phone, textBody) {
+  const txt = String(textBody || '').trim().toLowerCase();
+  if (!OPT_OUT_WORDS.includes(txt)) return null;
+  return touchInbound(companyId, phone, textBody);
+}
+
 // Upsert disparado pelo WEBHOOK a cada echo de mensagem que a PRÓPRIA
 // empresa mandou pelo app WhatsApp Business do celular (Coexistence,
 // change.field === 'smb_message_echoes'). Só garante que o contato
@@ -498,7 +544,7 @@ async function enqueue({
   companyId, toPhone, kind = 'template',
   templateName = null, templateLanguage = 'pt_BR', components = null,
   textBody = null, sourceType = null, sourceId = null, dedupeKey = null,
-  customerId = null,
+  customerId = null, saldoBucket = null,
 }) {
   const phone = normalizePhone(toPhone);
   if (!phone) return { queued: false, reason: 'TELEFONE_INVALIDO' };
@@ -510,6 +556,19 @@ async function enqueue({
   let skipReason = null;
   if (contact && contact.opted_out_at) { status = 'skipped'; skipReason = 'OPT_OUT'; }
   else if (kind === 'text' && !windowOpen(contact)) { status = 'skipped'; skipReason = 'JANELA_FECHADA'; }
+
+  // Nada pago sai (E1a): template so para quem tem o envio liberado (dojo/federacao, equipe). Nao depende
+  // de WA_SALDO_ATIVO. Erro de leitura: recusa (nada sai, nada se perde: o chamador ve SALDO_INDISPONIVEL).
+  let saldoInfo = null;
+  if (status === 'pending' && kind === 'template') {
+    try {
+      if (!(await waSaldo.pagoLiberado(companyId))) { status = 'skipped'; skipReason = waSaldo.CODE_ENVIO_PAGO; }
+    } catch (e) {
+      console.error('[waOutbox] leitura do envio pago falhou (recusa):', e.code || '', e.message);
+      status = 'skipped'; skipReason = 'SALDO_INDISPONIVEL';
+      saldoInfo = { ok: false, code: 'SALDO_INDISPONIVEL', motivo: e.code || 'ERRO' };
+    }
+  }
 
   // ── Guardas de custo (Fase 2) — só valem quando ainda 'pending'
   // (opt-out e janela fechada, acima, sempre vencem primeiro). Item de
@@ -525,10 +584,10 @@ async function enqueue({
     if (!approved) { status = 'skipped'; skipReason = 'TEMPLATE_NAO_APROVADO'; }
   }
   if (status === 'pending') {
-    const pauseReason = await loadPauseReason(companyId);
-    if (pauseReason) {
+    const guarda = await loadGuardaDaConexao(companyId);
+    if (guarda) {
       status = 'skipped';
-      skipReason = pauseReason === 'QUALIDADE_BAIXA' ? 'QUALIDADE_BAIXA' : 'PAUSADO';
+      skipReason = motivoDaGuarda(guarda);
     }
   }
   // ── Guardas de MARKETING (Fases 7/8) — antes dos tetos gerais porque
@@ -555,11 +614,16 @@ async function enqueue({
       await avisarSuporteUsoJusto(companyId, usadas, teto);
     }
   }
-  if (status === 'pending' && !isTeste) {
+  // Resposta de sessão ao toque no botão "Quero o Pix" (pix_sessao*): é conversa
+  // aberta pelo cliente, não disparo. Não esbarra nos tetos por contato e do dia
+  // (senão o código do Pix cairia em LIMITE_POR_CONTATO depois do aviso do dia)
+  // e também não conta neles (countToday ignora pix_sessao*).
+  const respostaDePix = kind === 'text' && String(sourceType || '').startsWith('pix_sessao');
+  if (status === 'pending' && !isTeste && !respostaDePix) {
     const n = await countToday(companyId, {});
     if (n >= dailyCap()) { status = 'skipped'; skipReason = 'LIMITE_DIARIO'; }
   }
-  if (status === 'pending' && !isTeste) {
+  if (status === 'pending' && !isTeste && !respostaDePix) {
     const n = await countToday(companyId, { phone });
     if (n >= perPhoneDailyCap()) { status = 'skipped'; skipReason = 'LIMITE_POR_CONTATO'; }
   }
@@ -568,6 +632,50 @@ async function enqueue({
     // disputa o teto da fila automática nem é disputado por ela.
     const n = await countToday(companyId, { sourceType: 'teste' });
     if (n >= TEST_DAILY_CAP) { status = 'skipped'; skipReason = 'LIMITE_DIARIO'; }
+  }
+
+  // Contador de respostas: recusa antecipada (a reserva atomica fica no despacho, antes da Meta).
+  if (status === 'pending' && kind !== 'template' && await require('./waRespostas').recusaSincrona(companyId)) {
+    status = 'skipped'; skipReason = 'LIMITE_RESPOSTAS';
+  }
+
+  // ── Saldo (migration 472): a reserva e o INSERT na MESMA transacao.
+  // Todo TEMPLATE gasta saldo (o envio de teste tambem: a Meta cobra igual),
+  // menos a lista fechada FORA_DO_SALDO; texto em janela aberta nao gasta.
+  // Sem saldo, grava 'skipped' com o motivo (SALDO_ESGOTADO...).
+  const saldoLigado = waSaldo.ativo();
+  let bucket = null;
+  if (status === 'pending' && saldoLigado) {
+    try {
+      bucket = saldoBucket || (kind === 'template'
+        ? await bucketDoTemplate(companyId, { sourceType, templateName, templateLanguage }) : null);
+    } catch (e) {
+      if (e.code !== 'SALDO_INDISPONIVEL') throw e;
+      console.error('[waOutbox] saldo do template indisponivel (bloqueia):', e.motivo, e.causa && e.causa.message);
+      status = 'skipped'; skipReason = 'SALDO_INDISPONIVEL';
+      saldoInfo = { ok: false, code: 'SALDO_INDISPONIVEL', motivo: e.motivo };
+    }
+  }
+  if ((saldoLigado || skipReason === waSaldo.CODE_ENVIO_PAGO) && dedupeKey) await liberarDedupeRecusada(dedupeKey);
+  if (status === 'pending' && bucket) {
+    const comp = components ? JSON.stringify(components) : null;
+    const r = await inserirReservando({
+      companyId, bucket,
+      sql: `-- wa:outbox-enqueue-saldo
+       INSERT INTO wa_outbox
+         (id, company_id, to_phone, kind, template_name, template_language, components,
+          text_body, status, skip_reason, source_type, source_id, dedupe_key)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'pending',NULL,$9,$10,$11)
+       ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+       RETURNING id, status`,
+      params: (id) => [id, companyId, phone, kind, templateName, templateLanguage, comp, textBody,
+        sourceType, sourceId, dedupeKey],
+    });
+    if (r.rows) {
+      if (!r.rows.length) return { queued: false, reason: 'DUPLICADO' };
+      return { queued: true, id: r.rows[0].id, status: 'pending', reason: null, saldo: r.reserva };
+    }
+    status = 'skipped'; skipReason = r.recusa.code; saldoInfo = r.recusa;
   }
 
   const { rows } = await db.query(
@@ -583,7 +691,160 @@ async function enqueue({
      status, skipReason, sourceType, sourceId, dedupeKey]
   );
   if (!rows.length) return { queued: false, reason: 'DUPLICADO' };
-  return { queued: status === 'pending', id: rows[0].id, status, reason: skipReason };
+  const out = { queued: status === 'pending', id: rows[0].id, status, reason: skipReason };
+  if (saldoInfo) out.saldo = saldoInfo;
+  return out;
+}
+
+// INSERT na wa_outbox + reserva do saldo na MESMA transacao. `params(id)`
+// devolve os parametros do `sql`, onde $1 e o id (uuid) da linha. Se a
+// reserva recusar (ou na duvida), nada e inserido: devolve { recusa }.
+// Se o INSERT nao devolver linha (dedupe_key repetida), faz ROLLBACK e a
+// reserva some junto: quem foi duplicado nao gasta saldo.
+async function inserirReservando({ companyId, bucket, sql, params }) {
+  const outboxId = crypto.randomUUID();
+  let client;
+  try {
+    client = await db.connect();
+    await client.query('BEGIN');
+    await client.query("SET LOCAL lock_timeout = '3s'");
+  } catch (e) {
+    if (client) { try { await client.query('ROLLBACK'); } catch (_) { /* ja caiu */ } client.release(); }
+    console.error('[waOutbox] sem transacao para reservar saldo (bloqueia):', e.code || '', e.message);
+    return { recusa: { ok: false, code: 'SALDO_INDISPONIVEL', motivo: e.code || 'ERRO' } };
+  }
+  try {
+    const reserva = await waSaldo.reservar(client, {
+      companyId, bucket, refKey: `outbox:${outboxId}`, outboxId,
+    });
+    if (!reserva.ok) { await client.query('ROLLBACK'); return { recusa: reserva }; }
+    const { rows } = await client.query(sql, params(outboxId));
+    if (!rows.length) { await client.query('ROLLBACK'); return { rows: [], reserva: null }; }
+    await client.query('COMMIT');
+    return { rows, reserva };
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch (_) { /* ja caiu */ }
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// Saldo que um TEMPLATE gasta (472). null = nao gasta (lista fechada
+// waSaldo.FORA_DO_SALDO). Template do hub fora da janela = aviso. Origem
+// sem saldo registrado no SOURCE_BUCKET (inclusive o envio de teste, ou uma
+// origem nova que alguem esqueceu de registrar) gasta pela categoria do
+// modelo: MARKETING gasta novidade, o resto gasta aviso. Na duvida, gasta —
+// um template nunca sai de graca para a loja e pago pela Aura.
+async function bucketDoTemplate(companyId, { sourceType = null, templateName = null, templateLanguage = 'pt_BR', hub = false } = {}) {
+  const doMapa = waSaldo.bucketDaOrigem(sourceType);
+  if (doMapa) return doMapa;
+  if (waSaldo.foraDoSaldo(sourceType)) return null;
+  if (hub) return 'avisos';
+  let categoria = null;
+  try {
+    const { rows } = await db.query(
+      `-- wa:template-categoria
+       SELECT category FROM wa_templates
+        WHERE company_id = $1 AND name = $2 AND language = $3 LIMIT 1`,
+      [companyId, templateName, templateLanguage || 'pt_BR']
+    );
+    categoria = rows && rows[0] && rows[0].category ? String(rows[0].category).toUpperCase() : null;
+  } catch (e) {
+    if (e.code === '42P01' || e.code === '42703') return 'avisos';
+    // Erro de banco: nao da para saber qual saldo gasta. Quem chama trata
+    // como SALDO_INDISPONIVEL (na duvida, bloqueia), nunca como excecao solta.
+    throw saldoIndisponivel(e);
+  }
+  return categoria === 'MARKETING' ? 'novidades' : 'avisos';
+}
+
+function saldoIndisponivel(causa) {
+  return Object.assign(new Error('saldo indisponivel'), {
+    code: 'SALDO_INDISPONIVEL', motivo: (causa && causa.code) || 'ERRO', causa,
+  });
+}
+
+// Recusas de reserva que NAO melhoram tentando de novo (parametro, empresa
+// que nao existe, refKey ja usada). O resto de SALDO_INDISPONIVEL e erro de
+// banco ou lock vencido: o despacho devolve a linha para a fila.
+const INDISPONIVEL_DEFINITIVO = new Set(['PARAMETROS', 'EMPRESA_AUSENTE', 'REF_DUPLICADA', 'SEM_TRANSACAO']);
+const RETRY_SALDO_MIN = 2;
+// Teto do retry de saldo: erro que se repete (tabela ausente, constraint no
+// livro-razao) nao pode girar para sempre e mandar a mensagem horas depois.
+// Passou de 6 h desde o enfileiramento, ou de 10 voltas, a linha vira skip
+// SALDO_INDISPONIVEL (com estorno, se houver reserva). As voltas ficam
+// contadas no proprio last_error ("SALDO_INDISPONIVEL:<codigo> volta <n>"),
+// sem coluna nova e sem gastar o `attempts` dos erros da Meta.
+const RETRY_SALDO_MAX_VOLTAS = 10;
+const RETRY_SALDO_MAX_HORAS = 6;
+
+function voltasDeSaldo(lastError) {
+  const m = /^SALDO_INDISPONIVEL:\S+(?: volta (\d+))?$/.exec(String(lastError || ''));
+  if (!m) return 0;
+  return m[1] ? Number(m[1]) : 1;
+}
+
+// Recusa de SALDO nao segura a dedupe_key (472). Sem isto, a cliente que
+// ficou de fora porque o saldo acabou nunca mais recebia a mesma mensagem,
+// nem depois do pacote pago: o enqueue seguinte respondia DUPLICADO. A linha
+// recusada continua na fila (auditavel), so com a chave renomeada. Vale so
+// para as recusas de saldo (nada saiu, nada foi gasto); as outras recusas
+// seguem segurando a chave como sempre. Duas chamadas ao mesmo tempo: o
+// UPDATE trava a linha e o indice unico deixa entrar uma linha viva so.
+const RECUSAS_DE_SALDO = Object.freeze(['SALDO_ESGOTADO', 'SALDO_INDISPONIVEL', 'NUMERO_EM_ATENCAO', 'ENVIO_PAGO_INDISPONIVEL', 'LIMITE_RESPOSTAS']);
+
+async function liberarDedupeRecusada(dedupeKey) {
+  if (!dedupeKey) return;
+  try {
+    await db.query(
+      `-- wa:outbox-libera-dedupe
+       UPDATE wa_outbox SET dedupe_key = dedupe_key || ':recusa:' || id::text, updated_at = NOW()
+        WHERE dedupe_key = $1 AND status = 'skipped' AND skip_reason = ANY($2::text[])`,
+      [dedupeKey, RECUSAS_DE_SALDO]
+    );
+  } catch (e) {
+    if (e.code !== '42P01' && e.code !== '42703') throw e;
+  }
+}
+
+// Ultima palavra no DESPACHO (472): template so sai com a mensagem reservada
+// no livro-razao. Quem enfileirou pela fila ja reservou (achamos pelo
+// outbox_id); linha que nasceu com a trava desligada, ou INSERT direto na
+// wa_outbox, reserva agora — com a mesma refKey do enqueue (outbox:<id>),
+// entao nunca debita duas vezes. Sem saldo: nao envia.
+//   { ok:true, ... }                        pode enviar
+//   { ok:false, code }                      sem saldo de verdade: pula
+//   { ok:false, transitorio:true, code }    erro de banco/lock: volta para a fila
+async function garantirReservaNoDespacho(row) {
+  if (waSaldo.isento(row.company_id)) return { ok: true, isento: true };
+  let bucket;
+  try {
+    bucket = await bucketDoTemplate(row.company_id, {
+      sourceType: row.source_type, templateName: row.template_name,
+      templateLanguage: row.template_language, hub: !!row.hub_conversation_id,
+    });
+  } catch (e) {
+    if (e.code !== 'SALDO_INDISPONIVEL') throw e;
+    return { ok: false, transitorio: true, code: 'SALDO_INDISPONIVEL', motivo: e.motivo };
+  }
+  if (!bucket) return { ok: true, foraDoSaldo: true };
+  try {
+    const { rows } = await db.query(
+      `-- wa:saldo-despacho-reserva
+       SELECT 1 FROM wa_saldo_lancamentos WHERE outbox_id = $1 AND kind = 'consumo' LIMIT 1`,
+      [row.id]
+    );
+    if (rows && rows.length) return { ok: true, jaReservado: true };
+  } catch (e) {
+    console.error('[waOutbox] conferencia do saldo no despacho falhou (volta para a fila):', e.code || '', e.message);
+    return { ok: false, transitorio: true, code: 'SALDO_INDISPONIVEL', motivo: e.code || 'ERRO' };
+  }
+  const r = await waSaldo.reservarAvulso({ companyId: row.company_id, bucket, refKey: `outbox:${row.id}`, outboxId: row.id });
+  if (!r.ok && r.code === 'SALDO_INDISPONIVEL' && !INDISPONIVEL_DEFINITIVO.has(String(r.motivo || ''))) {
+    return { ...r, transitorio: true };
+  }
+  return r;
 }
 
 // ── Origem HUB (375) ────────────────────────────────────────
@@ -609,11 +870,13 @@ function windowOpenAt(lastInboundAt) {
 async function enqueueHub({
   companyId, conversationId, toPhone, textBody,
   sourceType = 'aurinha', sourceId = null, dedupeKey = null,
-  lastInboundAt = null, template = null,
+  lastInboundAt = null, template = null, saldoBucket = null, hubUserId = null,
 }) {
   const phone = normalizePhone(toPhone);
   if (!phone) return { queued: false, reason: 'TELEFONE_INVALIDO' };
   if (!conversationId || !textBody) return { queued: false, reason: 'DADOS_INCOMPLETOS' };
+  // E6: quem escreveu a resposta (vai para hub_messages.sent_by_user_id quando sair). Id que nao e uuid vira null.
+  hubUserId = require('./hubAtendentes').uuidOuNull(hubUserId);
 
   let kind = 'text';
   let templateName = null;
@@ -635,9 +898,22 @@ async function enqueueHub({
     }
   }
 
+  let saldoInfo = null;
   if (!held) {
+    // Nada pago sai (E1a): o convite da conversa fechada e template. Texto na janela: contador de respostas.
+    if (kind === 'template') {
+      try {
+        if (!(await waSaldo.pagoLiberado(companyId))) { status = 'skipped'; skipReason = waSaldo.CODE_ENVIO_PAGO; }
+      } catch (e) {
+        console.error('[waOutbox] leitura do envio pago falhou (recusa):', e.code || '', e.message);
+        status = 'skipped'; skipReason = 'SALDO_INDISPONIVEL';
+        saldoInfo = { ok: false, code: 'SALDO_INDISPONIVEL', motivo: e.code || 'ERRO' };
+      }
+    } else if (await require('./waRespostas').recusaSincrona(companyId)) {
+      status = 'skipped'; skipReason = 'LIMITE_RESPOSTAS';
+    }
     const contact = await getContact(companyId, phone).catch(() => null);
-    if (contact && contact.invalid_at) {
+    if (status === 'pending' && contact && contact.invalid_at) {
       status = 'skipped'; skipReason = 'TELEFONE_INVALIDO_META';
     }
     if (status === 'pending') {
@@ -653,22 +929,63 @@ async function enqueueHub({
     }
   }
 
+  // Saldo (472): template fora da janela de 24h e um AVISO (convite de
+  // conversa fechada). Texto na janela aberta e gratis e nao reserva.
+  const bucketHub = saldoBucket || (kind === 'template' ? 'avisos' : null);
+  if ((waSaldo.ativo() || skipReason === waSaldo.CODE_ENVIO_PAGO) && dedupeKey) await liberarDedupeRecusada(dedupeKey);
+  if (status === 'pending' && !held && bucketHub && waSaldo.ativo()) {
+    try {
+      const r = await inserirReservando({
+        companyId, bucket: bucketHub,
+        sql: `-- wa:outbox-enqueue-hub-saldo
+         INSERT INTO wa_outbox
+           (id, company_id, to_phone, kind, template_name, template_language,
+            text_body, status, skip_reason, source_type, source_id, dedupe_key,
+            hub_conversation_id, next_attempt_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',NULL,$8,$9,$10,$11,NOW())
+         ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+         RETURNING id, status`,
+        params: (id) => [id, companyId, phone, kind, templateName, templateLanguage, textBody,
+          sourceType, sourceId, dedupeKey, conversationId],
+      });
+      if (r.rows) {
+        if (!r.rows.length) return { queued: false, reason: 'DUPLICADO' };
+        return { queued: true, id: r.rows[0].id, status: 'pending', reason: null, held: false, saldo: r.reserva };
+      }
+      status = 'skipped'; skipReason = r.recusa.code; saldoInfo = r.recusa;
+    } catch (e) {
+      if (e.code === '42703') return { queued: false, reason: 'SCHEMA_PENDENTE' };
+      throw e;
+    }
+  }
+
   try {
-    const { rows } = await db.query(
-      `-- wa:outbox-enqueue-hub
+    const sqlHub = (comAutor) => `-- wa:outbox-enqueue-hub
        INSERT INTO wa_outbox
          (company_id, to_phone, kind, template_name, template_language,
           text_body, status, skip_reason, source_type, source_id, dedupe_key,
-          hub_conversation_id, next_attempt_at)
+          hub_conversation_id, next_attempt_at${comAutor ? ', hub_user_id' : ''})
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
-               CASE WHEN $13::boolean THEN 'infinity'::timestamptz ELSE NOW() END)
+               CASE WHEN $13::boolean THEN 'infinity'::timestamptz ELSE NOW() END${comAutor ? ', $14::uuid' : ''})
        ON CONFLICT (dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
-       RETURNING id, status`,
-      [companyId, phone, kind, templateName, templateLanguage, textBody,
-       status, skipReason, sourceType, sourceId, dedupeKey, conversationId, held]
-    );
+       RETURNING id, status`;
+    const paramsHub = [companyId, phone, kind, templateName, templateLanguage, textBody,
+      status, skipReason, sourceType, sourceId, dedupeKey, conversationId, held];
+    let rows;
+    if (hubUserId) {
+      try {
+        ({ rows } = await db.query(sqlHub(true), [...paramsHub, hubUserId]));
+      } catch (e) {
+        if (e.code !== '42703') throw e;
+        ({ rows } = await db.query(sqlHub(false), paramsHub)); // 486 ainda nao subiu: sem o autor
+      }
+    } else {
+      ({ rows } = await db.query(sqlHub(false), paramsHub));
+    }
     if (!rows.length) return { queued: false, reason: 'DUPLICADO' };
-    return { queued: status === 'pending' && !held, id: rows[0].id, status, reason: skipReason, held };
+    const out = { queued: status === 'pending' && !held, id: rows[0].id, status, reason: skipReason, held };
+    if (saldoInfo) out.saldo = saldoInfo;
+    return out;
   } catch (e) {
     // 375 pendente: sem a coluna não há "origem hub" — nada é gravado.
     if (e.code === '42703') return { queued: false, reason: 'SCHEMA_PENDENTE' };
@@ -714,10 +1031,8 @@ async function simulate({ companyId, toPhone, templateName = null, templateLangu
     if (!approved) return { ok: false, reason: 'TEMPLATE_NAO_APROVADO' };
   }
 
-  const pauseReason = await loadPauseReason(companyId);
-  if (pauseReason) {
-    return { ok: false, reason: pauseReason === 'QUALIDADE_BAIXA' ? 'QUALIDADE_BAIXA' : 'PAUSADO' };
-  }
+  const guarda = await loadGuardaDaConexao(companyId);
+  if (guarda) return { ok: false, reason: motivoDaGuarda(guarda) };
 
   // Marketing (Fases 7/8): consentimento, bloqueio por 131049, qualidade
   // e frequência de 7 dias são todos consultas de ESTADO — cabem na
@@ -768,14 +1083,39 @@ function isTokenError(err) {
 
 // Silencioso com a 309 pendente: registrar o problema não pode virar
 // um segundo problema.
+//
+// "Precisa reconectar" (28/11/2026): na PASSAGEM de não marcada para
+// marcada, a lojista recebe UM aviso no sino (dedupe pelo dia da
+// detecção). Marcar de novo uma loja já marcada só atualiza o motivo e a
+// hora, sem novo aviso. Devolve true quando a marca é nova.
 async function markTokenInvalid(companyId, reason) {
+  let novo = false;
   try {
-    await db.query(
-      `UPDATE companies SET wa_token_invalid_at = NOW(), wa_token_invalid_reason = $2 WHERE id = $1`,
+    const { rows } = await db.query(
+      `-- wa:token-invalido
+       WITH antes AS (SELECT id, wa_token_invalid_at AS ja FROM companies WHERE id = $1 FOR UPDATE)
+       UPDATE companies c SET wa_token_invalid_at = NOW(), wa_token_invalid_reason = $2
+         FROM antes WHERE c.id = antes.id
+       RETURNING (antes.ja IS NULL) AS novo`,
       [companyId, reason ? String(reason).slice(0, 500) : null]
     );
+    novo = !!(rows && rows[0] && rows[0].novo === true);
   } catch (e) {
     if (e.code !== '42703') throw e;
+    return undefined;
+  }
+  if (novo) await avisarPrecisaReconectar(companyId);
+  return novo;
+}
+
+// Sino da lojista: uma vez por dia de detecção. Nunca lança.
+async function avisarPrecisaReconectar(companyId) {
+  try {
+    const dia = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+    await require('./lojaEvents').emitLojaEvent('loja_wa_precisa_reconectar', { company_id: companyId },
+      { dedupeSuffix: `${companyId}:${dia}` });
+  } catch (e) {
+    console.error('[waOutbox] aviso de reconectar falhou:', String((e && e.message) || e).slice(0, 120));
   }
 }
 
@@ -849,19 +1189,39 @@ async function markRow(id, fields) {
   let i = 1;
   for (const [k, v] of Object.entries(fields)) { sets.push(`${k} = $${i++}`); vals.push(v); }
   vals.push(id);
-  await db.query(`UPDATE wa_outbox SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $${i}`, vals);
+  const upd = await db.query(`UPDATE wa_outbox SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $${i} RETURNING source_type`, vals);
+  // Saldo (472): o que nao saiu nao gasta. Falhou de vez ou foi pulado no
+  // despacho -> devolve a mensagem reservada (idempotente; no-op sem reserva).
+  if (fields.status === 'failed' || fields.status === 'skipped') {
+    await waSaldo.devolver({ outboxId: id });
+    // Resposta da Aura (E4) que nao saiu: a conversa volta para "Para responder". Sem consulta a mais: o tipo vem do UPDATE.
+    if (upd && upd.rows && upd.rows[0] && upd.rows[0].source_type === 'resposta_aura') {
+      await require('./waRespostasAura').aoNaoSair(id);
+    }
+  }
 }
 
 // Processa até `limit` itens pendentes vencidos. Chamado pelo
 // waDispatcherJob e pelo POST /whatsapp/test-send (envio imediato).
 async function processBatch(limit = 20) {
-  const { rows } = await db.query(
+  // Claim atomico: quem pega o lote o marca 'sending' na mesma instrucao
+  // (SKIP LOCKED) — dois despachos nunca pegam a mesma linha, e uma linha
+  // 'sending' nunca e reenviada sozinha (se o processo cair no meio, fica
+  // para conferencia: melhor nao mandar do que mandar duas vezes).
+  const { rows: pegas } = await db.query(
     `-- wa:outbox-pick
-     SELECT * FROM wa_outbox
-      WHERE status = 'pending' AND next_attempt_at <= NOW()
-      ORDER BY created_at ASC LIMIT $1`,
+     UPDATE wa_outbox SET status = 'sending', updated_at = NOW()
+      WHERE id IN (
+        SELECT id FROM wa_outbox
+         WHERE status = 'pending' AND next_attempt_at <= NOW()
+         ORDER BY (CASE WHEN source_type LIKE 'pix\\_sessao%' THEN 0 ELSE 1 END), created_at ASC LIMIT $1
+         FOR UPDATE SKIP LOCKED)
+      RETURNING *`,
     [limit]
   );
+  // Respostas de sessão a toque (pix_sessao*) saem primeiro: o cliente espera "na hora".
+  const prioridade = (r) => (String(r.source_type || '').startsWith('pix_sessao') ? 0 : 1);
+  const rows = (pegas || []).slice().sort((a, b) => prioridade(a) - prioridade(b) || new Date(a.created_at) - new Date(b.created_at));
   const out = { picked: rows.length, sent: 0, skipped: 0, retried: 0, failed: 0 };
 
   for (const row of rows) {
@@ -900,6 +1260,22 @@ async function processBatch(limit = 20) {
             status: 'skipped',
             skip_reason: humanoRespondeu ? 'HUMANO_RESPONDEU' : 'CONVERSA_NAO_IA',
           });
+          out.skipped++;
+          continue;
+        }
+      }
+      // Resposta da Aura (E4): a lojista pode ter falado, o cliente pedido opt-out ou a conversa foi resolvida
+      // enquanto a linha esperava na fila. A janela de 24 h ja foi conferida acima (windowOpenAt da conversa).
+      if (row.source_type === 'resposta_aura' && !hubConv && !require('./waRespostasAuraTrava').ligada()) {
+        // E10: sem conversa para conferir, a trava ainda vale (nada de resposta da Aura com a trava desligada)
+        await markRow(row.id, { status: 'skipped', skip_reason: 'RESPOSTAS_AURA_DESLIGADAS' });
+        out.skipped++;
+        continue;
+      }
+      if (hubConv && row.source_type === 'resposta_aura') {
+        const motivoAura = await require('./waRespostasAura').motivoDeNaoEnviar({ row, hubConv, contact });
+        if (motivoAura) {
+          await markRow(row.id, { status: 'skipped', skip_reason: motivoAura });
           out.skipped++;
           continue;
         }
@@ -953,6 +1329,48 @@ async function processBatch(limit = 20) {
         }
       }
 
+      // Saldo (472): ultima palavra antes da Meta. Nenhum template sai sem
+      // a mensagem reservada, venha a linha de onde vier.
+      if (row.kind === 'template') {
+        // Nada pago sai (E1a), com ou sem a trava do saldo. Recusou: a reserva ja feita volta (markRow).
+        // Erro de leitura: a linha volta para a fila sem contar tentativa.
+        let g;
+        try {
+          g = (await waSaldo.pagoLiberado(row.company_id))
+            ? (waSaldo.ativo() ? await garantirReservaNoDespacho(row) : { ok: true })
+            : { ok: false, code: waSaldo.CODE_ENVIO_PAGO };
+        } catch (ePago) {
+          g = { ok: false, transitorio: true, code: 'SALDO_INDISPONIVEL', motivo: ePago.code || 'ERRO' };
+        }
+        if (!g.ok && g.transitorio) {
+          // Erro de banco ou lock vencido nao e falta de saldo: nada saiu e
+          // nada foi gasto. A linha volta para a fila e tenta de novo, sem
+          // contar tentativa (a Meta nem foi chamada) — ate o teto.
+          const voltas = voltasDeSaldo(row.last_error) + 1;
+          const idadeH = row.created_at ? (Date.now() - new Date(row.created_at).getTime()) / 3600000 : 0;
+          const motivo = `SALDO_INDISPONIVEL:${g.motivo || 'ERRO'} volta ${voltas}`;
+          if (voltas > RETRY_SALDO_MAX_VOLTAS || idadeH > RETRY_SALDO_MAX_HORAS) {
+            await markRow(row.id, { status: 'skipped', skip_reason: 'SALDO_INDISPONIVEL', last_error: motivo });
+            out.skipped++;
+            continue;
+          }
+          await db.query(
+            `-- wa:outbox-saldo-retry
+             UPDATE wa_outbox SET status = 'pending', last_error = $1,
+                    next_attempt_at = NOW() + ($2 || ' minutes')::interval, updated_at = NOW()
+              WHERE id = $3`,
+            [motivo, String(RETRY_SALDO_MIN), row.id]
+          );
+          out.retried++;
+          continue;
+        }
+        if (!g.ok) {
+          await markRow(row.id, { status: 'skipped', skip_reason: g.code || 'SALDO_INDISPONIVEL' });
+          out.skipped++;
+          continue;
+        }
+      }
+
       let resp;
       if (row.kind === 'template') {
         resp = await wa.sendTemplate(
@@ -961,26 +1379,68 @@ async function processBatch(limit = 20) {
           row.components || undefined
         );
       } else {
-        resp = await wa.sendText(creds.phoneNumberId, creds.accessToken, row.to_phone, row.text_body || '');
+        // Contador de respostas (a Meta cobra resposta sem template acima de 1.000/mes por numero):
+        // reserva atomica ANTES da Meta; devolve se a Meta recusou ou nem saiu (waRespostas.comVaga).
+        try {
+          resp = await require('./waRespostas').comVaga({ companyId: row.company_id },
+            () => wa.sendText(creds.phoneNumberId, creds.accessToken, row.to_phone, row.text_body || ''));
+        } catch (eEnvio) {
+          if (eEnvio && eEnvio.limiteRespostas) {
+            await markRow(row.id, { status: 'skipped', skip_reason: 'LIMITE_RESPOSTAS' });
+            out.skipped++;
+            continue;
+          }
+          throw eEnvio;
+        }
       }
       const wamid = resp && resp.messages && resp.messages[0] && resp.messages[0].id || null;
-      await markRow(row.id, { status: 'sent', wa_message_id: wamid, last_error: null });
+      try {
+        await markRow(row.id, { status: 'sent', wa_message_id: wamid, last_error: null });
+      } catch (eMark) {
+        // A Meta aceitou e so o registro falhou: NAO reenvia e NAO devolve.
+        // Fica 'sending' com o wamid anotado, para conferencia.
+        console.error('[waOutbox] enviado mas nao registrado — conferir. outbox=%s wamid=%s: %s', row.id, wamid, eMark.message);
+        await db.query(
+          `UPDATE wa_outbox SET wa_message_id = $1, last_error = $2 WHERE id = $3`,
+          [wamid, 'ENVIADO_SEM_REGISTRO', row.id]
+        ).catch(() => {});
+        out.sent++;
+        continue;
+      }
       out.sent++;
 
       // Origem HUB: o espelho é a thread da conversa (hub_messages, 375) —
       // é também o que reconhece o eco do próprio envio como "não humano".
       if (row.hub_conversation_id) {
+        // Resposta da Aura (E4): author 'aurinha' (o CHECK so aceita cliente|aurinha|humano) + o marcador na metadata.
+        const extraAura = row.source_type === 'resposta_aura'
+          ? await require('./waRespostasAura').metadadosDoEnvio(row).catch(() => ({ resposta_aura: true }))
+          : null;
+        // E6: o autor so existe para quem escreveu pela Aura (humano/convite); Aura e Aurinha ficam sem.
+        const autorHub = (row.source_type === 'humano' || row.source_type === 'convite_conversa') ? (row.hub_user_id || null) : null;
+        const paramsMsg = [row.company_id, row.hub_conversation_id,
+          (row.source_type === 'humano' || row.source_type === 'convite_conversa') ? 'humano' : 'aurinha', wamid,
+          row.text_body || `[template ${row.template_name}]`,
+          JSON.stringify({ outbox_id: row.id, source_type: row.source_type, ...(extraAura || {}) })];
         db.query(
           `INSERT INTO hub_messages
-             (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata)
-           VALUES ($1,$2,'whatsapp','outbound',$3,$4,$5,$6)
+             (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata, sent_by_user_id)
+           VALUES ($1,$2,'whatsapp','outbound',$3,$4,$5,$6,$7)
            ON CONFLICT (company_id, channel, external_message_id)
              WHERE external_message_id IS NOT NULL DO NOTHING`,
-          [row.company_id, row.hub_conversation_id,
-           row.source_type === 'humano' ? 'humano' : 'aurinha', wamid,
-           row.text_body || `[template ${row.template_name}]`,
-           JSON.stringify({ outbox_id: row.id, source_type: row.source_type })]
-        ).catch(() => {});
+          [...paramsMsg, autorHub]
+        ).catch((eMsg) => {
+          if (!eMsg || eMsg.code !== '42703') return;
+          // 486 ainda nao subiu: grava a mensagem como antes, sem o autor.
+          return db.query(
+            `INSERT INTO hub_messages
+               (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata)
+             VALUES ($1,$2,'whatsapp','outbound',$3,$4,$5,$6)
+             ON CONFLICT (company_id, channel, external_message_id)
+               WHERE external_message_id IS NOT NULL DO NOTHING`,
+            paramsMsg
+          ).catch(() => {});
+        });
         db.query(
           `UPDATE hub_conversations SET last_message_at = NOW(), updated_at = NOW() WHERE id = $1`,
           [row.hub_conversation_id]
@@ -1028,7 +1488,7 @@ async function processBatch(limit = 20) {
       } else {
         const backoffMin = Math.min(Math.pow(2, attempts), 60);
         await db.query(
-          `UPDATE wa_outbox SET attempts = $1, last_error = $2,
+          `UPDATE wa_outbox SET attempts = $1, last_error = $2, status = 'pending',
                   next_attempt_at = NOW() + ($3 || ' minutes')::interval, updated_at = NOW()
             WHERE id = $4`,
           [attempts, msg, String(backoffMin), row.id]
@@ -1045,17 +1505,22 @@ async function applyStatusUpdate(companyId, wamid, status, errorText) {
   if (!wamid) return;
   const allowed = ['sent', 'delivered', 'read', 'failed'];
   if (!allowed.includes(status)) return;
-  await db.query(
+  const r = await db.query(
     `-- wa:outbox-status
      UPDATE wa_outbox SET status = $1, last_error = COALESCE($2, last_error), updated_at = NOW()
       WHERE wa_message_id = $3 AND company_id = $4
-        AND status IN ('sent','delivered')`,
+        AND status IN ('sent','delivered')
+      RETURNING id`,
     [status, errorText || null, wamid, companyId]
   );
+  // A Meta recusou depois de aceitar: nao entregou, nao gasta saldo (472).
+  if (status === 'failed' && r && Array.isArray(r.rows)) {
+    for (const row of r.rows) await waSaldo.devolver({ outboxId: row.id });
+  }
 }
 
 // Webhook: aprovação/rejeição de template (message_template_status_update).
-async function applyTemplateStatus(companyId, { name, language, status, metaTemplateId }) {
+async function applyTemplateStatus(companyId, { name, language, status, metaTemplateId, reason = null }) {
   if (!name || !status) return;
   await db.query(
     `-- wa:template-status
@@ -1067,16 +1532,25 @@ async function applyTemplateStatus(companyId, { name, language, status, metaTemp
        last_status_at = NOW(), updated_at = NOW()`,
     [companyId, name, language || 'pt_BR', status, metaTemplateId || null]
   );
+  // Texto novo da lojista (tela do WhatsApp, 26/11/2026): aprovado vira o
+  // texto em uso e a decisão cai no sino. Nunca derruba o webhook.
+  try {
+    await require('./waAutomaticas/modelosStore').onTemplateStatus(companyId, { name, status, reason });
+  } catch (e) {
+    console.error('[waOutbox] decisão de modelo falhou:', e.message);
+  }
 }
 
 module.exports = {
   normalizePhone, touchInbound, touchOutboundHuman, windowOpen, getContact, decryptToken,
   isTokenError, markTokenInvalid, clearTokenInvalid, connectionState,
-  enqueue, enqueueHub, processBatch, simulate, applyStatusUpdate, applyTemplateStatus,
+  enqueue, enqueueHub, inserirReservando, processBatch,
+  bucketDoTemplate, liberarDedupeRecusada, garantirReservaNoDespacho, RECUSAS_DE_SALDO,
+  INDISPONIVEL_DEFINITIVO, RETRY_SALDO_MIN, RETRY_SALDO_MAX_VOLTAS, RETRY_SALDO_MAX_HORAS, voltasDeSaldo, simulate, applyStatusUpdate, applyTemplateStatus,
   windowOpenAt,
   // Guardas de custo (Fase 2) — expostas para o GET /whatsapp/preview e
   // para os testes de guarda.
-  dailyCap, perPhoneDailyCap, countToday, isTemplateApproved, loadPauseReason,
+  dailyCap, perPhoneDailyCap, countToday, isTemplateApproved, loadPauseReason, loadGuardaDaConexao, registrarOptOutSomente,
   markContactInvalid, markCompanyPaused, clearRegisteredFlag,
   TEST_DAILY_CAP,
   MAX_ATTEMPTS,

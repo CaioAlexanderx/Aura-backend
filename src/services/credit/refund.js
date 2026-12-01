@@ -25,6 +25,7 @@
 
 const creditLedger = require('../creditLedger');
 const ledger = require('./ledger');
+const { shrinkMergedCarne } = require('./shrinkMergedCarne');
 const pool = require('../../config/database');
 
 // 16/09/2026 (migration 343): sales.refund_abatement guarda o que a
@@ -69,7 +70,7 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
 
   // 1. Venda (group-aware: mesma empresa ou mesmo billing owner)
   const { rows: saleRows } = await client.query(
-    `SELECT s.id, s.company_id, s.customer_id, s.status
+    `SELECT s.id, s.company_id, s.customer_id, s.status, s.total_amount
        FROM sales s
        JOIN companies c ON c.id = $2
       WHERE s.id = $1
@@ -91,12 +92,20 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
   const saleCompanyId = sale.company_id;
   const customerId = sale.customer_id;
 
+  // Mesma trava por cliente da juncao e da renegociacao (ver cancelCreditSale).
+  if (customerId) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [saleCompanyId + ':' + customerId]);
+  }
+
   // 2. A venda e do crediario? (precisa do debit no ledger) + resolve account_id
+  //    INC-2026-11-17-03: o debito do credito da cliente usado na venda
+  //    ('credito_cliente') nao faz da venda uma venda no crediario.
   let accountId = null;
   try {
     const { rows: debitRows } = await client.query(
       `SELECT account_id FROM customer_credit_transactions
-        WHERE sale_id = $1 AND company_id = $2 AND type = 'debit' LIMIT 1`,
+        WHERE sale_id = $1 AND company_id = $2 AND type = 'debit'
+          AND payment_method IS DISTINCT FROM 'credito_cliente' LIMIT 1`,
       [saleId, saleCompanyId]
     );
     if (!debitRows.length) throw err(422, { error: 'Venda nao e do crediario (sem lancamento de credito)', code: 'NOT_A_CREDIT_SALE' });
@@ -106,7 +115,8 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
     if (e.code === '42703') {
       const { rows: debitRows } = await client.query(
         `SELECT id FROM customer_credit_transactions
-          WHERE sale_id = $1 AND company_id = $2 AND type = 'debit' LIMIT 1`,
+          WHERE sale_id = $1 AND company_id = $2 AND type = 'debit'
+          AND payment_method IS DISTINCT FROM 'credito_cliente' LIMIT 1`,
         [saleId, saleCompanyId]
       );
       if (!debitRows.length) throw err(422, { error: 'Venda nao e do crediario (sem lancamento de credito)', code: 'NOT_A_CREDIT_SALE' });
@@ -144,6 +154,18 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
   }
 
   // 4. Valida itens + calcula valor efetivo
+  //
+  // 17/11/2026 (INC-2026-11-17-03, aprovado pelo Caio): o desconto da VENDA
+  // (cupom, desconto manual no total) entra na devolucao, proporcional ao
+  // item. Antes o valor saia do total_price do item (liquido so do desconto
+  // do item) e a venda f1048a5a de R$ 139,95 (R$ 279,90 com 50% no total)
+  // foi devolvida por R$ 279,90. fator = total da venda / soma das linhas.
+  // Venda sem desconto no total: fator 1 e a conta e exatamente a de antes.
+  const somaDasLinhas = round2(saleItems.reduce((s, i) => s + (parseFloat(i.total_price) || 0), 0));
+  const totalDaVenda = round2(parseFloat(sale.total_amount) || 0);
+  const fator = (somaDasLinhas > 0 && totalDaVenda >= 0 && totalDaVenda < somaDasLinhas - 0.005)
+    ? totalDaVenda / somaDasLinhas
+    : 1;
   let refundValue = 0;
   const normalized = [];
   for (const it of items) {
@@ -162,8 +184,9 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
       });
     }
     // Preco efetivo unitario = total_price / quantity (ja liquido de item_discount).
-    const effectiveUnit = origQty > 0 ? round2(parseFloat(orig.total_price) / origQty) : parseFloat(orig.unit_price) || 0;
-    const lineValue = round2(effectiveUnit * qty);
+    const unitDaLinha = origQty > 0 ? round2(parseFloat(orig.total_price) / origQty) : parseFloat(orig.unit_price) || 0;
+    const effectiveUnit = fator === 1 ? unitDaLinha : round2(unitDaLinha * fator);
+    const lineValue = fator === 1 ? round2(effectiveUnit * qty) : round2(unitDaLinha * qty * fator);
     refundValue = round2(refundValue + lineValue);
     normalized.push({
       sale_item_id: it.sale_item_id,
@@ -174,6 +197,32 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
       line_value: lineValue,
       product_name_snapshot: orig.product_name_snapshot,
     });
+  }
+  let pagoForaDoCrediario = 0;
+  // 4.1. Teto (17/11/2026, aprovado pelo Caio): a devolucao nunca credita
+  //      mais que o debito da venda na ficha, descontado o que outras
+  //      devolucoes da mesma venda ja creditaram. O debito do credito da
+  //      cliente usado na venda ('credito_cliente') nao entra: nao e fiado.
+  {
+    const { rows: [lim] } = await client.query(
+      `SELECT COALESCE(SUM(amount) FILTER (WHERE type = 'debit' AND payment_method IS DISTINCT FROM 'credito_cliente'), 0) AS debito,
+              COALESCE(SUM(amount) FILTER (WHERE type = 'refund'), 0) AS devolvido
+         FROM customer_credit_transactions
+        WHERE sale_id = $1 AND company_id = $2`,
+      [saleId, saleCompanyId]
+    );
+    const debito = parseFloat(lim?.debito) || 0;
+    const teto = round2(Math.max(0, debito - (parseFloat(lim?.devolvido) || 0)));
+    if (refundValue > teto + 0.005) {
+      // 18/11 (conferencia da Celia): o que fica de fora do teto e o que foi
+      // pago fora do crediario (dinheiro, Pix, cartao na venda). A devolucao
+      // nao devolve esse valor nem vira credito: so avisa, na resposta, para
+      // a lojista devolver pela Troca. Teto por outra devolucao anterior nao
+      // conta (so a parte da venda que nao foi para o crediario).
+      const foraDoCrediario = round2(Math.max(0, totalDaVenda - debito));
+      pagoForaDoCrediario = round2(Math.min(refundValue - teto, foraDoCrediario));
+      refundValue = teto;
+    }
   }
   if (refundValue <= 0) throw err(400, { error: 'Valor de devolucao resultou em zero' });
 
@@ -302,6 +351,28 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
       rem = 0;
     }
   }
+  // 8.1. Carne JUNTADO ou RENEGOCIADO: o debito da venda esta num carne cujo
+  //      cronograma nao tem o sale_id dela, entao o abatimento acima nao achou
+  //      parcela. O que sobrou sai das parcelas abertas desse carne -- e nao
+  //      vira "credito gerado" (a divida nao era so razao). Carne normal: nao
+  //      ha parcela aberta sem venda na conta e nada muda.
+  let carneAjuste = null;
+  if (rem > 0.005 && accountId && customerId) {
+    carneAjuste = await shrinkMergedCarne(client, {
+      companyId: saleCompanyId, customerId, accountId, saleId, amount: rem,
+      kind: 'refund', refId: devolucaoSaleId, createdBy,
+    });
+    if (carneAjuste) {
+      for (const c of carneAjuste.installments) {
+        abated.push({ installment_id: c.id, number: c.number, action: c.action, amount: c.amount, new_amount_due: c.new_amount_due, carne_juntado: true });
+        abatementLog.installments.push({
+          id: c.id, prev_status: c.prev_status, prev_amount_due: c.prev_amount_due, prev_covered: c.prev_covered,
+          new_status: c.new_status, new_amount_due: c.new_amount_due,
+        });
+      }
+      rem = round2(rem - carneAjuste.shrunk);
+    }
+  }
   const creditGenerated = round2(Math.max(0, rem));
 
   // 9. Reduz best-effort o "A Receber" pendente da venda (Financeiro nao
@@ -376,6 +447,8 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
     credit_generated: creditGenerated,
     new_balance: newBalance,
     stock_restored: stockRestored,
+    // So aparece quando parte da venda foi paga fora do crediario.
+    ...(pagoForaDoCrediario > 0.005 ? { pago_fora_do_crediario: pagoForaDoCrediario } : {}),
   };
 }
 

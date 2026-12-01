@@ -48,7 +48,7 @@ const ID = {
   dono: uuid(),
   matriz: uuid(), filial: uuid(), fora: uuid(),
   simples: uuid(), grade: uuid(), daFilial: uuid(), ultimo: uuid(), deFora: uuid(),
-  promo: uuid(), perso: uuid(), inexistente: uuid(),
+  promo: uuid(), perso: uuid(), inexistente: uuid(), servico: uuid(),
   varP: uuid(), varM: uuid(), varUltima: uuid(),
   vendedora: uuid(), vendedoraDeFora: uuid(),
   cliente: uuid(), clienteDeFora: uuid(),
@@ -115,7 +115,7 @@ async function limpar() {
   await pool.query(`DELETE FROM users WHERE id = $1`, [ID.dono]).catch(() => {});
 }
 
-async function semear({ settings = {}, caixaAberto = false, liberado = false, comPedidos = false } = {}) {
+async function semear({ settings = {}, caixaAberto = false, creditoDaCliente = 0, liberado = false, comPedidos = false } = {}) {
   await limpar();
   const q = (sql, params) => pool.query(sql, params);
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture Venda Rapida')`,
@@ -136,6 +136,9 @@ async function semear({ settings = {}, caixaAberto = false, liberado = false, co
   await produto(ID.deFora, ID.fora, 'Produto de outra empresa', 9, 2, 9);
   await produto(ID.promo, ID.matriz, 'Vestido em promocao', 100, 40, 6);
   await produto(ID.perso, ID.matriz, 'Caneca personalizada', 35, 9, 4);
+  // INC-2026-11-18-02: servico (unit 'srv') nasce e fica com saldo 0.
+  await produto(ID.servico, ID.matriz, 'Instalacao', 80, 0, 0);
+  await q(`UPDATE products SET unit = 'srv' WHERE id = $1`, [ID.servico]);
   await q(`UPDATE products SET is_group_shared = true WHERE id = $1`, [ID.daFilial]);
   await q(`UPDATE products SET promo_price = 79.9, promo_starts_at = NOW() - INTERVAL '1 day',
              promo_ends_at = NOW() + INTERVAL '1 day' WHERE id = $1`, [ID.promo]);
@@ -169,6 +172,13 @@ async function semear({ settings = {}, caixaAberto = false, liberado = false, co
     [ID.comanda, ID.matriz, ID.simples]);
   await q(`INSERT INTO matcon_quotes (id, company_id, valid_until, customer_name, status) VALUES ($1, $2, CURRENT_DATE + 7, 'Cliente do Orcamento', 'open')`,
     [ID.orcamento, ID.matriz]);
+  // INC-2026-11-17-03: credito a favor da cliente (o que a troca grava com
+  // "Credito para"). So nos cenarios que pedem: os de antes semeiam o mesmo.
+  if (creditoDaCliente > 0) {
+    await q(`INSERT INTO customer_credit_transactions (company_id, customer_id, type, amount, payment_method, notes)
+             VALUES ($1, $2, 'payment', $3, 'crediario_credito', 'Credito de troca (fixture)')`,
+      [ID.matriz, ID.cliente, creditoDaCliente]);
+  }
   if (caixaAberto) {
     await q(`INSERT INTO caixa_sessoes (id, company_id, opened_by, troco_inicial, status) VALUES ($1, $2, $3, 50, 'aberta')`,
       [ID.sessao, ID.matriz, ID.dono]);
@@ -352,6 +362,10 @@ const CENARIOS = [
       payment_method: 'dinheiro',
     } },
 
+  // INC-2026-11-18-02: servico com saldo 0 e "vender sem estoque" desligado.
+  { nome: 'servico com saldo zero, sem a chave: entra, sem baixa nem movimento do servico', status: 201,
+    body: { items: [item(ID.servico, 1, 80), item(ID.simples, 1, 10)], payment_method: 'pix' } },
+
   { nome: 'venda retroativa (sale_date): nao confere o estoque', status: 201,
     body: { items: [item(ID.ultimo, 5, 30), item(ID.simples, 1, 10)], payment_method: 'cartao', sale_date: '2026-10-05' } },
 
@@ -445,7 +459,32 @@ const CENARIOS = [
   { nome: 'venda de valor zero (desconto de 100%)', status: 201,
     body: { items: [item(ID.simples, 1, 10)], payment_method: 'pix', discount_type: 'percent', discount_value: 100 } },
 
+  // INC-2026-11-17-03: credito da cliente abatido na venda.
+  { nome: 'credito da cliente + PIX, com caixa aberto e taxa da maquininha', status: 201,
+    settings: { caixa_enabled: true, ...TAXA }, caixaAberto: true, creditoDaCliente: 50,
+    body: {
+      items: [item(ID.simples, 3, 10), item(ID.grade, 1, 25, { variant_id: ID.varP })], customer_id: ID.cliente,
+      payment_method: 'pix', payments: [{ method: 'credito_cliente', value: 20 }, { method: 'pix', value: 35 }],
+    } },
+  { nome: 'venda inteira no credito da cliente', status: 201, creditoDaCliente: 50,
+    body: { items: [item(ID.simples, 4, 10)], customer_id: ID.cliente, payment_method: 'credito_cliente' } },
+  { nome: 'credito da cliente + crediario parcelado', status: 201, creditoDaCliente: 50,
+    body: {
+      items: [item(ID.simples, 3, 10), item(ID.ultimo, 1, 30)], customer_id: ID.cliente, installments: 2,
+      payment_method: 'crediario', payments: [{ method: 'credito_cliente', value: 50 }, { method: 'crediario', value: 10 }],
+    } },
+
   // ── Recusas: mesma mensagem, mesmo codigo, nada gravado ──
+  { nome: 'recusa: credito da cliente maior que o saldo', status: 422, creditoDaCliente: 50,
+    body: { items: [item(ID.simples, 6, 10)], customer_id: ID.cliente, payment_method: 'credito_cliente' } },
+  // J (17/11): crediario com credito de troca sobrando e recusado ate usar o credito.
+  { nome: 'recusa: crediario com credito da cliente sobrando', status: 422, creditoDaCliente: 50,
+    body: { items: [item(ID.simples, 3, 10)], customer_id: ID.cliente, payment_method: 'crediario' } },
+  { nome: 'recusa: credito da cliente com pagamentos que nao fecham', status: 422, creditoDaCliente: 50,
+    body: {
+      items: [item(ID.simples, 3, 10)], customer_id: ID.cliente,
+      payment_method: 'pix', payments: [{ method: 'credito_cliente', value: 10 }, { method: 'pix', value: 30 }],
+    } },
   { nome: 'recusa: crediario de cliente com credito bloqueado (422, nada gravado)', status: 422,
     body: { items: [item(ID.simples, 1, 10)], payment_method: 'crediario', customer_id: ID.clienteBloqueada } },
   { nome: 'recusa: comanda que nao existe (a venda inteira volta)', statusDeCada: null, status: 404,
@@ -624,6 +663,28 @@ const contar = async (tabela, onde = 'company_id = ANY($1)') =>
 const saldo = async (tabela, id) =>
   Number((await pool.query(`SELECT stock_qty FROM ${tabela} WHERE id = $1`, [id])).rows[0].stock_qty);
 
+// INC-2026-11-18-02: servico (unit 'srv') nunca e barrado nem baixado por saldo.
+describe('servico nao tem saldo (os dois caminhos)', () => {
+  test.each(['fila', 'rapido'])('%s: entra com saldo zero, sem baixa nem stock_movements do servico', async (caminho) => {
+    const c = CENARIOS.find((x) => x.nome.startsWith('servico com saldo zero'));
+    const r = await rodar(c, caminho);
+    expect(r.respostas[0].status).toBe(201);
+    expect(await saldo('products', ID.servico)).toBe(0);
+    expect(await saldo('products', ID.simples)).toBe(19);
+    expect(await contar('stock_movements', `company_id = ANY($1) AND product_id = '${ID.servico}'`)).toBe(0);
+    expect(await contar('stock_movements', `company_id = ANY($1) AND product_id = '${ID.simples}'`)).toBe(1);
+    expect(await contar('sale_items', `${FILHAS[0][1]} AND product_id = '${ID.servico}'`)).toBe(1);
+  });
+
+  test('produto comum com saldo zero, sem a chave, segue 409 (os dois caminhos)', async () => {
+    for (const caminho of ['fila', 'rapido']) {
+      const r = await rodar({ body: { items: [item(ID.servico, 1, 80), item(ID.grade, 1, 25, { variant_id: ID.varM })], payment_method: 'pix' } }, caminho);
+      expect(r.respostas[0].status).toBe(409);
+      expect(await contar('sales')).toBe(0);
+    }
+  });
+});
+
 describe('concorrencia: vendas simultaneas do ultimo item (caminho novo)', () => {
   beforeEach(() => usarCaminho('rapido'));
 
@@ -754,7 +815,8 @@ describe('caminho novo: abertura da transacao em um envio', () => {
     ['3 itens, vendedora e cliente', 7],
     ['o mesmo produto e a mesma variante em duas linhas', 6],
     ['caixa aberto, 3 formas de pagamento', 8],
-    ['crediario em 3 parcelas', 21],
+    // J (17/11): +1 ida so na venda no crediario (o credito da cliente que sobra).
+    ['crediario em 3 parcelas', 22],
   ])('%s: no maximo %i idas', async (nome, teto) => {
     const r = await rodar(cenario(nome), 'rapido');
     expect(r.respostas[0].status).toBe(201);

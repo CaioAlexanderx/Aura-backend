@@ -270,7 +270,7 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
   // (uma via sale_payments por método, outra via total_outros).
   const { rows: txRows } = await pool.query(
     `SELECT COALESCE(SUM(amount), 0)::numeric(12,2) AS total
-     FROM transactions
+     FROM transactions t
      WHERE company_id = $1
        AND type = 'income'
        AND status = 'confirmed'
@@ -282,7 +282,19 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
            idempotency_key NOT LIKE 'pdv-sale-%'
            AND idempotency_key NOT LIKE 'pdv-troca-%'
            AND idempotency_key NOT LIKE 'pdv-credit-receivable-%'
-           AND idempotency_key NOT LIKE 'pedido-sinal-%'
+           -- B4b: so o sinal do pedido do BALCAO sai daqui (entra na forma,
+           -- abaixo). O sinal do orcamento dos Personalizados usa a mesma
+           -- chave (p-185) e nao tem movimento de caixa: continua em outras
+           -- entradas, senao o sinal em dinheiro sumiria do fechamento.
+           AND NOT (
+             idempotency_key LIKE 'pedido-sinal-%'
+             AND EXISTS (
+               SELECT 1 FROM digital_orders o
+                WHERE o.company_id = t.company_id
+                  AND o.origem = 'balcao'
+                  AND t.idempotency_key = 'pedido-sinal-' || o.id::text
+             )
+           )
          )
        )`,
     [companyId, openedAt, until]
@@ -305,6 +317,8 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
         WHERE cct.company_id = $1
           AND cct.type = 'debit'
           AND cct.sale_id IS NOT NULL
+          -- INC-2026-11-17-03: credito da cliente usado na venda nao e fiado.
+          AND cct.payment_method IS DISTINCT FROM 'credito_cliente'
           AND cct.created_at >= $2
           AND cct.created_at < $3
           AND COALESCE(s.status, 'active') <> 'cancelled'`,
@@ -460,6 +474,8 @@ async function calcularSinaisDoPedido(companyId, sessaoId, openedAt, until) {
            ON t.idempotency_key = 'pedido-sinal-' || sp.order_id::text
           AND sp.company_id = t.company_id
           AND sp.kind = 'deposit' AND sp.status = 'paid'
+         JOIN digital_orders o
+           ON o.id = sp.order_id AND o.company_id = t.company_id AND o.origem = 'balcao'
         WHERE t.company_id = $1
           AND t.type = 'income'
           AND t.status = 'confirmed'
@@ -777,6 +793,54 @@ async function listarTrocasDaSessao(companyId, sessaoId) {
   }
 }
 
+// ── Vendas com outra data (01/12/2026) ─────────────────────────────────────
+// A venda lançada hoje com data anterior entra no caixa aberto (dinheiro de
+// hoje) e, na DRE e em Vendas, no dia da venda. Os dois estão certos; o
+// fechamento só passa a dizer quanto é, para a conta com a DRE bater. Nenhum
+// total muda. Fora do snapshot, como as trocas.
+//
+// "Outra data" = due_date da receita da venda (a data que a DRE usa) diferente
+// do dia em que ela foi lançada e do dia em que o caixa abriu (caixa aberto
+// por mais de um dia). A receita ter nascido dentro da sessão e o
+// teto em t.amount deixam de fora o recebimento de crediário de venda antiga,
+// que também grava sale_payments na venda original.
+async function listarVendasDeOutraData(companyId, sessaoId, openedAt, closedAt) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT v.dia, COUNT(*)::int AS quantidade, SUM(v.valor)::numeric(12,2) AS total
+         FROM (
+           SELECT to_char(t.due_date, 'YYYY-MM-DD') AS dia,
+                  LEAST(SUM(sp.amount), t.amount) AS valor
+             FROM sale_payments sp
+             JOIN sales s ON s.id = sp.sale_id
+             JOIN transactions t
+               ON t.company_id = sp.company_id
+              AND t.idempotency_key = 'pdv-sale-' || s.id::text
+            WHERE sp.company_id = $1
+              AND sp.sessao_id = $2
+              AND COALESCE(s.status, 'completed') <> 'cancelled'
+              AND COALESCE(s.type, 'sale') <> 'troca'
+              AND t.type = 'income'
+              AND t.status = 'confirmed'
+              AND t.created_at >= $3::timestamptz
+              AND t.created_at < $4::timestamptz
+              AND t.due_date <> (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date
+              AND t.due_date <> ($3::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date
+            GROUP BY t.id, t.due_date, t.amount
+         ) v
+        WHERE v.valor > 0
+        GROUP BY v.dia
+        ORDER BY v.dia`,
+      [companyId, sessaoId, openedAt, closedAt || new Date()]
+    );
+    return rows.map((r) => ({ data: r.dia, quantidade: r.quantidade, total: r2(r.total) }));
+  } catch (err) {
+    // Informativo: nunca derruba o fechamento já gravado nem o detalhe.
+    console.error('[caixa] vendas de outra data:', err.message);
+    return [];
+  }
+}
+
 // ── Operações públicas ────────────────────────────────────────────────────
 
 /**
@@ -863,6 +927,8 @@ async function getStatus(companyId) {
  *   - closed_at (timestamp de fechamento)
  *   - trocas / trocas_resumo (16/11/2026): trocas e devoluções da sessão,
  *     vazio quando não houve. Fora do snapshot.
+ *   - vendas_outras_datas (01/12/2026): o que entrou nesta sessão de vendas
+ *     com outra data, por dia. Só informa, fora do snapshot.
  */
 async function fechar(companyId, userId, dinheiroContado, observacao = null) {
   await assertCaixaEnabled(companyId);
@@ -950,6 +1016,9 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
   // explicarem a diferença entre Vendas e Entradas. Best-effort, como as
   // métricas: nunca derruba o fechamento já gravado.
   const { trocas, trocas_resumo } = await listarTrocasDaSessao(companyId, sessao.id);
+  const vendas_outras_datas = await listarVendasDeOutraData(
+    companyId, sessao.id, sessao.opened_at, closedAt
+  );
 
   // Placar do dia no WhatsApp do dono (13/10/2026). Fire-and-forget: o
   // fechamento ja esta gravado e a resposta nao espera a fila. Desligado por
@@ -974,6 +1043,7 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
     total_suprimentos: mov.suprimentos,
     trocas,
     trocas_resumo,
+    vendas_outras_datas,
     // B4b: só quando a sessão teve sinal de pedido (já somado nas formas).
     ...(totais.sinais_pedido ? { sinais_pedido: totais.sinais_pedido } : {}),
   };
@@ -1176,12 +1246,46 @@ async function getSessao(companyId, sessaoId) {
   if (!rows.length) throw new AppError('Sessão não encontrada', 404);
   // 30/10/2026 (422): as movimentações da sessão, para o detalhe e o PDF.
   const movimentos = await listarMovimentosDaSessao(rows[0].id);
+  const relatorio = await relatorioDaSessaoFechada(companyId, rows[0]);
   // B4b: os sinais de pedido da sessão (já somados nas formas do snapshot).
   // Só aparece quando houve: a sessão sem pedido responde como antes.
   const sinais = await calcularSinaisDoPedido(
     companyId, rows[0].id, rows[0].opened_at, rows[0].closed_at || new Date()
   );
-  return { ...rows[0], movimentos, ...(sinais ? { sinais_pedido: sinais } : {}) };
+  return { ...rows[0], movimentos, ...relatorio, ...(sinais ? { sinais_pedido: sinais } : {}) };
+}
+
+/**
+ * 23/11/2026 (reimpressão do fechamento, pedido do Caio): os campos do
+ * relatório que o /fechar devolve e que não ficam no snapshot
+ * caixa_fechamentos (métricas, devoluções, trocas). Recalculados com as
+ * MESMAS funções e a MESMA janela (abertura → fechamento), para o
+ * relatório reimpresso sair igual ao do dia. Só para sessão fechada;
+ * best-effort como no fechar(): nunca derruba o detalhe. Se uma venda da
+ * janela foi cancelada depois, o número acompanha (é a mesma conta de hoje).
+ */
+async function relatorioDaSessaoFechada(companyId, sessao) {
+  if (!sessao || sessao.status !== 'fechada' || !sessao.closed_at) return {};
+  const sessao_label = '#' + String(sessao.id).replace(/-/g, '').slice(0, 5).toUpperCase();
+  const [metricas, trocas, devolucoes, vendasOutrasDatas] = await Promise.all([
+    calcularMetricas(companyId, sessao.id, sessao.opened_at, sessao.closed_at),
+    listarTrocasDaSessao(companyId, sessao.id),
+    calcularTotais(companyId, sessao.id, sessao.opened_at, sessao.closed_at)
+      .then((t) => t.devolucoes)
+      .catch(() => null),
+    listarVendasDeOutraData(companyId, sessao.id, sessao.opened_at, sessao.closed_at),
+  ]);
+  const out = {
+    sessao_label,
+    sales_count: metricas.sales_count,
+    new_customers_count: metricas.new_customers_count,
+    total_vendas: metricas.total_vendas,
+    trocas: trocas.trocas,
+    trocas_resumo: trocas.trocas_resumo,
+    vendas_outras_datas: vendasOutrasDatas,
+  };
+  if (devolucoes != null) out.total_devolucoes = devolucoes;
+  return out;
 }
 
 module.exports = {

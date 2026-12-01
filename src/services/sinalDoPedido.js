@@ -42,6 +42,13 @@
 //
 // Multi-CNPJ: tudo na company_id da loja do pedido (a do :id, conferida pelo
 // requireCompanyAccess; o pedido e lido com company_id = $loja).
+//
+// p-185 (25/11/2026): o pedido de ORCAMENTO do Studio usa o mesmo caminho
+// (services/financeiroDoOrcamento.js): a conta pelo valor cheio na aprovacao,
+// o sinal pela mesma entrada, e o SALDO, que ali nao passa pelo Caixa, como
+// a entrada 'confirmed' "Saldo de pedido" (chave pedido-saldo-<marco>), que
+// abate a conta e a quita quando nada falta. Os passos 2 a 5 do sinal viraram lancarEntradaEBaixar, sem
+// mudar o SQL nem a ordem do sinal do balcao.
 // ============================================================
 'use strict';
 
@@ -52,6 +59,17 @@ const CATEGORIA_SINAL = 'Sinal de pedido';
 const CHAVE_A_RECEBER = (orderId) => `pedido-areceber-${orderId}`;
 const CHAVE_SINAL = (orderId) => `pedido-sinal-${orderId}`;
 const CHAVE_TAXA_SINAL = (orderId) => `pedido-sinal-taxa-${orderId}`;
+// p-185 (25/11/2026): o saldo do pedido de orcamento do Studio, recebido fora
+// do Caixa ("Registrar Pix recebido"). Mesmo formato do sinal, mas a chave e
+// a do MARCO de saldo (pedido-saldo-<marco>): o saldo pode vir em partes.
+const CATEGORIA_SALDO = 'Saldo de pedido';
+const CHAVE_SALDO = (orderId) => `pedido-saldo-${orderId}`;
+const CHAVE_TAXA_SALDO = (orderId) => `pedido-saldo-taxa-${orderId}`;
+
+const TIPOS = {
+  sinal: { rotulo: 'Sinal', categoria: CATEGORIA_SINAL, chave: CHAVE_SINAL, chaveTaxa: CHAVE_TAXA_SINAL },
+  saldo: { rotulo: 'Saldo', categoria: CATEGORIA_SALDO, chave: CHAVE_SALDO, chaveTaxa: CHAVE_TAXA_SALDO },
+};
 
 const ABERTOS = ['confirmed', 'preparing', 'ready'];
 const SP_DATE_NOW = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
@@ -178,6 +196,73 @@ function apresentarSinal(sp) {
 }
 
 /**
+ * Baixa da conta a receber do pedido pelo que ja foi pago (`pago`, a soma).
+ * A conta cai para o que falta (amount = falta; original_amount = valor
+ * cheio). Nada faltando: 'cancelled' com a nota (amount nao pode ser 0).
+ * Pedido sem conta (guardado antes do B4a, ou orcamento aprovado antes do
+ * p-185) ganha a conta agora, pelo valor cheio, e baixa em seguida.
+ */
+async function baixarContaAReceber(client, { companyId, pedido, itens, userId, pago, nota }) {
+  const total = round2(pedido.total);
+  await criarContaAReceber(client, { companyId, pedido, itens, userId });
+  const falta = round2(total - round2(pago));
+  if (falta > 0) {
+    await client.query(
+      `UPDATE transactions
+          SET amount = $1, original_amount = $2, updated_at = NOW()
+        WHERE idempotency_key = $3 AND company_id = $4 AND status = 'pending'`,
+      [falta, total, CHAVE_A_RECEBER(pedido.id), companyId]
+    );
+  } else {
+    await client.query(
+      `UPDATE transactions
+          SET status = 'cancelled',
+              notes = CASE WHEN COALESCE(notes, '') = '' THEN $1 ELSE notes || ' · ' || $1 END,
+              updated_at = NOW()
+        WHERE idempotency_key = $2 AND company_id = $3 AND status = 'pending'`,
+      [nota, CHAVE_A_RECEBER(pedido.id), companyId]
+    );
+  }
+  return Math.max(falta, 0);
+}
+
+/**
+ * Abate `valor` da conta a receber pendente do pedido (p-185, orcamento).
+ * A conta diz o que falta: amount cai para amount - valor e original_amount
+ * guarda com quanto ela nasceu. Nada faltando: 'cancelled' com a nota.
+ * Sem conta pendente: nada (devolve null). Dentro da transacao de quem chama,
+ * com o pedido ja travado.
+ */
+async function abaterContaAReceber(client, { companyId, orderId, valor, nota }) {
+  const { rows: [c] } = await client.query(
+    `SELECT id, amount FROM transactions
+      WHERE idempotency_key = $1 AND company_id = $2 AND status = 'pending'
+      FOR UPDATE`,
+    [CHAVE_A_RECEBER(orderId), companyId]
+  );
+  if (!c) return null;
+  const falta = round2(Number(c.amount) - round2(valor));
+  if (falta > 0) {
+    await client.query(
+      `UPDATE transactions
+          SET amount = $1, original_amount = COALESCE(original_amount, $2), updated_at = NOW()
+        WHERE id = $3 AND company_id = $4`,
+      [falta, round2(c.amount), c.id, companyId]
+    );
+  } else {
+    await client.query(
+      `UPDATE transactions
+          SET status = 'cancelled',
+              notes = CASE WHEN COALESCE(notes, '') = '' THEN $1 ELSE notes || ' · ' || $1 END,
+              updated_at = NOW()
+        WHERE id = $2 AND company_id = $3`,
+      [nota, c.id, companyId]
+    );
+  }
+  return Math.max(falta, 0);
+}
+
+/**
  * B4b: a sessao de caixa que recebe o sinal em dinheiro. A MESMA regra da
  * venda (routes/pdv.js): a sessao aberta da loja recebe o dinheiro mesmo com
  * a chave caixa_enabled desligada (a venda grava sale_payments.sessao_id
@@ -213,7 +298,6 @@ async function registrarSinal(client, { companyId, pedido, itens, valor, forma, 
   }
   const f = FORMAS[forma];
   if (!f) throw erro(422, 'Forma do sinal inválida.', 'PEDIDO_SINAL_FORMA');
-  const resumo = resumoDosItens(itens);
 
   // 0. B4b: sinal em dinheiro com o caixa ligado exige caixa aberto (409 da
   //    venda), antes de gravar qualquer coisa.
@@ -234,16 +318,17 @@ async function registrarSinal(client, { companyId, pedido, itens, valor, forma, 
     [companyId, pedido.id, v, f.method, forma, chave || null]
   );
 
-  // 2. A entrada do dinheiro, sem venda.
-  const descricao = `Sinal do pedido ${pedido.order_number}${resumo ? ` - ${resumo}` : ''} (${f.rotulo})`.slice(0, 500);
-  await client.query(
-    `INSERT INTO transactions
-       (company_id, type, status, amount, description, category, due_date, paid_at, created_by, idempotency_key)
-     VALUES ($1, 'income', 'confirmed', $2, $3, '${CATEGORIA_SINAL}', ${SP_DATE_NOW}, NOW(), $4, $5)`,
-    [companyId, v, descricao, userId || null, CHAVE_SINAL(pedido.id)]
-  );
+  // 2. A entrada do dinheiro, sem venda. 3. Baixa parcial da conta a
+  //    receber (sinal igual ao total quita: 'cancelled', com nota). 4. O
+  //    pedido sabe que o sinal foi pago. 5. Taxa da maquininha. A mesma
+  //    ordem e o mesmo SQL de antes: o p-185 so tirou os passos para uma
+  //    funcao, para o orcamento lancar pelo mesmo caminho.
+  const taxa = await lancarEntradaEBaixar(client, {
+    companyId, pedido, itens, valor: v, forma, userId, tipo: 'sinal',
+    pago: v, nota: 'Quitada pelo sinal do pedido',
+  });
 
-  // 2b. B4b: o dinheiro do sinal entra na gaveta da sessao aberta.
+  // 6. B4b: o dinheiro do sinal entra na gaveta da sessao aberta.
   if (sessaoId) {
     await client.query(
       `INSERT INTO caixa_movimentos (company_id, sessao_id, tipo, valor, motivo, created_by)
@@ -251,48 +336,65 @@ async function registrarSinal(client, { companyId, pedido, itens, valor, forma, 
       [companyId, sessaoId, v, `Sinal do pedido ${pedido.order_number}`.slice(0, 200), userId || null]
     );
   }
-
-  // 3. Baixa parcial da conta a receber. Pedido guardado antes deste card
-  //    (sem conta) ganha a conta agora, pelo valor cheio, e baixa em seguida.
-  await criarContaAReceber(client, { companyId, pedido, itens, userId });
   const saldo = round2(total - v);
-  if (saldo > 0) {
+  return { valor: v, forma, saldo, taxa, pago_em: marco ? marco.paid_at : null, movimento_caixa: !!sessaoId };
+}
+
+/**
+ * Passos 2 a 5 do sinal, na ordem de sempre: a entrada 'confirmed' do
+ * dinheiro (sem venda), a baixa da conta a receber, deposit_paid (so no
+ * sinal) e a taxa da maquininha pela regra da venda (D-S1). Dentro da
+ * transacao de quem chama, com o pedido ja travado. Usado pelo sinal do
+ * balcao e pelos marcos do orcamento (services/financeiroDoOrcamento.js).
+ *   tipo 'sinal': "Sinal de pedido", chave pedido-sinal-<pedido>
+ *   tipo 'saldo': "Saldo de pedido", chave pedido-saldo-<chaveId> (p-185: o
+ *                 saldo do orcamento nao passa pelo Caixa)
+ * A chave e unica em transactions: a mesma entrada nao entra duas vezes.
+ * `pago` = soma ja paga contando esta; `nota` = a da conta quitada.
+ * `abater` (orcamento, p-185): em vez de recalcular pelo total, abate `valor`
+ * do que a conta diz que falta (abaterContaAReceber); a conta ja existe.
+ * `chaveId`: o id da chave da entrada e da taxa (padrao: o pedido). O saldo
+ * do orcamento usa o id do MARCO (pedido-saldo-<marco>): mais de um marco de
+ * saldo por pedido, cada um com a sua entrada.
+ * `semTaxa`: o Pix que caiu direto na chave da loja ("Registrar Pix
+ * recebido", decisao do Caio 25/11) nao passa pela maquininha.
+ * Devolve a taxa (ou null).
+ */
+async function lancarEntradaEBaixar(client, {
+  companyId, pedido, itens, valor, forma, userId, tipo, pago, nota, semTaxa = false, abater = false, chaveId,
+}) {
+  const v = round2(valor);
+  const t = TIPOS[tipo];
+  const idDaChave = chaveId || pedido.id;
+  const f = FORMAS[forma];
+  const resumo = resumoDosItens(itens);
+  const descricao = `${t.rotulo} do pedido ${pedido.order_number}${resumo ? ` - ${resumo}` : ''} (${f.rotulo})`.slice(0, 500);
+  await client.query(
+    `INSERT INTO transactions
+       (company_id, type, status, amount, description, category, due_date, paid_at, created_by, idempotency_key)
+     VALUES ($1, 'income', 'confirmed', $2, $3, '${t.categoria}', ${SP_DATE_NOW}, NOW(), $4, $5)`,
+    [companyId, v, descricao, userId || null, t.chave(idDaChave)]
+  );
+  if (abater) await abaterContaAReceber(client, { companyId, orderId: pedido.id, valor: v, nota });
+  else await baixarContaAReceber(client, { companyId, pedido, itens, userId, pago, nota });
+  if (tipo === 'sinal') {
     await client.query(
-      `UPDATE transactions
-          SET amount = $1, original_amount = $2, updated_at = NOW()
-        WHERE idempotency_key = $3 AND company_id = $4 AND status = 'pending'`,
-      [saldo, total, CHAVE_A_RECEBER(pedido.id), companyId]
-    );
-  } else {
-    await client.query(
-      `UPDATE transactions
-          SET status = 'cancelled',
-              notes = CASE WHEN COALESCE(notes, '') = '' THEN $1 ELSE notes || ' · ' || $1 END,
-              updated_at = NOW()
-        WHERE idempotency_key = $2 AND company_id = $3 AND status = 'pending'`,
-      ['Quitada pelo sinal do pedido', CHAVE_A_RECEBER(pedido.id), companyId]
+      `UPDATE digital_orders SET deposit_paid = TRUE, updated_at = NOW() WHERE id = $1 AND company_id = $2`,
+      [pedido.id, companyId]
     );
   }
-
-  // 4. O pedido sabe que o sinal foi pago.
-  await client.query(
-    `UPDATE digital_orders SET deposit_paid = TRUE, updated_at = NOW() WHERE id = $1 AND company_id = $2`,
-    [pedido.id, companyId]
-  );
-
-  // 5. Taxa da maquininha (D-S1): mesma regra e mesmas aliquotas da venda.
   let taxa = null;
-  if (f.taxa) {
+  if (f.taxa && !semTaxa) {
     taxa = await insertCardFeeExpense(client, {
       companyId,
       saleId: null,
-      chave: CHAVE_TAXA_SINAL(pedido.id),
+      chave: t.chaveTaxa(idDaChave),
       cardBase: { [f.taxa]: v },
       createdBy: userId || null,
-      itemsSummary: `Sinal do pedido ${pedido.order_number}`,
+      itemsSummary: `${t.rotulo} do pedido ${pedido.order_number}`,
     });
   }
-  return { valor: v, forma, saldo, taxa, pago_em: marco ? marco.paid_at : null, movimento_caixa: !!sessaoId };
+  return taxa;
 }
 
 /**
@@ -377,11 +479,17 @@ module.exports = {
   CHAVE_A_RECEBER,
   CHAVE_SINAL,
   CHAVE_TAXA_SINAL,
+  CATEGORIA_SALDO,
+  CHAVE_SALDO,
+  CHAVE_TAXA_SALDO,
   FORMAS,
   lerForma,
   lerSinal,
   criarContaAReceber,
   registrarSinal,
+  lancarEntradaEBaixar,
+  baixarContaAReceber,
+  abaterContaAReceber,
   receberSinal,
   lerSinalPago,
   apresentarSinal,

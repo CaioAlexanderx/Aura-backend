@@ -27,7 +27,10 @@
 //   - GET /delivery/:saleId?format=80|58|a4[&autoprint=1]: o papel sozinho.
 //   Endereco: o retrato da venda (sales.delivery_address, migration 435) e,
 //   na venda sem retrato, o cadastro atual do cliente.
+// 25/11/2026 (C8): GET /print/condicional/:cid (bobina 80 mm) e /a4 — comprovante
+//   da venda condicional (utils/buildCondicionalHtml.js).
 // ============================================================
+const creditoDaCliente = require('../services/creditoDaCliente');
 const express = require('express');
 const router  = express.Router({ mergeParams: true });
 const db      = require('../config/database');
@@ -35,18 +38,27 @@ const { requireAuth } = require('../middleware/auth');
 const nuvemfiscal = require('../services/nuvemfiscal');
 const { buildStaticBrCode, validatePixKey } = require('../services/staticPixService');
 const { autoPrintScript } = require('../utils/autoPrintScript');
+const { nomeDaLoja } = require('../utils/nomeDaLoja');
 // 16/09/2026: cliente de outra loja do mesmo dono tambem vale (utils/customerScope.js).
 const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/customerScope');
 const { qrInlineSvg } = require('../utils/qrInline');
 const { buildServiceOrderHtml } = require('../utils/buildServiceOrderHtml');
+// p-206 (23/11/2026): folha A4 da OS de otica, duas vias iguais.
+const { buildOticaOsHtml } = require('../utils/buildOticaOsHtml');
 // 14/11/2026: nome da cor da variante no cupom (CP2a da revisao de cores).
 const { rotuloDaVariante } = require('../services/nomeDaCor');
+const condicionalService = require('../services/condicional');
+const { buildCondicionalHtml } = require('../utils/buildCondicionalHtml');
 const { buildWarrantyHtml } = require('../utils/buildWarrantyHtml');
 const { buildCarneA4Html, classifyInstallments } = require('../utils/buildCarneA4Html');
+const { buildCarne58Html } = require('../utils/buildCarne58Html');
 const { purchasesByGroup, NO_ACCOUNT_KEY } = require('../services/credit/carnePurchases');
 const {
   dadosDoPapel, blocoDaBobina, comPapelDeEntrega, documentoDoPapel, temEnderecoNoPapel,
 } = require('../utils/buildDeliverySlipHtml');
+
+// E5 (29/11/2026): QR do WhatsApp no cupom e no carne, so com ?wa_qr=1 (services/waQrPapeis.js).
+const waQr = require('../services/waQrPapeis');
 
 const NUVEM_URL = process.env.NUVEM_FISCAL_URL || 'https://api.sandbox.nuvemfiscal.com.br';
 
@@ -89,8 +101,26 @@ function receiptLogoUrl(raw) {
   }
 }
 
-function receiptHTML({ company, sale, items, payments, installments = [], options = {} }) {
-  const { autoprint = false, width80 = true } = options;
+// 19/11/2026 (INC-2026-11-19-01): troca com credito na ficha. A troca so de
+// credito (sem item novo) saia com TOTAL R$ 0,00 e nada do credito. Agora,
+// depois dos totais, as duas linhas aprovadas pelo Caio (texto exato):
+//   Crédito da troca: R$ 54,90   (o que esta troca lancou na ficha)
+//   Saldo para usar: R$ 54,90    (saldo a favor da cliente na loja, agora)
+// Sem credito (venda comum, troca com diferenca paga ou devolvida de outra
+// forma) o bloco e vazio e o HTML e o de sempre, byte a byte
+// (__tests__/trocaValorPago.cupom.test.js).
+function _reais(v) { return `R$ ${fmt(v).replace('.', ',')}`; }
+
+function trocaCreditoHTML(trocaCredito) {
+  if (!trocaCredito || !(parseFloat(trocaCredito.valor) > 0)) return '';
+  return `
+  <div class="divider"></div>
+  <div class="bold">Crédito da troca: ${_reais(trocaCredito.valor)}</div>
+  <div>Saldo para usar: ${_reais(trocaCredito.saldo)}</div>`;
+}
+
+function receiptHTML({ company, sale, items, payments, installments = [], trocaCredito = null, options = {} }) {
+  const { autoprint = false, width80 = true, waQr: waQrHtml = '' } = options;
   const date = new Date(sale.created_at).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 
   const itemsHTML = items.map(i => {
@@ -176,7 +206,7 @@ function receiptHTML({ company, sale, items, payments, installments = [], option
     ? `<div class="head-logo">
     <div class="head-logo-img"><img src="${esc(logoUrl)}" alt=""></div>
     <div class="head-logo-txt">
-      <div class="company-name">${company.trade_name || company.legal_name}</div>
+      <div class="company-name">${nomeDaLoja(company)}</div>
       ${cnpjLine}
       ${phoneLine}
       ${streetLine}
@@ -184,7 +214,7 @@ function receiptHTML({ company, sale, items, payments, installments = [], option
     </div>
   </div>`
     : `<div class="center">
-    <div class="company-name">${company.trade_name || company.legal_name}</div>
+    <div class="company-name">${nomeDaLoja(company)}</div>
     ${cnpjLine}
     ${phoneLine}
     ${streetLine}
@@ -195,7 +225,7 @@ function receiptHTML({ company, sale, items, payments, installments = [], option
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
-  <title>Cupom - ${company.trade_name || company.legal_name}</title>
+  <title>Cupom - ${nomeDaLoja(company)}</title>
   <style>
     @page { margin: 4mm 5mm; size: ${width80 ? '80mm' : 'A4'} auto; }
     * { margin:0; padding:0; box-sizing:border-box; }
@@ -244,12 +274,12 @@ function receiptHTML({ company, sale, items, payments, installments = [], option
     <tr class="total-row"><td>TOTAL</td><td style="text-align:right">R$${fmt(sale.total_amount)}</td></tr>
     ${paymentsHTML}
     ${change ? `<tr><td>Troco</td><td style="text-align:right">R$${change}</td></tr>` : ''}
-  </table>
+  </table>${trocaCreditoHTML(trocaCredito)}
   ${pixSection}
   ${installmentsHTML}
   <div class="divider"></div>
   ${sale.notes ? `<div style="font-size:10px">Obs: ${sale.notes}</div><div class="divider"></div>` : ''}
-  <div class="footer">Obrigado pela preferencia!<br>${company.trade_name || company.legal_name}<br><small>Powered by Aura. - getaura.com.br</small></div>
+  <div class="footer">Obrigado pela preferencia!<br>${nomeDaLoja(company)}<br><small>Powered by Aura. - getaura.com.br</small></div>${waQrHtml}
   <br><button onclick="window.print()" style="width:100%;padding:8px;margin-top:8px;cursor:pointer">Imprimir</button>
   ${autoprint ? (logoUrl ? autoPrintScript({ bailMs: 2000 }) : autoPrintScript()) : ''}
 </body>
@@ -260,7 +290,9 @@ function _payLabel(method) {
   const m = {
     pix: 'Pix', dinheiro: 'Dinheiro', cartao: 'Cartao',
     debito: 'Cartao Debito', credito: 'Cartao Credito',
-    fiado: 'Fiado', crediario: 'Crediario', outro: 'Outro'
+    fiado: 'Fiado', crediario: 'Crediario', outro: 'Outro',
+    // INC-2026-11-17-03: credito da cliente usado na venda.
+    credito_cliente: 'Credito da cliente'
   };
   return m[method] || method;
 }
@@ -326,7 +358,19 @@ async function _loadSaleData(saleId, companyId) {
     const rotulo = rotuloDaVariante({ color_name: variant_color_name, sku_suffix: i.variant_label, attributes: variant_attrs });
     return rotulo ? { ...resto, variant_label: rotulo } : resto;
   });
-  const payments = paymentsRes.rows;
+  let payments = paymentsRes.rows;
+  // INC-2026-11-17-03: a venda que usou credito da cliente tem sale_payments
+  // menor que o total (o credito nao entra no caixa). So nesse caso le o
+  // credito no razao e o poe na lista de formas do cupom; venda comum nao
+  // ganha consulta nem muda o HTML.
+  const somaDasFormas = payments.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0);
+  const metodoDaVenda = String(saleRows[0].payment_method || '').toLowerCase();
+  const podeTerCredito = saleRows[0].customer_id
+    && (metodoDaVenda === 'credito_cliente' || (payments.length > 0 && somaDasFormas + 0.005 < (parseFloat(saleRows[0].total_amount) || 0)));
+  if (podeTerCredito) {
+    const usado = await creditoDaCliente.usadoNaVenda(db, { companyId, saleId });
+    if (usado > 0) payments = [...payments, { method: 'credito_cliente', amount: usado }];
+  }
   let installments = [];
   const isCrediario = String(saleRows[0].payment_method || '').toLowerCase() === 'crediario'
     || payments.some(p => String(p.method || '').toLowerCase() === 'crediario');
@@ -348,7 +392,39 @@ async function _loadSaleData(saleId, companyId) {
       if (e.code !== '42P01' && e.code !== '42703') throw e;
     }
   }
-  return { company: companyRows[0] || {}, sale: saleRows[0], items, payments, installments };
+  // 19/11/2026 (INC-2026-11-19-01): so a venda de troca consulta o credito
+  // que ela lancou na ficha. Venda comum: nenhuma ida a mais, HTML igual.
+  const trocaCredito = String(saleRows[0].type || '') === 'troca'
+    ? await _loadTrocaCredito(saleId)
+    : null;
+  const out = { company: companyRows[0] || {}, sale: saleRows[0], items, payments, installments };
+  if (trocaCredito) out.trocaCredito = trocaCredito;
+  return out;
+}
+
+// Credito lancado na ficha pela troca (trocaV2.insertTrocaPayouts: 'payment'
+// crediario_credito com sale_id = a venda de troca) e o saldo a favor da
+// cliente na loja onde o credito ficou (company_id do lancamento -- no
+// multi-CNPJ e a loja do Caixa que fez a troca, nao necessariamente a da
+// venda). Falha aqui nunca derruba o cupom: sai o de sempre.
+async function _loadTrocaCredito(saleId) {
+  try {
+    const { rows } = await db.query(
+      `SELECT company_id, customer_id, COALESCE(SUM(amount), 0) AS amount
+         FROM customer_credit_transactions
+        WHERE sale_id = $1 AND type = 'payment' AND payment_method = 'crediario_credito'
+        GROUP BY company_id, customer_id`,
+      [saleId]
+    );
+    const r = rows && rows[0];
+    const valor = r ? Math.round((parseFloat(r.amount) || 0) * 100) / 100 : 0;
+    if (!(valor > 0)) return null;
+    const saldo = await creditoDaCliente.saldoAFavor(db, { companyId: r.company_id, customerId: r.customer_id });
+    return { valor, saldo };
+  } catch (e) {
+    console.error('[print] credito da troca no cupom:', e.message);
+    return null;
+  }
 }
 
 // 09/11/2026: para onde vai a entrega. O retrato gravado na venda vale
@@ -384,13 +460,20 @@ async function _cupomComEntrega(html, data) {
   }
 }
 
+// E5: bloco do QR do WhatsApp so com ?wa_qr=1 (e so se a loja pode: numero, plano, papel e resposta ligados).
+// Sem o parametro nem toca no banco: '' e o cupom e o de sempre, byte a byte. Nunca lanca e nunca passa de 1,5 s.
+async function _waQrCupom(req, data, opts) {
+  if (String(req.query.wa_qr) !== '1') return '';
+  return waQr.blocoDoCupom(req.params.id, data.sale, opts);
+}
+
 // GET /print/receipt/:saleId
 router.get('/receipt/:saleId', requireAuth, async (req, res) => {
   try {
     const data = await _loadSaleData(req.params.saleId, req.params.id);
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    const html = receiptHTML({ ...data, options: { autoprint: false } });
+    const html = receiptHTML({ ...data, options: { autoprint: false, waQr: await _waQrCupom(req, data) } });
     res.send(req.query.entrega === '1' ? await _cupomComEntrega(html, data) : html);
   } catch (err) { console.error('[print] receipt error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
@@ -401,7 +484,7 @@ router.get('/receipt/:saleId/preview', requireAuth, async (req, res) => {
     const data = await _loadSaleData(req.params.saleId, req.params.id);
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    const html = receiptHTML({ ...data, options: { autoprint: true } });
+    const html = receiptHTML({ ...data, options: { autoprint: true, waQr: await _waQrCupom(req, data) } });
     res.send(req.query.entrega === '1' ? await _cupomComEntrega(html, data) : html);
   } catch (err) { console.error('[print] preview error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
@@ -433,7 +516,7 @@ router.get('/receipt/:saleId/a4', requireAuth, async (req, res) => {
     const data = await _loadSaleData(req.params.saleId, req.params.id);
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(receiptHTML({ ...data, options: { autoprint: false, width80: false } }));
+    res.send(receiptHTML({ ...data, options: { autoprint: false, width80: false, waQr: await _waQrCupom(req, data, { a4: true }) } }));
   } catch (err) { console.error('[print] a4 error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
 
@@ -449,6 +532,81 @@ router.get('/receipt/:saleId/a4', requireAuth, async (req, res) => {
 //
 // ?autoprint=1 abre ja no dialogo de impressao.
 // ============================================================
+// p-206: dados da folha da otica. Cada leitura extra e best-effort (42P01 /
+// 42703 = deploy parcial): a folha sai sem a linha que faltar, nunca 500.
+async function lerOuVazio(sql, params) {
+  try {
+    const { rows } = await db.query(sql, params);
+    return rows;
+  } catch (e) {
+    if (e.code === '42P01' || e.code === '42703') return [];
+    throw e;
+  }
+}
+
+async function folhaDaOtica(req, companyId, os) {
+  const [companyRows, brandRows, customerRows, parcelas, sinalRows] = await Promise.all([
+    // Armadilha #2: companies nao tem coluna `name`.
+    db.query(
+      `SELECT trade_name, legal_name, cnpj, phone, logo_url, otica_settings,
+              address_street, address_number, address_district,
+              address_city, address_state, address_zip
+         FROM companies WHERE id = $1`,
+      [companyId]
+    ).then((r) => r.rows).catch((e) => {
+      if (e.code !== '42703') throw e;
+      return db.query(
+        `SELECT trade_name, legal_name, cnpj, phone, logo_url,
+                address_street, address_number, address_district,
+                address_city, address_state, address_zip
+           FROM companies WHERE id = $1`,
+        [companyId]
+      ).then((r) => r.rows);
+    }),
+    lerOuVazio(`SELECT logo_url FROM digital_channel_config WHERE company_id = $1`, [companyId]),
+    // Cliente da OS: CPF e endereco so no papel (dado que a folha precisa).
+    lerOuVazio(
+      `SELECT cpf_cnpj, phone, street, number, complement, neighborhood, city, state, zip_code
+         FROM customers WHERE id = $1`,
+      [os.customer_id]
+    ),
+    os.deposit_sale_id
+      ? lerOuVazio(
+        `SELECT amount_due, covered_amount, status, due_date
+           FROM credit_installments
+          WHERE company_id = $1 AND sale_id = $2
+          ORDER BY installment_number, due_date`,
+        [companyId, os.deposit_sale_id]
+      )
+      : Promise.resolve([]),
+    // A forma do sinal: o PRIMEIRO pagamento da venda do sinal. Os seguintes
+    // sao o saldo recebido depois (p-208), que nao e sinal.
+    os.deposit_sale_id
+      ? lerOuVazio(
+        `SELECT method FROM sale_payments WHERE sale_id = $1 AND company_id = $2
+          ORDER BY created_at ASC LIMIT 1`,
+        [os.deposit_sale_id, companyId]
+      )
+      : Promise.resolve([]),
+  ]);
+  const company = companyRows[0] || {};
+  const settings = (company.otica_settings && typeof company.otica_settings === 'object') ? company.otica_settings : {};
+
+  const umaVia = String(req.query.vias || '') === '1';
+  const via = req.query.via === 'laboratorio' ? 'laboratorio' : 'cliente';
+  return buildOticaOsHtml({
+    os,
+    company,
+    brand: brandRows[0] || {},
+    customer: customerRows[0] || {},
+    settings,
+    parcelas,
+    formaDoSinal: (sinalRows[0] && sinalRows[0].method) || null,
+    vias: umaVia ? [via] : ['laboratorio', 'cliente'],
+    autoprint: req.query.autoprint === '1',
+  });
+}
+
 router.get('/os/:osId', requireAuth, async (req, res) => {
   try {
     const companyId = req.params.id;
@@ -493,6 +651,14 @@ router.get('/os/:osId', requireAuth, async (req, res) => {
       ));
     }
     if (!osRows.length) return res.status(404).json({ error: 'Ordem de servico nao encontrada' });
+
+    // p-206 (23/11/2026): a OS de otica sai na folha A4 propria, em duas vias
+    // iguais (laboratorio e cliente). ?vias=1&via=cliente|laboratorio imprime
+    // uma so. A OS de reparo segue abaixo, sem nenhuma mudanca.
+    if (osRows[0].kind === 'otica') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(await folhaDaOtica(req, companyId, osRows[0]));
+    }
 
     // Saldo do sinal (otica): soma das parcelas em aberto da venda do sinal.
     // Best-effort — sem crediario o documento sai sem a linha de saldo.
@@ -717,11 +883,16 @@ router.get('/danfe/devolucao/:saleId', requireAuth, async (req, res) => {
 //     aberto" do carnê e ganhava até bloco Pix (status != 'paid').
 //   - "Atrasada" passa a sair da DATA (vencimento < hoje em São Paulo), não
 //     do status persistido, que fica congelado (services/credit/overdue.js).
+//
+// 29/11/2026: ?format=58 -> bobina de 58 mm (utils/buildCarne58Html.js). A tabela
+//   de 5 colunas não cabe nela e a página saía encolhida. Sem o parâmetro a
+//   bobina de sempre não muda um byte.
 // ============================================================
 router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
   const companyId  = req.params.id;
   const customerId = req.params.cid;
   const formatA4   = String(req.query.format || '').toLowerCase() === 'a4';
+  const format58   = String(req.query.format || '') === '58';
 
   try {
     // 1. Dados da empresa (companies NÃO tem coluna `name`)
@@ -750,6 +921,9 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
     }
     if (!companyRows.length) return res.status(404).json({ error: 'Empresa nao encontrada' });
     const company = companyRows[0];
+    // 21/11/2026: nome da loja pela regra unica (utils/nomeDaLoja.js). O
+    // COALESCE do SQL imprimia vazio com nome fantasia gravado em branco.
+    company.display_name = nomeDaLoja(company, company.display_name);
 
     // 2. Dados do cliente
     const customer = await findOwnerScopedCustomer(db, companyId, customerId, 'id, name, phone, cpf_cnpj');
@@ -990,6 +1164,20 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
       });
     }
 
+    // E5: QR do WhatsApp so com ?wa_qr=1, Pix na loja e ao menos uma parcela em aberto. Qualquer falha ou mais de
+    // 1,5 s = carne sem QR. A4: um QR por parcela (codigo da parcela, uma consulta para todas). Bobina: UM bloco so,
+    // depois das parcelas a pagar, sem codigo (economiza papel).
+    let waQrMap = null;
+    let waQrBobina = '';
+    if (String(req.query.wa_qr) === '1' && pixSetup) {
+      const abertas = [];
+      for (const key of orderedKeys) abertas.push(...classifyInstallments(groups[key]).open);
+      if (abertas.length) {
+        if (formatA4) waQrMap = await waQr.blocosDasParcelas(companyId, abertas);
+        else waQrBobina = await waQr.blocoDoCarneBobina(companyId);
+      }
+    }
+
     // ── Formato A4: a rota só consulta e despacha (builder puro) ──
     if (formatA4) {
       // Marca do lojista: mesma fonte da OS e da vitrine. Best-effort.
@@ -1015,7 +1203,7 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
           installments: groups[key].map((inst) => {
             const remaining = Math.max(0, parseFloat(inst.amount_due) - parseFloat(inst.covered_amount || 0));
             const aberta = inst.status !== 'paid' && remaining > 0.005;
-            return { ...inst, pix_payload: aberta ? installmentPix(inst, remaining) : null };
+            return { ...inst, pix_payload: aberta ? installmentPix(inst, remaining) : null, wa_qr: aberta && waQrMap ? (waQrMap.get(String(inst.id)) || null) : null };
           }),
         };
       });
@@ -1031,6 +1219,31 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
         carneName: onlyAccount && onlyAccount.key !== NO_ACCOUNT_KEY ? onlyAccount.name : null,
         // Como o térmico: abre direto no diálogo. ?autoprint=0 só mostra.
         autoprint: req.query.autoprint !== '0',
+      }));
+    }
+
+    // ── Bobina de 58 mm: idem. Mesmos dados e os mesmos copia-e-cola da bobina de sempre ──
+    if (format58) {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(buildCarne58Html({
+        company,
+        customer,
+        totalBalance,
+        pixPayload,
+        avulso: !!onlyAccount,
+        waQrHtml: waQrBobina,
+        groups: orderedKeys.map((key) => {
+          const acc = key === NO_ACCOUNT_KEY ? null : accountMap[key];
+          return {
+            name: acc ? acc.name : 'Sem carne',
+            closed: !!acc && acc.status === 'closed',
+            purchases: purchases[key] || null,
+            installments: groups[key].map((inst) => {
+              const { open } = classifyInstallments([inst]);
+              return { ...inst, pix_payload: open.length ? installmentPix(inst, open[0].remaining) : null };
+            }),
+          };
+        }),
       }));
     }
 
@@ -1267,7 +1480,7 @@ router.get('/credit/:cid/carne', requireAuth, async (req, res) => {
   <div style="text-align:right;font-size:13px;font-weight:bold;margin-bottom:8px">
     ${onlyAccount ? 'SALDO DESTE CARNE' : 'SALDO TOTAL EM ABERTO'}: R$${fmt(totalBalance)}
   </div>
-  ${pixHTML}
+  ${pixHTML}${waQrBobina}
   <div class="divider"></div>
   <div style="font-size:10px;text-align:center;margin-top:6px">
     ${esc(company.display_name)} &mdash; Powered by Aura. &mdash; getaura.com.br
@@ -1313,12 +1526,14 @@ router.get('/credit/receipts/:transactionId', requireAuth, async (req, res) => {
     // 1. Dados da empresa
     const { rows: companyRows } = await db.query(
       `SELECT COALESCE(trade_name, legal_name) AS display_name,
+              trade_name, legal_name,
               cnpj, phone, address_city, address_state
          FROM companies WHERE id = $1`,
       [companyId]
     );
     if (!companyRows.length) return res.status(404).json({ error: 'Empresa nao encontrada' });
     const company = companyRows[0];
+    company.display_name = nomeDaLoja(company, company.display_name);
 
     // 2. Transação de pagamento
     const { rows: txRows } = await db.query(
@@ -1493,5 +1708,42 @@ router.get('/credit/receipts/:transactionId', requireAuth, async (req, res) => {
     res.status(500).json({ error: 'Erro ao gerar recibo de crediario' });
   }
 });
+
+// ============================================================
+// GET /print/condicional/:cid[/a4] — comprovante da condicional (C8, 25/11/2026)
+// Bobina de 80 mm por padrao; /a4 para folha A4. ?autoprint=1 abre ja no
+// dialogo de impressao. Mesma trava das rotas de /condicionais: desligada,
+// 404 para o lojista (staff passa). Escopo: so condicional desta loja.
+// ============================================================
+async function _comprovanteDaCondicional(req, res, format) {
+  try {
+    if (!condicionalService.condicionalLiberada(req)) return res.status(404).json({ error: 'Não encontrado' });
+    const cid = String(req.params.cid || '');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cid)) {
+      return res.status(404).json({ error: 'Condicional não encontrada.', code: 'COND_NAO_ENCONTRADA' });
+    }
+    const companyId = req.params.id;
+    const [cond, { rows }] = await Promise.all([
+      condicionalService.lerCondicionalCompleta(db, companyId, cid, { comPrecoDeHoje: false }),
+      db.query(
+        `SELECT legal_name, trade_name, cnpj, phone, logo_url,
+                address_street, address_number, address_city, address_state
+           FROM companies WHERE id = $1`, [companyId]
+      ),
+    ]);
+    if (!cond || !rows.length) return res.status(404).json({ error: 'Condicional não encontrada.', code: 'COND_NAO_ENCONTRADA' });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(buildCondicionalHtml(cond, rows[0], { format, autoprint: req.query.autoprint === '1' }));
+  } catch (err) {
+    if (err && (err.code === '42703' || err.code === '42P01')) {
+      return res.status(503).json({ error: 'As condicionais ainda não estão disponíveis. Tente de novo em instantes.', code: 'COND_INDISPONIVEL' });
+    }
+    console.error('[print] condicional error:', err && err.message);
+    return res.status(500).json({ error: 'Não deu para gerar o comprovante agora. Tente de novo em instantes.' });
+  }
+}
+router.get('/condicional/:cid', requireAuth, (req, res) => _comprovanteDaCondicional(req, res, '80'));
+router.get('/condicional/:cid/a4', requireAuth, (req, res) => _comprovanteDaCondicional(req, res, 'a4'));
 
 module.exports = router;

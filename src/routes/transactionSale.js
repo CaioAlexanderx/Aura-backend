@@ -67,6 +67,11 @@ async function lerPromocaoDoItem(productId, variantId) {
 const { resolveSaleLink, extractSaleId } = require('../utils/saleLink');
 // 06/10/2026: chave "vender sem estoque" — ver cabecalho do util.
 const { vendaSemEstoqueLiberada } = require('../utils/vendaSemEstoque');
+// INC-2026-11-18-02: servico (unit 'srv') nunca e barrado nem baixado por saldo.
+const { ehUnidadeServico } = require('../services/notaDoItem');
+// 25/11/2026 (RA-10): Pix pelo Recebe na Aura da venda que ficou sem itens.
+const recebeVendaPix = require('../services/recebeVendaPix');
+const condicionalVenda = require('../services/condicionalVenda');
 // 17/11/2026 (B5a): a venda que concluiu um pedido do balcao nao se cancela.
 const { recusaDoCancelamento } = require('../services/pedidoSaleHooks');
 
@@ -297,11 +302,12 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
 
     // 3. Carrega produto + valida pertence a empresa
     const prodRes = await client.query(
-      'SELECT id, name, price, stock_qty FROM products WHERE id = $1 AND company_id = $2 FOR UPDATE',
+      'SELECT id, name, price, stock_qty, unit FROM products WHERE id = $1 AND company_id = $2 FOR UPDATE',
       [product_id, companyId]
     );
     if (!prodRes.rows.length) throw new AppError('Produto nao encontrado', 404);
     const product = prodRes.rows[0];
+    const servico = ehUnidadeServico(product.unit);
 
     // 4. Se variant_id, valida pertence ao produto + tem estoque
     let variant = null;
@@ -327,7 +333,7 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
       variant = varRes.rows[0];
       const varStock = parseFloat(variant.stock_qty || 0);
       // 06/10/2026: a chave so e consultada quando o saldo falta.
-      if (varStock < qty && !(await vendaSemEstoqueLiberada(client, companyId))) {
+      if (!servico && varStock < qty && !(await vendaSemEstoqueLiberada(client, companyId))) {
         throw new AppError('Estoque insuficiente. Disponivel: ' + varStock + ' un', 400);
       }
       // Sobrescreve preco se cliente nao mandou: preco proprio da variante,
@@ -338,7 +344,7 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
     } else {
       // Validacao de estoque do produto (so se nao for variante, ja que produto pai pode ser ignorado)
       const prodStock = parseFloat(product.stock_qty || 0);
-      if (prodStock < qty && !(await vendaSemEstoqueLiberada(client, companyId))) {
+      if (!servico && prodStock < qty && !(await vendaSemEstoqueLiberada(client, companyId))) {
         throw new AppError('Estoque insuficiente. Disponivel: ' + prodStock + ' un', 400);
       }
     }
@@ -353,7 +359,9 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
     // 06/10/2026: GREATEST(0, ...) como no Caixa (pdv.js). Com a trava de
     // saldo valendo o piso nunca e atingido; com "vender sem estoque" ligado
     // ele impede o saldo negativo.
-    if (variant) {
+    if (servico) {
+      // INC-2026-11-18-02: servico nao tem saldo: sem baixa.
+    } else if (variant) {
       await client.query(
         `UPDATE product_variants SET stock_qty = GREATEST(0, COALESCE(stock_qty, 0) - $1), updated_at = NOW()
          WHERE id = $2`,
@@ -424,16 +432,17 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
 //   1. Devolve quantidade ao stock (product ou variant)
 //   2. Reduz sales.total_amount
 //   3. Reduz transactions.amount (ou DELETE se for o último item)
-//   4. Cria nova transaction tipo 'expense' categoria 'devolucao'
-//      como contrapartida (auditoria) — APENAS quando ainda restam itens.
-//      Se foi o último item, a venda inteira é cancelada e a tx de receita
-//      é removida (mesmo fluxo de POST /sales/:sale_id/cancel) — não precisa
-//      de espelho de devolução porque a receita já some.
+//   4. NAO cria transaction 'expense'/'devolucao' (28/11/2026): a receita
+//      reduzida ja e a devolucao. Se foi o último item, a venda inteira é
+//      cancelada e a tx de receita é removida (mesmo fluxo de
+//      POST /sales/:sale_id/cancel).
 // Tudo numa unica transacao SQL pra atomicidade.
 router.delete('/transactions/:tx_id/sale-items/:item_id', asyncHandler(async (req, res) => {
   const companyId = req.params.id;
   const txId = req.params.tx_id;
   const itemId = req.params.item_id;
+  let resposta = null;
+  let vendaCancelada = null;
 
   const client = await pool.connect();
   try {
@@ -479,6 +488,8 @@ router.delete('/transactions/:tx_id/sale-items/:item_id', asyncHandler(async (re
     const itemTotal = parseFloat(item.total_price);
     const itemQty = parseFloat(item.quantity);
     const itemName = item.product_name || item.product_name_snapshot || 'Item';
+    // C11: condicional -> itens ANTES de devolver estoque (a ordem da venda; evita deadlock).
+    const condCtx = await condicionalVenda.travarAoCancelar(client, { companyId, saleId });
 
     // 2b. CREDIARIO: delega ao motor oficial de devolucao.
     //
@@ -635,12 +646,19 @@ router.delete('/transactions/:tx_id/sale-items/:item_id', asyncHandler(async (re
          WHERE id = $1`,
         [saleId]
       );
+      // C11: peça de condicional da venda cancelada volta a 'ficou' sem venda.
+      await condicionalVenda.voltarAoCancelar(client, { companyId, saleId, userId: req.user && req.user.id ? req.user.id : null, ctx: condCtx });
     } else {
       // Atualiza total da venda
       await client.query(
         'UPDATE sales SET total_amount = $1, updated_at = NOW() WHERE id = $2',
         [newTotal, saleId]
       );
+      // C11: a peca da condicional deste item volta a 'ficou' sem venda na hora.
+      await condicionalVenda.soltarPorItemRemovido(client, {
+        companyId, saleId, productId: item.product_id, variantId: item.variant_id,
+        userId: req.user && req.user.id ? req.user.id : null, ctx: condCtx,
+      });
     }
 
     // 6. Ajusta transaction de receita.
@@ -663,34 +681,12 @@ router.delete('/transactions/:tx_id/sale-items/:item_id', asyncHandler(async (re
       );
     }
 
-    // 7. Cria transacao espelho de "devolucao" (categoria devolucao) APENAS
-    //    quando ainda há itens na venda — registra a saída de caixa pra
-    //    auditoria do refund parcial. Quando é o último item, a venda
-    //    inteira foi cancelada e a tx de receita removida; criar mirror aqui
-    //    duplicaria a baixa.
-    if (!isLastItem) {
-      const refundDesc = 'Devolucao: ' + itemName + ' (qty ' + remainingQty + ')';
-      await client.query(
-        `INSERT INTO transactions (
-           company_id, type, status, amount, description, category, due_date,
-           paid_at, idempotency_key, created_at, updated_at, created_by
-         ) VALUES (
-           $1, 'expense', 'confirmed', $2, $3, 'devolucao',
-           (NOW() AT TIME ZONE 'America/Sao_Paulo')::date,
-           NOW(), $4, NOW(), NOW(), $5
-         )`,
-        [
-          companyId,
-          refundValue,
-          refundDesc,
-          'refund-' + saleId + '-' + itemId,
-          req.user?.id || null,
-        ]
-      );
-    }
+    // 7. (28/11/2026) NAO cria mais o espelho expense/'devolucao'. A receita
+    //    reduzida no passo 6 ja registra a devolucao no DRE e no resultado do
+    //    periodo; o espelho tirava o mesmo valor uma segunda vez.
 
     await client.query('COMMIT');
-    res.json({
+    resposta = {
       ok: true,
       removed_item: {
         id: itemId,
@@ -706,13 +702,21 @@ router.delete('/transactions/:tx_id/sale-items/:item_id', asyncHandler(async (re
       new_tx_amount: txRemoved ? 0 : Math.max(0, newTxAmount),
       tx_removed: txRemoved,
       sale_cancelled: isLastItem,
-    });
+    };
+    vendaCancelada = isLastItem ? saleId : null;
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
   } finally {
     client.release();
   }
+  // 25/11/2026 (RA-10): o último item saiu e a venda foi cancelada → o Pix
+  // pelo Recebe dela segue a regra do cancelamento (depois de devolver a
+  // conexão). Flag desligada: null sem banco e a resposta é a de sempre.
+  const recebePix = vendaCancelada
+    ? await recebeVendaPix.depoisDeCancelarVendaSemFalhar(companyId, vendaCancelada, req.user && req.user.id)
+    : null;
+  res.json({ ...resposta, ...(recebePix ? { recebe_pix: recebePix } : {}) });
 }));
 
 // PATCH /transactions/:tx_id/seller

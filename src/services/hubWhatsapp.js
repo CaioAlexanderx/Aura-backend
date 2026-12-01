@@ -31,6 +31,8 @@
 const db = require('../config/database');
 const waOutbox = require('./waOutbox');
 const plantao = require('./plantao');
+const waSaldoAurinha = require('./waSaldoAurinha');
+const aurinhaLiberada = require('./aurinhaLiberada');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WINDOW_MS = 24 * 3600 * 1000;
@@ -102,8 +104,13 @@ function dataDaMeta(ts, fallback) {
 function textoDaMensagem(msg) {
   return (msg.text && msg.text.body)
     || msg.caption
+    // Cloud API: a legenda de foto, vídeo e documento mora dentro do objeto do tipo.
+    || (msg.image && msg.image.caption)
+    || (msg.video && msg.video.caption)
+    || (msg.document && msg.document.caption)
     || (msg.button && msg.button.text)
     || (msg.interactive && msg.interactive.button_reply && msg.interactive.button_reply.title)
+    || (msg.interactive && msg.interactive.list_reply && msg.interactive.list_reply.title)
     || `[${msg.type || 'mensagem'}]`;
 }
 
@@ -195,6 +202,22 @@ async function jaAvisouRecentemente(conversationId) {
 // conv: linha de hub_conversations (id, company_id, external_id, status,
 // last_inbound_at, ultima_mensagem_humana_em, aguardando_resposta_desde).
 async function avaliarConversa(conv, { companyId, plantao: config = null }, { agora = new Date(), registrarAgendamento = false } = {}) {
+  // Trava da Aurinha (28/11/2026): fora da primeira versao. Nao responde, nao gasta
+  // saldo e a conversa fica com a lojista (a mensagem ja esta na caixa). Limpa a
+  // pendencia, senao o job reavaliaria a conversa todo minuto.
+  if (!(await aurinhaLiberada.permitida(companyId))) {
+    await db.query(
+      `-- hubwa:aurinha-travada
+       UPDATE hub_conversations
+          SET aguardando_resposta_desde = NULL,
+              status = CASE WHEN status = 'ia' THEN 'precisa_humano' ELSE status END,
+              updated_at = NOW()
+        WHERE id = $1`,
+      [conv.id]
+    );
+    return { respondeu: false, motivo: aurinhaLiberada.MOTIVO };
+  }
+
   const cfg = plantao.resolverConfig(config);
   const ctx = {
     agora,
@@ -240,14 +263,27 @@ async function avaliarConversa(conv, { companyId, plantao: config = null }, { ag
   );
   if (!claim.length) return { respondeu: false, motivo: 'JA_RESPONDIDA' };
 
+  // Saldo da Aurinha (472): cada conversa nova atendida gasta 1. Sem saldo
+  // ela nao responde e a conversa fica com a lojista (a mensagem ja esta
+  // gravada na caixa). A pendencia nao volta: nao ha o que reavaliar.
+  const cobranca = await waSaldoAurinha.atender({ companyId, conversationId: conv.id, agora });
+  if (!cobranca.ok) {
+    await waSaldoAurinha.passarParaLojista(conv.id);
+    return { respondeu: false, motivo: 'AURINHA_SEM_SALDO', codigo: cobranca.code };
+  }
+
   let texto;
   try {
     texto = await responderNoHub(conv, { agora, config });
   } catch (e) {
+    await waSaldoAurinha.devolver(companyId, cobranca);
     await restaurarPendencia(conv.id, conv.aguardando_resposta_desde);
     throw e;
   }
-  if (texto == null) return { respondeu: false, motivo: 'SEM_RESPOSTA' };
+  if (texto == null) {
+    await waSaldoAurinha.devolver(companyId, cobranca);
+    return { respondeu: false, motivo: 'SEM_RESPOSTA' };
+  }
 
   const base = conv.last_inbound_at ? new Date(conv.last_inbound_at).getTime() : 0;
   let enq;
@@ -263,12 +299,21 @@ async function avaliarConversa(conv, { companyId, plantao: config = null }, { ag
       template: cfg.template,
     });
   } catch (e) {
+    await waSaldoAurinha.devolver(companyId, cobranca);
     await restaurarPendencia(conv.id, conv.aguardando_resposta_desde);
     throw e;
   }
   if (enq.reason === 'SCHEMA_PENDENTE') {
+    await waSaldoAurinha.devolver(companyId, cobranca);
     await restaurarPendencia(conv.id, conv.aguardando_resposta_desde);
     return { respondeu: false, motivo: 'SCHEMA_PENDENTE' };
+  }
+  // A resposta nao entrou na fila (pulada: SALDO_ESGOTADO dos avisos no
+  // template fora da janela, limite do dia, pausa...; ou duplicada): a
+  // Aurinha nao atendeu esta conversa, entao a conversa cobrada volta.
+  // Parada esperando template (held) segue cobrada: ainda pode sair.
+  if (!enq.queued && !enq.held) {
+    await waSaldoAurinha.devolver(companyId, cobranca);
   }
   await logEvent(companyId, conv.id, 'resposta_enfileirada', {
     outbox_id: enq.id || null, status: enq.status || null,
@@ -306,20 +351,21 @@ async function registrarInbound(tenant, msg, { nome = null, agora = new Date() }
       `-- hubwa:conv-upsert
        INSERT INTO hub_conversations
          (company_id, channel, external_id, customer_name,
-          last_inbound_at, last_message_at, aguardando_resposta_desde)
-       VALUES ($1, 'whatsapp', $2, $3, $4, $4, $5)
+          last_inbound_at, last_message_at, aguardando_resposta_desde, status)
+       VALUES ($1, 'whatsapp', $2, $3, $4, $4, $5, $6)
        ON CONFLICT (company_id, channel, external_id) DO UPDATE SET
          customer_name = COALESCE(EXCLUDED.customer_name, hub_conversations.customer_name),
          last_inbound_at = GREATEST(COALESCE(hub_conversations.last_inbound_at, EXCLUDED.last_inbound_at), EXCLUDED.last_inbound_at),
          last_message_at = GREATEST(COALESCE(hub_conversations.last_message_at, EXCLUDED.last_message_at), EXCLUDED.last_message_at),
          aguardando_resposta_desde = COALESCE(hub_conversations.aguardando_resposta_desde, EXCLUDED.aguardando_resposta_desde),
-         -- conversa resolvida que recebe mensagem nova reabre para a IA
+         -- conversa resolvida que recebe mensagem nova reabre (para a IA; nas
+         -- lojas, sem Aurinha, para "precisa de você")
          status = CASE WHEN hub_conversations.status = 'resolvida'
-                       THEN 'ia' ELSE hub_conversations.status END,
+                       THEN $6 ELSE hub_conversations.status END,
          updated_at = NOW()
        RETURNING id, company_id, external_id, customer_name, status,
                  last_inbound_at, ultima_mensagem_humana_em, aguardando_resposta_desde`,
-      [companyId, phone, nome || null, quando, velha ? null : quando]
+      [companyId, phone, nome || null, quando, velha ? null : quando, tenant.statusAberto || 'ia']
     );
     const conv = convRows[0];
     if (!conv) return { ok: false, reason: 'SEM_CONVERSA' };
@@ -339,6 +385,13 @@ async function registrarInbound(tenant, msg, { nome = null, agora = new Date() }
     await logEvent(companyId, conv.id, 'mensagem_recebida', {
       canal: 'whatsapp', tipo: msg.type || null, external_message_id: msg.id,
     });
+
+    // Foto e áudio: o webhook só traz o id da mídia. Baixa e guarda para a
+    // thread mostrar (não espera: a Aurinha e o relógio não dependem disso).
+    const hubMidia = require('./hubWhatsappMidia');
+    if (hubMidia.midiaDaMensagem(msg)) {
+      hubMidia.guardarRecebida({ companyId, conversationId: conv.id, msg }).catch(() => {});
+    }
 
     // Resposta que ficou parada esperando template/janela perde o sentido
     // com fala nova: a avaliação abaixo decide o que dizer agora.
@@ -420,8 +473,131 @@ async function registrarEcho(tenant, echo, { agora = new Date() } = {}) {
   }
 }
 
+// ── Histórico da coexistência (change.field 'history') ───────
+// Ao ligar o número em Coexistência, a Meta manda até 6 meses de conversa
+// do app do celular, em pedaços: value.history[] → { metadata, threads[] |
+// errors[] }, e cada thread → { id: wa_id do contato, messages[] }. Cada
+// mensagem tem from (o contato ou o próprio número da empresa), id
+// (wamid), timestamp e o corpo no formato de sempre.
+//
+// Só GRAVA: nada de Aurinha, evento, aviso ou resposta. Não mexe em status
+// nem em aguardando_resposta_desde — fala antiga nunca entra no relógio do
+// plantão. Idempotente pelo wamid (índice único de hub_messages). Datas são
+// as originais da Meta; mensagem sem data é ignorada (gravar com a hora de
+// agora poria uma fala antiga no topo do inbox).
+//
+// Volume: um INSERT por lote (unnest) por conversa e um teto por chamada
+// do webhook — que já respondeu 200 antes de chegar aqui.
+const HISTORICO_LOTE = 200;
+const HISTORICO_MAX_POR_CHAMADA = 5000;
+const HISTORICO_TIPOS_IGNORADOS = new Set(['reaction']);
+
+// Separa o pedaço do webhook em conversas prontas para gravar.
+function conversasDoHistorico(value, { max = HISTORICO_MAX_POR_CHAMADA } = {}) {
+  const out = { conversas: [], ignoradas: 0, cortadas: 0, erros: 0 };
+  const vistos = new Set();
+  let total = 0;
+  const pedacos = Array.isArray(value && value.history) ? value.history : [];
+  for (const pedaco of pedacos) {
+    if (pedaco && Array.isArray(pedaco.errors)) out.erros += pedaco.errors.length;
+    const threads = (pedaco && Array.isArray(pedaco.threads)) ? pedaco.threads : [];
+    for (const thread of threads) {
+      const contato = waOutbox.normalizePhone(thread && thread.id) || (thread && thread.id ? String(thread.id) : null);
+      const msgs = (thread && Array.isArray(thread.messages)) ? thread.messages : [];
+      if (!contato) { out.ignoradas += msgs.length; continue; }
+      const linhas = [];
+      for (const msg of msgs) {
+        if (!msg || !msg.id || vistos.has(msg.id) || HISTORICO_TIPOS_IGNORADOS.has(msg.type)) { out.ignoradas++; continue; }
+        const quando = dataDaMeta(msg.timestamp, null);
+        if (!quando) { out.ignoradas++; continue; }
+        // Do contato = cliente; de qualquer outro número (o da empresa) =
+        // humano — foi alguém da Aura respondendo pelo celular.
+        const de = waOutbox.normalizePhone(msg.from) || (msg.from ? String(msg.from) : null);
+        const para = waOutbox.normalizePhone(msg.to);
+        let author;
+        if (de) author = de === contato ? 'cliente' : 'humano';
+        else if (para === contato) author = 'humano';
+        else { out.ignoradas++; continue; }
+        if (total >= max) { out.cortadas++; continue; }
+        total++;
+        vistos.add(msg.id);
+        linhas.push({
+          wamid: String(msg.id),
+          direction: author === 'cliente' ? 'inbound' : 'outbound',
+          author,
+          content: textoDaMensagem(msg),
+          metadata: JSON.stringify({ source: 'history', type: msg.type || null, history_context: msg.history_context || null }),
+          quando,
+        });
+      }
+      if (linhas.length) out.conversas.push({ contato, linhas });
+    }
+  }
+  return out;
+}
+
+const maisRecente = (ds) => ds.reduce((acc, d) => (!acc || d > acc ? d : acc), null);
+
+async function registrarHistorico(tenant, value, { max = HISTORICO_MAX_POR_CHAMADA, lote = HISTORICO_LOTE } = {}) {
+  const resumo = { conversas: 0, gravadas: 0, duplicadas: 0, ignoradas: 0, cortadas: 0, erros: 0 };
+  const companyId = tenant && tenant.companyId;
+  if (!companyId) return { ok: false, reason: 'SEM_TENANT', ...resumo };
+
+  const { conversas, ignoradas, cortadas, erros } = conversasDoHistorico(value, { max });
+  Object.assign(resumo, { ignoradas, cortadas, erros });
+
+  try {
+    for (const { contato, linhas } of conversas) {
+      const datas = (autor) => linhas.filter((l) => !autor || l.author === autor).map((l) => l.quando);
+      const { rows: convRows } = await db.query(
+        `-- hubwa:hist-conv-upsert
+         INSERT INTO hub_conversations
+           (company_id, channel, external_id, last_inbound_at, last_message_at, ultima_mensagem_humana_em)
+         VALUES ($1, 'whatsapp', $2, $3, $4, $5)
+         ON CONFLICT (company_id, channel, external_id) DO UPDATE SET
+           last_inbound_at = GREATEST(hub_conversations.last_inbound_at, EXCLUDED.last_inbound_at),
+           last_message_at = GREATEST(hub_conversations.last_message_at, EXCLUDED.last_message_at),
+           ultima_mensagem_humana_em = GREATEST(hub_conversations.ultima_mensagem_humana_em, EXCLUDED.ultima_mensagem_humana_em),
+           updated_at = NOW()
+         RETURNING id`,
+        [companyId, contato, maisRecente(datas('cliente')), maisRecente(datas()), maisRecente(datas('humano'))]
+      );
+      const convId = convRows[0] && convRows[0].id;
+      if (!convId) continue;
+      resumo.conversas++;
+
+      for (let i = 0; i < linhas.length; i += lote) {
+        const parte = linhas.slice(i, i + lote);
+        const { rows: ins } = await db.query(
+          `-- hubwa:hist-msg-insert
+           INSERT INTO hub_messages
+             (company_id, conversation_id, channel, direction, author, external_message_id, content, metadata, created_at)
+           SELECT $1, $2, 'whatsapp', d.direction, d.author, d.wamid, d.content, d.metadata::jsonb, d.created_at
+             FROM unnest($3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::timestamptz[])
+                  AS d(direction, author, wamid, content, metadata, created_at)
+           ON CONFLICT (company_id, channel, external_message_id)
+             WHERE external_message_id IS NOT NULL DO NOTHING
+           RETURNING id`,
+          [companyId, convId,
+           parte.map((l) => l.direction), parte.map((l) => l.author), parte.map((l) => l.wamid),
+           parte.map((l) => l.content), parte.map((l) => l.metadata), parte.map((l) => l.quando.toISOString())]
+        );
+        resumo.gravadas += ins.length;
+        resumo.duplicadas += parte.length - ins.length;
+      }
+    }
+  } catch (e) {
+    if (isMissingSchema(e)) return { ok: false, reason: 'SCHEMA_PENDENTE', ...resumo };
+    throw e;
+  }
+  if (cortadas) {
+    console.warn('[HUB-WA] histórico: %d mensagens acima do teto de %d por chamada ficaram de fora', cortadas, max);
+  }
+  return { ok: true, ...resumo };
+}
+
 // Humano falou pelo painel (POST /hub/.../reply): mesmo efeito do eco.
-async function marcarRespostaHumana(companyId, conversationId, userId = null) {
+async function marcarRespostaHumana(companyId, conversationId, userId = null, { semDono = false } = {}) {
   try {
     await db.query(
       `UPDATE hub_conversations
@@ -435,20 +611,31 @@ async function marcarRespostaHumana(companyId, conversationId, userId = null) {
   } catch (e) {
     if (!isMissingSchema(e)) throw e;
   }
+  // E6: quem respondeu pela Aura fica com a conversa (e a anterior e avisada, uma vez). So aqui: o eco do celular
+  // (registrarEcho), a resposta da Aura e a Aurinha nao passam por esta funcao e nunca mudam o dono.
+  if (userId && !semDono) await require('./hubAtendentes').assumir({ companyId, conversationId, userId });
 }
 
 // O que a Aurinha tinha na fila para esta conversa e ainda não saiu.
+// Resposta que reservou saldo (template fora da janela gasta 1 aviso, 472)
+// e não vai sair: o aviso volta para a loja (idempotente; no-op sem reserva).
 async function cancelarRespostasDaAurinha(conversationId) {
+  let canceladas = [];
   try {
-    await db.query(
+    const r = await db.query(
       `-- hubwa:cancela-aurinha
        UPDATE wa_outbox
           SET status = 'skipped', skip_reason = 'HUMANO_RESPONDEU', updated_at = NOW()
-        WHERE hub_conversation_id = $1 AND status = 'pending' AND source_type = 'aurinha'`,
+        WHERE hub_conversation_id = $1 AND status = 'pending' AND source_type = 'aurinha'
+        RETURNING id`,
       [conversationId]
     );
+    canceladas = (r && Array.isArray(r.rows)) ? r.rows : [];
   } catch (e) {
     if (!isMissingSchema(e)) throw e;
+  }
+  for (const row of canceladas) {
+    if (row && row.id) await require('./waSaldo').devolver({ outboxId: row.id });
   }
 }
 
@@ -502,7 +689,7 @@ async function processarPendentes({ agora = new Date(), limit = 50 } = {}) {
 
 module.exports = {
   auraCompanyId, resolveTenant,
-  registrarInbound, registrarEcho, marcarRespostaHumana,
+  registrarInbound, registrarEcho, registrarHistorico, conversasDoHistorico, marcarRespostaHumana,
   responderNoHub, avaliarConversa, processarPendentes,
   TEXTO_FIXO, TEXTO_STUB, MAX_RESPOSTAS_POR_HORA,
 };

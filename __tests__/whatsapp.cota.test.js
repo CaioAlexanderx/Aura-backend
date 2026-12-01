@@ -43,6 +43,13 @@ process.env.ASAAS_API_KEY = 'chave-asaas-teste';
 process.env.ASAAS_URL = 'https://sandbox.asaas.com/api/v3';
 
 jest.mock('../src/config/database');
+// E1a: a loja destes testes tem o envio pago liberado e a conexao livre (as recusas tem teste proprio em waHubFundacao.banco.test.js).
+jest.mock('../src/services/waSaldo', () => ({
+  ...jest.requireActual('../src/services/waSaldo'),
+  pagoLiberado: async () => true,
+  bloqueioDeEnvioPago: async () => null,
+  foraDaRegraDoNumero: async () => true,
+}));
 jest.mock('../src/services/whatsapp', () => ({
   sendTemplate: jest.fn(), sendText: jest.fn(),
   createTemplate: jest.fn(), listTemplates: jest.fn(),

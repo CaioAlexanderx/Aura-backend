@@ -121,6 +121,18 @@ function startServer() {
     const { initWaDispatcher } = require('./jobs/waDispatcherJob');
     initWaDispatcher();
 
+    // Alerta de mensagem parada em 'sending' (>15 min): marca sent se a Meta
+    // aceitou, avisa a equipe se nao tem wamid. Nunca reenvia. Kill switch
+    // WA_SENDING_ALERT_ENABLED=false.
+    const { initWaSendingParadaJob } = require('./jobs/waSendingParadaJob');
+    initWaSendingParadaJob();
+
+    // WhatsApp no Essencial (28/11/2026): 14 dias, fim adormecido, e-mail com
+    // os numeros e eventos. So age com WA_SALDO_ATIVO ligado. Kill switch
+    // WA_ESSENCIAL_JOB_ENABLED=false.
+    const { initWaEssencialJob } = require('./jobs/waEssencialJob');
+    initWaEssencialJob();
+
     // FASE 6: régua do crediário pelo WhatsApp oficial — diário 9h BRT,
     // kill switch CREDIT_WA_AUTO_ENABLED=false. Quem despacha continua
     // sendo o waDispatcher; este job só enfileira.
@@ -144,6 +156,23 @@ function startServer() {
     // teto pequeno. Kill switch REACTIVATION_WA_AUTO_ENABLED=false.
     const { initReactivationAutoJob } = require('./jobs/reactivationAutoJob');
     initReactivationAutoJob();
+
+    // TELA NOVA DO WHATSAPP (26/11/2026): Aniversário, Venda+ e Crediário,
+    // diário 10h BRT. DESLIGADO por padrão (WA_AUTOMATICAS_ENABLED).
+    const { initWaAutomaticasJob } = require('./jobs/waAutomaticasJob');
+    initWaAutomaticasJob();
+
+    // Rede de segurança dos modelos-base do WhatsApp: a cada 6 h cria na Meta
+    // os modelos que faltam para lojas conectadas (a conexão já tenta uma vez).
+    // Kill switch WA_MODELOS_PREPARO_ENABLED=false.
+    const { initWaModelosPreparoJob } = require('./jobs/waModelosPreparoJob');
+    initWaModelosPreparoJob();
+
+    // Saúde do token do WhatsApp: uma vez por dia marca a loja cujo token a
+    // Meta recusa como "precisa reconectar" (sino uma vez, fila parada).
+    // Kill switch WA_TOKEN_SAUDE_ENABLED=false.
+    const { initWaTokenSaudeJob } = require('./jobs/waTokenSaudeJob');
+    initWaTokenSaudeJob();
 
     // AURINHA (312): dispatcher da fila Instagram (ig_outbox) — tick 15s,
     // kill switch IG_DISPATCH_ENABLED=false.
@@ -240,6 +269,13 @@ function startServer() {
     // Kill switch LIMPEZA_PENDENTES_ENABLED=false; ..._DRY_RUN=true só loga.
     const { initLimpezaPendentesJob } = require('./jobs/limpezaPendentesJob');
     initLimpezaPendentesJob();
+
+    // Troca de plano pendente (E3, migration 482): a cada 10 min expira o Pix
+    // vencido sem pagar, encerra assinatura de pendencia morta e repete o
+    // cancelamento da assinatura antiga que a Asaas recusou. Kill switch
+    // PLANO_PENDENTE_JOB_ENABLED=false.
+    const { initPlanoPendenteJob } = require('./jobs/planoPendenteJob');
+    initPlanoPendenteJob();
   });
 
   instalarEncerramento();

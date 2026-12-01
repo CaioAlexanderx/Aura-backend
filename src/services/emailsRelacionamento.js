@@ -7,10 +7,8 @@
 // fica guardada: texto do mock aprovado pelo Caio em 24/10).
 //
 // Textos 4.1 a 4.4: Cassie (cs-emails-textos-21-10.md), sem mudar o miolo.
-// {linha_do_teste} diz a verdade do modo da conta (services/trialRegra):
-//   - teste que começa na primeira venda e ainda não começou: 7 dias a
-//     partir da venda, terminando no máximo no teto (15 dias do cadastro);
-//   - teste já em curso (venda feita, ou código com 7 dias fixos): a data.
+// {linha_do_teste} diz a data em que o teste termina (services/trialRegra: 15
+// dias corridos do cadastro, a primeira venda não muda o fim).
 //
 // TEXTO A APROVAR PELO CAIO (não havia texto da Cassie): assinatura
 // cancelada e "faz uns dias que você não aparece". Os dois saem atrás de
@@ -48,11 +46,6 @@ function linhaDoTeste(trial, { agora = Date.now() } = {}) {
   const fim = new Date(trial.ends_at).getTime();
   if (!Number.isFinite(fim) || fim <= agora) return null;
   const data = L.dataCurta(diaBrt(trial.ends_at));
-  if (trial.aguardando_primeira_venda) {
-    const dias = Number(trial.dias_apos_primeira_venda) || 7;
-    return `O seu teste grátis começa a contar na primeira venda e, a partir dela, dura ${dias} dias. ` +
-      `Se a primeira venda demorar, ele termina no máximo em ${data}.`;
-  }
   return `O seu teste grátis vai até ${data}.`;
 }
 

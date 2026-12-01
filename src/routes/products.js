@@ -49,6 +49,7 @@
 //   Davi clicava nele ao invés do pai com variantes.
 // ============================================================
 const router = require('express').Router({ mergeParams: true });
+const { sobEncomendaSql } = require('../utils/sobEncomenda');
 const { normalizeGallery } = require('../services/productGallery');
 const { companyGroupWhere, productVisibilityWhere } = require('../utils/companyGroup');
 const db = require('../config/database');
@@ -79,6 +80,16 @@ const { lerNotaFiscal, notaFiscalOut } = require('../services/notaDoItem');
 // nova e a resposta sai byte a byte igual a de antes.
 const { lerReservasSemFalhar, reservadoDoProduto, reservasPorVariante } = require('../services/reservaDoPedido');
 const { pedidoLiberado } = require('../services/pedidoBalcao');
+// C3 (25/11/2026, migration 467): pecas com clientes (venda condicional),
+// separadas do reservado: a peca saiu da loja. Atras da trava
+// CONDICIONAL_LIBERADA: desligada, nenhuma consulta nova e os campos nao
+// aparecem. Falhou (base sem a 467), 0.
+// C9 (26/11/2026, migration 468): pecas "para resolver" (voltaram com
+// defeito ou sem etiqueta), na mesma trava: nem livre, nem com clientes.
+const {
+  lerComClientesSemFalhar, lerParaResolverSemFalhar, comClientesDoProduto, comClientesPorVariante,
+} = require('../services/comClientes');
+const { condicionalLiberada } = require('../services/condicional');
 
 // ─── Fase 1 fornecedores (16/09/2026) ────────────────────────
 //
@@ -290,6 +301,9 @@ router.get('/', async (req, res) => {
               ${colDuracao}
               ${comPromo ? colunasPromo() : colunasPromoNulas()},
               is_active, is_group_shared, company_id, created_at,
+              -- Condicional (QA 28/11): peca personalizavel feita sob encomenda nao sai em
+              -- condicional; o app barra no passo 2 em vez de so no Guardar.
+              ${sobEncomendaSql()},
               supplier_id,
               -- Fase 1 fornecedores: objeto pronto em vez de 3 colunas soltas --
               -- fica null quando supplier_id e null OU aponta pra um supplier
@@ -367,6 +381,7 @@ router.get('/', async (req, res) => {
         ? null : (parseInt(r.duration_minutes, 10) || 0),
       is_active: r.is_active !== false,
       is_group_shared: r.is_group_shared || false,
+      sob_encomenda: r.sob_encomenda === true,
       // Fase 1 fornecedores (16/09/2026, migration 342).
       supplier_id: r.supplier_id || null,
       supplier: r.supplier_json || null,
@@ -388,11 +403,38 @@ router.get('/', async (req, res) => {
     // reserva ({} quando nenhuma) — o Caixa avisa no toque da variante sem
     // outra ida ao servidor. Os GET de variantes (um produto e lote, usado
     // pelas etiquetas) nao mudam.
-    if (pedidoLiberado(req)) {
-      const reservas = await lerReservasSemFalhar(db, cid, products.map((p) => p.id), 'products');
+    // As duas leituras (reserva e com clientes) saem juntas, em paralelo.
+    const idsDaPagina = products.map((p) => p.id);
+    const comCondicional = condicionalLiberada(req);
+    const [reservas, fora, resolver] = await Promise.all([
+      pedidoLiberado(req) ? lerReservasSemFalhar(db, cid, idsDaPagina, 'products') : null,
+      comCondicional ? lerComClientesSemFalhar(db, cid, idsDaPagina, 'products') : null,
+      comCondicional ? lerParaResolverSemFalhar(db, cid, idsDaPagina, 'products') : null,
+    ]);
+    if (reservas) {
       for (const p of products) {
         p.reserved_qty = reservadoDoProduto(reservas, p.id);
         p.reserved_by_variant = reservasPorVariante(reservas, p.id);
+      }
+    }
+    // C3: pecas com clientes (condicional aberta, peca com a cliente ou que
+    // "ficou" sem venda). "Livres" = estoque - out_qty - reserved_qty, nunca
+    // negativo (no app). out_by_variant: { <variant_id>: qtd } so com as
+    // variantes que tem peca fora ({} quando nenhuma). Produto compartilhado:
+    // a condicional de qualquer loja do grupo conta no estoque unico.
+    if (fora) {
+      for (const p of products) {
+        p.out_qty = comClientesDoProduto(fora, p.id);
+        p.out_by_variant = comClientesPorVariante(fora, p.id);
+      }
+    }
+    // C9: pecas para resolver (voltaram com defeito ou sem etiqueta, ainda
+    // sem decisao). Estao na loja, mas nao sao livres: "Livres" = estoque -
+    // out_qty - reserved_qty - resolver_qty. Mesma forma de out_*.
+    if (resolver) {
+      for (const p of products) {
+        p.resolver_qty = comClientesDoProduto(resolver, p.id);
+        p.resolver_by_variant = comClientesPorVariante(resolver, p.id);
       }
     }
 

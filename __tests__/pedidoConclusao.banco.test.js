@@ -463,3 +463,83 @@ describe('so o sinal registrado pelo Caixa e descontado (revisao do Fable)', () 
     expect(Number(t.v)).toBe(389.7);
   });
 });
+
+// 01/12/2026: o credito a favor da cliente (INC-2026-11-17-03, posterior a
+// este card) paga o SALDO do pedido, nunca o sinal de novo. E o credito que
+// nasceu do sinal de um pedido cancelado nao vira receita duas vezes.
+describe('credito da cliente na conclusao do pedido', () => {
+  const receitaDaVenda = async (vendaId) => {
+    const { rows } = await q(`SELECT amount::numeric AS v FROM transactions WHERE idempotency_key = $1`, [`pdv-sale-${vendaId}`]);
+    return rows.length ? r2(rows[0].v) : 0;
+  };
+  const formas = async (vendaId) => (await q(
+    `SELECT method, amount::numeric AS v FROM sale_payments WHERE sale_id = $1 ORDER BY method`, [vendaId])).rows.map((x) => [x.method, r2(x.v)]);
+  const credito = (valor, source) => q(
+    `INSERT INTO customer_credit_transactions (company_id, customer_id, type, amount, payment_method, source, created_by)
+     VALUES ($1, $2, 'payment', $3, 'crediario_credito', $4, $5)`, [ID.loja, ID.cliente, valor, source, ID.dono]);
+  beforeEach(() => q(`DELETE FROM customer_credit_transactions WHERE company_id = $1`, [ID.loja]));
+  afterAll(() => q(`DELETE FROM customer_credit_transactions WHERE company_id = $1`, [ID.loja]));
+
+  test('sinal 100 + credito de troca 50 + Pix 239,70: o caixa leva so o Pix e a venda e cheia', async () => {
+    await abrirCaixa(50);
+    const oid = await guardarPedido();
+    await pagarSinal(oid, 'pix');
+    await credito(50, null);
+    const v = await concluir(oid, { payments: [{ method: 'credito_cliente', value: 50 }, { method: 'pix', value: 239.7 }] });
+    expect(v.status).toBe(201);
+    expect(Number(v.body.sale.total_amount)).toBe(389.7);
+    expect(v.body.pedido).toMatchObject({ sinal_pago: 100, recebido_hoje: 239.7, no_crediario: 0 });
+    expect(v.body.credito_cliente).toMatchObject({ usado: 50, saldo_depois: 0 });
+    expect(await formas(v.body.sale.id)).toEqual([['pix', 239.7]]);
+    // Credito de troca entra na receita (a troca ja saiu como despesa).
+    expect(await receitaDaVenda(v.body.sale.id)).toBe(289.7);
+  });
+
+  test('pagamentos que cobram o sinal de novo junto com credito: 422 e nada gravado', async () => {
+    await abrirCaixa(50);
+    const oid = await guardarPedido();
+    await pagarSinal(oid, 'pix');
+    await credito(50, null);
+    const v = await concluir(oid, { payments: [{ method: 'credito_cliente', value: 50 }, { method: 'pix', value: 339.7 }] });
+    expect(v.status).toBe(422);
+    expect(v.body.code).toBe('CREDITO_PAGAMENTOS_NAO_BATEM');
+    expect((await q(`SELECT COUNT(*)::int AS n FROM sales WHERE company_id = $1`, [ID.loja])).rows[0].n).toBe(0);
+    expect((await q(`SELECT status::text AS s FROM digital_orders WHERE id = $1`, [oid])).rows[0].s).toBe('confirmed');
+  });
+
+  test('credito maior que o saldo do pedido: 422', async () => {
+    await abrirCaixa(50);
+    const oid = await guardarPedido();
+    await pagarSinal(oid, 'pix', 300);
+    await credito(200, null);
+    const v = await concluir(oid, { payments: [{ method: 'credito_cliente', value: 200 }] });
+    expect(v.status).toBe(422);
+    expect(v.body.code).toBe('CREDITO_MAIOR_QUE_VENDA');
+  });
+
+  test('pedido cancelado com o sinal em credito: gastar o credito nao lanca receita de novo', async () => {
+    await abrirCaixa(50);
+    const oid = await guardarPedido();
+    await pagarSinal(oid, 'pix');
+    const c = await request(app).post(`/companies/${ID.loja}/pedidos/${oid}/cancelar`).send({ refund_kind: 'credito' });
+    expect(c.status).toBe(200);
+    const v = await request(app).post(`/companies/${ID.loja}/pdv/sale`).set('Idempotency-Key', chave('venda')).send({
+      items: [{ product_id: ID.blusa, quantity: 1, unit_price: 129.9 }], customer_id: ID.cliente,
+      payments: [{ method: 'credito_cliente', value: 100 }, { method: 'pix', value: 29.9 }],
+    });
+    expect(v.status).toBe(201);
+    expect(v.body.credito_cliente).toMatchObject({ usado: 100, saldo_depois: 0 });
+    // Sinal (100, no dia do sinal) + Pix de hoje (29,90) = 129,90, uma vez so.
+    expect(await receitaDaVenda(v.body.sale.id)).toBe(29.9);
+    expect((await numeros(oid)).receita_painel).toBe(129.9);
+  });
+
+  test('order_id com condicional junto: 422 e nada gravado', async () => {
+    await abrirCaixa(50);
+    const oid = await guardarPedido();
+    const v = await concluir(oid, { payment_method: 'pix', condicional_id: uuid(), condicional_item_ids: [uuid()] });
+    expect(v.status).toBe(422);
+    expect(v.body.code).toBe('PEDIDO_COM_OUTRO_VINCULO');
+    expect((await q(`SELECT status::text AS s FROM digital_orders WHERE id = $1`, [oid])).rows[0].s).toBe('confirmed');
+  });
+});

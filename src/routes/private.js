@@ -46,6 +46,9 @@ router.use('/recebe', require('./companyRecebe'));
 router.use('/pdv', semCustoEmConsulta());
 router.use('/pdv', require('./pdv-summary-patch'));
 router.use('/pdv', require('./scanner'));
+// 25/11/2026 (RA-10, migration 466): Pix pelo Recebe na Aura no Caixa, com
+// confirmação pelo aviso da Asaas. Flag RECEBE_NA_AURA_ENABLED desligada → 404.
+router.use('/pdv', require('./pdvRecebePix'));
 router.use('/pdv', require('./pdv'));
 router.use('/', require('./pdvSettings'));
 // 07/10/2026: o cliente (dono/admin) troca a propria frente — PATCH /segment.
@@ -89,6 +92,11 @@ router.use('/pedidos', require('./pedidosDoBalcao'));
 // 17/11/2026 — "Nova data" do pedido (PATCH /:oid/data). Router proprio,
 // depois do de cima, com a mesma trava dentro.
 router.use('/pedidos', require('./pedidoNovaData'));
+// 25/11/2026 — Venda condicional (C2, migration 467): a cliente leva pecas
+// para experimentar; nada entra no Financeiro ate a cobranca. Sem
+// requirePlan no prefixo (vendas.condicionais e do Essencial); trava
+// CONDICIONAL_LIBERADA dentro do router.
+router.use('/condicionais', require('./condicionais'));
 // 23/09/2026 — Matcon M3: Profissionais Parceiros (migration 353). Mesmo
 // desenho da Otica: gate por pdv_settings.matcon_enabled dentro do router,
 // so na escrita, sem requirePlan no prefixo.
@@ -136,6 +144,9 @@ router.use('/', require('./catalogHealth'));
 router.use('/products', require('./productDescriptions'));
 router.use('/products', require('./productsDuplicates'));
 router.use('/products', require('./productsBatch'));
+// 20/11/2026 (B1, "Em qual loja o produto entra"): lojas para o cadastro e
+// o mesmo produto em outras lojas do grupo. Antes de ./products.
+router.use('/products', require('./productsNasLojas'));
 // p-74 (30/10/2026): POST /products/barcodes/generate -- gera EAN-13 da
 // serie interna 210, de um produto ou em lote, com previa (dry_run).
 // Caminho estatico, montado junto dos outros antes dos routers com /:pid.
@@ -300,6 +311,9 @@ router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditBalan
 router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditLeads'));
 router.use('/credit', requirePlan('negocio', 'expansao'), require('./credit'));
 router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditInstallments'));
+// 21/11/2026 (migration 462): modelos de mensagem do Cobrar, por loja.
+// Depois de ./creditInstallments: o assertCrediarioEnabled de la vale aqui.
+router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditMessageTemplates'));
 // 08/11/2026 (p-90): resumo do que vence num periodo (somente leitura).
 router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditResumoVencimento').companyRouter);
 // B4 (11/06/2026): devolucao de venda no crediario -- POST /credit/sales/:saleId/refund

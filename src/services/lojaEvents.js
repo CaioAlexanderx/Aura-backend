@@ -600,6 +600,80 @@ const EVENTS = Object.freeze({
     destinatarios: { chaves: ['financeiro'], incluir: (q) => [q.created_by, q.seller_id] },
     entity: (q) => ({ ref: `orcamento:${q.id}`, label: `Orçamento ${numDoOrcamento(q)}` }),
   },
+  // ── WhatsApp: texto do Editor (tela nova, 26/11/2026) ──────────────
+  // A lojista muda o texto de uma mensagem automática e a Meta aprova ou
+  // recusa horas depois. O resultado chega aqui (waAutomaticas/modelosStore),
+  // uma vez por versão (dedupe pela id da versão).
+  loja_wa_modelo_aprovado: {
+    severity: 'info',
+    defaultOn: true,
+    orderless: true,
+    label: 'Mensagem do WhatsApp valendo',
+    hint: 'A mensagem nova de uma automática do WhatsApp já está valendo.',
+    title: () => 'Sua mensagem já está valendo',
+    body:  (o) => `Sua mensagem do ${o.automatica_nome || o.modelo_titulo || 'WhatsApp'} já está valendo.`,
+    ctaLabel: 'Ver mensagens',
+    ctaRoute: () => '/whatsapp',
+  },
+  loja_wa_modelo_reprovado: {
+    severity: 'atencao',
+    defaultOn: true,
+    orderless: true,
+    label: 'Mensagem do WhatsApp precisa de ajuste',
+    hint: 'A mensagem nova de uma automática precisa de um ajuste. A anterior continua valendo.',
+    title: () => 'Sua mensagem precisa de um ajuste',
+    body:  (o) => `Mensagem do ${o.automatica_nome || o.modelo_titulo || 'WhatsApp'}: ${o.motivo || 'o texto precisa de um ajuste'}. A anterior continua valendo.`,
+    ctaLabel: 'Ajustar texto',
+    ctaRoute: () => '/whatsapp',
+  },
+  // ── WhatsApp: conexão precisa ser refeita (28/11/2026) ──────────────
+  // O token da conexão foi recusado pela Meta (expirou ou foi revogado).
+  // Disparado por waOutbox.markTokenInvalid só na passagem para "marcada",
+  // com dedupe pelo dia da detecção: um aviso, não um por dia.
+  // ── WhatsApp: respostas pela Aura chegando no limite do mes (29/11/2026) ──
+  // Disparado por waRespostas ao chegar em 900 e em 980 respostas, uma vez por numero e mes.
+  loja_wa_respostas_limite: {
+    severity: 'atencao',
+    defaultOn: true,
+    orderless: true,
+    label: 'Respostas pela Aura chegando no limite',
+    hint: 'Avisa quando as respostas do mês pela Aura estão acabando.',
+    title: (o) => (o.nivel === 'limite' ? 'Limite de respostas pela Aura' : 'Poucas respostas pela Aura neste mês'),
+    body:  (o) => (o.nivel === 'limite'
+      ? `Você chegou ao limite de respostas pela Aura em ${o.mes_nome}. Responda pelo WhatsApp do celular até o dia 1º.`
+      : `Faltam ${o.faltam} respostas pela Aura em ${o.mes_nome}. Depois delas, responda pelo WhatsApp do celular até o dia 1º.`),
+    ctaLabel: 'Ver as conversas',
+    ctaRoute: () => '/whatsapp',
+  },
+  // ── WhatsApp: a conversa passou para outra pessoa (29/11/2026, E6) ──────
+  // Disparado quando alguem da loja responde (ou toca em "Passar para mim") numa conversa que estava com
+  // OUTRA pessoa. Vai SO para quem estava com ela (opts.apenas): nao existe sino por usuario, entao o aviso
+  // e um push para os navegadores dessa pessoa e nao cria linha no sino da loja (que todos veriam).
+  loja_wa_conversa_passou: {
+    severity: 'info',
+    defaultOn: true,
+    push: true,
+    orderless: true,
+    soPush: true,
+    label: 'Conversa do WhatsApp passou para outra pessoa',
+    hint: 'Avisa quem estava com a conversa quando outra pessoa da loja responde nela.',
+    title: () => 'A conversa passou para outra pessoa',
+    body:  (o) => `${o.nome || 'Alguém da loja'} está com a conversa de ${o.cliente || 'uma cliente'}.`,
+    ctaLabel: 'Ver as conversas',
+    ctaRoute: () => '/whatsapp',
+    tag: (o) => `wa-conversa:${o.conversa || ''}`,
+  },
+  loja_wa_precisa_reconectar: {
+    severity: 'atencao',
+    defaultOn: true,
+    orderless: true,
+    label: 'WhatsApp precisa ser reconectado',
+    hint: 'A conexão do WhatsApp da loja caiu e precisa ser refeita.',
+    title: () => 'Reconecte o WhatsApp da loja',
+    body:  () => 'O WhatsApp da loja precisa ser reconectado. Leva um minuto.',
+    ctaLabel: 'Reconectar',
+    ctaRoute: () => '/whatsapp',
+  },
 });
 
 const TYPES = Object.freeze(Object.keys(EVENTS));
@@ -781,6 +855,7 @@ async function loadOrder(ref) {
  * @param {string} [opts.exceto]       (tipos com `destinatarios`) quem causou o
  *                                     evento: não recebe o push.
  * @param {string[]} [opts.incluir]    (idem) quem recebe mesmo fora da regra.
+ * @param {string[]} [opts.apenas]     so estes usuarios recebem o push (aviso pessoal; ignora a regra).
  * @returns {Promise<object|null>} a linha criada, ou null (desligado, dedup, falha).
  *                                 Tipo `soPush` devolve { id: null, so_push: true }.
  */
@@ -873,6 +948,8 @@ async function enviarPush(type, spec, payload, opts = {}) {
     tag: spec.tag ? spec.tag(payload) : (entityOf(spec, payload).ref || type),
     type,
   };
+  // opts.apenas: aviso pessoal (E6) — so os navegadores desses usuarios, nunca a loja toda.
+  if (Array.isArray(opts.apenas)) return webPush.notifyCompany(companyId, aviso, { userIds: opts.apenas });
   if (!spec.destinatarios) return webPush.notifyCompany(companyId, aviso);
 
   const regra = spec.destinatarios;
