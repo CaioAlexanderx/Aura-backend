@@ -71,6 +71,12 @@ function _mapCategory(category, customMap) {
   return { line: 'outros', group: 'Outros', sign: -1 };
 }
 
+// O dia do pagamento e o de Sao Paulo: entre 21h e 0h o dia em UTC ja virou. Lancamento antigo
+// (ate maio/2026) guarda a data pura como meia-noite UTC: esse dia vale como esta, sem recuar 3 h.
+const DIA_DO_PAGAMENTO = `(CASE WHEN (paid_at AT TIME ZONE 'UTC')::time = '00:00:00'
+              THEN (paid_at AT TIME ZONE 'UTC')::date
+              ELSE (paid_at AT TIME ZONE 'America/Sao_Paulo')::date END)`;
+
 // ── GET /companies/:id/dre?from=YYYY-MM-01&to=YYYY-MM-31 ──────
 router.get('/', guard, async (req, res) => {
   const cid = req.params.id;
@@ -103,7 +109,7 @@ router.get('/', guard, async (req, res) => {
        FROM transactions
        WHERE company_id=$1
          AND status='confirmed'
-         AND paid_at::date BETWEEN $2 AND $3
+         AND ${DIA_DO_PAGAMENTO} BETWEEN $2 AND $3
        ORDER BY type, category`,
       [cid, from, to]
     );

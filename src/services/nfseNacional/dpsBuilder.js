@@ -5,22 +5,26 @@
 // DOIS AMBIENTES, DOIS ESQUEMAS (situação em 09/11/2026, gov.br/nfse):
 //   tpAmb=1 PRODUÇÃO           XSD NFSe-ESQUEMAS_XSD-v1.01-20260209
 //                              (Documentação atual) — schemas/NFSe_v1.01/
-//   tpAmb=2 PRODUÇÃO RESTRITA  XSD NFSe-ESQUEMAS_XSD-PRODREST-v1.01-20261020
+//   tpAmb=2 PRODUÇÃO RESTRITA  XSD NFSe-ESQUEMAS_XSD-PRODREST-v1.01-20261124
 //                              (NT SE/CGNFS-e 009 v1.01, no ar desde
-//                              20/10/2026) — schemas/NFSe_v1.01_PRODREST_20261020/
+//                              20/10/2026; indDest em infDPS desde 24/11/2026)
+//                              — schemas/NFSe_v1.01_PRODREST_20261124/
 //   O atributo versao continua "1.01" nos dois; o que muda é o conteúdo:
 //   na produção restrita, finNFSe (=0, NFS-e regular) passou a ser filho
 //   obrigatório de infDPS logo depois de tpEmit/cMotivoEmisTI (NT 009, item
-//   2.2) e, em cServ, cNBS/cIntContrib vêm ANTES de xDescServ. A produção
+//   2.2) e, em cServ, cNBS/cIntContrib vêm ANTES de xDescServ. Desde 24/11,
+//   indDest (=0, destinatário é o próprio tomador) saiu do grupo IBSCBS e é
+//   filho obrigatório de infDPS logo depois de toma, com ou sem toma (sem ele:
+//   E1235 "expected: 'toma, indDest'", 30/11/2026). A produção
 //   ainda não recebeu a NT 009 ("Atualizações e Implantações", coluna
 //   PRODUÇÃO vazia em 20/10/2026) e recusaria finNFSe em infDPS. Quando o
 //   portal anunciar a NT 009 em produção, troque LEIAUTE_POR_AMBIENTE[1].
 //   Anexo I  produção:  ANEXO_I-SEFIN_ADN-DPS_NFSe-SNNFSe-v1.01-20260209
-//            restrita:  ANEXO_I-SEFIN_ADN-DPS_NFSe-SNNFSe-PRODREST-v1.01-20261020
+//            restrita:  ANEXO_I-SEFIN_ADN-DPS_NFSe-SNNFSe-PRODREST-v1.01-20261124
 //
 // O que sai daqui (TCInfDPS, na ordem do XSD):
 //   tpAmb, dhEmi, verAplic, serie, nDPS, dCompet, tpEmit=1, [finNFSe=0],
-//   cLocEmi, prest (CNPJ, IM?, regTrib), toma?, serv (locPrest, cServ),
+//   cLocEmi, prest (CNPJ, IM?, regTrib), toma?, [indDest=0], serv (locPrest, cServ),
 //   valores.
 // Regras do Anexo I aplicadas na montagem (as que dependem só de nós):
 //   Id (E0004) "DPS" + cLocEmi(7) + tpInsc(1: 1=CPF, 2=CNPJ) + inscrição(14)
@@ -62,12 +66,12 @@ const VER_APLIC = 'Aura-NFSe-1.0'; // TSVerAplic: 1–20 caracteres
 
 // Diferenças de conteúdo entre os dois esquemas "1.01" (ver cabeçalho).
 const LEIAUTES = {
-  'v1.01-20260209': { id: 'v1.01-20260209', finNFSeEmInfDps: false, nbsAntesDaDescricao: false },
-  'v1.01-PRODREST-20261020': { id: 'v1.01-PRODREST-20261020', finNFSeEmInfDps: true, nbsAntesDaDescricao: true },
+  'v1.01-20260209': { id: 'v1.01-20260209', finNFSeEmInfDps: false, nbsAntesDaDescricao: false, indDestEmInfDps: false },
+  'v1.01-PRODREST-20261124': { id: 'v1.01-PRODREST-20261124', finNFSeEmInfDps: true, nbsAntesDaDescricao: true, indDestEmInfDps: true },
 };
 const LEIAUTE_POR_AMBIENTE = {
   1: 'v1.01-20260209',          // produção: NT 009 ainda não implantada
-  2: 'v1.01-PRODREST-20261020', // produção restrita: NT 009 desde 20/10/2026
+  2: 'v1.01-PRODREST-20261124', // produção restrita: NT 009 desde 20/10/2026, indDest desde 24/11/2026
 };
 
 /** Leiaute que a Sefin Nacional valida em cada ambiente (tpAmb 1 ou 2). */
@@ -336,6 +340,8 @@ function buildDps(input) {
     + '</regTrib>'
     + '</prest>'
     + tomadorXml(input.tomador)
+    // produção restrita desde 24/11/2026: obrigatório; 0 = o destinatário é o próprio tomador
+    + (leiaute.indDestEmInfDps ? tag('indDest', 0) : '')
     + '<serv>'
     + `<locPrest>${tag('cLocPrestacao', onlyDigits(s.cLocPrestacao || cLocEmi))}</locPrest>`
     + '<cServ>'
