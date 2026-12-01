@@ -103,7 +103,7 @@ router.get('/', guard, async (req, res) => {
        FROM transactions
        WHERE company_id=$1
          AND status='confirmed'
-         AND paid_at::date BETWEEN $2 AND $3
+         AND (paid_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN $2 AND $3
        ORDER BY type, category`,
       [cid, from, to]
     );
