@@ -206,6 +206,7 @@ const ALLOWED_STRICT_INT_KEYS = {
 //     entao fora da faixa aqui e bug ou chamada manual);
 //   - chave desconhecida dentro de uma medida ou de um modelo => descartada
 //     (campos de uma medida: id, nome, larguraMm, alturaMm, colunas,
+//     folhaA4 (so quando true; traz linhas, margemEsquerdaMm, margemTopoMm),
 //     espacoLadoMm, espacoLinhaMm, ajusteXMm, ajusteYMm, dobraMm, estilo,
 //     paginaEmPe e barrasTermicas (so quando true); o
 //     estilo so existe quando vale exatamente "boutique", qualquer outro
@@ -246,6 +247,17 @@ const LABEL_PRINTER_MODELS = {
   '40x25':  { rowPitchMm: { min: 25, max: 30.5 } },
 };
 const LABEL_OFFSET_Y_MAX = 10;
+
+// Folha A4 (opt-in, `folhaA4: true`): grade de colunas x linhas com margens.
+// Sem a chave a medida e de rolo e nada abaixo se aplica.
+const LABEL_FOLHA_COLUNAS_MAX = 8;
+const LABEL_FOLHA_FIELDS = {
+  linhas:          { min: 1, max: 40, padrao: 1, integer: true },
+  margemEsquerdaMm: { min: 0, max: 40, padrao: 0 },
+  margemTopoMm:     { min: 0, max: 40, padrao: 0 },
+};
+const A4_LARGURA_MM = 210;
+const A4_ALTURA_MM = 297;
 
 function decimos(n) {
   const r = Math.round(n * 10) / 10;
@@ -289,8 +301,10 @@ function validarMedidasDeEtiqueta(raw) {
       throw new AppError(onde + '.id deve ser texto de 1 a ' + LABEL_CUSTOM_ID_MAX + ' caracteres', 400);
     }
     const spec = { id };
+    const folha = m.folhaA4 === true;
     for (const campo of Object.keys(LABEL_CUSTOM_FIELDS)) {
-      const regra = LABEL_CUSTOM_FIELDS[campo];
+      let regra = LABEL_CUSTOM_FIELDS[campo];
+      if (folha && campo === 'colunas') regra = { ...regra, max: LABEL_FOLHA_COLUNAS_MAX };
       const valor = m[campo];
       if (valor === undefined || valor === null || valor === '') {
         if (regra.obrigatorio) throw new AppError(onde + '.' + campo + ' e obrigatorio', 400);
@@ -301,6 +315,28 @@ function validarMedidasDeEtiqueta(raw) {
       const v = numeroNaFaixa(onde + '.' + campo, valor, regra);
       if (regra.opcional && v === 0) continue; // 0 = ausente
       spec[campo] = v;
+    }
+    if (folha) {
+      spec.folhaA4 = true;
+      for (const campo of Object.keys(LABEL_FOLHA_FIELDS)) {
+        const regra = LABEL_FOLHA_FIELDS[campo];
+        const valor = m[campo];
+        spec[campo] = (valor === undefined || valor === null || valor === '')
+          ? regra.padrao
+          : numeroNaFaixa(onde + '.' + campo, valor, regra);
+      }
+      const larguraFolha = spec.margemEsquerdaMm + spec.colunas * spec.larguraMm
+        + (spec.colunas - 1) * spec.espacoLadoMm;
+      const alturaFolha = spec.margemTopoMm + spec.linhas * spec.alturaMm
+        + (spec.linhas - 1) * spec.espacoLinhaMm;
+      if (larguraFolha > A4_LARGURA_MM + 1e-9) {
+        throw new AppError(onde + ': a folha nao cabe na largura da A4 (' + decimos(larguraFolha)
+          + ' mm, maximo ' + A4_LARGURA_MM + ' mm). Diminua colunas, largura, espaco ou margem esquerda.', 400);
+      }
+      if (alturaFolha > A4_ALTURA_MM + 1e-9) {
+        throw new AppError(onde + ': a folha nao cabe na altura da A4 (' + decimos(alturaFolha)
+          + ' mm, maximo ' + A4_ALTURA_MM + ' mm). Diminua linhas, altura, espaco ou margem de cima.', 400);
+      }
     }
     if (spec.dobraMm !== undefined && spec.dobraMm >= spec.alturaMm) {
       throw new AppError(onde + '.dobraMm (linha de dobra) deve ser menor que alturaMm ('
