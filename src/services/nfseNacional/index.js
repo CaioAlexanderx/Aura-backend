@@ -138,9 +138,24 @@ function transportOpts(cert, ctx = {}) {
   };
 }
 
+// 02/12/2026: rejection_reason é o que o lojista lê. O complemento do Sefin
+// pode vir em inglês (o validador de esquema: "The element 'infDPS'...") —
+// esse fica só em error_codes, junto com o código, para a equipe.
+const ERRO_DE_FORMATO = 'E1235';
+const MSG_ERRO_DE_FORMATO = 'A nota saiu com um erro de formato do lado da Aura, não do seu cadastro. '
+  + 'Fale com o suporte da Aura para emitir esta nota.';
+const PARECE_INGLES = /\b(the|element|elements|expected|invalid|namespace|possible|value|is not|must be)\b/i;
+
 function textoErros(erros) {
-  return (erros || []).map((e) => [e.codigo, e.descricao, e.complemento].filter(Boolean).join(' - ')).join(' | ');
+  return (erros || []).map((e) => {
+    if (e.codigo === ERRO_DE_FORMATO) return `${e.codigo} - ${MSG_ERRO_DE_FORMATO}`;
+    const complemento = e.complemento && !PARECE_INGLES.test(e.complemento) ? e.complemento : null;
+    return [e.codigo, e.descricao, complemento].filter(Boolean).join(' - ');
+  }).join(' | ');
 }
+
+const MSG_SEM_RESPOSTA = 'O Sistema Nacional da NFS-e não respondeu a tempo. Não emita de novo: '
+  + 'a nota fica aguardando a confirmação.';
 
 async function abrirCertificado(db, companyId, cnpjEmpresa) {
   let c;
@@ -321,7 +336,8 @@ async function transmitir(db, row, signedXml, ep, cert, ctx, { reenvio = false }
   } catch (err) {
     if (!(err instanceof NfseNacionalTransportError)) throw err;
     breaker.recordFailure(row.company_id);
-    await repo.marcarSemConfirmacao(db, row.id, `Sem confirmação do Sistema Nacional: ${err.message}`);
+    console.warn('[nfse-nacional] sem confirmação:', row.id, err.message);
+    await repo.marcarSemConfirmacao(db, row.id, MSG_SEM_RESPOSTA);
     // Ambíguo: pergunta na hora se a DPS virou nota. Nunca reenvia aqui.
     try {
       if (resolvida(await recuperarPelaDps(db, row, ep, cert, ctx))) return { nota: await recarregar() };
@@ -1049,5 +1065,6 @@ module.exports = {
   emitir, cancelar, consultar, danfse, situacaoConfig, emitirTeste, traduzirResultadoTeste, avaliarLigar,
   montarEntrada, fingerprint, podeServirNota, conferirNotaGravada,
   _breaker: breaker,
+  _textoErros: textoErros,
   MARGEM_RELOGIO_MS,
 };
