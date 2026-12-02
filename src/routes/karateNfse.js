@@ -34,7 +34,7 @@ async function getFederationFiscal(federationId) {
   const result = await db.query(
     `SELECT id, legal_name, trade_name, name, cnpj, email, phone,
             inscricao_municipal, focus_company_id, certificate_uploaded, tax_regime,
-            address_street, address_number, address_neighborhood,
+            address_street, address_number, address_district AS address_neighborhood,
             address_city, address_state, address_zip, ibge_code, inscricao_estadual
      FROM companies WHERE id = $1 AND vertical = 'karate_federation' LIMIT 1`,
     [federationId]
