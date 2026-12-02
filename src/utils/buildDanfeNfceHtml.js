@@ -470,4 +470,6 @@ module.exports = {
   // helpers expostos pra teste
   formatCnpj, formatCpf, formatChaveAcesso, formatDateBR, formatBRL, getInitials,
   QR_OPTS,
+  // reaproveitados pela folha A4 (buildDanfeNfceA4Html.js)
+  escapeHtml, parsePayments, paymentLabel, consultaUrlByUf,
 };

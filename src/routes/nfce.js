@@ -57,6 +57,7 @@ const engineBreaker                = require('../services/sefazSp/engineBreaker'
 const rejectionCatalog             = require('../services/sefazSp/rejectionCatalog');
 const taxEngine                    = require('../services/sefazSp/taxEngine');
 const { buildDanfeNfceHtml }       = require('../utils/buildDanfeNfceHtml');
+const { buildDanfeNfceA4Html }     = require('../utils/buildDanfeNfceA4Html');
 // 20/10/2026: conta sem CNPJ (cadastro com CPF) — mensagem unica de "precisa de CNPJ".
 const { cnpjRequiredBody }         = require('../services/documentoEmpresa');
 // 06/08/2026 — Nuvem Fiscal não existe mais: precisamos validar, na hora de
@@ -1233,7 +1234,9 @@ router.get('/:nfceId/danfe-termica', requireAuth, async (req, res) => {
          FROM companies WHERE id=$1`, [cid]
     );
     if (!companies.length) return res.status(404).type('text/plain').send('Empresa nao encontrada');
-    const html = buildDanfeNfceHtml({ emission, company: companies[0] });
+    // ?formato=a4 = a mesma DANFE em folha A4; sem o parametro, 80mm como sempre.
+    const build = req.query.formato === 'a4' ? buildDanfeNfceA4Html : buildDanfeNfceHtml;
+    const html = build({ emission, company: companies[0] });
     res.type('html').send(html);
   } catch (err) {
     console.error('[nfce] danfe-termica error:', err);
