@@ -163,7 +163,8 @@ describe('o contrato de API — o app tem que achar o numero', () => {
   it('o cupom impresso mostra o mesmo numero que a tela', () => {
     // Se o papel e a tela discordam, o numero deixa de servir pra
     // localizar a venda — que e a unica razao dele existir.
-    const src = fonte('src/routes/print.js');
+    // 05/12/2026 (ap-24b): o cupom saiu de routes/print.js para o modulo comum.
+    const src = fonte('src/shared/cupom/receiptHtml.js');
     expect(src).toContain('saleLabel(sale)');
     expect(src).toMatch(/sale\.sale_number != null/);
   });
