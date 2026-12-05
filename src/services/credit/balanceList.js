@@ -2,6 +2,7 @@
 // AURA -- Crediario: linhas da lista de saldos (GET /credit/balances)
 // ============================================================
 'use strict';
+const { CONTA_VIEW } = require('./conta');
 
 // ------------------------------------------------------------
 // Linhas da lista. 07/10/2026 (Valen / jackson ICL): a lista saia SO da view
@@ -39,7 +40,7 @@ async function listBalanceRows(db, companyId, { onlyOpen = true, q = '' } = {}) 
          ),
          bal AS (
            SELECT customer_id, balance, total_debited, total_paid, last_activity_at
-             FROM customer_credit_balances
+             FROM ${CONTA_VIEW}
             WHERE company_id = $1
          )
          SELECT c.id, c.name, c.phone, c.cpf_cnpj,
@@ -69,7 +70,7 @@ async function listBalanceRows(db, companyId, { onlyOpen = true, q = '' } = {}) 
   return db.query(
     `SELECT c.id, c.name, c.phone, c.cpf_cnpj,
             cb.balance, cb.total_debited, cb.total_paid, cb.last_activity_at
-       FROM customer_credit_balances cb
+       FROM ${CONTA_VIEW} cb
        JOIN customers c ON c.id = cb.customer_id
       WHERE cb.company_id = $1
         ${onlyOpen ? 'AND cb.balance > 0' : ''}

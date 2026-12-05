@@ -46,6 +46,7 @@
 'use strict';
 
 const overdueRule = require('./credit/overdue');
+const { CONTA_VIEW } = require('./credit/conta');
 
 // O mesmo requirePlan('negocio', 'expansao') das rotas /credit (private.js).
 const PLANOS_DO_CREDIARIO = Object.freeze(['negocio', 'expansao']);
@@ -152,7 +153,7 @@ async function crediarioDaSemana(db, companyId, period, { plano = null, totalVen
     const { rows: [saldoRow] } = await db.query(
       `SELECT COALESCE(SUM(balance) FILTER (WHERE balance > 0), 0) AS saldo,
               COUNT(*) FILTER (WHERE balance > 0)::int              AS clientes
-         FROM customer_credit_balances
+         FROM ${CONTA_VIEW}
         WHERE company_id = $1`,
       [companyId]
     );

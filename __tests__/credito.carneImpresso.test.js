@@ -82,7 +82,7 @@ function despachar({ pix = true, semRazao = false, achaCliente = true } = {}) {
     if (/FROM customers WHERE id/i.test(s)) {
       return Promise.resolve({ rows: achaCliente ? [{ id: CLIENTE, name: 'Alexander Olivier', phone: null, cpf_cnpj: null }] : [] });
     }
-    if (/FROM customer_credit_balances/i.test(s)) return Promise.resolve({ rows: [{ balance: '390.00' }] });
+    if (/FROM customer_credit_(?:balances|conta)/i.test(s)) return Promise.resolve({ rows: [{ balance: '390.00' }] });
     if (/FROM credit_installments/i.test(s)) return Promise.resolve({ rows: PARCELAS.map(p => ({ ...p })) });
     if (/FROM credit_accounts/i.test(s)) {
       return Promise.resolve({ rows: [

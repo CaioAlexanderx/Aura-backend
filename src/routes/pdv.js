@@ -123,6 +123,7 @@ const vendaRapida = require('../services/vendaRapida');
 const creditoDaCliente = require('../services/creditoDaCliente');
 // 25/11/2026 (RA-10): Pix pelo Recebe na Aura da venda (cancelamento).
 const recebeVendaPix = require('../services/recebeVendaPix');
+const { CONTA_VIEW } = require('../services/credit/conta');
 
 const fmt = (v) => parseFloat(v || 0).toFixed(2);
 const SP_DATE_NOW = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
@@ -1151,7 +1152,7 @@ async function handleSale(req, res, opts = {}) {
     let creditInfo = null;
     if (creditAmount > 0) {
       const { rows: bal } = await timing.foraDaTransacao(db.query(
-        `SELECT balance FROM customer_credit_balances WHERE customer_id=$1 AND company_id=$2`,
+        `SELECT balance FROM ${CONTA_VIEW} WHERE customer_id=$1 AND company_id=$2`,
         [customerId, req.params.id]
       ));
       creditInfo = {

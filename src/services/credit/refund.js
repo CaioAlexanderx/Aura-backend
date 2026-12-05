@@ -27,6 +27,7 @@ const creditLedger = require('../creditLedger');
 const ledger = require('./ledger');
 const { shrinkMergedCarne } = require('./shrinkMergedCarne');
 const pool = require('../../config/database');
+const { CONTA_VIEW } = require('./conta');
 
 // 16/09/2026 (migration 343): sales.refund_abatement guarda o que a
 // devolucao abateu, para o cancelamento desfazer sem adivinhar. Conferido
@@ -434,7 +435,7 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
   let newBalance = 0;
   try {
     const { rows: balRows } = await client.query(
-      `SELECT balance FROM customer_credit_balances WHERE customer_id=$1 AND company_id=$2`,
+      `SELECT balance FROM ${CONTA_VIEW} WHERE customer_id=$1 AND company_id=$2`,
       [customerId, saleCompanyId]
     );
     newBalance = parseFloat(balRows[0]?.balance || 0);
