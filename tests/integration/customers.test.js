@@ -33,6 +33,7 @@ describe('GET /companies/:id/customers -- plan limits', () => {
   test('plan essencial: limit = 1000', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });        // getOwnerScopedCompanyIds
+    db.query.mockResolvedValueOnce({ rows: [{ id: cid, is_primary: true, customer_limit: null }] }); // limiteDeClientesDaEmpresa
     db.query.mockResolvedValueOnce({ rows: [{ total: '10' }] });    // COUNT
     db.query.mockResolvedValueOnce({ rows: [] });                    // data list
 
@@ -47,6 +48,7 @@ describe('GET /companies/:id/customers -- plan limits', () => {
   test('plan negocio: limit = 5000', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });        // getOwnerScopedCompanyIds
+    db.query.mockResolvedValueOnce({ rows: [{ id: cid, is_primary: true, customer_limit: null }] }); // limiteDeClientesDaEmpresa
     db.query.mockResolvedValueOnce({ rows: [{ total: '200' }] });   // COUNT
     db.query.mockResolvedValueOnce({ rows: [] });                    // data list
 
@@ -61,6 +63,7 @@ describe('GET /companies/:id/customers -- plan limits', () => {
   test('plan expansao: limit = 999999', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });        // getOwnerScopedCompanyIds
+    db.query.mockResolvedValueOnce({ rows: [{ id: cid, is_primary: true, customer_limit: null }] }); // limiteDeClientesDaEmpresa
     db.query.mockResolvedValueOnce({ rows: [{ total: '9999' }] });  // COUNT
     db.query.mockResolvedValueOnce({ rows: [] });                    // data list
 
@@ -78,6 +81,7 @@ describe('POST /companies/:id/customers -- plan limit enforcement', () => {
   test('201 -- cria cliente quando abaixo do limite (negocio)', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] });              // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });                    // getOwnerScopedCompanyIds (plan count)
+    db.query.mockResolvedValueOnce({ rows: [{ id: cid, is_primary: true, customer_limit: null }] }); // limiteDeClientesDaEmpresa
     db.query.mockResolvedValueOnce({ rows: [{ total: '50' }] });                // COUNT clientes
     db.query.mockResolvedValueOnce({ rows: [{ id: 'c1', name: 'Maria Silva' }] }); // INSERT
 
@@ -92,6 +96,7 @@ describe('POST /companies/:id/customers -- plan limit enforcement', () => {
   test('403 -- bloqueia criacao no limite do plano (negocio=5000)', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });        // getOwnerScopedCompanyIds
+    db.query.mockResolvedValueOnce({ rows: [{ id: cid, is_primary: true, customer_limit: null }] }); // limiteDeClientesDaEmpresa
     db.query.mockResolvedValueOnce({ rows: [{ total: '5000' }] });  // COUNT
 
     const res = await request(app)
@@ -107,6 +112,7 @@ describe('POST /companies/:id/customers -- plan limit enforcement', () => {
   test('403 -- bloqueia criacao no limite do plano (essencial=1000)', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });        // getOwnerScopedCompanyIds
+    db.query.mockResolvedValueOnce({ rows: [{ id: cid, is_primary: true, customer_limit: null }] }); // limiteDeClientesDaEmpresa
     db.query.mockResolvedValueOnce({ rows: [{ total: '1000' }] });  // COUNT
 
     const res = await request(app)
@@ -122,6 +128,7 @@ describe('POST /companies/:id/customers -- plan limit enforcement', () => {
   test('201 -- expansao cria cliente com 9999 existentes', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] });                  // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });                        // getOwnerScopedCompanyIds
+    db.query.mockResolvedValueOnce({ rows: [{ id: cid, is_primary: true, customer_limit: null }] }); // limiteDeClientesDaEmpresa
     db.query.mockResolvedValueOnce({ rows: [{ total: '9999' }] });                  // COUNT
     db.query.mockResolvedValueOnce({ rows: [{ id: 'c2', name: 'VIP Customer' }] }); // INSERT
 
