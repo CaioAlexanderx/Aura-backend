@@ -17,7 +17,7 @@
 // 13/05/2026: removido gate global requirePlan('negocio'+) que
 // bloqueava TODAS as rotas (inclusive GET) para o plano Essencial.
 // O plano Essencial tem limite de 1000 clientes, ja aplicado no
-// POST via getPlanLimit. GET de listagem nunca deve ser bloqueado
+// POST via limiteDeClientes (services/limiteDeClientes.js). GET de listagem nunca deve ser bloqueado
 // (armadilha_plan_limit_listagem). requirePlan era overly broad.
 //
 // 06/06/2026: adicionado parseBirthDate para aceitar tanto
@@ -66,6 +66,7 @@
 // MASCARADOS (com docs_masked: true); o valor inteiro sai so no novo
 // GET /:cid, que a ficha aberta e o formulario de edicao usam.
 // ============================================================
+const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const { getOwnerScopedCompanyIds } = require('../utils/ownerScope');
@@ -121,15 +122,6 @@ async function queryComColunasOpcionais(buildSql, params) {
 
 const colReferencia = (a) => (referenceColumnAvailable !== false ? `${a}address_reference` : 'NULL::text AS address_reference');
 const colOcupacao = (a) => (ocupacao.get() !== false ? `${a}occupation` : 'NULL::text AS occupation');
-
-function getPlanLimit(plan) {
-  switch ((plan || '').toLowerCase()) {
-    case 'expansao':
-    case 'personalizado': return 999999;
-    case 'negocio':       return 5000;
-    default:              return 1000; // essencial / trial / unknown
-  }
-}
 
 /**
  * Normaliza birth_date para yyyy-mm-dd antes de mandar ao Postgres.
@@ -224,8 +216,6 @@ function linhaParaCliente(r, { docsInteiros = false } = {}) {
 // GET / -- list customers (owner-scoped: todas as empresas do owner)
 router.get('/', async (req, res) => {
   const companyId = req.params.id;
-  const planLimit = getPlanLimit(req.user?.plan);
-  const limit = Math.min(parseInt(req.query.limit) || planLimit, planLimit);
   const offset = parseInt(req.query.offset) || 0;
   const search = req.query.search;
   const orderBy = buildOrderBy(req.query.sort, 'c');
@@ -233,6 +223,8 @@ router.get('/', async (req, res) => {
   try {
     // MULTICNPJ Onda 2.3: expande pra todas as empresas do owner
     const ownerCompanyIds = await getOwnerScopedCompanyIds(companyId);
+    const planLimit = await limiteDeClientesDaEmpresa({ plan: req.user?.plan, companyId, companyIds: ownerCompanyIds });
+    const limit = Math.min(parseInt(req.query.limit) || planLimit, planLimit);
     if (ownerCompanyIds.length === 0) {
       return res.json({
         customers: [], total: 0, limit, offset, plan_limit: planLimit,
@@ -369,8 +361,8 @@ router.post('/', async (req, res) => {
   // MULTICNPJ Onda 2.3: plan limit conta TODOS os clientes do owner,
   // alinhado com a decisao de lista unica.
   try {
-    const planLimit = getPlanLimit(req.user?.plan);
     const ownerCompanyIds = await getOwnerScopedCompanyIds(companyId);
+    const planLimit = await limiteDeClientesDaEmpresa({ plan: req.user?.plan, companyId, companyIds: ownerCompanyIds });
     if (ownerCompanyIds.length > 0) {
       const countRes = await db.query(
         'SELECT COUNT(*) AS total FROM customers WHERE company_id = ANY($1)',

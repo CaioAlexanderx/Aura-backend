@@ -67,6 +67,7 @@ const {
 } = require('../services/customerDadosCompletos');
 const catSql = require('../utils/categoriaDoLancamento');
 const { nomeDaLoja } = require('../utils/nomeDaLoja');
+const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
 
 // 09/11/2026: address_reference e da migration 433. Sem ela, a lista
 // consolidada segue sem o ponto de referencia (mesmo contrato do
@@ -118,15 +119,6 @@ function emptyDashboardResponse() {
     breakdown: [],
     company_count: 0,
   };
-}
-
-function getPlanLimit(plan) {
-  switch ((plan || '').toLowerCase()) {
-    case 'expansao':
-    case 'personalizado': return 999999;
-    case 'negocio':       return 5000;
-    default:              return 1000;
-  }
 }
 
 // ──────────────────────────────────────────────────────────
@@ -575,7 +567,9 @@ router.get('/customers', async (req, res) => {
     const userId = req.user.id;
     const companies = await getUserCompanies(userId);
 
-    const planLimit = getPlanLimit(req.user?.plan);
+    const planLimit = await limiteDeClientesDaEmpresa({
+      plan: req.user?.plan, companyId: companies[0]?.id, companyIds: companies.map(c => c.id),
+    });
     const limit = Math.min(parseInt(req.query.limit) || planLimit, planLimit);
     const offset = parseInt(req.query.offset) || 0;
     const search = req.query.search;
