@@ -355,7 +355,7 @@ const CENARIOS = [
     settings: { ...TAXA },
     body: { items: [item(ID.simples, 5, 10)], payment_method: 'pix' } },
 
-  { nome: 'vender sem estoque ligado: o saldo para em zero', status: 201,
+  { nome: 'vender sem estoque ligado: o saldo fica negativo (D5)', status: 201,
     settings: { allow_sale_without_stock: true },
     body: {
       items: [item(ID.ultimo, 3, 30), item(ID.grade, 2, 25, { variant_id: ID.varM })],
@@ -724,13 +724,14 @@ describe('concorrencia: vendas simultaneas do ultimo item (caminho novo)', () =>
     await assentar();
   });
 
-  test('com "vender sem estoque" ligado: as duas entram e o saldo para em zero, nunca negativo', async () => {
+  // 05/12/2026 (D5, ap-11): sem piso, o saldo fica negativo e nao perde a falta.
+  test('com "vender sem estoque" ligado: as duas entram e o saldo fica em -1 (D5)', async () => {
     await semear({ settings: { allow_sale_without_stock: true } });
     const body = { items: [item(ID.ultimo, 1, 30), item(ID.grade, 1, 25, { variant_id: ID.varUltima })], payment_method: 'pix' };
     const [a, b] = await Promise.all([postar({ body }), postar({ body })]);
     expect([a.status, b.status]).toEqual([201, 201]);
-    expect(await saldo('products', ID.ultimo)).toBe(0);
-    expect(await saldo('product_variants', ID.varUltima)).toBe(0);
+    expect(await saldo('products', ID.ultimo)).toBe(-1);
+    expect(await saldo('product_variants', ID.varUltima)).toBe(-1);
     expect(await contar('sales')).toBe(2);
     await assentar();
   });
