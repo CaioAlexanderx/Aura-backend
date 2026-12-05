@@ -356,20 +356,20 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
     const itemTotal = parseFloat((qty * effectivePrice).toFixed(2));
 
     // 5. Decrementa estoque (variant tem prioridade)
-    // 06/10/2026: GREATEST(0, ...) como no Caixa (pdv.js). Com a trava de
-    // saldo valendo o piso nunca e atingido; com "vender sem estoque" ligado
-    // ele impede o saldo negativo.
+    // 05/12/2026 (D5): sem piso, como no Caixa (pdv.js). Com a trava de saldo
+    // valendo o saldo nao passa de zero; com "vender sem estoque" ligado (ou
+    // venda offline sincronizada) ele pode ficar negativo.
     if (servico) {
       // INC-2026-11-18-02: servico nao tem saldo: sem baixa.
     } else if (variant) {
       await client.query(
-        `UPDATE product_variants SET stock_qty = GREATEST(0, COALESCE(stock_qty, 0) - $1), updated_at = NOW()
+        `UPDATE product_variants SET stock_qty = COALESCE(stock_qty, 0) - $1, updated_at = NOW()
          WHERE id = $2`,
         [qty, variant_id]
       );
     } else {
       await client.query(
-        `UPDATE products SET stock_qty = GREATEST(0, COALESCE(stock_qty, 0) - $1), updated_at = NOW()
+        `UPDATE products SET stock_qty = COALESCE(stock_qty, 0) - $1, updated_at = NOW()
          WHERE id = $2 AND company_id = $3`,
         [qty, product_id, companyId]
       );

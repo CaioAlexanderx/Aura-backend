@@ -511,12 +511,12 @@ async function cancelDevolucao(client, { companyId, devolucaoSaleId }) {
     if (qty <= 0) continue;
     if (r.variant_id) {
       await client.query(
-        `UPDATE product_variants SET stock_qty = GREATEST(0, COALESCE(stock_qty, 0) - $1), updated_at = NOW() WHERE id = $2`,
+        `UPDATE product_variants SET stock_qty = COALESCE(stock_qty, 0) - $1, updated_at = NOW() WHERE id = $2`,
         [qty, r.variant_id]
       );
     } else if (r.product_id) {
       await client.query(
-        `UPDATE products SET stock_qty = GREATEST(0, COALESCE(stock_qty, 0) - $1), updated_at = NOW() WHERE id = $2`,
+        `UPDATE products SET stock_qty = COALESCE(stock_qty, 0) - $1, updated_at = NOW() WHERE id = $2`,
         [qty, r.product_id]
       );
     }

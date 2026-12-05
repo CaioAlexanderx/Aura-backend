@@ -70,7 +70,7 @@ async function registrarMovimentoDaBaixa(client, order, item, productId) {
  * Passo 2: a baixa de estoque do pedido, com o pedido JA travado (FOR UPDATE)
  * na transacao de quem chama. Idempotente: so baixa quando
  * stock_deducted NAO e verdadeiro, e grava o marcador junto. Variante baixa
- * product_variants; sem variante, products (GREATEST(0, ...)).
+ * product_variants; sem variante, products (saldo pode ficar negativo, D5).
  * E o caminho unico da baixa: a confirmacao da loja online e a entrega do
  * pedido de orcamento (entregaDoPedidoDeOrcamento.js) passam por aqui.
  *
@@ -92,7 +92,7 @@ async function baixarEstoqueDoPedido(client, order, items) {
       // Variante: deduz product_variants.stock_qty
       const { rows: vr } = await client.query(
         `UPDATE product_variants
-            SET stock_qty = GREATEST(0, stock_qty - $1)
+            SET stock_qty = stock_qty - $1
           WHERE id = $2
       RETURNING product_id`,
         [item.quantity, item.variant_id]
@@ -102,7 +102,7 @@ async function baixarEstoqueDoPedido(client, order, items) {
       // Produto sem variante: deduz products.stock_qty
       const { rows: after } = await client.query(
         `UPDATE products
-            SET stock_qty = GREATEST(0, stock_qty - $1),
+            SET stock_qty = stock_qty - $1,
                 updated_at = NOW()
           WHERE id = $2
       RETURNING id, name, stock_qty, stock_min`,

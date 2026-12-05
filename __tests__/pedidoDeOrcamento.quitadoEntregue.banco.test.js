@@ -207,10 +207,10 @@ describe('entregar', () => {
     expect(await estoque(ped.produto)).toBe(8);
   });
 
-  test('estoque nao fica negativo (GREATEST 0, como na loja online)', async () => {
+  test('estoque pode ficar negativo (D5, como na loja online)', async () => {
     const ped = await novoPedido({ estoque: 1 });
     await entregar(ped);
-    expect(await estoque(ped.produto)).toBe(0);
+    expect(await estoque(ped.produto)).toBe(-1);
   });
 });
 

@@ -922,12 +922,12 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
         const rq = parseFloat(ri.quantity);
         if (ri.variant_id) {
           await client.query(
-            'UPDATE product_variants SET stock_qty = GREATEST(0, COALESCE(stock_qty,0) - $1), updated_at = NOW() WHERE id = $2',
+            'UPDATE product_variants SET stock_qty = COALESCE(stock_qty,0) - $1, updated_at = NOW() WHERE id = $2',
             [rq, ri.variant_id]
           );
         } else if (ri.product_id) {
           await client.query(
-            'UPDATE products SET stock_qty = GREATEST(0, COALESCE(stock_qty,0) - $1), updated_at = NOW() WHERE id = $2',
+            'UPDATE products SET stock_qty = COALESCE(stock_qty,0) - $1, updated_at = NOW() WHERE id = $2',
             [rq, ri.product_id]
           );
         }

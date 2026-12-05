@@ -591,7 +591,7 @@ async function handleSale(req, res, opts = {}) {
                 product_id: item.product_id, variant_id: item.variant_id || null,
               });
             }
-            // Liberado: a baixa la embaixo usa GREATEST(0, ...), o saldo para em zero.
+            // Liberado: a baixa la embaixo nao tem piso, o saldo pode ficar negativo (D5).
           }
         }
       }
@@ -826,12 +826,12 @@ async function handleSale(req, res, opts = {}) {
           // empresa dona (mesma trava do produto sem variante): variante de
           // produto fora do grupo não mexe em estoque.
           await client.query(
-            `UPDATE product_variants SET stock_qty=GREATEST(0,stock_qty-$1),updated_at=NOW()
+            `UPDATE product_variants SET stock_qty=stock_qty-$1,updated_at=NOW()
              WHERE id=$2 AND product_id IN (SELECT id FROM products WHERE id=$3 AND company_id=$4)`,
             [item.quantity, item.variant_id, item.product_id, item.stock_company_id]
           );
         } else {
-          await client.query(`UPDATE products SET stock_qty=GREATEST(0,stock_qty-$1),updated_at=NOW() WHERE id=$2 AND company_id=$3`, [item.quantity, item.product_id, item.stock_company_id]);
+          await client.query(`UPDATE products SET stock_qty=stock_qty-$1,updated_at=NOW() WHERE id=$2 AND company_id=$3`, [item.quantity, item.product_id, item.stock_company_id]);
         }
         await client.query(
           `INSERT INTO stock_movements (product_id,company_id,type,quantity,reference_id,reference_type,notes)

@@ -295,7 +295,7 @@ function podeGravarDeUmaVez(itens) {
  *
  * Cada parte e a MESMA do laco de sempre:
  *   - um sale_items por linha, na ordem do carrinho, com os mesmos valores;
- *   - item sem variacao: products.stock_qty = GREATEST(0, saldo - qtd), so
+ *   - item sem variacao: products.stock_qty = saldo - qtd (pode ficar negativo, D5), so
  *     na linha da empresa dona (stock_company_id);
  *   - item com variacao: product_variants.stock_qty, so quando a variacao e
  *     do produto e o produto e da empresa dona;
@@ -375,7 +375,7 @@ async function gravarItens(client, {
      ),
      baixa_variacao AS (
        UPDATE product_variants v
-          SET stock_qty = GREATEST(0, v.stock_qty - q.quantidade), updated_at = NOW()
+          SET stock_qty = v.stock_qty - q.quantidade, updated_at = NOW()
          FROM (SELECT variant_id, product_id, stock_company_id, SUM(quantity) AS quantidade
                  FROM src WHERE product_id IS NOT NULL AND variant_id IS NOT NULL AND baixa
                 GROUP BY variant_id, product_id, stock_company_id) q
@@ -384,7 +384,7 @@ async function gravarItens(client, {
      ),
      baixa_produto AS (
        UPDATE products p
-          SET stock_qty = GREATEST(0, p.stock_qty - q.quantidade), updated_at = NOW()
+          SET stock_qty = p.stock_qty - q.quantidade, updated_at = NOW()
          FROM (SELECT product_id, stock_company_id, SUM(quantity) AS quantidade
                  FROM src WHERE product_id IS NOT NULL AND variant_id IS NULL AND baixa
                 GROUP BY product_id, stock_company_id) q

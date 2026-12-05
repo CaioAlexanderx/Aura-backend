@@ -968,7 +968,7 @@ router.patch('/:pid', async (req, res) => {
     if (!decrement || decrement <= 0) return res.status(400).json({ error: 'stock_qty_decrement deve ser positivo' });
     try {
       const result = await db.query(
-        `UPDATE products SET stock_qty = GREATEST(0, stock_qty - $1), updated_at = NOW()
+        `UPDATE products SET stock_qty = stock_qty - $1, updated_at = NOW()
          WHERE ${visibilityWhere('$2', '$3')} RETURNING *`,
         [decrement, pid, cid]
       );

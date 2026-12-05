@@ -9,8 +9,9 @@
 // sem migration) e vem DESLIGADA: quem nao ligou continua com a trava de
 // sempre. Ligada, a venda passa mesmo com saldo menor que a quantidade.
 //
-// O saldo NAO fica negativo: a baixa usa GREATEST(0, saldo - qtd), entao
-// quem vende sem estoque continua com zero ate lancar a contagem.
+// 05/12/2026 (D5): o saldo PODE ficar negativo. A baixa e saldo - qtd, sem
+// piso, para a venda offline sincronizada nao ter a falta apagada pela venda
+// seguinte. Quem vende sem estoque ve o saldo negativo ate lancar a contagem.
 //
 // A leitura e do banco, nunca do JWT (CLAUDE.md, armadilha 9), e so e feita
 // quando o saldo falta — venda com estoque nao paga uma ida a mais ao banco
