@@ -20,10 +20,11 @@
 //     stock_qty daquele instante) e custo_no_bipe; os seguintes so mudam o
 //     contado;
 //   - aplicar: diferenca = contado - estoque_no_bipe; estoque novo =
-//     GREATEST(0, estoque atual + diferenca); diferenca_aplicada = o efetivo.
+//     estoque atual + diferenca (sem piso: o saldo pode ficar negativo, D5
+//     de 05/12/2026); diferenca_aplicada = o efetivo.
 //     Venda (ou transferencia) feita depois do bipe fica mantida;
 //   - nao contados so com "zerar nao contados": diferenca = -estoque atual;
-//   - desfazer (ate 7 dias, uma vez): GREATEST(0, atual - diferenca_aplicada).
+//   - desfazer (ate 7 dias, uma vez): atual - diferenca_aplicada.
 //
 // LANCAMENTOS: stock_movements type 'adjustment', quantity = |efetivo|
 // (positiva, a convencao da tabela), reference_type 'stock_count' (ou
@@ -96,13 +97,13 @@ const ehUuid = (v) => UUID.test(txt(v));
 
 // ─── regras puras ────────────────────────────────────────────
 /**
- * Ajuste de um item contado: diferenca sobre o estoque ATUAL, piso 0.
+ * Ajuste de um item contado: diferenca sobre o estoque ATUAL, sem piso (D5).
  * @returns {{ diferenca:number, novo:number, aplicada:number }}
  */
 function calcularAjuste({ contado, estoqueNoBipe, estoqueAtual }) {
   const diferenca = arred3(Number(contado) - Number(estoqueNoBipe));
   const atual = arred3(Number(estoqueAtual) || 0);
-  const novo = arred3(Math.max(0, atual + diferenca));
+  const novo = arred3(atual + diferenca);
   return { diferenca, novo, aplicada: arred3(novo - atual) };
 }
 
@@ -111,10 +112,10 @@ function calcularZerar(estoqueAtual) {
   return calcularAjuste({ contado: 0, estoqueNoBipe: estoqueAtual, estoqueAtual });
 }
 
-/** Desfazer: inverso da diferenca aplicada sobre o estoque atual, piso 0. */
+/** Desfazer: inverso da diferenca aplicada sobre o estoque atual, sem piso (D5). */
 function calcularDesfazer({ estoqueAtual, diferencaAplicada }) {
   const atual = arred3(Number(estoqueAtual) || 0);
-  const novo = arred3(Math.max(0, atual - Number(diferencaAplicada)));
+  const novo = arred3(atual - Number(diferencaAplicada));
   return { novo, efetiva: arred3(novo - atual) };
 }
 
@@ -716,7 +717,7 @@ async function diferencas(conn, companyId, countId, { comCondicional = false } =
       ...avisoDoItem(l, foraDe(l)),
       diferenca,
       // O que fica gravado: o sistema de agora (com as pecas fora) + a diferenca.
-      estoque_depois: arred3(Math.max(0, Number(l.estoque_atual) + diferenca)),
+      estoque_depois: arred3(Number(l.estoque_atual) + diferenca),
       custo,
       valor,
       grupo,
@@ -769,13 +770,13 @@ async function travarLinhas(conn, companyId, pids, vids) {
 }
 
 // Soma a diferenca sobre o estoque de agora (linhas ja travadas: o valor
-// lido e o que o UPDATE enxerga), com o mesmo piso 0.
+// lido e o que o UPDATE enxerga), sem piso: o saldo pode ficar negativo (D5).
 async function somarNoEstoque(conn, companyId, ajustes) {
   const prod = ajustes.filter((a) => !a.variant_id && a.efetiva !== 0);
   const vars = ajustes.filter((a) => a.variant_id && a.efetiva !== 0);
   if (prod.length) {
     await conn.query(
-      `UPDATE products t SET stock_qty = GREATEST(0, t.stock_qty + u.d), updated_at = NOW()
+      `UPDATE products t SET stock_qty = t.stock_qty + u.d, updated_at = NOW()
          FROM unnest($1::uuid[], $2::numeric[]) AS u(id, d)
         WHERE t.id = u.id AND t.company_id = $3`,
       [prod.map((a) => a.product_id), prod.map((a) => a.efetiva), companyId]
@@ -783,7 +784,7 @@ async function somarNoEstoque(conn, companyId, ajustes) {
   }
   if (vars.length) {
     await conn.query(
-      `UPDATE product_variants t SET stock_qty = GREATEST(0, t.stock_qty + u.d), updated_at = NOW()
+      `UPDATE product_variants t SET stock_qty = t.stock_qty + u.d, updated_at = NOW()
          FROM unnest($1::uuid[], $2::numeric[]) AS u(id, d)
         WHERE t.id = u.id`,
       [vars.map((a) => a.variant_id), vars.map((a) => a.efetiva)]

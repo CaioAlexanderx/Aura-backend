@@ -5,7 +5,7 @@
 // O que este arquivo trava:
 //   1. snapshot so no primeiro bipe; venda feita DEPOIS do bipe (sem
 //      stock_movements, como o Caixa) fica mantida ao aplicar
-//   2. piso 0: o ajuste nunca deixa estoque negativo e grava o efetivo
+//   2. sem piso (D5): o ajuste pode deixar o estoque negativo e grava o efetivo
 //   3. nao contado so vai a 0 com "zerar nao contados"
 //   4. variante: ajuste na variante, pai intocado; lancamento 'adjustment'
 //   5. as cegas: GET em rascunho sem estoque; com as_cegas false, com
@@ -184,18 +184,18 @@ describe('regra do ajuste', () => {
     await http().del(`${base(matriz)}/${c2.id}`);
   });
 
-  test('piso 0: o estoque nao fica negativo e grava o efetivo', async () => {
+  test('sem piso (D5): o estoque pode ficar negativo e grava o efetivo', async () => {
     const pid = await produto(matriz, 'Bermuda', { stock_qty: 5 });
     const c = await nova();
     await bipar(matriz, c.id, { product_id: pid, quantidade: 0, modo: 'definir' });
     await q(`UPDATE products SET stock_qty = 2 WHERE id = $1`, [pid]); // vendeu 3 depois
     const a = await http().post(`${base(matriz)}/${c.id}/aplicar`, { motivo: 'Inventário do mês' });
     expect(a.status).toBe(200);
-    expect(await estoque(pid)).toBe(0); // GREATEST(0, 2 - 5)
+    expect(await estoque(pid)).toBe(-3); // 2 - 5, sem piso
     const { rows: [it] } = await q(`SELECT diferenca_aplicada FROM stock_count_items WHERE stock_count_id = $1`, [c.id]);
-    expect(num(it.diferenca_aplicada)).toBe(-2);
+    expect(num(it.diferenca_aplicada)).toBe(-5);
     const { rows: [m] } = await q(`SELECT quantity, notes FROM stock_movements WHERE product_id = $1`, [pid]);
-    expect(num(m.quantity)).toBe(2);
+    expect(num(m.quantity)).toBe(5);
     expect(m.notes).toBe(`Conferência nº ${c.numero} · Inventário do mês`);
   });
 
