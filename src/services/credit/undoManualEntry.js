@@ -31,6 +31,8 @@
 // ============================================================
 'use strict';
 
+const equilibrio = require('./equilibrio');
+
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 const OPEN_STATUSES = ['pending', 'overdue'];
@@ -201,6 +203,9 @@ async function undoManualEntry(client, { companyId, transactionId }) {
     );
   }
 
+  // Regra unica (equilibrio.js): a foto de antes de mexer.
+  const antes = await equilibrio.medir(client, companyId, tx.customer_id);
+
   const linked = await findLinkedInstallments(client, companyId, tx);
   const ids    = linked.map((i) => i.id);
   const freed  = round2(linked.reduce((s, i) => s + (Number(i.covered_amount) || 0), 0));
@@ -226,6 +231,29 @@ async function undoManualEntry(client, { companyId, transactionId }) {
   // 10/10/2026: o lancamento desfeito era a unica coisa do carne dele (carne
   // novo por lancamento) -> o carne sai da ficha em vez de ficar aberto e
   // vazio. Com pagamento ou parcela paga ele fica (carneAuto.cancelEmptyCarnes).
+  // 06/12/2026 -- regra unica. Dois restos que este caminho deixava:
+  //  1. O recebimento que estava nas parcelas canceladas continua no razao.
+  //     Ele so voltava para parcelas do MESMO carne; com o carne vazio, virava
+  //     credito no razao enquanto os outros carnes cobravam o valor cheio.
+  //     Agora o que sobrou abate as outras parcelas abertas da cliente.
+  //  2. Lancamento ja renegociado ou juntado: as parcelas novas nao apontam
+  //     para ele, o debito saia e elas ficavam. O valor sai do carne dele.
+  const ajustes = [];
+  const sobraDeCobertura = round2(freed - reallocated);
+  let cobertoFora = 0;
+  if (sobraDeCobertura > 0.005) {
+    const r = await equilibrio.manter(client, {
+      companyId, customerId: tx.customer_id, caminho: 'excluir_lancamento', antes,
+      seSobrar: 'cobrir', limite: sobraDeCobertura, faltaPermitida: Infinity,
+    });
+    if (r && r.ajuste) { ajustes.push(r.ajuste); cobertoFora = round2(r.ajuste.valor || 0); }
+  }
+  const r2 = await equilibrio.manter(client, {
+    companyId, customerId: tx.customer_id, caminho: 'excluir_lancamento', antes,
+    seSobrar: 'encolher', accountId: tx.account_id || null,
+  });
+  if (r2 && r2.ajuste) ajustes.push(r2.ajuste);
+
   if (tx.account_id) {
     await require('./carneAuto').cancelEmptyCarnes(client, { companyId, accountIds: [tx.account_id] });
   }
@@ -241,8 +269,9 @@ async function undoManualEntry(client, { companyId, transactionId }) {
     customer_id:            tx.customer_id,
     new_balance:            parseFloat(bal[0]?.balance || 0),
     cancelled_installments: ids.length,
-    reallocated_amount:     reallocated,
-    credit_left:            round2(freed - reallocated),
+    reallocated_amount:     round2(reallocated + cobertoFora),
+    credit_left:            round2(freed - reallocated - cobertoFora),
+    equilibrio:             ajustes.length ? ajustes : null,
   };
 }
 

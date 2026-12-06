@@ -26,6 +26,7 @@
 const creditLedger = require('../creditLedger');
 const ledger = require('./ledger');
 const { shrinkMergedCarne } = require('./shrinkMergedCarne');
+const equilibrio = require('./equilibrio');
 const pool = require('../../config/database');
 
 // 16/09/2026 (migration 343): sales.refund_abatement guarda o que a
@@ -272,6 +273,24 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
     }
   }
 
+  // Regra unica (equilibrio.js): a foto de antes de a devolucao mexer no razao,
+  // e quanto da venda AINDA tem parcela propria (marcada com o sale_id dela).
+  const antes = customerId ? await equilibrio.medir(client, saleCompanyId, customerId) : null;
+  let semVinculo = 0;
+  if (antes) {
+    const { rows: vinc } = await client.query(
+      `SELECT COALESCE((SELECT SUM(amount) FROM customer_credit_transactions
+                         WHERE sale_id = $1 AND company_id = $2 AND type = 'debit'
+                           AND payment_method IS DISTINCT FROM 'credito_cliente'), 0)
+            - COALESCE((SELECT SUM(amount) FROM customer_credit_transactions
+                         WHERE sale_id = $1 AND company_id = $2 AND type = 'refund'), 0)
+            - COALESCE((SELECT SUM(amount_due) FROM credit_installments
+                         WHERE sale_id = $1 AND company_id = $2 AND status <> 'cancelled'), 0) AS v`,
+      [saleId, saleCompanyId]
+    );
+    semVinculo = round2(Math.max(0, parseFloat(vinc[0] && vinc[0].v) || 0));
+  }
+
   // 7. Ledger: transacao 'refund' vinculada a VENDA original. A view de saldo
   //    subtrai (type != 'debit' => -amount), reduzindo a divida; excedente vira
   //    saldo negativo = credito a favor. payment_method='crediario_credito'
@@ -371,6 +390,45 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
         });
       }
       rem = round2(rem - carneAjuste.shrunk);
+    }
+  }
+  // 06/12/2026 -- regra unica. O que a devolucao tirou do razao e ainda nao
+  // saiu de parcela nenhuma:
+  //  - a parte da venda que NAO tinha parcela propria esta dentro de outro
+  //    cronograma (a compra foi unificada com outra): o valor sai de la;
+  //  - o resto e dinheiro que a cliente ja tinha pago: vira credito, e o
+  //    credito abate as outras parcelas abertas dela, como o razao ja faz.
+  if (antes && rem > 0.005) {
+    const registra = (p, novoStatus, novoDue) => abatementLog.installments.push({
+      id: p.id, prev_status: p.prev_status, prev_amount_due: p.prev_amount_due, prev_covered: p.prev_covered,
+      new_status: novoStatus, new_amount_due: novoDue,
+    });
+    const foraDaVenda = round2(Math.min(rem, Math.max(0, semVinculo - (carneAjuste ? carneAjuste.shrunk : 0))));
+    if (foraDaVenda > 0.005) {
+      const r = await equilibrio.manter(client, {
+        companyId: saleCompanyId, customerId, caminho: 'devolucao', antes,
+        seSobrar: 'encolher', limite: foraDaVenda, accountId, faltaPermitida: Infinity,
+      });
+      if (r && r.ajuste) {
+        for (const p of r.ajuste.parcelas) {
+          abated.push({ installment_id: p.id, number: p.number, action: p.action, amount: p.amount, new_amount_due: p.new_amount_due, carne_juntado: true });
+          registra(p, p.new_status, p.new_amount_due);
+        }
+        rem = round2(rem - r.ajuste.valor);
+      }
+    }
+    if (rem > 0.005) {
+      const r = await equilibrio.manter(client, {
+        companyId: saleCompanyId, customerId, caminho: 'devolucao', antes,
+        seSobrar: 'cobrir', limite: rem, faltaPermitida: Infinity,
+      });
+      if (r && r.ajuste) {
+        for (const p of r.ajuste.parcelas) {
+          abated.push({ installment_id: p.id, action: 'covered_by_credit', amount: p.covered });
+          registra({ id: p.id, prev_status: p.prev_status, prev_amount_due: p.amount_due, prev_covered: p.prev_covered }, p.status, p.amount_due);
+        }
+        rem = round2(rem - r.ajuste.valor);
+      }
     }
   }
   const creditGenerated = round2(Math.max(0, rem));

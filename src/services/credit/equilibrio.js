@@ -1,0 +1,479 @@
+// ============================================================
+// AURA. -- Crediario: a REGRA UNICA entre o razao e as parcelas (06/12/2026)
+//
+// O crediario guarda a divida em dois lugares:
+//   - o RAZAO (customer_credit_transactions, saldo pela view
+//     customer_credit_balances): QUANTO a cliente deve;
+//   - as PARCELAS (credit_installments): COMO ela vai pagar.
+//
+// Ate aqui cada caminho de escrita mexia nos dois por conta propria, cada um
+// com a sua regra (por venda, por carne, por lancamento). Quando o vinculo se
+// perdia -- renegociar, juntar, unificar trocam as parcelas por outras sem o
+// sale_id/transaction_id de origem --, um lado andava e o outro ficava. O
+// caso que disparou este arquivo: a ficha dizia "Falta pagar" um valor e as
+// parcelas abertas somavam bem menos.
+//
+// A REGRA
+//   O razao e a verdade de quanto a cliente deve. Por cliente:
+//     devido      = max(0, saldo do razao)
+//     abertas     = soma do que falta nas parcelas pending/overdue
+//     SOBRA       = max(0, abertas - devido)   parcela cobrando mais que a divida
+//     SEM PARCELA = max(0, devido - abertas)   divida sem data para pagar
+//   Nenhuma escrita pode AUMENTAR a sobra. E nenhuma escrita pode aumentar o
+//   "sem parcela", a nao ser as duas que existem para isso: vender fiado sem
+//   parcela e desfazer um recebimento que nunca tinha tocado em parcela.
+//
+// A regra e sobre a VARIACAO, de proposito: a divergencia que ja existe num
+// cliente nao e "consertada" de carona na proxima venda ou no proximo
+// recebimento (decisao do Caio, 18/10/2026: nada de mexer nas parcelas dos
+// clientes sem a lojista pedir). O que ja diverge e medido, mostrado na ficha
+// (`conferir`, abaixo) e acertado pela lojista com um toque (`acertar`).
+//
+// COMO OS CAMINHOS USAM
+//   const antes = await medir(client, companyId, customerId);
+//   ... o caminho grava razao e parcelas como sempre ...
+//   await manter(client, { companyId, customerId, caminho, antes, ... });
+// `manter` mede de novo e, se a sobra cresceu, tira a diferenca das parcelas
+// (encolher) ou cobre com o credito que entrou (cobrir), conforme o caminho.
+// E a ultima linha de defesa: o caminho continua fazendo o trabalho fino
+// (qual carne, qual parcela) e o `manter` so pega o que escapou.
+//
+// Tudo roda DENTRO da transacao de quem chamou.
+// ============================================================
+'use strict';
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const EPS = 0.005;
+/** Diferenca que conta: a partir de dois centavos. Um centavo e arredondamento de parcela. */
+const TOLERANCIA = 0.015;
+const ABERTAS = ['pending', 'overdue'];
+
+const MEDIR_SQL = `
+  SELECT COALESCE((SELECT balance FROM customer_credit_balances
+                    WHERE company_id = $1 AND customer_id = $2), 0) AS saldo,
+         COALESCE((SELECT SUM(GREATEST(amount_due - COALESCE(covered_amount, 0), 0))
+                     FROM credit_installments
+                    WHERE company_id = $1 AND customer_id = $2
+                      AND status IN ('pending', 'overdue')), 0) AS abertas`;
+
+/** Conta pura: do saldo e das parcelas abertas para a sobra e o sem parcela. */
+function situacao(saldo, abertas) {
+  const s = round2(saldo);
+  const a = round2(abertas);
+  const devido = Math.max(0, s);
+  return {
+    saldo: s,
+    abertas: a,
+    devido,
+    sobra: round2(Math.max(0, a - devido)),
+    semParcela: round2(Math.max(0, devido - a)),
+  };
+}
+
+/** Uma ida ao banco: saldo do razao e parcelas abertas do cliente. */
+async function medir(q, companyId, customerId) {
+  const res = await q.query(MEDIR_SQL, [companyId, customerId]);
+  const r = (res && res.rows && res.rows[0]) || {};
+  return situacao(parseFloat(r.saldo) || 0, parseFloat(r.abertas) || 0);
+}
+
+// ------------------------------------------------------------
+// encolher: tira `amount` das parcelas ABERTAS, da ultima para a primeira.
+//
+// E o que acontece quando uma divida sai do razao (venda cancelada, devolucao,
+// lancamento excluido): o cronograma perde o mesmo valor. Parcela inteira sai
+// ('cancelled'); parcela que ja tinha uma parte paga fecha no que foi pago
+// ('paid', amount_due = covered); a ultima atingida so diminui.
+//
+// Filtro (todos opcionais, combinados com AND):
+//   saleId     so parcelas daquela venda
+//   accountId  so parcelas daquele carne
+//   semOrigem  so parcelas sem venda nem lancamento (renegociadas/juntadas)
+//   exceto     ids que nao entram (ja vistos por quem chamou)
+// ------------------------------------------------------------
+async function encolher(client, {
+  companyId, customerId, amount,
+  saleId = null, accountId = null, semOrigem = false, exceto = [],
+}) {
+  let resta = round2(amount);
+  const out = { pedido: resta, encolhido: 0, parcelas: [] };
+  if (!companyId || !customerId || resta <= EPS) return out;
+
+  const params = [companyId, customerId];
+  let filtro = '';
+  if (saleId) { params.push(saleId); filtro += ` AND sale_id = $${params.length}`; }
+  if (accountId) { params.push(accountId); filtro += ` AND account_id = $${params.length}`; }
+  if (semOrigem) filtro += ' AND sale_id IS NULL AND transaction_id IS NULL';
+  if (exceto && exceto.length) { params.push(exceto); filtro += ` AND NOT (id = ANY($${params.length}::uuid[]))`; }
+
+  const { rows } = await client.query(
+    `SELECT id, installment_number, amount_due, covered_amount, status, account_id, due_date
+       FROM credit_installments
+      WHERE company_id = $1 AND customer_id = $2
+        AND status IN ('pending', 'overdue')${filtro}
+      ORDER BY due_date DESC, installment_number DESC
+      FOR UPDATE`,
+    params
+  );
+
+  for (const inst of rows || []) {
+    if (resta <= EPS) break;
+    const due = round2(inst.amount_due);
+    const cov = round2(inst.covered_amount);
+    const falta = round2(due - cov);
+    if (falta <= EPS) continue;
+
+    if (resta >= falta - EPS) {
+      const novoStatus = cov > EPS ? 'paid' : 'cancelled';
+      const novoDue = cov > EPS ? cov : due;
+      await client.query(
+        `UPDATE credit_installments
+            SET status = $3, amount_due = $4,
+                paid_at = CASE WHEN $5::boolean THEN COALESCE(paid_at, NOW()) ELSE paid_at END,
+                updated_at = NOW()
+          WHERE id = $1 AND company_id = $2`,
+        [inst.id, companyId, novoStatus, novoDue, novoStatus === 'paid']
+      );
+      out.parcelas.push({
+        id: inst.id, number: inst.installment_number, account_id: inst.account_id || null,
+        action: novoStatus === 'paid' ? 'closed' : 'cancelled', amount: falta,
+        prev_status: inst.status, prev_amount_due: due, prev_covered: cov,
+        new_status: novoStatus, new_amount_due: novoDue,
+      });
+      resta = round2(resta - falta);
+    } else {
+      const novoDue = round2(due - resta);
+      await client.query(
+        `UPDATE credit_installments SET amount_due = $3, updated_at = NOW()
+          WHERE id = $1 AND company_id = $2`,
+        [inst.id, companyId, novoDue]
+      );
+      out.parcelas.push({
+        id: inst.id, number: inst.installment_number, account_id: inst.account_id || null,
+        action: 'reduced', amount: resta,
+        prev_status: inst.status, prev_amount_due: due, prev_covered: cov,
+        new_status: inst.status, new_amount_due: novoDue,
+      });
+      resta = 0;
+    }
+  }
+  out.encolhido = round2(out.pedido - resta);
+  return out;
+}
+
+// ------------------------------------------------------------
+// cobrir: abate `amount` das parcelas abertas, da mais antiga para a mais nova.
+//
+// E o que acontece quando entra CREDITO no razao sem passar pelo recebimento
+// (credito de troca, sinal de pedido cancelado, credito que a cliente ja tinha
+// quando nasce uma compra nova): o razao ja desconta esse valor da divida; as
+// parcelas passam a mostrar a mesma coisa. Com `transactionId` a distribuicao
+// fica em credit_payment_allocations, para o desfazer saber de onde tirar.
+// ------------------------------------------------------------
+async function cobrir(client, { companyId, customerId, amount, transactionId = null }) {
+  let resta = round2(amount);
+  const out = { pedido: resta, coberto: 0, parcelas: [] };
+  if (!companyId || !customerId || resta <= EPS) return out;
+
+  const { rows } = await client.query(
+    `SELECT id, amount_due, covered_amount, status
+       FROM credit_installments
+      WHERE company_id = $1 AND customer_id = $2
+        AND status IN ('pending', 'overdue')
+      ORDER BY due_date ASC, installment_number ASC
+      FOR UPDATE`,
+    [companyId, customerId]
+  );
+  for (const inst of rows || []) {
+    if (resta <= EPS) break;
+    const due = round2(inst.amount_due);
+    const cov = round2(inst.covered_amount);
+    const falta = round2(due - cov);
+    if (falta <= EPS) continue;
+    const agora = round2(Math.min(resta, falta));
+    const novoCov = round2(cov + agora);
+    const quitou = novoCov >= due - EPS;
+    await client.query(
+      `UPDATE credit_installments
+          SET covered_amount = $3,
+              status         = $4,
+              paid_at        = CASE WHEN $5 THEN NOW() ELSE paid_at END,
+              updated_at     = NOW()
+        WHERE id = $1 AND company_id = $2`,
+      [inst.id, companyId, novoCov, quitou ? 'paid' : inst.status, quitou]
+    );
+    out.parcelas.push({
+      id: inst.id, covered: agora, status: quitou ? 'paid' : inst.status,
+      prev_status: inst.status, prev_covered: cov, amount_due: due,
+    });
+    resta = round2(resta - agora);
+  }
+  out.coberto = round2(out.pedido - resta);
+
+  if (transactionId && out.parcelas.length) {
+    await client.query(
+      `INSERT INTO credit_payment_allocations
+         (company_id, transaction_id, installment_id, principal_paid, charges_paid, status_after)
+       SELECT $1, $2, x.installment_id, x.principal_paid, 0, x.status_after
+         FROM unnest($3::uuid[], $4::numeric[], $5::text[])
+              AS x(installment_id, principal_paid, status_after)
+       ON CONFLICT (transaction_id, installment_id) DO NOTHING`,
+      [companyId, transactionId,
+       out.parcelas.map((p) => p.id), out.parcelas.map((p) => p.covered), out.parcelas.map((p) => p.status)]
+    );
+  }
+  return out;
+}
+
+// ------------------------------------------------------------
+// descobrir: o inverso do `cobrir` com transactionId. Devolve as parcelas ao
+// que eram antes do credito (reabre a que ele tinha quitado) e apaga a
+// distribuicao. Parcela que nesse meio tempo foi cancelada fica como esta.
+// ------------------------------------------------------------
+async function descobrir(client, { companyId, transactionId }) {
+  const out = { devolvido: 0, parcelas: [] };
+  if (!companyId || !transactionId) return out;
+  const { rows } = await client.query(
+    `SELECT a.installment_id, a.principal_paid, i.amount_due, i.covered_amount, i.status
+       FROM credit_payment_allocations a
+       JOIN credit_installments i ON i.id = a.installment_id
+      WHERE a.company_id = $1 AND a.transaction_id = $2
+      FOR UPDATE OF i`,
+    [companyId, transactionId]
+  );
+  for (const a of rows || []) {
+    if (a.status === 'cancelled') continue;
+    const valor = round2(a.principal_paid);
+    const novoCov = round2(Math.max(0, round2(a.covered_amount) - valor));
+    const reabre = a.status === 'paid' && novoCov < round2(a.amount_due) - EPS;
+    await client.query(
+      `UPDATE credit_installments
+          SET covered_amount = $3,
+              status  = CASE WHEN $4 THEN 'pending' ELSE status END,
+              paid_at = CASE WHEN $4 THEN NULL ELSE paid_at END,
+              updated_at = NOW()
+        WHERE id = $1 AND company_id = $2`,
+      [a.installment_id, companyId, novoCov, reabre]
+    );
+    out.parcelas.push({ id: a.installment_id, amount: valor, reopened: reabre });
+    out.devolvido = round2(out.devolvido + valor);
+  }
+  if ((rows || []).length) {
+    await client.query(
+      `DELETE FROM credit_payment_allocations WHERE company_id = $1 AND transaction_id = $2`,
+      [companyId, transactionId]
+    );
+  }
+  return out;
+}
+
+// ------------------------------------------------------------
+// agendar: divida que VOLTOU ao razao e nao tem mais a parcela de origem
+// (o recebimento foi desfeito depois de o carne ser renegociado) ganha uma
+// parcela nova, no mesmo carne, para nao ficar sem data.
+//
+// Vencimento: o da proxima parcela aberta do carne (anda junto com o que a
+// lojista ja combinou); sem parcela aberta, 30 dias a contar de hoje. Nunca
+// nasce vencida: nao e papel desta correcao por a cliente em atraso.
+// ------------------------------------------------------------
+async function agendar(client, { companyId, customerId, accountId = null, amount, nota = null }) {
+  const valor = round2(amount);
+  if (!companyId || !customerId || valor <= EPS) return null;
+  const { rows: ref } = await client.query(
+    `SELECT MIN(due_date) FILTER (WHERE due_date >= (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS proxima,
+            COALESCE(MAX(installment_number), 0) AS ultima
+       FROM credit_installments
+      WHERE company_id = $1 AND customer_id = $2
+        AND account_id IS NOT DISTINCT FROM $3
+        AND status IN ('pending', 'overdue')`,
+    [companyId, customerId, accountId]
+  );
+  const numero = (parseInt(ref[0] && ref[0].ultima, 10) || 0) + 1;
+  const { rows } = await client.query(
+    `INSERT INTO credit_installments
+       (company_id, sale_id, customer_id, installment_number, total_installments,
+        amount_due, due_date, status, covered_amount, account_id, notes)
+     VALUES ($1, NULL, $2, $3, $3, $4,
+             COALESCE($5::date, ((NOW() AT TIME ZONE 'America/Sao_Paulo')::date + 30)),
+             'pending', 0, $6, $7)
+     RETURNING id, installment_number, amount_due, to_char(due_date, 'YYYY-MM-DD') AS due_date, account_id`,
+    [companyId, customerId, numero, valor, (ref[0] && ref[0].proxima) || null, accountId, nota]
+  );
+  const r = rows[0];
+  return {
+    installment_id: r.id, number: r.installment_number, amount: round2(r.amount_due),
+    due_date: r.due_date, account_id: r.account_id || null,
+  };
+}
+
+// ------------------------------------------------------------
+// manter: a regra aplicada no fim de um caminho de escrita.
+//
+//   antes           o `medir` feito ANTES de o caminho gravar
+//   caminho         nome curto para o log ('cancelar_venda', 'devolucao'...)
+//   seSobrar        'encolher' (a divida saiu do razao)  |
+//                   'cobrir'   (entrou credito no razao) |
+//                   'avisar'   (so registra)
+//   limite          teto do que este passo corrige (ex.: a cobertura liberada)
+//   accountId       carne preferido para encolher/agendar
+//   transactionId   credito que esta cobrindo (grava a distribuicao)
+//   seFaltar        'agendar' (cria a parcela do que voltou a ser devido) |
+//                   'avisar'  (padrao: so registra)
+//   faltaPermitida  quanto o "sem parcela" PODE crescer neste caminho
+//                   (Infinity = caminho que existe para isso, como o fiado)
+//
+// Devolve { antes, depois, sobrou, faltou, ajuste } -- `ajuste` e null quando
+// o caminho ja tinha deixado tudo em ordem (o caso de sempre).
+// ------------------------------------------------------------
+async function manter(client, {
+  companyId, customerId, caminho, antes,
+  seSobrar = 'encolher', limite = null, accountId = null, transactionId = null,
+  seFaltar = 'avisar', faltaPermitida = 0, nota = null,
+}) {
+  if (!antes || !companyId || !customerId) return null;
+  let depois = await medir(client, companyId, customerId);
+  const out = { antes, depois, sobrou: 0, faltou: 0, ajuste: null };
+
+  let sobrou = round2(depois.sobra - antes.sobra);
+  if (limite != null) sobrou = Math.min(sobrou, round2(limite));
+  if (sobrou > TOLERANCIA) {
+    out.sobrou = sobrou;
+    if (seSobrar === 'cobrir') {
+      const r = await cobrir(client, { companyId, customerId, amount: sobrou, transactionId });
+      if (r.coberto > EPS) out.ajuste = { tipo: 'cobrir', valor: r.coberto, parcelas: r.parcelas };
+    } else if (seSobrar === 'encolher') {
+      // O carne da divida que saiu primeiro; o resto do cliente depois.
+      let r = { encolhido: 0, parcelas: [] };
+      if (accountId) r = await encolher(client, { companyId, customerId, amount: sobrou, accountId });
+      if (sobrou - r.encolhido > EPS) {
+        const r2 = await encolher(client, {
+          companyId, customerId, amount: round2(sobrou - r.encolhido),
+          exceto: r.parcelas.map((p) => p.id),
+        });
+        r = { encolhido: round2(r.encolhido + r2.encolhido), parcelas: [...r.parcelas, ...r2.parcelas] };
+      }
+      if (r.encolhido > EPS) out.ajuste = { tipo: 'encolher', valor: r.encolhido, parcelas: r.parcelas };
+    }
+    registrar('sobra', { caminho, companyId, customerId, valor: sobrou, feito: out.ajuste ? out.ajuste.tipo : 'nada' });
+  }
+
+  const teto = Number.isFinite(faltaPermitida) ? round2(faltaPermitida) : Infinity;
+  const faltou = round2(depois.semParcela - antes.semParcela - (Number.isFinite(teto) ? teto : 0));
+  if (Number.isFinite(teto) && faltou > TOLERANCIA) {
+    out.faltou = faltou;
+    if (seFaltar === 'agendar') {
+      const nova = await agendar(client, { companyId, customerId, accountId, amount: faltou, nota });
+      if (nova) out.ajuste = { ...(out.ajuste || {}), tipo: out.ajuste ? out.ajuste.tipo : 'agendar', agendado: nova };
+    }
+    registrar('sem_parcela', { caminho, companyId, customerId, valor: faltou, feito: seFaltar });
+  }
+
+  if (out.ajuste) {
+    depois = await medir(client, companyId, customerId);
+    out.depois = depois;
+  }
+  return out;
+}
+
+/** Uma linha por correcao, com id curto (repositorio e log sem dado de cliente). */
+function registrar(tipo, { caminho, companyId, customerId, valor, feito }) {
+  console.warn('[crediario/equilibrio]', JSON.stringify({
+    tipo, caminho, loja: String(companyId).slice(0, 8), cliente: String(customerId).slice(0, 8),
+    valor: round2(valor), feito,
+  }));
+}
+
+// ------------------------------------------------------------
+// conferir: o que a ficha mostra quando os dois numeros nao batem.
+//
+// Classes:
+//   'ok'               parcelas e saldo batem
+//   'fiado'            divida sem parcela POR DESENHO: compra fiada (1x sem
+//                      data) que nunca teve parcela. Nao e erro; a ficha ja
+//                      oferece "Parcelar saldo".
+//   'parcelas_a_menos' parte da divida que TINHA parcela ficou sem
+//   'parcelas_a_mais'  as parcelas cobram mais do que a cliente deve
+//   'credito'          a cliente tem credito e ainda ha parcela aberta
+//
+// `nunca_parcelado` separa o desenho do defeito: soma dos debitos que nunca
+// tiveram parcela (venda sem parcela ligada; lancamento antigo sem vinculo).
+// Na duvida conta como desenho -- avisar a lojista de um erro que nao existe e
+// pior do que deixar de avisar.
+// ------------------------------------------------------------
+const NUNCA_PARCELADO_SQL = `
+  SELECT COALESCE(SUM(t.amount), 0) AS nunca,
+         (SELECT COUNT(*) FROM credit_installments i
+           WHERE i.company_id = $1 AND i.customer_id = $2) AS parcelas_de_sempre
+    FROM customer_credit_transactions t
+   WHERE t.company_id = $1 AND t.customer_id = $2 AND t.type = 'debit'
+     AND COALESCE(t.source, '') <> 'reschedule'
+     AND COALESCE(t.payment_method, '') <> 'credito_cliente'
+     AND NOT EXISTS (
+       SELECT 1 FROM credit_installments i
+        WHERE i.company_id = t.company_id
+          AND ((t.sale_id IS NOT NULL AND i.sale_id = t.sale_id) OR i.transaction_id = t.id))`;
+
+function classificar({ saldo, abertas, nuncaParcelado = 0, parcelasDeSempre = 0 }) {
+  const s = situacao(saldo, abertas);
+  const base = {
+    classe: 'ok',
+    por_desenho: false,
+    saldo: s.saldo,
+    parcelas_abertas: s.abertas,
+    diferenca: 0,
+    sem_parcela: s.semParcela,
+    acoes: [],
+  };
+  if (s.sobra > TOLERANCIA) {
+    return {
+      ...base,
+      classe: s.saldo < -TOLERANCIA ? 'credito' : 'parcelas_a_mais',
+      diferenca: s.sobra,
+      // Com credito na loja nao ha "somar ao saldo": a saida e tirar as parcelas.
+      acoes: s.saldo < -TOLERANCIA ? ['tirar_das_parcelas'] : ['tirar_das_parcelas', 'somar_ao_saldo'],
+    };
+  }
+  if (s.semParcela > TOLERANCIA) {
+    const esperado = round2(Math.min(s.semParcela, Math.max(0, round2(nuncaParcelado))));
+    const defeito = round2(s.semParcela - esperado);
+    if (parcelasDeSempre === 0 || defeito <= TOLERANCIA) {
+      return { ...base, classe: 'fiado', por_desenho: true, acoes: ['parcelar_saldo'] };
+    }
+    return {
+      ...base,
+      classe: 'parcelas_a_menos',
+      diferenca: defeito,
+      acoes: ['refazer_parcelas', 'baixar_do_saldo'],
+    };
+  }
+  return base;
+}
+
+/** Leitura (fora de transacao tambem): a conferencia de um cliente. */
+async function conferir(q, companyId, customerId) {
+  const m = await medir(q, companyId, customerId);
+  let nunca = 0;
+  let deSempre = 0;
+  if (m.semParcela > TOLERANCIA) {
+    const { rows } = await q.query(NUNCA_PARCELADO_SQL, [companyId, customerId]);
+    nunca = parseFloat(rows[0] && rows[0].nunca) || 0;
+    deSempre = parseInt(rows[0] && rows[0].parcelas_de_sempre, 10) || 0;
+  }
+  return classificar({ saldo: m.saldo, abertas: m.abertas, nuncaParcelado: nunca, parcelasDeSempre: deSempre });
+}
+
+module.exports = {
+  TOLERANCIA,
+  ABERTAS,
+  MEDIR_SQL,
+  NUNCA_PARCELADO_SQL,
+  situacao,
+  medir,
+  encolher,
+  cobrir,
+  descobrir,
+  agendar,
+  manter,
+  classificar,
+  conferir,
+};

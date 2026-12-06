@@ -21,6 +21,7 @@ const creditLedger = require('../services/creditLedger');
 const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/customerScope');
 // 10/10/2026: um carne por compra -- ver adoptSaleIntoCarne abaixo.
 const carneAuto = require('../services/credit/carneAuto');
+const equilibrio = require('../services/credit/equilibrio');
 
 // Helper copiado de creditRefund.js (padrao canonico de checagem do modulo).
 async function assertCrediarioEnabled(companyId) {
@@ -268,6 +269,10 @@ router.post('/customers/:cid/accounts/:accountId/unify', async (req, res) => {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
+    // Mesma trava por cliente da renegociacao e da juncao.
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
+    // Regra unica (equilibrio.js): a foto de antes.
+    const antes = await equilibrio.medir(client, companyId, customerId);
 
     const result = await creditLedger.applyUnify(client, {
       companyId,
@@ -285,8 +290,20 @@ router.post('/customers/:cid/accounts/:accountId/unify', async (req, res) => {
     // 10/10/2026: a venda unificada sai do carne automatico em que nasceu.
     const adopted = await adoptSaleIntoCarne(client, { companyId, customerId, saleId, accountId });
 
+    // 06/12/2026 -- regra unica. A unificacao soma o valor da compra as
+    // parcelas; a divida dela ja entrou no razao na venda. Se as parcelas
+    // passaram do saldo (o pedido chegou duas vezes, ou veio com um valor
+    // maior que o debito da venda), a diferenca sai das ultimas parcelas.
+    // Com juros na unificacao as parcelas levam os juros de proposito: ali
+    // a regra so registra.
+    const eq = await equilibrio.manter(client, {
+      companyId, customerId, caminho: 'unificar', antes,
+      seSobrar: Number(terms.interestRate) > 0 ? 'avisar' : 'encolher', accountId,
+    });
+
     await client.query('COMMIT');
-    return res.status(200).json(adopted ? { ...result, adopted_sale: adopted } : result);
+    const corpo = adopted ? { ...result, adopted_sale: adopted } : result;
+    return res.status(200).json(eq && eq.ajuste ? { ...corpo, equilibrio: eq.ajuste } : corpo);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
     console.error('[creditUnify] apply error:', err.code, err.message);

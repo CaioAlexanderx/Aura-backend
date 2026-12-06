@@ -957,6 +957,8 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
         for (let k = 0; k < poRows.rows.length; k++) {
           const cid = poRows.rows[k].credit_transaction_id;
           if (cid) {
+            // O credito tinha abatido parcela (regra unica, equilibrio.js)? Volta.
+            await require('../services/credit/equilibrio').descobrir(client, { companyId: companyId, transactionId: cid });
             await client.query('DELETE FROM customer_credit_transactions WHERE id = $1', [cid]);
           }
         }

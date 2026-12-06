@@ -37,6 +37,7 @@
 
 const { overdueSql, signalGraceDays } = require('./overdue');
 const { _recalculateScore } = require('./score');
+const equilibrio = require('./equilibrio');
 
 /**
  * Janela (horas) para quem pedir prazo explicitamente via `windowHours`.
@@ -240,7 +241,8 @@ async function undoPayment(client, { companyId, transactionId, windowHours = nul
   try {
     const { rows } = await client.query(
       `SELECT a.installment_id, a.principal_paid, a.charges_paid, a.status_after,
-              i.amount_due, i.covered_amount, i.status, i.sale_id
+              i.amount_due, i.covered_amount, i.status, i.sale_id,
+              to_jsonb(i) ->> 'account_id' AS account_id
          FROM credit_payment_allocations a
          JOIN credit_installments i ON i.id = a.installment_id
         WHERE a.transaction_id = $1 AND a.company_id = $2
@@ -258,6 +260,9 @@ async function undoPayment(client, { companyId, transactionId, windowHours = nul
       409, 'PAYMENT_WITHOUT_ALLOCATIONS'
     );
   }
+
+  // Regra unica (equilibrio.js): a foto de antes de mexer.
+  const antes = await equilibrio.medir(client, companyId, tx.customer_id);
 
   const config = await loadPlanConfig(client, companyId);
   const principalTotal = round2(allocations.reduce((s, a) => s + (Number(a.principal_paid) || 0), 0));
@@ -300,6 +305,24 @@ async function undoPayment(client, { companyId, transactionId, windowHours = nul
 
   // Lazy: ledger.js abre o pool do config no require; aqui so precisamos do
   // recalculo de credit_used (a mesma funcao que o applyPayment usa).
+  // 06/12/2026 -- regra unica. O recebimento desfeito devolve a divida ao
+  // razao. Quando a parcela que ele tinha abatido ja foi TROCADA por outra
+  // (renegociar, juntar e unificar cancelam a antiga e criam a nova so com o
+  // que faltava), nao ha parcela para reabrir: a divida voltava sem data, e a
+  // ficha passava a mostrar "Falta pagar" maior que a soma das parcelas.
+  // Esse valor ganha uma parcela nova no mesmo carne (ver equilibrio.agendar).
+  // O que o pagamento NAO tinha posto em parcela (fiado, sobra) pode voltar a
+  // ficar sem parcela: e como estava antes de ele existir.
+  const semParcelaAntesDele = round2(Math.max(0, Number(tx.amount) - principalTotal));
+  const trocada = allocations.find((a) => a.status === 'cancelled' && a.account_id);
+  const eq = await equilibrio.manter(client, {
+    companyId, customerId: tx.customer_id, caminho: 'desfazer_recebimento', antes,
+    seSobrar: 'avisar', seFaltar: 'agendar', faltaPermitida: semParcelaAntesDele,
+    accountId: await contaViva(client, companyId, trocada ? trocada.account_id : null),
+    nota: 'Recebimento desfeito: o valor voltou a ser devido',
+  });
+  const reagendado = eq && eq.ajuste && eq.ajuste.agendado ? eq.ajuste.agendado : null;
+
   await require('./ledger')._updateCreditUsed(client, companyId, tx.customer_id);
   await _recalculateScore(client, companyId, tx.customer_id);
 
@@ -315,7 +338,21 @@ async function undoPayment(client, { companyId, transactionId, windowHours = nul
     new_balance:           parseFloat(bal[0]?.balance || 0),
     installments_reopened: inst.reopened.length,
     financeiro_reverted:   financeiroReverted,
+    // Parcela nova criada porque a de origem ja nao existia (ou null).
+    rescheduled:           reagendado,
   };
+}
+
+/** O carne onde a parcela nova entra: o proprio, se aberto; o que o absorveu, se juntado. */
+async function contaViva(client, companyId, accountId) {
+  if (!accountId) return null;
+  const { rows } = await client.query(
+    `SELECT CASE WHEN a.status = 'open' THEN a.id
+                 ELSE (to_jsonb(a) ->> 'merged_into_account_id')::uuid END AS id
+       FROM credit_accounts a WHERE a.id = $1 AND a.company_id = $2`,
+    [accountId, companyId]
+  );
+  return (rows && rows[0] && rows[0].id) || null;
 }
 
 module.exports = { undoPayment, UNDO_WINDOW_HOURS };
