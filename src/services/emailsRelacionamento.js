@@ -206,7 +206,7 @@ function contaGuardada(d) {
 
 // ── Assinatura cancelada (tq-79; TEXTO A APROVAR PELO CAIO) ─────
 // caixaSegue: só no shell Negócio e fora do atraso (em atraso o Caixa pausa
-// no dia 14; Odonto, Food e Studio vão ao checkout). Sem promessa nenhuma:
+// no dia 7; Odonto, Food e Studio vão ao checkout). Sem promessa nenhuma:
 // nem prazo, nem desconto, nem "volta na hora".
 function assinaturaCancelada(d) {
   return carta({

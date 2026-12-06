@@ -31,10 +31,11 @@ const { enviarEmailRegistrado } = require('./emailLog');
 const { linkQrDoPix } = require('./emailLinks');
 const { ehContaPendente } = require('../utils/contaPendente');
 
-// Decisões do Caio (21/10/2026): em atraso, as outras telas pausam no dia 7
-// e o Caixa no dia 14, contados do vencimento da cobrança OVERDUE mais antiga.
-const DIAS_ATE_PAUSA_TELAS = 7;
-const DIAS_ATE_PAUSA_CAIXA = 14;
+// Decisões do Caio (05/12/2026; antes 7 e 14, de 21/10): em atraso, as
+// outras telas pausam no dia 2 e o Caixa no dia 7, contados do vencimento da
+// cobrança OVERDUE mais antiga. O app lê as datas prontas do /auth/me.
+const DIAS_ATE_PAUSA_TELAS = 2;
+const DIAS_ATE_PAUSA_CAIXA = 7;
 
 // Recibo de pagamento antigo (evento reenviado ou atrasado) não sai.
 const DIAS_MAX_RECIBO = 3;
@@ -164,7 +165,7 @@ async function datasDoAtraso({ db, companyId, billingStatus, now = Date.now() })
     }
     const desdeOk = desde && DATA_RE.test(desde) ? desde : null;
     if (!desdeOk) return datasDaPausa(null);
-    // E3 (29/11/2026): a carencia dos dias 7 e 14 e de quem ja pagou pelo
+    // E3 (29/11/2026): a carencia dos dias 2 e 7 e de quem ja pagou pelo
     // menos uma vez. Quem nunca pagou (a cobranca vencida e a da primeira
     // assinatura) segue a regra do trial: sem datas de pausa, o app trata como
     // trial vencido. So o "nunca pagou" explicito tira a carencia; qualquer
@@ -273,7 +274,7 @@ const VERTICAIS_FORA = ['karate_dojo', 'karate_federation'];
 
 // Exceção do Karatê (18/11/2026, decisão do Caio): a empresa do Karatê que
 // paga a assinatura pode receber SÓ estes três e-mails, e só com a exceção
-// ligada pela equipe. Atraso (1, 3, 7), pausa do Caixa, estorno,
+// ligada pela equipe. Atraso (dia 1 e telas pausadas), pausa do Caixa, estorno,
 // contestação, cartão recusado, nova data, assinatura cancelada e o resto
 // continuam fora para o Karatê inteiro.
 const TIPOS_DO_KARATE = Object.freeze([

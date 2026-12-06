@@ -211,7 +211,7 @@ async function lerLinhaDaMatriz(runner, matrizId) {
 
 // Assinatura "em dia" para o bonus dos 15 dias (29/11/2026): billing_status 'active', ou
 // 'overdue' ainda ANTES do dia da pausa das telas (cobrancaAssinatura: vencimento da cobranca
-// OVERDUE mais antiga + 7 dias). Sem a data (falha de leitura), na duvida vale em dia: nao
+// OVERDUE mais antiga + 2 dias desde 05/12/2026). Sem a data (falha de leitura), na duvida vale em dia: nao
 // punimos a loja por erro nosso. Qualquer outro status (pending, cancelled, refunded...) = nao.
 // A consulta da carencia usa conexao PROPRIA (o pool), nunca o `runner`: um erro de leitura dentro
 // da transacao do reservar a abortaria. Por isso o parametro `runner` e ignorado.

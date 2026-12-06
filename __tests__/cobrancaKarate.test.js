@@ -169,7 +169,7 @@ describe('recibo do Karatê (webhook)', () => {
 
 describe('destinatarioDaEmpresa por tipo', () => {
   const FORA = [
-    undefined, null, 'cobranca_atraso_1', 'cobranca_atraso_3', 'cobranca_atraso_7',
+    undefined, null, 'cobranca_atraso_1', 'cobranca_telas_pausadas',
     'cobranca_caixa_pausa_em_3', 'cobranca_caixa_pausado', 'cobranca_estorno', 'cobranca_contestacao',
     'cobranca_cartao_recusado', 'cobranca_cartao_recusado_2', 'cobranca_nova_data',
     'cobranca_assinatura_cancelada', 'cobranca_karate',

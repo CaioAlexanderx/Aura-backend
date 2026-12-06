@@ -153,6 +153,7 @@ exports[`cobrança (aura-carta, com a letra) 2.3 atraso de 1 dia 1`] = `
       <tr><td style="padding:22px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Oi, Maria, tudo bem?</p>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Não vi o pagamento da mensalidade de 20/11 da Modas da Maria, R$ 169,00. Pode ter passado batido, acontece.</p>
+<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Seus dados continuam guardados. Se a mensalidade continuar em aberto, amanhã, 22/11, o acesso às outras telas fica pausado, e o Caixa segue funcionando para você vender até 27/11. Assim que o pagamento for confirmado, o acesso volta.</p>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">O Pix continua valendo, aqui embaixo. E se aconteceu alguma coisa por aí, é só me contar.</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="a-soft" style="background:#f1ecfd;border:1px solid #e4def5;border-radius:12px;margin:0 0 16px;"><tr><td style="padding:14px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td width="104" valign="top" style="padding:0 14px 0 0;"><img src="https://api.exemplo.test/api/v1/emails/pix-qr/x.png" width="92" height="92" alt="QR Code do Pix" style="display:block;width:92px;height:92px;background:#ffffff;border:1px solid #e4def5;border-radius:8px;padding:4px;"></td><td valign="top"><p class="a-ink2" style="margin:0 0 6px;color:#51497f;font-size:11px;letter-spacing:.07em;text-transform:uppercase;font-weight:700;">Pix copia e cola</p><p class="a-ink2" style="margin:0;color:#51497f;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;word-break:break-all;">00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD</p></td></tr></table></td></tr></table>
 <div style="margin:6px 0 4px;"><a class="a-btn" href="https://www.asaas.com/i/abc" style="display:inline-block;background:#6d28d9;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;padding:11px 18px;border-radius:10px;margin:0 10px 10px 0;">Pagar agora</a><a class="a-wa" href="https://wa.me/5511956305269?text=Oi%2C%20Caio!%20Recebi%20seu%20e-mail%20sobre%20a%20mensalidade%20da%20Modas%20da%20Maria%20na%20Aura." style="display:inline-block;background:transparent;color:#0f766e;border:1.5px solid #0f766e;font-weight:700;font-size:14px;text-decoration:none;padding:9.5px 16px;border-radius:10px;margin:0 10px 10px 0;">Falar comigo no WhatsApp</a></div><table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 0;"><tr><td><p class="a-ink" style="margin:0;color:#1b1736;font-size:15px;">Um abraço,</p><img class="a-sig" src="https://app.getaura.com.br/email/assinatura-caio-alexander-v1.png" width="170" alt="Caio Alexander" style="display:block;width:170px;height:auto;margin:2px 0 0 -2px;border:0;"><p class="a-ink" style="margin:0;color:#1b1736;font-size:14px;">Caio Alexander, fundador da Aura</p></td></tr></table>
@@ -170,6 +171,8 @@ exports[`cobrança (aura-carta, com a letra) 2.3 atraso de 1 dia 2`] = `
 
 Não vi o pagamento da mensalidade de 20/11 da Modas da Maria, R$ 169,00. Pode ter passado batido, acontece.
 
+Seus dados continuam guardados. Se a mensalidade continuar em aberto, amanhã, 22/11, o acesso às outras telas fica pausado, e o Caixa segue funcionando para você vender até 27/11. Assim que o pagamento for confirmado, o acesso volta.
+
 O Pix continua valendo, aqui embaixo. E se aconteceu alguma coisa por aí, é só me contar.
 
 Pix copia e cola: 00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD
@@ -180,7 +183,7 @@ Um abraço,
 Caio Alexander, fundador da Aura"
 `;
 
-exports[`cobrança (aura-carta, com a letra) 2.4 atraso de 3 dias 1`] = `
+exports[`cobrança (aura-carta, com a letra) 2.5 telas pausadas 1`] = `
 "<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -188,7 +191,7 @@ exports[`cobrança (aura-carta, com a letra) 2.4 atraso de 3 dias 1`] = `
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="light dark">
 <meta name="supported-color-schemes" content="light dark">
-<title>Sobre a mensalidade da Aura: posso ajudar?</title>
+<title>Sobre a mensalidade da Aura: as outras telas estão pausadas</title>
 <style>
   :root { color-scheme: light dark; supported-color-schemes: light dark; }
   @media (prefers-color-scheme: dark) {
@@ -206,77 +209,15 @@ exports[`cobrança (aura-carta, com a letra) 2.4 atraso de 3 dias 1`] = `
 </style>
 </head>
 <body class="a-bg" style="margin:0;padding:0;background:#f4f1fb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-<div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;">Se a data ficou ruim, a gente combina outra</div><table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="a-bg" style="background:#f4f1fb;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;">O Caixa segue funcionando até 27/11. Quero resolver junto com você</div><table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="a-bg" style="background:#f4f1fb;">
   <tr><td align="center" style="padding:24px 12px;">
     <table role="presentation" width="560" cellpadding="0" cellspacing="0" class="a-card" style="max-width:560px;width:100%;background:#ffffff;border:1px solid #e4def5;border-radius:14px;">
       <tr><td class="a-line" style="padding:14px 22px;border-bottom:1px solid #e4def5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"><img src="https://app.getaura.com.br/email/aura-logo-v1.png" width="28" height="28" alt="Aura" style="display:inline-block;width:28px;height:28px;vertical-align:middle;border:0;margin-right:9px;"><span class="a-ink" style="font-weight:700;font-size:16px;letter-spacing:-.2px;color:#1b1736;vertical-align:middle;">Aura.</span></td></tr>
       <tr><td style="padding:22px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Oi, Maria.</p>
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">A mensalidade de 20/11 da Modas da Maria, R$ 169,00, segue em aberto. Se ficou difícil pagar nessa data, me responde que a gente combina uma data nova.</p>
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Seus dados continuam guardados. Se a mensalidade continuar em aberto, a partir de 27/11 o acesso às outras telas fica pausado; o Caixa continua funcionando para você vender.</p>
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">O Pix continua aqui embaixo.</p>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="a-soft" style="background:#f1ecfd;border:1px solid #e4def5;border-radius:12px;margin:0 0 16px;"><tr><td style="padding:14px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td width="104" valign="top" style="padding:0 14px 0 0;"><img src="https://api.exemplo.test/api/v1/emails/pix-qr/x.png" width="92" height="92" alt="QR Code do Pix" style="display:block;width:92px;height:92px;background:#ffffff;border:1px solid #e4def5;border-radius:8px;padding:4px;"></td><td valign="top"><p class="a-ink2" style="margin:0 0 6px;color:#51497f;font-size:11px;letter-spacing:.07em;text-transform:uppercase;font-weight:700;">Pix copia e cola</p><p class="a-ink2" style="margin:0;color:#51497f;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;word-break:break-all;">00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD</p></td></tr></table></td></tr></table>
-<div style="margin:6px 0 4px;"><a class="a-btn" href="https://www.asaas.com/i/abc" style="display:inline-block;background:#6d28d9;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;padding:11px 18px;border-radius:10px;margin:0 10px 10px 0;">Pagar agora</a><a class="a-wa" href="https://wa.me/5511956305269?text=Oi%2C%20Caio!%20Recebi%20seu%20e-mail%20sobre%20a%20mensalidade%20da%20Modas%20da%20Maria%20na%20Aura." style="display:inline-block;background:transparent;color:#0f766e;border:1.5px solid #0f766e;font-weight:700;font-size:14px;text-decoration:none;padding:9.5px 16px;border-radius:10px;margin:0 10px 10px 0;">Falar comigo no WhatsApp</a></div><table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 0;"><tr><td><img class="a-sig" src="https://app.getaura.com.br/email/assinatura-caio-alexander-v1.png" width="170" alt="Caio Alexander" style="display:block;width:170px;height:auto;margin:2px 0 0 -2px;border:0;"><p class="a-ink" style="margin:0;color:#1b1736;font-size:14px;">Caio Alexander, fundador da Aura</p></td></tr></table>
-      </td></tr>
-      <tr><td class="a-line a-ink2" style="padding:12px 22px;border-top:1px solid #e4def5;color:#51497f;font-size:11.5px;line-height:1.6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">Já pagou? Ignore este e-mail, a gente dá baixa sozinho.</td></tr>
-    </table>
-  </td></tr>
-</table>
-</body>
-</html>"
-`;
-
-exports[`cobrança (aura-carta, com a letra) 2.4 atraso de 3 dias 2`] = `
-"Oi, Maria.
-
-A mensalidade de 20/11 da Modas da Maria, R$ 169,00, segue em aberto. Se ficou difícil pagar nessa data, me responde que a gente combina uma data nova.
-
-Seus dados continuam guardados. Se a mensalidade continuar em aberto, a partir de 27/11 o acesso às outras telas fica pausado; o Caixa continua funcionando para você vender.
-
-O Pix continua aqui embaixo.
-
-Pix copia e cola: 00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD
-
-Pagar agora: https://www.asaas.com/i/abc
-
-Caio Alexander, fundador da Aura"
-`;
-
-exports[`cobrança (aura-carta, com a letra) 2.5 atraso de 7 dias 1`] = `
-"<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="color-scheme" content="light dark">
-<meta name="supported-color-schemes" content="light dark">
-<title>Preciso falar com você sobre a mensalidade da Aura</title>
-<style>
-  :root { color-scheme: light dark; supported-color-schemes: light dark; }
-  @media (prefers-color-scheme: dark) {
-    .a-bg { background: #0c0a16 !important; }
-    .a-card { background: #15122a !important; border-color: #2b2650 !important; }
-    .a-ink { color: #ece9ff !important; }
-    .a-ink2 { color: #b3add8 !important; }
-    .a-line { border-color: #2b2650 !important; }
-    .a-soft { background: #1d1938 !important; border-color: #2b2650 !important; }
-    .a-btn { background: #a78bfa !important; color: #14102b !important; }
-    .a-wa { color: #6ee7b7 !important; border-color: #6ee7b7 !important; }
-    .a-link { color: #a78bfa !important; }
-    .a-sig { filter: invert(1) brightness(1.6); }
-  }
-</style>
-</head>
-<body class="a-bg" style="margin:0;padding:0;background:#f4f1fb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-<div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;">Faz uma semana. Quero resolver junto com você</div><table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="a-bg" style="background:#f4f1fb;">
-  <tr><td align="center" style="padding:24px 12px;">
-    <table role="presentation" width="560" cellpadding="0" cellspacing="0" class="a-card" style="max-width:560px;width:100%;background:#ffffff;border:1px solid #e4def5;border-radius:14px;">
-      <tr><td class="a-line" style="padding:14px 22px;border-bottom:1px solid #e4def5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"><img src="https://app.getaura.com.br/email/aura-logo-v1.png" width="28" height="28" alt="Aura" style="display:inline-block;width:28px;height:28px;vertical-align:middle;border:0;margin-right:9px;"><span class="a-ink" style="font-weight:700;font-size:16px;letter-spacing:-.2px;color:#1b1736;vertical-align:middle;">Aura.</span></td></tr>
-      <tr><td style="padding:22px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Oi, Maria.</p>
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Faz uma semana que a mensalidade de 20/11 da Modas da Maria, R$ 169,00, está em aberto e eu ainda não consegui falar com você. Antes de qualquer coisa: se aconteceu algo, eu prefiro saber e resolver junto.</p>
+<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">A mensalidade de 20/11 da Modas da Maria, R$ 169,00, segue em aberto, e por isso o acesso às outras telas da Aura está pausado. Antes de qualquer coisa: se aconteceu algo, eu prefiro saber e resolver junto.</p>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Se quiser pagar, o Pix está aqui embaixo. Se precisar de outra data, é só responder este e-mail com o dia que fica bom.</p>
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Seus dados continuam guardados. Por enquanto o acesso às outras telas está pausado e o Caixa segue funcionando para você vender até 04/12. Assim que o pagamento for confirmado, o acesso volta.</p>
+<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Seus dados continuam guardados, e o Caixa segue funcionando para você vender até 27/11. Assim que o pagamento for confirmado, o acesso volta.</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="a-soft" style="background:#f1ecfd;border:1px solid #e4def5;border-radius:12px;margin:0 0 16px;"><tr><td style="padding:14px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td width="104" valign="top" style="padding:0 14px 0 0;"><img src="https://api.exemplo.test/api/v1/emails/pix-qr/x.png" width="92" height="92" alt="QR Code do Pix" style="display:block;width:92px;height:92px;background:#ffffff;border:1px solid #e4def5;border-radius:8px;padding:4px;"></td><td valign="top"><p class="a-ink2" style="margin:0 0 6px;color:#51497f;font-size:11px;letter-spacing:.07em;text-transform:uppercase;font-weight:700;">Pix copia e cola</p><p class="a-ink2" style="margin:0;color:#51497f;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;word-break:break-all;">00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD</p></td></tr></table></td></tr></table>
 <div style="margin:6px 0 4px;"><a class="a-btn" href="https://www.asaas.com/i/abc" style="display:inline-block;background:#6d28d9;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;padding:11px 18px;border-radius:10px;margin:0 10px 10px 0;">Pagar agora</a><a class="a-wa" href="https://wa.me/5511956305269?text=Oi%2C%20Caio!%20Recebi%20seu%20e-mail%20sobre%20a%20mensalidade%20da%20Modas%20da%20Maria%20na%20Aura." style="display:inline-block;background:transparent;color:#0f766e;border:1.5px solid #0f766e;font-weight:700;font-size:14px;text-decoration:none;padding:9.5px 16px;border-radius:10px;margin:0 10px 10px 0;">Falar comigo no WhatsApp</a></div><table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 0;"><tr><td><img class="a-sig" src="https://app.getaura.com.br/email/assinatura-caio-alexander-v1.png" width="170" alt="Caio Alexander" style="display:block;width:170px;height:auto;margin:2px 0 0 -2px;border:0;"><p class="a-ink" style="margin:0;color:#1b1736;font-size:14px;">Caio Alexander, fundador da Aura</p></td></tr></table>
       </td></tr>
@@ -288,14 +229,14 @@ exports[`cobrança (aura-carta, com a letra) 2.5 atraso de 7 dias 1`] = `
 </html>"
 `;
 
-exports[`cobrança (aura-carta, com a letra) 2.5 atraso de 7 dias 2`] = `
+exports[`cobrança (aura-carta, com a letra) 2.5 telas pausadas 2`] = `
 "Oi, Maria.
 
-Faz uma semana que a mensalidade de 20/11 da Modas da Maria, R$ 169,00, está em aberto e eu ainda não consegui falar com você. Antes de qualquer coisa: se aconteceu algo, eu prefiro saber e resolver junto.
+A mensalidade de 20/11 da Modas da Maria, R$ 169,00, segue em aberto, e por isso o acesso às outras telas da Aura está pausado. Antes de qualquer coisa: se aconteceu algo, eu prefiro saber e resolver junto.
 
 Se quiser pagar, o Pix está aqui embaixo. Se precisar de outra data, é só responder este e-mail com o dia que fica bom.
 
-Seus dados continuam guardados. Por enquanto o acesso às outras telas está pausado e o Caixa segue funcionando para você vender até 04/12. Assim que o pagamento for confirmado, o acesso volta.
+Seus dados continuam guardados, e o Caixa segue funcionando para você vender até 27/11. Assim que o pagamento for confirmado, o acesso volta.
 
 Pix copia e cola: 00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD
 
@@ -523,7 +464,7 @@ exports[`cobrança (aura-carta, com a letra) 2.8b segunda recusa 1`] = `
       <tr><td style="padding:22px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Oi, Maria.</p>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Tentei de novo e o cartão final 4821 não passou outra vez, então não vou insistir.</p>
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">A mensalidade da Modas da Maria, R$ 169,00, segue em aberto desde 20/11. O jeito mais rápido de resolver é o Pix, aqui embaixo, ou trocar o cartão por aqui. Se continuar em aberto, o acesso às outras telas pausa no dia 27/11.</p>
+<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">A mensalidade da Modas da Maria, R$ 169,00, segue em aberto desde 20/11. O jeito mais rápido de resolver é o Pix, aqui embaixo, ou trocar o cartão por aqui. Se continuar em aberto, o acesso às outras telas pausa no dia 22/11.</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="a-soft" style="background:#f1ecfd;border:1px solid #e4def5;border-radius:12px;margin:0 0 16px;"><tr><td style="padding:14px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td width="104" valign="top" style="padding:0 14px 0 0;"><img src="https://api.exemplo.test/api/v1/emails/pix-qr/x.png" width="92" height="92" alt="QR Code do Pix" style="display:block;width:92px;height:92px;background:#ffffff;border:1px solid #e4def5;border-radius:8px;padding:4px;"></td><td valign="top"><p class="a-ink2" style="margin:0 0 6px;color:#51497f;font-size:11px;letter-spacing:.07em;text-transform:uppercase;font-weight:700;">Pix copia e cola</p><p class="a-ink2" style="margin:0;color:#51497f;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;word-break:break-all;">00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD</p></td></tr></table></td></tr></table>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Se tiver qualquer dificuldade, responde este e-mail.</p>
 <div style="margin:6px 0 4px;"><a class="a-btn" href="https://www.asaas.com/i/abc" style="display:inline-block;background:#6d28d9;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;padding:11px 18px;border-radius:10px;margin:0 10px 10px 0;">Atualizar o cartão</a><a class="a-wa" href="https://wa.me/5511956305269?text=Oi%2C%20Caio!%20Recebi%20seu%20e-mail%20sobre%20a%20mensalidade%20da%20Modas%20da%20Maria%20na%20Aura." style="display:inline-block;background:transparent;color:#0f766e;border:1.5px solid #0f766e;font-weight:700;font-size:14px;text-decoration:none;padding:9.5px 16px;border-radius:10px;margin:0 10px 10px 0;">Falar comigo no WhatsApp</a></div><table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 0;"><tr><td><p class="a-ink" style="margin:0;color:#1b1736;font-size:15px;">Um abraço,</p><img class="a-sig" src="https://app.getaura.com.br/email/assinatura-caio-alexander-v1.png" width="170" alt="Caio Alexander" style="display:block;width:170px;height:auto;margin:2px 0 0 -2px;border:0;"><p class="a-ink" style="margin:0;color:#1b1736;font-size:14px;">Caio Alexander, fundador da Aura</p></td></tr></table>
@@ -541,7 +482,7 @@ exports[`cobrança (aura-carta, com a letra) 2.8b segunda recusa 2`] = `
 
 Tentei de novo e o cartão final 4821 não passou outra vez, então não vou insistir.
 
-A mensalidade da Modas da Maria, R$ 169,00, segue em aberto desde 20/11. O jeito mais rápido de resolver é o Pix, aqui embaixo, ou trocar o cartão por aqui. Se continuar em aberto, o acesso às outras telas pausa no dia 27/11.
+A mensalidade da Modas da Maria, R$ 169,00, segue em aberto desde 20/11. O jeito mais rápido de resolver é o Pix, aqui embaixo, ou trocar o cartão por aqui. Se continuar em aberto, o acesso às outras telas pausa no dia 22/11.
 
 Pix copia e cola: 00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD
 
@@ -585,7 +526,7 @@ exports[`cobrança (aura-carta, com a letra) 2.9 Caixa pausa em 3 dias 1`] = `
       <tr><td class="a-line" style="padding:14px 22px;border-bottom:1px solid #e4def5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"><img src="https://app.getaura.com.br/email/aura-logo-v1.png" width="28" height="28" alt="Aura" style="display:inline-block;width:28px;height:28px;vertical-align:middle;border:0;margin-right:9px;"><span class="a-ink" style="font-weight:700;font-size:16px;letter-spacing:-.2px;color:#1b1736;vertical-align:middle;">Aura.</span></td></tr>
       <tr><td style="padding:22px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Oi, Maria.</p>
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">A mensalidade de 20/11 da Modas da Maria, R$ 169,00, continua em aberto, e eu não queria que o seu Caixa pausasse sem você saber: se o pagamento não entrar até 04/12, ele para nesse dia.</p>
+<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">A mensalidade de 20/11 da Modas da Maria, R$ 169,00, continua em aberto, e eu não queria que o seu Caixa pausasse sem você saber: se o pagamento não entrar até 27/11, ele para nesse dia.</p>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Seus dados continuam guardados. Assim que o pagamento for confirmado, o acesso volta.</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" class="a-soft" style="background:#f1ecfd;border:1px solid #e4def5;border-radius:12px;margin:0 0 16px;"><tr><td style="padding:14px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td width="104" valign="top" style="padding:0 14px 0 0;"><img src="https://api.exemplo.test/api/v1/emails/pix-qr/x.png" width="92" height="92" alt="QR Code do Pix" style="display:block;width:92px;height:92px;background:#ffffff;border:1px solid #e4def5;border-radius:8px;padding:4px;"></td><td valign="top"><p class="a-ink2" style="margin:0 0 6px;color:#51497f;font-size:11px;letter-spacing:.07em;text-transform:uppercase;font-weight:700;">Pix copia e cola</p><p class="a-ink2" style="margin:0;color:#51497f;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:11px;line-height:1.5;word-break:break-all;">00020126580014br.gov.bcb.pix0136a1b2c3d4-0000-1111-2222-3333444455556304ABCD</p></td></tr></table></td></tr></table>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Se aconteceu alguma coisa, é só responder este e-mail que a gente conversa.</p>
@@ -602,7 +543,7 @@ exports[`cobrança (aura-carta, com a letra) 2.9 Caixa pausa em 3 dias 1`] = `
 exports[`cobrança (aura-carta, com a letra) 2.9 Caixa pausa em 3 dias 2`] = `
 "Oi, Maria.
 
-A mensalidade de 20/11 da Modas da Maria, R$ 169,00, continua em aberto, e eu não queria que o seu Caixa pausasse sem você saber: se o pagamento não entrar até 04/12, ele para nesse dia.
+A mensalidade de 20/11 da Modas da Maria, R$ 169,00, continua em aberto, e eu não queria que o seu Caixa pausasse sem você saber: se o pagamento não entrar até 27/11, ele para nesse dia.
 
 Seus dados continuam guardados. Assim que o pagamento for confirmado, o acesso volta.
 
