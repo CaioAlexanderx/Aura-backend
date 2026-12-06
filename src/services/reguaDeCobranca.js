@@ -3,10 +3,16 @@
 //
 // tq-77: lembrete 2 dias antes (2.1) e no dia (2.2), só para quem paga por
 //        Pix/boleto (cartão debita sozinho), com o Pix da cobrança.
-// tq-78: atraso de 1, 3 e 7 dias (2.3, 2.4, 2.5), contados do vencimento,
-//        e aviso no sino interno da Aura no dia 3.
-// tq-93: "Seu Caixa pausa em 3 dias" no dia 11 (2.9) e "Caixa pausado" no
-//        dia 14 (2.10).
+// tq-78/tq-93: atraso, contado do vencimento, alinhado às pausas (Caio,
+// 05/12/2026: outras telas pausam no dia 2, Caixa no dia 7):
+//   dia 1      2.3 atraso de 1 dia, avisando que as telas pausam amanhã e o
+//              Caixa segue até o dia 7; aviso no sino interno da Aura.
+//              Sem recuperação (no dia 2 o "amanhã" deixa de ser verdade).
+//   dias 2-3   2.5 telas pausadas, Caixa segue até o dia 7 (3 = recuperação)
+//   dias 4-5   2.9 "Seu Caixa pausa em n dias" (n = 3 no dia 4, 2 no dia 5)
+//   dia 7      2.10 Caixa pausado (sem recuperação)
+// (até 05/12: 1, 3, 7, 11 e 14, com telas no dia 7 e Caixa no 14; o e-mail
+// de 3 dias, 2.4, saiu da régua.)
 // tq-84: a nova tentativa no cartão, 24 h depois da recusa, uma vez só —
 //        atrás de ASAAS_RETENTATIVA_CARTAO_ENABLED (padrão DESLIGADO).
 //
@@ -55,11 +61,10 @@ const EM_ABERTO = new Set(['PENDING', 'OVERDUE', 'AWAITING_RISK_ANALYSIS']);
 // Etapas do atraso: dias desde o vencimento -> etapa. Cada etapa tem o dia
 // exato e, quando o texto aguenta, o dia seguinte como recuperação.
 const ETAPAS_ATRASO = [
-  { dias: [1, 2], tipo: 'cobranca_atraso_1', chave: 'atraso-1', montar: 'atrasoUmDia' },
-  { dias: [3, 4], tipo: 'cobranca_atraso_3', chave: 'atraso-3', montar: 'atrasoTresDias', alertaInterno: true },
-  { dias: [7, 8], tipo: 'cobranca_atraso_7', chave: 'atraso-7', montar: 'atrasoSeteDias' },
-  { dias: [11, 12], tipo: 'cobranca_caixa_pausa_em_3', chave: 'caixa-pausa-3', montar: 'caixaPausaEmDias' },
-  { dias: [14], tipo: 'cobranca_caixa_pausado', chave: 'caixa-pausado', montar: 'caixaPausado' },
+  { dias: [1], tipo: 'cobranca_atraso_1', chave: 'atraso-1', montar: 'atrasoUmDia', alertaInterno: true },
+  { dias: [2, 3], tipo: 'cobranca_telas_pausadas', chave: 'telas-pausadas', montar: 'telasPausadas' },
+  { dias: [4, 5], tipo: 'cobranca_caixa_pausa_em_3', chave: 'caixa-pausa-3', montar: 'caixaPausaEmDias' },
+  { dias: [7], tipo: 'cobranca_caixa_pausado', chave: 'caixa-pausado', montar: 'caixaPausado' },
 ];
 
 function etapaDoAtraso(dias) {
@@ -218,21 +223,24 @@ async function alertarAura({ notifications, alertaCompanyId, destino, linha, p, 
   if (!notifications || !alertaCompanyId) return false;
   const venc = String(p.dueDate || linha.due_iso).slice(0, 10);
   const r = await notifications.notifyCompany(alertaCompanyId, {
-    title: `Mensalidade em atraso há ${dias} dias: ${destino.loja}`,
+    title: `Mensalidade em atraso há ${dias} ${dias === 1 ? 'dia' : 'dias'}: ${destino.loja}`,
     body: `A mensalidade${valorAlerta(p, hoje)} venceu em ${L.dataLonga(venc)} ` +
       `e segue em aberto. As outras telas pausam em ${L.dataLonga(C.somarDias(venc, C.DIAS_ATE_PAUSA_TELAS))} ` +
       `e o Caixa em ${L.dataLonga(C.somarDias(venc, C.DIAS_ATE_PAUSA_CAIXA))}. ` +
-      (destino.email ? 'O e-mail do 3º dia vai para o dono.' : 'A empresa não tem e-mail no cadastro.') +
-      ' Hora de falar pessoalmente (entre o 3º e o 6º dia).',
+      (destino.email ? 'O e-mail do 1º dia vai para o dono.' : 'A empresa não tem e-mail no cadastro.') +
+      ' Hora de falar pessoalmente, antes de o Caixa pausar.',
     ctaLabel: 'Abrir fatura no Asaas',
     ctaUrl: C.linkDaFatura(p, linha),
-    dedupeKey: `atraso-3-dias:${linha.asaas_payment_id}`,
+    dedupeKey: `atraso-1-dia:${linha.asaas_payment_id}`,
   });
   return !!r;
 }
 
 async function processarAtrasos({ db, asaas, enviar, notifications, alertaCompanyId, hoje, summary }) {
-  // Só a cobrança vencida mais antiga de cada empresa ainda 'overdue'.
+  // Só a cobrança vencida mais antiga de cada empresa ainda 'overdue'. A
+  // janela (14 dias) é maior que a régua (7) de propósito: com uma vencida
+  // de 10 dias e outra de 3, a mais antiga é a escolhida (e não manda nada),
+  // em vez de a de 3 dias mandar um e-mail com datas de pausa erradas.
   const { rows } = await db.query(
     `SELECT DISTINCT ON (o.company_id) o.*, to_char(o.due_date, 'YYYY-MM-DD') AS due_iso
        FROM assinatura_cobrancas o

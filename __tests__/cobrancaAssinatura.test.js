@@ -185,11 +185,18 @@ describe('espelho e datas do atraso (tq-86)', () => {
     expect(db.cobrancas.map((c) => [c.asaas_payment_id, c.status])).toEqual([['pay_v', 'OVERDUE'], ['pay_n', 'PENDING']]);
   });
 
-  test('datasDaPausa: +7 telas, +14 Caixa', () => {
+  test('datasDaPausa: +2 telas, +7 Caixa (decisão de 05/12/2026)', () => {
+    expect(C.DIAS_ATE_PAUSA_TELAS).toBe(2);
+    expect(C.DIAS_ATE_PAUSA_CAIXA).toBe(7);
     expect(C.datasDaPausa('2026-10-20')).toEqual({
       billing_overdue_since: '2026-10-20',
-      billing_pause_screens_on: '2026-10-27',
-      billing_pause_caixa_on: '2026-11-03',
+      billing_pause_screens_on: '2026-10-22',
+      billing_pause_caixa_on: '2026-10-27',
+    });
+    // virada de mês
+    expect(C.datasDaPausa('2026-11-30')).toMatchObject({
+      billing_pause_screens_on: '2026-12-02',
+      billing_pause_caixa_on: '2026-12-07',
     });
     expect(C.datasDaPausa(null)).toEqual({ billing_overdue_since: null, billing_pause_screens_on: null, billing_pause_caixa_on: null });
   });
@@ -202,7 +209,7 @@ describe('espelho e datas do atraso (tq-86)', () => {
       { asaas_payment_id: 'p3', company_id: EMP, status: 'PAID', due_date: '2026-08-20' },
     );
     expect(await C.datasDoAtraso({ db, companyId: EMP, billingStatus: 'overdue', now: AGORA })).toMatchObject({
-      billing_overdue_since: '2026-09-20', billing_pause_screens_on: '2026-09-27', billing_pause_caixa_on: '2026-10-04',
+      billing_overdue_since: '2026-09-20', billing_pause_screens_on: '2026-09-22', billing_pause_caixa_on: '2026-09-27',
     });
     const antes = db.query.mock.calls.length;
     expect((await C.datasDoAtraso({ db, companyId: EMP, billingStatus: 'active', now: AGORA })).billing_overdue_since).toBeNull();
@@ -218,7 +225,7 @@ describe('espelho e datas do atraso (tq-86)', () => {
     const pagou = banco({ billing_status: 'overdue', last_payment_date: '2026-09-20' });
     pagou.cobrancas.push({ asaas_payment_id: 'p1', company_id: EMP, status: 'OVERDUE', due_date: '2026-10-20' });
     expect(await C.datasDoAtraso({ db: pagou, companyId: EMP, billingStatus: 'overdue', now: AGORA })).toMatchObject({
-      billing_pause_screens_on: '2026-10-27', billing_pause_caixa_on: '2026-11-03',
+      billing_pause_screens_on: '2026-10-22', billing_pause_caixa_on: '2026-10-27',
     });
   });
 

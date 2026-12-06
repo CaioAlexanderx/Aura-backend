@@ -3,8 +3,8 @@
 // 24/10/2026). Contrato com o app (muro de assinatura), no MESMO objeto em
 // que está billing_status:
 //   billing_overdue_since    vencimento da cobrança OVERDUE mais antiga
-//   billing_pause_screens_on overdue_since + 7
-//   billing_pause_caixa_on   overdue_since + 14
+//   billing_pause_screens_on overdue_since + 2
+//   billing_pause_caixa_on   overdue_since + 7
 // Fora de 'overdue', as três vêm null e o banco não é consultado a mais.
 // ============================================================
 const request = require('supertest');
@@ -24,7 +24,7 @@ const token  = (payload) => ({ Authorization: `Bearer ${jwt.sign(payload, SECRET
 const SENHA  = 'senha-de-teste-123';
 
 const NULAS = { billing_overdue_since: null, billing_pause_screens_on: null, billing_pause_caixa_on: null };
-const EM_ATRASO = { billing_overdue_since: '2026-10-20', billing_pause_screens_on: '2026-10-27', billing_pause_caixa_on: '2026-11-03' };
+const EM_ATRASO = { billing_overdue_since: '2026-10-20', billing_pause_screens_on: '2026-10-22', billing_pause_caixa_on: '2026-10-27' };
 
 let consultas;
 function banco(empresa) {

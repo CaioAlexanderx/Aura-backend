@@ -177,7 +177,7 @@ test('pagamento tardio de pendencia expirada: aplica o plano pago e deixa log, s
   expect(rows).toHaveLength(1);
 });
 
-test('carencia (E3): quem nunca pagou fica sem datas de pausa; quem ja pagou mantem +7/+14', async () => {
+test('carencia (E3): quem nunca pagou fica sem datas de pausa; quem ja pagou mantem +2/+7', async () => {
   const nunca = await novaLoja({ status: 'overdue', ultimo: null });
   const pagou = await novaLoja({ status: 'overdue', ultimo: '2026-10-01' });
   for (const id of [nunca, pagou]) {
@@ -190,7 +190,7 @@ test('carencia (E3): quem nunca pagou fica sem datas de pausa; quem ja pagou man
     billing_overdue_since: '2026-11-10', billing_pause_screens_on: null, billing_pause_caixa_on: null,
   });
   expect(await datasDoAtraso({ db: client, companyId: pagou, billingStatus: 'overdue' })).toEqual({
-    billing_overdue_since: '2026-11-10', billing_pause_screens_on: '2026-11-17', billing_pause_caixa_on: '2026-11-24',
+    billing_overdue_since: '2026-11-10', billing_pause_screens_on: '2026-11-12', billing_pause_caixa_on: '2026-11-17',
   });
 });
 
@@ -317,7 +317,7 @@ test('item 9: "nunca pagou" exige last_payment_date nulo E nenhuma cobranca paga
     [comPago, 'pay_pg_' + comPago.slice(0, 8), 'pay_vc_' + comPago.slice(0, 8)]
   );
   expect(await datasDoAtraso({ db: client, companyId: comPago, billingStatus: 'overdue' })).toMatchObject({
-    billing_pause_screens_on: '2026-11-17', billing_pause_caixa_on: '2026-11-24',
+    billing_pause_screens_on: '2026-11-12', billing_pause_caixa_on: '2026-11-17',
   });
 });
 

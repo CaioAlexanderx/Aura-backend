@@ -341,7 +341,7 @@ async function situacaoNaAsaas(asaas, { subId, customerId }) {
 
 const VERTICAIS_SEM_CAIXA_VIVO = ['odonto', 'food', 'studio'];
 
-/** O Caixa segue para essa loja? Shell Negócio e fora do atraso (pausa no dia 14). */
+/** O Caixa segue para essa loja? Shell Negócio e fora do atraso (pausa no dia 7). */
 function caixaSegue(linha) {
   if (VERTICAIS_SEM_CAIXA_VIVO.includes(linha.vertical_active)) return false;
   return linha.billing_status !== 'overdue';

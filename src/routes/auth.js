@@ -238,8 +238,8 @@ async function storeRefreshToken(userId, refreshToken, req, expiresAt) {
 // billing_status — contrato com o app (muro de assinatura):
 //   billing_overdue_since    AAAA-MM-DD, vencimento da cobranca OVERDUE mais
 //                            antiga; null fora de atraso
-//   billing_pause_screens_on overdue_since + 7 (DIAS_ATE_PAUSA_TELAS)
-//   billing_pause_caixa_on   overdue_since + 14 (DIAS_ATE_PAUSA_CAIXA)
+//   billing_pause_screens_on overdue_since + 2 (DIAS_ATE_PAUSA_TELAS)
+//   billing_pause_caixa_on   overdue_since + 7 (DIAS_ATE_PAUSA_CAIXA)
 // So consulta o banco quando billing_status = 'overdue'; nunca lanca.
 async function withBillingDates(shaped, companyId, billingStatus) {
   if (!shaped) return shaped;

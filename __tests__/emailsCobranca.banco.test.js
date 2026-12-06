@@ -129,11 +129,11 @@ test('backfill da 408: OVERDUE em webhook_logs sem pagamento posterior vira linh
   );
   expect(rows).toEqual([{ asaas_payment_id: 'pay_bf1', status: 'OVERDUE', due: '2026-10-20', valor: 169.9, origem: 'backfill' }]);
   expect(await C.datasDoAtraso({ db: conn(), companyId: outra, billingStatus: 'overdue' })).toEqual({
-    billing_overdue_since: '2026-10-20', billing_pause_screens_on: '2026-10-27', billing_pause_caixa_on: '2026-11-03',
+    billing_overdue_since: '2026-10-20', billing_pause_screens_on: '2026-10-22', billing_pause_caixa_on: '2026-10-27',
   });
 });
 
-test('régua de atraso no banco: dia 3 manda 2.4 com o valor da Asaas, uma vez', async () => {
+test('régua de atraso no banco: dia 2 manda 2.5 (telas pausadas) com o valor da Asaas, uma vez', async () => {
   const pid = 'pay_' + uuid().slice(0, 8);
   await C.registrarCobranca(conn(), {
     companyId: empresa, estado: 'OVERDUE',
@@ -147,15 +147,15 @@ test('régua de atraso no banco: dia 3 manda 2.4 com o valor da Asaas, uma vez',
   const enviar = jest.fn(async (o) => { enviados.push(o); return { id: 're_x' }; });
   const notifications = { notifyCompany: jest.fn(async () => ({ id: 'n1' })) };
   const s = { varridas: 0, emails: 0, alertas: 0, retentativas: 0, ignorados: 0, adiados: 0, falhas: 0 };
-  await R.processarAtrasos({ db: conn(), asaas, enviar, notifications, alertaCompanyId: empresa, hoje: '2026-10-23', summary: s });
-  await R.processarAtrasos({ db: conn(), asaas, enviar, notifications, alertaCompanyId: empresa, hoje: '2026-10-23', summary: s });
+  await R.processarAtrasos({ db: conn(), asaas, enviar, notifications, alertaCompanyId: empresa, hoje: '2026-10-22', summary: s });
+  await R.processarAtrasos({ db: conn(), asaas, enviar, notifications, alertaCompanyId: empresa, hoje: '2026-10-22', summary: s });
   expect(s.falhas).toBe(0);
-  // (a empresa do teste de backfill também está no dia 3: cada uma recebe o seu)
+  // (a empresa do teste de backfill também está no dia 2: cada uma recebe o seu)
   const meus = enviados.filter((e) => e.text.includes('Modas Fixture'));
   expect(meus).toHaveLength(1);
-  expect(meus[0].subject).toBe('Sobre a mensalidade da Aura: posso ajudar?');
+  expect(meus[0].subject).toBe('Sobre a mensalidade da Aura: as outras telas estão pausadas');
   expect(meus[0].text).toContain('R$ 119,00');
-  const { rows } = await client.query(`SELECT status FROM email_log WHERE chave_idempotencia = $1`, ['atraso-3:' + pid]);
+  const { rows } = await client.query(`SELECT status FROM email_log WHERE chave_idempotencia = $1`, ['telas-pausadas:' + pid]);
   expect(rows).toEqual([{ status: 'sent' }]);
 });
 
@@ -214,7 +214,7 @@ test('exceção do Karatê no banco: só com a linha cobranca_karate ligada, e s
   for (const tipo of C.TIPOS_DO_KARATE) {
     expect(await C.destinatarioDaEmpresa(d, fed, { tipo })).toMatchObject({ companyId: fed, email: `ana-${donoFed}@example.test` });
   }
-  for (const tipo of ['cobranca_atraso_1', 'cobranca_atraso_7', 'cobranca_caixa_pausado', 'cobranca_estorno', 'cobranca_cartao_recusado']) {
+  for (const tipo of ['cobranca_atraso_1', 'cobranca_telas_pausadas', 'cobranca_caixa_pausado', 'cobranca_estorno', 'cobranca_cartao_recusado']) {
     expect(await C.destinatarioDaEmpresa(d, fed, { tipo })).toBeNull();
   }
 

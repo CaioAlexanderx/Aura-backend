@@ -242,8 +242,8 @@ function startServer() {
     initLembreteDeFaturaJob();
 
     // Régua de cobrança da assinatura (407/408; tq-77, 78, 84, 93):
-    // lembrete 2 dias antes e no dia, atraso de 1/3/7/11/14 dias e aviso
-    // interno no dia 3 — diário às 9h BRT, tick de 10 min. Kill switch
+    // lembrete 2 dias antes e no dia, atraso nos dias 1, 2, 4 e 7 (telas
+    // pausam no 2, Caixa no 7) e aviso interno no dia 1 — diário às 9h BRT, tick de 10 min. Kill switch
     // EMAILS_COBRANCA_ENABLED=false (ou EMAILS_CICLO_ENABLED=false).
     const { initReguaDeCobrancaJob } = require('./jobs/reguaDeCobrancaJob');
     initReguaDeCobrancaJob();
