@@ -442,6 +442,9 @@ function validateStudentPayload(body, { partial = false } = {}) {
     data[field] = b[field] != null && String(b[field]).trim() !== '' ? String(b[field]).trim() : null;
   }
 
+  // #1481: com rótulo de faixa, a ordem é calculada aqui (escala única).
+  if (data.belt_label !== undefined) data.belt_order = beltOrderFromLabel(data.belt_label);
+
   // ── F7.0: identidade da pessoa (migration 262) ──
   // Whitelist explícita, mesmo espírito de UPDATABLE_COLS: nada entra por
   // spread do body. Texto livre é neutro; CEP e UF têm forma conhecida e
@@ -1786,11 +1789,36 @@ function detectImportBeltLevel(raw) {
   let level = normalizeBeltLevel(candidate);
   if (level && (colorOf(level) || isLegacyOnlyLevel(level))) return level;
 
+  // Formato de exibição do próprio app/exame: grau como SUFIXO
+  // ("Marrom 2º kyu", "Marrom 1° Kyu"). Sem isto o rótulo que o exame
+  // de faixa grava não era reconhecido (#1481).
+  const noSuffix = raw.replace(/\s*-?\s*\d+\s*[oº°]?\s*(kyu|dan)?\s*$/i, '').trim();
+  if (noSuffix && noSuffix !== raw.trim()) {
+    level = normalizeBeltLevel(noSuffix);
+    if (level && (colorOf(level) || isLegacyOnlyLevel(level))) return level;
+  }
+
   // Última tentativa: a string inteira já é só a cor (ex. "Branca").
   level = normalizeBeltLevel(raw);
   if (level && colorOf(level)) return level;
 
   return null;
+}
+
+// #1481 — belt_order de aluno do dojô é SEMPRE derivado do rótulo, aqui
+// no backend, na escala de EXIBIÇÃO (beltDisplayRank, Branca 10 … Preta
+// 91+). É a mesma escala que o exame de faixa e o importador gravam. O
+// form do app mandava 1..9; com as duas escalas misturadas a pirâmide
+// punha Laranja (30) acima de Preta (9). O valor enviado pelo cliente é
+// ignorado quando há rótulo. Rótulo livre não reconhecido → null (fim da
+// pirâmide, NULLS LAST).
+function beltOrderFromLabel(label) {
+  if (label == null) return null;
+  const v = String(label).trim();
+  if (!v) return null;
+  const level = detectImportBeltLevel(v);
+  if (!level) return null;
+  return beltDisplayRank(level, parseDegreeFromName(level, v));
 }
 
 function parseImportBeltLabel(raw) {
@@ -2759,6 +2787,7 @@ module.exports = {
   splitAddress,
   normalizeImportStatus,
   parseImportBeltLabel,
+  beltOrderFromLabel,
   detectImportBeltLevel,
   // F5a — caminho 2 (solicitação H1). O caminho 1 e o desfederar são da
   // F7.1 (karateStudentIdentityLink); as versões antigas daqui foram
