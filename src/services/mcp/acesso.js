@@ -28,16 +28,23 @@
 //   vendas              permissão vendas
 //   produtos            permissão estoque (e não ser "estoque só consulta")
 //   estoque             permissão estoque ou estoque_consulta
-//   clientes            permissão clientes + plano Negócio (o ranking de
-//                       clientes do app é requirePlan negocio/expansao)
-//   fiscal              permissão financeiro (módulo nfe) ou vendas (o
-//                       detalhe da venda mostra a nota)
+//   clientes            permissão clientes
+//   fiscal              permissão financeiro (é o que dá NF-e no app,
+//                       components/MembersSection.tsx)
 //   financeiro          permissão financeiro
-//   contas_a_receber    permissão financeiro + plano Negócio (crediário)
+//   contas_a_receber    permissão financeiro
 //   relatorio           permissão financeiro (relatório gerencial)
 //
 // `motivo` do item que fica de fora: a chave da permissão que falta (ex.:
-// 'financeiro'), ou 'plano' quando é o plano que não inclui.
+// 'financeiro'). O PLANO nunca tira item do consentimento: segue o que o app
+// mostra (MODULE_PLAN_MAP + module_overrides, mesma regra de
+// services/modules.js) e a ferramenta só devolve menos:
+//   - clientes: Clientes é Essencial (lista básica); ranking e retenção só
+//     com Negócio+ (o app trava as abas pelo plano).
+//   - contas_a_receber: o "A receber" do Financeiro sai sempre; o crediário
+//     só onde o módulo crediário está visível (Negócio+ ou override).
+// CUSTO: sem "ver custos" (podeVerCusto, chave derivada `custos`), nenhuma
+// ferramenta devolve custo, margem, lucro bruto nem valor do estoque.
 // ============================================================
 'use strict';
 
@@ -45,8 +52,24 @@ const db = require('../../config/database');
 const { datasDoAtraso, hojeBrt } = require('../cobrancaAssinatura');
 const perm = require('../../routes/myPermissions');
 const { podeVerCusto, ehSoConsulta } = require('../../middleware/estoqueSoConsulta');
+const { planLevel, PLAN_HIERARCHY } = require('../modules');
 
-const PLANOS_COMPLETOS = ['negocio', 'expansao'];
+/**
+ * Módulo visível para a empresa, pela regra de services/modules.js
+ * (getVisibleModules): override false esconde, true mostra, senão o plano.
+ * O plano mínimo vem do MODULE_PLAN_MAP do app (hooks/useVisibleModules.ts):
+ * crediario é Negócio; o CRM de clientes (ranking, retenção) também.
+ */
+function moduloVisivel(empresa, chave, planoMinimo) {
+  const ov = chave && empresa && empresa.module_overrides ? empresa.module_overrides[chave] : undefined;
+  if (ov === false) return false;
+  if (ov === true) return true;
+  return planLevel(String((empresa && empresa.plan) || 'essencial').toLowerCase()) >= PLAN_HIERARCHY[planoMinimo];
+}
+const crediarioVisivel = (e) => moduloVisivel(e, 'crediario', 'negocio');
+// As abas Ranking e Retenção do app não têm chave de override própria: seguem
+// o plano (isEssencial em app/(tabs)/clientes.tsx). Sem chave, só o plano vale.
+const clientesAvancado = (e) => moduloVisivel(e, null, 'negocio');
 
 const ITENS = [
   { chave: 'vendas', perm: 'vendas', nome: 'Vendas', descricao: 'resumo e histórico', modulo: 'as Vendas',
@@ -59,16 +82,16 @@ const ITENS = [
     ferramentas: ['get_inventory_status'],
     libera: (p) => perm.allows(p, 'estoque') || !!(p && p.estoque_consulta === true) },
   { chave: 'clientes', perm: 'clientes', nome: 'Clientes', descricao: 'nome e histórico de compras', modulo: 'os Clientes',
-    ferramentas: ['get_customer_insights'], planoCompleto: true,
+    ferramentas: ['get_customer_insights'],
     libera: (p) => perm.allows(p, 'clientes') },
   { chave: 'fiscal', perm: 'financeiro', nome: 'Notas fiscais', descricao: 'conferência das notas emitidas', modulo: 'as Notas fiscais',
     ferramentas: ['audit_fiscal_documents'],
-    libera: (p) => perm.allows(p, 'financeiro') || perm.allows(p, 'vendas') },
+    libera: (p) => perm.allows(p, 'financeiro') },
   { chave: 'financeiro', perm: 'financeiro', nome: 'Financeiro', descricao: 'resumo de entradas e saídas', modulo: 'o Financeiro',
     ferramentas: ['get_financial_summary'],
     libera: (p) => perm.allows(p, 'financeiro') },
   { chave: 'contas_a_receber', perm: 'financeiro', nome: 'Contas a receber e crediário', descricao: 'quem deve e quanto', modulo: 'o Financeiro',
-    ferramentas: ['get_accounts_receivable'], planoCompleto: true,
+    ferramentas: ['get_accounts_receivable'],
     libera: (p) => perm.allows(p, 'financeiro') },
   { chave: 'relatorio', perm: 'financeiro', nome: 'Relatório gerencial', descricao: 'o retrato do mês', modulo: 'o Financeiro',
     ferramentas: ['generate_management_report'],
@@ -89,10 +112,6 @@ function textoDoBloqueio(tipo, cliente = 'ChatGPT') {
 
 function textoSemPermissao(item) {
   return `Seu acesso na equipe não inclui ${item.modulo}. Se precisar, peça para quem cuida da loja liberar.`;
-}
-
-function textoSemPlano(item) {
-  return `${item.nome} faz parte do plano Negócio. Dá para mudar de plano em Configurações › Plano e conta.`;
 }
 
 function ehEquipeAura(usuario) {
@@ -118,6 +137,7 @@ async function bloqueioDaEmpresa(e, { equipe = false, now = Date.now(), client =
 const SQL_EMPRESAS = `
   SELECT DISTINCT ON (m.company_id)
          m.company_id AS id, m.plan, m.is_company_owner, m.role_label, m.permissions,
+         c.module_overrides,
          COALESCE(c.trade_name, c.legal_name) AS nome,
          c.is_primary, c.created_at,
          (COALESCE(c.is_sandbox, false) OR COALESCE(p.is_sandbox, false)) AS sandbox,
@@ -153,6 +173,7 @@ async function avaliarUsuario(userId, { now = Date.now(), client = db } = {}) {
       id: r.id,
       nome: r.nome || 'Loja',
       plan: r.plan || null,
+      module_overrides: r.module_overrides && typeof r.module_overrides === 'object' ? r.module_overrides : {},
       is_owner: isOwner,
       role_label: r.role_label || null,
       permissions: isOwner ? null : perm.parsePermissions(r.permissions),
@@ -181,20 +202,15 @@ function capacidadesDoEscopo(empresas) {
   const permissions = permissoesDoEscopo(empresas);
   const soConsulta = empresas.some((e) => ehSoConsulta(quem(e)));
   const veCusto = empresas.length > 0 && empresas.every((e) => podeVerCusto(quem(e)));
-  const planoCompleto = empresas.some((e) => PLANOS_COMPLETOS.includes(String(e.plan || '').toLowerCase()));
   const ctx = { soConsulta };
   const itens = ITENS.map((it) => {
     if (!empresas.length || !it.libera(permissions, ctx)) {
       return { chave: it.chave, nome: it.nome, descricao: it.descricao, liberado: false,
         motivo: it.perm, mensagem: textoSemPermissao(it) };
     }
-    if (it.planoCompleto && !planoCompleto) {
-      return { chave: it.chave, nome: it.nome, descricao: it.descricao, liberado: false,
-        motivo: 'plano', mensagem: textoSemPlano(it) };
-    }
     return { chave: it.chave, nome: it.nome, descricao: it.descricao, liberado: true };
   });
-  return { permissions, soConsulta, veCusto, planoCompleto, itens };
+  return { permissions, soConsulta, veCusto, itens };
 }
 
 /**
@@ -276,7 +292,9 @@ function recusaDaFerramenta(escopo, ferramenta) {
 module.exports = {
   ITENS,
   ITEM_DA_FERRAMENTA,
-  PLANOS_COMPLETOS,
+  moduloVisivel,
+  crediarioVisivel,
+  clientesAvancado,
   avaliarUsuario,
   bloqueioDaEmpresa,
   capacidadesDoEscopo,

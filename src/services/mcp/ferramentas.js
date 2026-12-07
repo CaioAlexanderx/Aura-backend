@@ -6,10 +6,14 @@
 //   get_sales_summary          services/salesAnalytics (GET /sales/analytics)
 //   get_sales_history          routes/sales.listarVendas (tela Vendas)
 //   get_product_performance    services/relatorioProdutos (Financeiro › Relatórios › Produtos)
-//   get_customer_insights      routes/customerRanking.rankingDeClientes (ranking de clientes)
+//   get_customer_insights      Essencial: a lista de Clientes (routes/customers, mesmas
+//                              colunas e o mesmo escopo do dono); Negócio+: o ranking
+//                              (routes/customerRanking.rankingDeClientes)
 //   get_financial_summary      services/resultadoDoPeriodo (Financeiro › Receitas)
-//   get_accounts_receivable    routes/financialReceivables.recebiveisDoCrediario
-//                              + routes/creditResumoVencimento.calcular
+//   get_accounts_receivable    "A receber" do Financeiro (routes/financeiroInsights.fetchTimeline,
+//                              sem a parte do crediário) + crediário, só onde o
+//                              módulo está visível: routes/financialReceivables.
+//                              recebiveisDoCrediario + routes/creditResumoVencimento.calcular
 //   get_inventory_status       services/relatorioProdutos (modelos estoque_acabando
 //                              e estoque_zerado: ritmo e dias até acabar da ruptura)
 //   audit_fiscal_documents     routes/nfce.listarEmissoes + services/ncmTable
@@ -38,6 +42,8 @@ const { rankingDeClientes, getCustomerStatus } = require('../../routes/customerR
 const { recebiveisDoCrediario } = require('../../routes/financialReceivables');
 const { calcular: vencimentosDoCrediario } = require('../../routes/creditResumoVencimento');
 const { listarEmissoes } = require('../../routes/nfce');
+const { fetchTimeline } = require('../../routes/financeiroInsights');
+const { crediarioVisivel, clientesAvancado } = require('./acesso');
 
 // ── erros que vão ao usuário ────────────────────────────────────
 class ErroAmigavel extends Error {
@@ -344,45 +350,104 @@ async function getInventoryStatus(args, ctx) {
   return { dados, texto };
 }
 
-// ── clientes ────────────────────────────────────────────────────
-async function getCustomerInsights(args, ctx) {
-  const limite = lerLimite(args, 20);
-  const por = (args && args.por) || 'valor';
-  if (!['valor', 'visitas'].includes(por)) throw new ErroAmigavel('Dá para ordenar por valor (quem mais gastou) ou por visitas (quem mais comprou).');
+// ── clientes ──────────────────────────────────────────────────
+// Clientes é Essencial: a lista básica (total, novos no período, última compra
+// e total gasto por cliente) sai sempre, das mesmas colunas da tela Clientes
+// (customers.total_spent / last_purchase_at, ordem "recentes"). Ranking e
+// marcadores só onde o plano libera (app/(tabs)/clientes.tsx: isEssencial).
+async function idsDosClientes(ctx) {
   // Mesma lista do app: os clientes são do dono (utils/ownerScope).
   const ids = new Set();
   for (const e of ctx.empresas) for (const id of await getOwnerScopedCompanyIds(e.id)) ids.add(id);
-  const lista = [...ids];
-  const rows = lista.length ? await rankingDeClientes(lista, por === 'visitas' ? 'visits' : 'ltv', limite) : [];
+  return [...ids];
+}
+
+async function clientesBasico(lista, periodo, limite) {
+  const ini = `${periodo.de}T00:00:00-03:00`;
+  const fim = `${periodo.ate}T23:59:59.999-03:00`;
+  const [contagem, linhas] = await Promise.all([
+    db.query(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE c.created_at BETWEEN $2::timestamptz AND $3::timestamptz)::int AS novos
+         FROM customers c WHERE c.company_id = ANY($1::uuid[])`,
+      [lista, ini, fim]
+    ),
+    db.query(
+      `SELECT c.name, c.cpf_cnpj, c.email, c.phone, c.company_id,
+              c.total_purchases, c.total_spent, c.last_purchase_at
+         FROM customers c
+        WHERE c.company_id = ANY($1::uuid[])
+        ORDER BY c.last_purchase_at DESC NULLS LAST, c.name ASC
+        LIMIT $2`,
+      [lista, limite]
+    ),
+  ]);
+  return { total: contagem.rows[0].total, novos: contagem.rows[0].novos, rows: linhas.rows };
+}
+
+async function getCustomerInsights(args, ctx) {
+  const periodo = lerPeriodo(args, ctx.now);
+  const limite = lerLimite(args, 20);
+  const por = (args && args.por) || 'valor';
+  if (!['valor', 'visitas'].includes(por)) throw new ErroAmigavel('Dá para ordenar por valor (quem mais gastou) ou por visitas (quem mais comprou).');
+  const avancado = ctx.empresas.every(clientesAvancado);
+  const lista = await idsDosClientes(ctx);
   const nomes = lista.length
     ? await db.query('SELECT id, COALESCE(trade_name, legal_name) AS nome FROM companies WHERE id = ANY($1::uuid[])', [lista])
       .then((r) => Object.fromEntries(r.rows.map((x) => [x.id, x.nome])))
     : {};
-  const clientes = rows.map((r, i) => ({
-    posicao: i + 1,
+  const basico = lista.length ? await clientesBasico(lista, periodo, limite) : { total: 0, novos: 0, rows: [] };
+  const mascarados = (r) => ({
     nome: r.name || null,
     documento: mascararDocumento(r.cpf_cnpj),
     telefone: mascararTelefone(r.phone),
     email: mascararEmail(r.email),
-    total_gasto: parseFloat(r.total_spent) || 0,
-    compras: parseInt(r.visit_count, 10) || 0,
-    ticket_medio: parseFloat(r.avg_ticket) || 0,
-    ultima_compra: r.last_purchase ? horaSp(r.last_purchase).slice(0, 10) : null,
-    marcadores: getCustomerStatus(r),
     loja_do_cadastro: nomes[r.company_id] || null,
-  }));
+  });
+
+  let clientes;
+  let ordem;
+  if (avancado) {
+    const rows = lista.length ? await rankingDeClientes(lista, por === 'visitas' ? 'visits' : 'ltv', limite) : [];
+    ordem = por;
+    clientes = rows.map((r, i) => ({
+      posicao: i + 1,
+      ...mascarados(r),
+      total_gasto: parseFloat(r.total_spent) || 0,
+      compras: parseInt(r.visit_count, 10) || 0,
+      ticket_medio: parseFloat(r.avg_ticket) || 0,
+      ultima_compra: r.last_purchase ? horaSp(r.last_purchase).slice(0, 10) : null,
+      marcadores: getCustomerStatus(r),
+    }));
+  } else {
+    ordem = 'ultima_compra';
+    clientes = basico.rows.map((r) => ({
+      ...mascarados(r),
+      total_gasto: parseFloat(r.total_spent) || 0,
+      compras: parseInt(r.total_purchases, 10) || 0,
+      ultima_compra: r.last_purchase_at ? horaSp(r.last_purchase_at).slice(0, 10) : null,
+    }));
+  }
   const dados = {
-    ...base(ctx, null),
+    ...base(ctx, periodo),
     lojas_dos_clientes: lista.map((id) => ({ id, nome: nomes[id] || null })),
-    ordenado_por: por,
+    total_de_clientes: basico.total,
+    novos_no_periodo: basico.novos,
+    ranking: avancado,
+    ordenado_por: ordem,
     mostrando: clientes.length,
+    cortou: basico.total > clientes.length,
     clientes,
-    observacao: 'Documento, telefone e e-mail chegam mascarados. Endereço não é compartilhado.',
+    observacao: 'Documento, telefone e e-mail chegam mascarados. Endereço não é compartilhado.'
+      + (avancado ? '' : ' Neste plano a lista vem pelas compras mais recentes, sem ranking.'),
   };
-  const texto = clientes.length
-    ? `Clientes que ${por === 'visitas' ? 'mais compraram' : 'mais gastaram'} (${textoLojas(ctx)}): `
-      + clientes.slice(0, 3).map((c) => `${c.nome || 'sem nome'} (${reais(c.total_gasto)})`).join(', ') + '.'
-    : 'Ainda não há clientes com compras registradas.';
+  const cabeca = `Clientes (${textoLojas(ctx)}): ${basico.total} no cadastro, ${basico.novos} novo(s) ${textoPeriodo(periodo)}.`;
+  const texto = !clientes.length ? `${cabeca} Ainda não há clientes cadastrados.`
+    : avancado
+      ? `${cabeca} Quem ${por === 'visitas' ? 'mais comprou' : 'mais gastou'}: `
+        + clientes.slice(0, 3).map((c) => `${c.nome || 'sem nome'} (${reais(c.total_gasto)})`).join(', ') + '.'
+      : `${cabeca} Compras mais recentes: `
+        + clientes.slice(0, 3).map((c) => `${c.nome || 'sem nome'} (${reais(c.total_gasto)} no total)`).join(', ') + '.';
   return { dados, texto };
 }
 
@@ -429,11 +494,31 @@ async function getFinancialSummary(args, ctx) {
   return { dados, texto };
 }
 
-async function contasAReceber(ctx, limite) {
-  const ids = ctx.empresas.map((e) => e.id);
+const FAIXAS_A_RECEBER = ['atrasadas', 'esta_semana', 'este_mes', 'futuras'];
+
+/**
+ * "A receber" do Financeiro: a linha do tempo da Visão Geral
+ * (financeiroInsights.fetchTimeline, receitas pendentes por vencimento), sem
+ * a parte do crediário, que tem tela própria e só sai onde o módulo aparece.
+ */
+async function aReceberDoFinanceiro(ctx) {
+  const t = await fetchTimeline(ctx.empresas.map((e) => e.id), 'income');
+  const out = { total: 0, lancamentos: 0 };
+  for (const k of FAIXAS_A_RECEBER) {
+    const f = t[k] || { total: 0, count: 0 };
+    const cred = f.crediario || { total: 0, count: 0 };
+    out[k] = { valor: r2(f.total - cred.total), lancamentos: f.count - cred.count };
+    out.total = r2(out.total + out[k].valor);
+    out.lancamentos += out[k].lancamentos;
+  }
+  return out;
+}
+
+async function crediarioDoEscopo(ctx, lojas, limite) {
+  const ids = lojas.map((e) => e.id);
   const hoje = hojeBrt(ctx.now);
   const [porLoja, vencimentos] = await Promise.all([
-    Promise.all(ctx.empresas.map((e) => recebiveisDoCrediario(e.id).then((r) => ({ loja: e, r })))),
+    Promise.all(lojas.map((e) => recebiveisDoCrediario(e.id).then((r) => ({ loja: e, r })))),
     vencimentosDoCrediario(ids, { de: hoje, ate: somaDias(hoje, 30) }),
   ]);
   const kpis = { total_em_aberto: 0, total_atrasado: 0, clientes_devendo: 0, recebido_no_mes: 0 };
@@ -460,6 +545,7 @@ async function contasAReceber(ctx, limite) {
   }
   clientes.sort((a, b) => b.valor_em_aberto - a.valor_em_aberto);
   return {
+    lojas: lojas.map((e) => ({ id: e.id, nome: e.nome })),
     ...kpis,
     vence_nos_proximos_30_dias: { de: hoje, ate: somaDias(hoje, 30), parcelas: vencimentos.parcelas, valor: vencimentos.valor, clientes: vencimentos.clientes },
     clientes_total: clientes.length,
@@ -468,12 +554,26 @@ async function contasAReceber(ctx, limite) {
   };
 }
 
+async function contasAReceber(ctx, limite) {
+  const comCrediario = ctx.empresas.filter(crediarioVisivel);
+  const [financeiro, crediario] = await Promise.all([
+    aReceberDoFinanceiro(ctx),
+    comCrediario.length ? crediarioDoEscopo(ctx, comCrediario, limite) : Promise.resolve(null),
+  ]);
+  return { a_receber_do_financeiro: financeiro, crediario };
+}
+
 async function getAccountsReceivable(args, ctx) {
   const limite = lerLimite(args, 20);
   const c = await contasAReceber(ctx, limite);
   const dados = { ...base(ctx, null), ...c, observacao: 'Telefone chega mascarado.' };
-  const texto = `Crediário (${textoLojas(ctx)}): ${reais(c.total_em_aberto)} em aberto de ${c.clientes_devendo} cliente(s), `
-    + `${reais(c.total_atrasado)} em atraso. Nos próximos 30 dias vencem ${reais(c.vence_nos_proximos_30_dias.valor)}.`;
+  const f = c.a_receber_do_financeiro;
+  let texto = `A receber no Financeiro (${textoLojas(ctx)}): ${reais(f.total)}, `
+    + `${reais(f.atrasadas.valor)} em atraso.`;
+  if (c.crediario) {
+    texto += ` Crediário: ${reais(c.crediario.total_em_aberto)} em aberto de ${c.crediario.clientes_devendo} cliente(s), `
+      + `${reais(c.crediario.total_atrasado)} em atraso; nos próximos 30 dias vencem ${reais(c.crediario.vence_nos_proximos_30_dias.valor)}.`;
+  }
   return { dados, texto };
 }
 
@@ -605,7 +705,7 @@ async function generateManagementReport(args, ctx) {
     relatorio(ctx, { modelo: 'mais_vendidos', de: periodo.de, ate: periodo.ate, limit: 10 }),
     liberado('contas_a_receber') ? contasAReceber(ctx, 10) : Promise.resolve(null),
   ]);
-  if (!receber) avisos.push('Contas a receber ficaram de fora: o crediário não faz parte do plano ou do seu acesso.');
+  if (!receber) avisos.push('Contas a receber ficaram de fora: seu acesso na equipe não inclui o Financeiro.');
   avisos.push(...financeiro.avisos);
   const dados = {
     ...base(ctx, periodo),
@@ -624,8 +724,11 @@ async function generateManagementReport(args, ctx) {
       vendidos: l.vendidos, faturamento: l.faturamento, lucro: ctx.veCusto ? l.lucro : null,
     })),
     contas_a_receber: receber ? {
-      total_em_aberto: receber.total_em_aberto, total_atrasado: receber.total_atrasado,
-      clientes_devendo: receber.clientes_devendo, vence_nos_proximos_30_dias: receber.vence_nos_proximos_30_dias,
+      a_receber_do_financeiro: receber.a_receber_do_financeiro,
+      crediario: receber.crediario ? {
+        total_em_aberto: receber.crediario.total_em_aberto, total_atrasado: receber.crediario.total_atrasado,
+        clientes_devendo: receber.crediario.clientes_devendo, vence_nos_proximos_30_dias: receber.crediario.vence_nos_proximos_30_dias,
+      } : null,
     } : null,
     avisos,
   };
@@ -635,7 +738,11 @@ async function generateManagementReport(args, ctx) {
   ];
   if (financeiro.custos !== null) linhas.push(`custos ${reais(financeiro.custos)}, lucro bruto ${financeiro.lucro_bruto === null ? 'sem custo cadastrado' : reais(financeiro.lucro_bruto)}`);
   linhas.push(`despesas ${reais(financeiro.despesas)}${financeiro.resultado !== null ? `, resultado ${reais(financeiro.resultado)}` : ''}`);
-  if (receber) linhas.push(`a receber ${reais(receber.total_em_aberto)} (${reais(receber.total_atrasado)} em atraso)`);
+  if (receber) {
+    const f = receber.a_receber_do_financeiro;
+    linhas.push(`a receber no Financeiro ${reais(f.total)} (${reais(f.atrasadas.valor)} em atraso)`);
+    if (receber.crediario) linhas.push(`crediário ${reais(receber.crediario.total_em_aberto)} em aberto (${reais(receber.crediario.total_atrasado)} em atraso)`);
+  }
   return { dados, texto: linhas.join('; ') + '.' };
 }
 
@@ -682,11 +789,12 @@ const FERRAMENTAS = [
   },
   {
     name: 'get_customer_insights',
-    title: 'Clientes que mais compram',
-    description: 'Ranking dos clientes por valor gasto ou por número de compras, com ticket médio, última compra e marcadores (VIP, Frequente, Novo, Inativo). Documento, telefone e e-mail chegam mascarados; endereço não é compartilhado.',
+    title: 'Clientes',
+    description: 'Clientes da loja: total no cadastro, novos no período e, por cliente, total gasto e última compra. Nos planos com ranking, ordena por valor gasto ou por número de compras, com ticket médio e marcadores (VIP, Frequente, Novo, Inativo). Documento, telefone e e-mail chegam mascarados; endereço não é compartilhado.',
     inputSchema: {
       type: 'object',
       properties: {
+        ...ESQUEMA_PERIODO,
         por: { type: 'string', enum: ['valor', 'visitas'], description: 'valor = quem mais gastou; visitas = quem mais comprou. Padrão: valor.' },
         limite: ESQUEMA_LIMITE,
       },
@@ -703,8 +811,8 @@ const FERRAMENTAS = [
   },
   {
     name: 'get_accounts_receivable',
-    title: 'Contas a receber (crediário)',
-    description: 'Quanto os clientes devem no crediário: total em aberto, em atraso, recebido no mês, o que vence nos próximos 30 dias e os clientes que mais devem. Telefone chega mascarado.',
+    title: 'Contas a receber',
+    description: 'O que a loja tem a receber no Financeiro (em atraso, nesta semana, neste mês e depois) e, onde o crediário está ligado, quanto os clientes devem no crediário: total em aberto, em atraso, recebido no mês, o que vence nos próximos 30 dias e os clientes que mais devem. Telefone chega mascarado.',
     inputSchema: { type: 'object', properties: { limite: ESQUEMA_LIMITE }, additionalProperties: false },
     executar: getAccountsReceivable,
   },

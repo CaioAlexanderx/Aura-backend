@@ -15,7 +15,11 @@
 //   7. vendedora sem Financeiro: "Fica de fora" no consentimento e recusa
 //      em get_financial_summary; "todas" negado para quem não pode;
 //   8. CPF e telefone mascarados; limite de 60 chamadas por minuto;
-//   9. paridade: get_sales_summary = GET /sales/analytics no mesmo período.
+//   9. paridade: get_sales_summary = GET /sales/analytics no mesmo período;
+//  10. plano: nada fica de fora pelo plano; no Essencial, Clientes básico e o
+//      "A receber" do Financeiro sem crediário (override liga o crediário);
+//      sem "ver custos" nenhuma ferramenta devolve custo, margem nem lucro;
+//      estoque_consulta fica sem Produtos.
 // Fixtures fictícias (repo público).
 // ============================================================
 'use strict';
@@ -35,12 +39,14 @@ const REDIRECT = 'https://chatgpt.com/connector_platform_oauth_redirect';
 jest.setTimeout(120000);
 
 const ID = {
-  dono: uuid(), vendedora: uuid(), donoTeste: uuid(), donoPausa: uuid(),
+  dono: uuid(), vendedora: uuid(), donoTeste: uuid(), donoPausa: uuid(), gerente: uuid(),
   lojaA: uuid(), lojaB: uuid(), lojaTeste: uuid(), lojaPausa: uuid(),
   prodA: uuid(), prodB: uuid(), cliente: uuid(),
 };
 const EMPRESAS = [ID.lojaA, ID.lojaB, ID.lojaTeste, ID.lojaPausa];
-const USUARIOS = [ID.dono, ID.vendedora, ID.donoTeste, ID.donoPausa];
+const USUARIOS = [ID.dono, ID.vendedora, ID.donoTeste, ID.donoPausa, ID.gerente];
+
+const PERM_GERENTE = { painel: true, pdv: true, vendas: true, estoque: true, clientes: true, financeiro: true, custos: false };
 
 let pool;
 let app;
@@ -149,9 +155,10 @@ beforeAll(async () => {
   await limpar();
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES
     ($1, $2, 'x', 'Dona Fixture'), ($3, $4, 'x', 'Vendedora Fixture'),
-    ($5, $6, 'x', 'Dono Em Teste'), ($7, $8, 'x', 'Dono Em Pausa')`,
+    ($5, $6, 'x', 'Dono Em Teste'), ($7, $8, 'x', 'Dono Em Pausa'), ($9, $10, 'x', 'Gerente Fixture')`,
   [ID.dono, `dona-${ID.dono}@example.test`, ID.vendedora, `vend-${ID.vendedora}@example.test`,
-    ID.donoTeste, `teste-${ID.donoTeste}@example.test`, ID.donoPausa, `pausa-${ID.donoPausa}@example.test`]);
+    ID.donoTeste, `teste-${ID.donoTeste}@example.test`, ID.donoPausa, `pausa-${ID.donoPausa}@example.test`,
+    ID.gerente, `ger-${ID.gerente}@example.test`]);
   await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, billing_status, is_active) VALUES
     ($1, $2, 'Fixture A Ltda', 'Loja Fixture Centro', 'negocio', 'active', true),
     ($3, $2, 'Fixture B Ltda', 'Loja Fixture Shopping', 'negocio', 'active', true),
@@ -168,6 +175,10 @@ beforeAll(async () => {
   await q(`INSERT INTO company_members (company_id, user_id, role_label, permissions, status, is_active)
            VALUES ($1, $2, 'vendedor', $3::jsonb, 'active', true)`,
   [ID.lojaA, ID.vendedora, JSON.stringify({ painel: true, pdv: true, vendas: true, estoque: true, clientes: true, financeiro: false })]);
+  // Gerente da loja A: tudo, menos "ver custos".
+  await q(`INSERT INTO company_members (company_id, user_id, role_label, permissions, status, is_active)
+           VALUES ($1, $2, 'gerente', $3::jsonb, 'active', true)`,
+  [ID.lojaA, ID.gerente, JSON.stringify(PERM_GERENTE)]);
 
   await q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty, unit, is_active, ncm)
            VALUES ($1, $2, 'Vestido Fixture', 100, 40, 3, 'un', true, '61044200'),
@@ -521,6 +532,8 @@ describe('permissões da equipe', () => {
     const item = (k) => ped.body.itens.find((i) => i.chave === k);
     expect(item('vendas').liberado).toBe(true);
     expect(item('financeiro')).toMatchObject({ liberado: false, motivo: 'financeiro' });
+    // NF-e no app vem do Financeiro: Vendas sozinha não libera o fiscal.
+    expect(item('fiscal')).toMatchObject({ liberado: false, motivo: 'financeiro' });
     expect(item('contas_a_receber').liberado).toBe(false);
     expect(item('relatorio').liberado).toBe(false);
     expect(ped.body.itens.map((i) => i.chave)).toEqual(
@@ -622,5 +635,89 @@ describe('paridade com a tela', () => {
     const r = await ferramenta(tokens.access_token, 'get_sales_summary', { de: '2025-01-01', ate: '2026-06-30' });
     expect(r.isError).toBe(true);
     expect(r.content[0].text).toMatch(/no máximo 366 dias/);
+  });
+});
+
+// ── 10. plano e custo ───────────────────────────────────────────
+describe('plano e custo', () => {
+  test('Essencial: nada fica de fora pelo plano; Clientes básico e A receber sem crediário', async () => {
+    await q(`INSERT INTO transactions (company_id, type, status, amount, description, category, due_date, idempotency_key) VALUES
+      ($1, 'income', 'pending', 150, 'Aluguel do espaco fixture', 'Outros', $2::date, NULL),
+      ($1, 'income', 'pending', 90, 'Parcela fixture', 'Crediario - A Receber', $3::date, $4)`,
+    [ID.lojaA, diasAtras(5), diasAtras(-10), `pdv-credit-receivable-fixture-${ID.lojaA}`]);
+    await q(`UPDATE companies SET plan = 'essencial' WHERE id = $1`, [ID.lojaA]);
+    try {
+      const clientId = await registrar();
+      const pedidoId = await pedir(clientId, { challenge: pkce().challenge });
+      const ped = await request(app).get(`/api/v1/oauth/pedidos/${pedidoId}`).set('Authorization', `Bearer ${jwtDe(ID.dono)}`);
+      expect(ped.body.itens.every((i) => i.liberado)).toBe(true);
+      expect(ped.body.itens.some((i) => i.motivo === 'plano')).toBe(false);
+
+      const { tokens } = await conectar(ID.dono, ID.lojaA);
+      const cli = await ferramenta(tokens.access_token, 'get_customer_insights', {});
+      expect(cli.isError).toBeFalsy();
+      expect(cli.structuredContent).toMatchObject({ ranking: false, total_de_clientes: 1, novos_no_periodo: 1, ordenado_por: 'ultima_compra' });
+      const c = cli.structuredContent.clientes[0];
+      expect(c).toHaveProperty('total_gasto');
+      expect(c).toHaveProperty('ultima_compra');
+      expect(c).not.toHaveProperty('marcadores');
+      expect(c.documento).toBe('***.456.789-**');
+
+      const rec = await ferramenta(tokens.access_token, 'get_accounts_receivable', {});
+      expect(rec.isError).toBeFalsy();
+      expect(rec.structuredContent.crediario).toBeNull();
+      expect(rec.structuredContent.a_receber_do_financeiro.total).toBe(150);
+      expect(rec.structuredContent.a_receber_do_financeiro.atrasadas.valor).toBe(150);
+
+      // override do admin liga o crediário no Essencial
+      await q(`UPDATE companies SET module_overrides = '{"crediario": true}'::jsonb WHERE id = $1`, [ID.lojaA]);
+      const comCred = await ferramenta(tokens.access_token, 'get_accounts_receivable', {});
+      expect(comCred.structuredContent.crediario.total_em_aberto).toBe(90);
+      expect(comCred.structuredContent.a_receber_do_financeiro.total).toBe(150);
+
+      // Negócio: ranking com marcadores
+      await q(`UPDATE companies SET plan = 'negocio', module_overrides = '{}'::jsonb WHERE id = $1`, [ID.lojaA]);
+      const rank = await ferramenta(tokens.access_token, 'get_customer_insights', {});
+      expect(rank.structuredContent.ranking).toBe(true);
+      expect(rank.structuredContent.clientes[0]).toHaveProperty('marcadores');
+      const neg = await ferramenta(tokens.access_token, 'get_accounts_receivable', {});
+      expect(neg.structuredContent.crediario.total_em_aberto).toBe(90);
+    } finally {
+      await q(`UPDATE companies SET plan = 'negocio', module_overrides = '{}'::jsonb WHERE id = $1`, [ID.lojaA]);
+      await q(`DELETE FROM transactions WHERE company_id = $1`, [ID.lojaA]);
+    }
+  });
+
+  test('sem "ver custos" nenhuma ferramenta devolve custo, margem nem lucro; estoque_consulta fica sem Produtos', async () => {
+    const { tokens } = await conectar(ID.gerente, ID.lojaA);
+    const prod = await ferramenta(tokens.access_token, 'get_product_performance', {});
+    expect(prod.isError).toBeFalsy();
+    expect(prod.structuredContent.custo_visivel).toBe(false);
+    expect(prod.structuredContent.produtos.length).toBeGreaterThan(0);
+    for (const l of prod.structuredContent.produtos) expect([l.lucro, l.margem_pct]).toEqual([null, null]);
+
+    const fin = await ferramenta(tokens.access_token, 'get_financial_summary', {});
+    expect(fin.isError).toBeFalsy();
+    expect(fin.structuredContent).toMatchObject({ custos: null, lucro_bruto: null, margem_pct: null, resultado: null });
+
+    const rel = await ferramenta(tokens.access_token, 'generate_management_report', {});
+    expect(rel.isError).toBeFalsy();
+    expect(rel.structuredContent.resultado).toMatchObject({ custos: null, lucro_bruto: null, margem_pct: null, resultado: null });
+    for (const l of rel.structuredContent.top_produtos) expect(l.lucro).toBeNull();
+
+    const est = await ferramenta(tokens.access_token, 'get_inventory_status', {});
+    expect(JSON.stringify(est.structuredContent)).not.toMatch(/custo|valor_parado|valor_estoque/);
+
+    // Só consulta de estoque: Produtos fica de fora; Estoque continua.
+    await q(`UPDATE company_members SET permissions = $2::jsonb WHERE user_id = $1`,
+      [ID.gerente, JSON.stringify({ ...PERM_GERENTE, estoque: false, estoque_consulta: true })]);
+    try {
+      const semProd = await ferramenta(tokens.access_token, 'get_product_performance', {});
+      expect(semProd.isError).toBe(true);
+      expect(semProd.content[0].text).toMatch(/não inclui os Produtos/);
+      expect((await ferramenta(tokens.access_token, 'get_inventory_status', {})).isError).toBeFalsy();
+    } finally {
+      await q(`UPDATE company_members SET permissions = $2::jsonb WHERE user_id = $1`, [ID.gerente, JSON.stringify(PERM_GERENTE)]);
+    }
   });
 });
