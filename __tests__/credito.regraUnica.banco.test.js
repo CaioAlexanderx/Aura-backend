@@ -1014,6 +1014,29 @@ test('22. so dono e gerente acertam a conta', async () => {
   const ficha = await request(app()).get(`${base()}/customer/${c}`);
   expect(ficha.body.conferencia.pode_acertar).toBe(false);
 
+  // Gerente de verdade cadastrada como "Colaborador": o que vale sao as
+  // permissoes da Equipe (Financeiro + Clientes ligados), nao so o rotulo.
+  const membro = async (perms) => {
+    await client.query(`DELETE FROM company_members WHERE company_id = $1 AND user_id = $2`, [companyId, userId]);
+    await client.query(
+      `INSERT INTO company_members (company_id, user_id, role_label, permissions, is_active, status)
+       VALUES ($1, $2, 'Colaborador', $3, true, 'active')`,
+      [companyId, userId, JSON.stringify(perms)]
+    );
+  };
+  const podeNaFicha = async () => (await request(app()).get(`${base()}/customer/${c}`)).body.conferencia.pode_acertar;
+  papelDoTeste = 'Colaborador';
+  await membro({ pdv: true, clientes: true, financeiro: false });
+  expect(await podeNaFicha()).toBe(false);
+  await membro({}); // sem permissao ligada: nao conta como gerente
+  expect(await podeNaFicha()).toBe(false);
+  await membro({ pdv: true, clientes: true, financeiro: true, estoque: true });
+  expect(await podeNaFicha()).toBe(true);
+  await client.query(`DELETE FROM company_members WHERE company_id = $1 AND user_id = $2`, [companyId, userId]);
+  expect(equilibrio.papelPodeAcertar('GERENTE ', null)).toBe(true);
+  expect(equilibrio.papelPodeAcertar('owner', null)).toBe(true);
+  expect(equilibrio.papelPodeAcertar('Vendedor', { financeiro: true })).toBe(false);
+
   papelDoTeste = 'Gerente';
   const ok = await request(app()).post(`${base()}/customers/${c}/conferencia/acertar`).send({ lado: 'parcelas' });
   expect(ok.status).toBe(200);
@@ -1036,4 +1059,86 @@ test('23. fiado antigo (sem parcela) ainda pode ser juntado ao carne: e o caminh
     .send({ amount: 300, installments: 2 });
   expect(r.status).toBe(200);
   expect(await conta(c)).toEqual({ saldo: 800, abertas: 800 });
+});
+
+// -- 24 -----------------------------------------------------------------------
+
+test('24. juros antigos (parcelas com juros, debito so com o principal) sao por desenho: sem aviso e sem trava', async () => {
+  const c = await cliente('Cliente Vinte e Quatro');
+  const k = await carne(c, 'Carne');
+  // Como a venda parcelada com juros era gravada ate 18/10: parcelas com
+  // juros, debito so com o principal.
+  const v = await vender(c, k, 300, 3, daqui(30));
+  await client.query(
+    `UPDATE sales SET credit_plan_snapshot = $2 WHERE id = $1`,
+    [v.saleId, JSON.stringify({ installments: 3, total_amount: 300, interest_rate: 0.1, period_unit: 'month', period_count: 1 })]
+  );
+  await client.query(`UPDATE credit_installments SET amount_due = 110 WHERE sale_id = $1`, [v.saleId]);
+  expect(await conta(c)).toEqual({ saldo: 300, abertas: 330 });
+
+  const conf = await equilibrio.conferir(client, companyId, c);
+  expect(conf).toMatchObject({ classe: 'juros', por_desenho: true, diferenca: 0, juros_nas_parcelas: 30, acoes: [] });
+  // Sem trava: o acerto nao tem o que fazer e a venda nova entra.
+  const acerto = await request(app()).post(`${base()}/customers/${c}/conferencia/acertar`).send({ lado: 'saldo' });
+  expect(acerto.body).toMatchObject({ acertado: false, motivo: 'NADA_A_ACERTAR' });
+  await expect(equilibrio.exigirConferida(client, companyId, c, 'vender')).resolves.toMatchObject({ classe: 'juros' });
+
+  // Paga a primeira (110 saem do saldo e das parcelas): a distancia continua 30.
+  await receber(c, 110, k);
+  expect(await conta(c)).toEqual({ saldo: 190, abertas: 220 });
+  expect(await equilibrio.conferir(client, companyId, c)).toMatchObject({ classe: 'juros', juros_nas_parcelas: 30 });
+
+  // Defeito de verdade em cima dos juros: so o defeito aparece, e trava.
+  await client.query(
+    `UPDATE credit_installments SET amount_due = amount_due + 40
+      WHERE id = (SELECT id FROM credit_installments WHERE sale_id = $1 AND status = 'pending' ORDER BY due_date DESC LIMIT 1)`,
+    [v.saleId]
+  );
+  const ruim = await equilibrio.conferir(client, companyId, c);
+  expect(ruim.classe).toBe('parcelas_a_mais');
+  expect(ruim.diferenca).toBeCloseTo(40, 1);
+  expect(ruim.juros_nas_parcelas).toBeCloseTo(30, 1);
+  await expect(vender(c, null, 50, 1, null)).rejects.toMatchObject({ code: 'CREDIARIO_CONFERIR_ANTES' });
+});
+
+// -- 25 -----------------------------------------------------------------------
+
+test('25. compra juntada ao carne COM juros, cancelada: os juros dela saem junto (saldo e parcelas)', async () => {
+  const c = await cliente('Cliente Vinte e Cinco');
+  const k = await carne(c, 'Carne');
+  await vender(c, k, 500, 1, daqui(30));
+  const nova = await venderParaUnificar(c, k, 300);
+  await ledger.applyUnify(client, {
+    companyId, customerId: c, accountId: k, newAmount: 300, installments: 2, saleId: nova.saleId,
+    interestRate: 0.1,
+  });
+  expect(await conta(c)).toEqual({ saldo: 830, abertas: 830 });
+
+  await ledger.cancelCreditSale(client, { companyId, saleId: nova.saleId });
+  // Sobra so a divida antiga: nem o principal nem os juros da compra cancelada.
+  expect(await conta(c)).toEqual({ saldo: 500, abertas: 500 });
+  const { rows } = await client.query(
+    `SELECT COUNT(*)::int AS n FROM customer_credit_transactions
+      WHERE company_id = $1 AND customer_id = $2 AND notes = 'Juros da unificacao do carne'`,
+    [companyId, c]
+  );
+  expect(rows[0].n).toBe(0);
+  expect((await equilibrio.conferir(client, companyId, c)).classe).toBe('ok');
+});
+
+// -- 26 -----------------------------------------------------------------------
+
+test('26. parcela agendada leva o total do carne, nao o numero dela', async () => {
+  const c = await cliente('Cliente Vinte e Seis');
+  const k = await carne(c, 'Carne');
+  await vender(c, k, 500, 5, daqui(30));
+  // Sobram vivas so as parcelas 1 e 2 de 5.
+  await client.query(
+    `UPDATE credit_installments SET status = 'cancelled' WHERE company_id = $1 AND customer_id = $2 AND installment_number > 2`,
+    [companyId, c]
+  );
+  const nova = await equilibrio.agendar(client, { companyId, customerId: c, accountId: k, amount: 300, nota: 'Teste' });
+  const { rows } = await client.query(
+    `SELECT installment_number, total_installments FROM credit_installments WHERE id = $1`, [nova.installment_id]);
+  expect(rows[0]).toMatchObject({ installment_number: 3, total_installments: 5 });
 });

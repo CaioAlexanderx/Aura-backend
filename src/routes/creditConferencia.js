@@ -60,7 +60,7 @@ router.get('/customers/:cid/conferencia', async (req, res) => {
     const cust = await findOwnerScopedCustomer(db, req.params.id, req.params.cid, 'id');
     if (!cust) return res.status(404).json(CUSTOMER_NOT_FOUND_BODY);
     const c = await equilibrio.conferir(db, req.params.id, req.params.cid);
-    return res.json({ ...c, pode_acertar: equilibrio.podeAcertar(req) });
+    return res.json({ ...c, pode_acertar: await equilibrio.podeAcertar(req, db) });
   } catch (err) {
     return falha(res, err, 'GET');
   }
@@ -69,7 +69,7 @@ router.get('/customers/:cid/conferencia', async (req, res) => {
 router.post('/customers/:cid/conferencia/acertar', async (req, res) => {
   const companyId  = req.params.id;
   const customerId = req.params.cid;
-  if (!equilibrio.podeAcertar(req)) {
+  if (!(await equilibrio.podeAcertar(req, db))) {
     return res.status(403).json({
       error: 'Só o dono ou o gerente da loja pode acertar a conta de um cliente. Chame um deles para concluir.',
       code: 'SO_DONO_OU_GERENTE',
@@ -98,7 +98,7 @@ router.post('/customers/:cid/conferencia/acertar', async (req, res) => {
     const createdBy = (req.user && req.user.id) || null;
     let feito = null;
 
-    if (antes.classe === 'ok' || antes.classe === 'fiado') {
+    if (antes.classe === 'ok' || antes.classe === 'fiado' || antes.classe === 'juros') {
       await client.query('ROLLBACK');
       return res.status(200).json({ acertado: false, motivo: 'NADA_A_ACERTAR', antes, depois: antes });
     }

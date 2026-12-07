@@ -572,7 +572,7 @@ router.get('/customer/:cid', async (req, res) => {
     try {
       conferencia = await equilibrio.conferir(db, req.params.id, req.params.cid);
       // So dono e gerente acertam a conta (decisao do Caio, 06/12).
-      conferencia.pode_acertar = equilibrio.podeAcertar(req);
+      conferencia.pode_acertar = await equilibrio.podeAcertar(req, db);
     } catch (confErr) {
       console.error('[credit] conferencia error:', confErr.message);
     }

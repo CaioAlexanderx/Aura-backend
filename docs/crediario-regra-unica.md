@@ -94,6 +94,7 @@ Fora da regra, por desenho:
 |---|---|---|
 | `ok` | Batem (um centavo de arredondamento não conta) | nenhuma |
 | `fiado` | Dívida sem parcela que nunca teve parcela. Não é erro | `parcelar_saldo` |
+| `juros` | Parcelas acima do saldo só pelos juros de venda antiga (antes de 18/10). Não é erro | nenhuma |
 | `parcelas_a_menos` | Parte da dívida que tinha parcela ficou sem | `refazer_parcelas`, `baixar_do_saldo` |
 | `parcelas_a_mais` | As parcelas cobram mais do que a cliente deve | `tirar_das_parcelas`, `somar_ao_saldo` |
 | `credito` | A cliente tem crédito e ainda há parcela aberta | `tirar_das_parcelas` |
@@ -145,8 +146,18 @@ Nunca recusa: receber pagamento, devolução, troca, cancelamento de venda, desf
 
 O corpo do 409 leva `code`, `error` (texto para a lojista) e `conferencia` (a mesma da ficha), para o app abrir o acerto com um toque. Rotas usam `equilibrio.responderTrava(res, err)` no catch.
 
-Custo: uma leitura a mais por venda no crediário (a conferência da ficha).
+Custo: uma leitura a mais por venda no crediário. A conferência inteira (saldo, parcelas abertas, o que nunca teve parcela, juros por desenho) é uma consulta só (`CONFERIR_SQL`). A venda em 1x sem data faz 2 idas a mais que antes: essa e a parcela de 30 dias (teto no teste do Caixa: 20).
+
+### Juros por desenho não travam
+
+Até 18/10/2026 a venda parcelada com juros debitava só o principal; as parcelas somam mais que o saldo e isso não é defeito. A conferência reconhece pelo plano gravado na venda (`sales.credit_plan_snapshot`): por venda com parcela aberta, juros = min(parcelas - débitos, principal x taxa). Quando os juros explicam toda a diferença, a classe é `juros` (`por_desenho: true`, sem ações, sem aviso, sem trava). Quando sobra diferença além dos juros, a classe é `parcelas_a_mais` e `diferenca` traz só o defeito (`juros_nas_parcelas` informa o resto). Unificação antiga com juros não deixou o valor gravado e não é reconhecida; desde 06/12 esses juros entram no razão, ligados à compra juntada (cancelar a compra tira os juros dela do saldo e das parcelas).
 
 ## Quem acerta a conta
 
-Só dono e gerente (decisão do Caio, 06/12/2026): `equilibrio.podeAcertar(req)` aceita `req.companyRole` `owner`, `admin` (equipe Aura) ou o `role_label` "Gerente". Vale para `POST .../conferencia/acertar` e para a renegociação com `ajustar_ao_saldo`. Os demais recebem 403 `SO_DONO_OU_GERENTE`. A conferência devolve `pode_acertar` para o app esconder os botões.
+Só dono e gerente (decisão do Caio, 06/12/2026). "Gerente" no produto não é só o rótulo: na tela de Equipe a lojista escolhe o rótulo e as permissões em separado, e há gerente cadastrada como "Colaborador". `equilibrio.podeAcertar(req, db)` aceita:
+
+- o dono (`owner`, inclusive o dono do grupo, que é dono de cada loja) e a equipe Aura (`admin`);
+- o rótulo "Gerente" (sem diferenciar maiúsculas);
+- o membro com as permissões `financeiro` **e** `clientes` ligadas (o que separa o modelo Gerente de Caixa e Vendedor).
+
+Permissão ausente não conta. Vale para `POST .../conferencia/acertar` e para a renegociação com `ajustar_ao_saldo`. Os demais recebem 403 `SO_DONO_OU_GERENTE`. A conferência devolve `pode_acertar` para o app esconder os botões.

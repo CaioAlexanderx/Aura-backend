@@ -336,6 +336,13 @@ const CENARIOS = [
       payment_method: 'crediario', customer_id: ID.cliente, installments: 3,
     } },
 
+  // 06/12: 1x sem data nasce com 1 parcela para 30 dias (decisao do Caio).
+  { nome: 'crediario em 1x sem data', status: 201,
+    body: {
+      items: [item(ID.simples, 2, 10)],
+      payment_method: 'crediario', customer_id: ID.cliente,
+    } },
+
   { nome: 'crediario parcial + dinheiro, com vendedora e cupom fixo', status: 201,
     body: {
       items: [item(ID.simples, 4, 10)], customer_id: ID.cliente, employee_id: ID.vendedora, coupon_code: 'cinco',
@@ -841,6 +848,8 @@ describe('caminho novo: abertura da transacao em um envio', () => {
     // 06/12: +1 ida so na venda no crediario (a conferencia da ficha, trava
     // CREDIARIO_CONFERIR_ANTES: ficha com parcelas que nao fecham nao recebe venda nova).
     ['crediario em 3 parcelas', 23],
+    // 06/12: a venda 1x ganhou 2 idas (a conferencia da ficha e a parcela de 30 dias).
+    ['crediario em 1x sem data', 20],
   ])('%s: no maximo %i idas', async (nome, teto) => {
     const r = await rodar(cenario(nome), 'rapido');
     expect(r.respostas[0].status).toBe(201);

@@ -283,7 +283,7 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
   const periodCount  = req.body?.period_count ? parseInt(req.body.period_count, 10) : null;
   const ajustarAoSaldo = querAjustarAoSaldo(req.body?.ajustar_ao_saldo);
   // Refazer as parcelas pelo saldo e acertar a conta: so dono e gerente.
-  if (ajustarAoSaldo && !equilibrio.podeAcertar(req)) {
+  if (ajustarAoSaldo && !(await equilibrio.podeAcertar(req, db))) {
     return res.status(403).json({
       error: 'Só o dono ou o gerente da loja pode acertar a conta de um cliente. Chame um deles para concluir.',
       code: 'SO_DONO_OU_GERENTE',

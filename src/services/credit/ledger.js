@@ -1560,8 +1560,11 @@ async function applyUnify(client, {
     await client.query(
       `INSERT INTO customer_credit_transactions
          (company_id, customer_id, sale_id, type, amount, payment_method, notes, source, account_id)
-       VALUES ($1, $2, NULL, 'debit', $3, NULL, 'Juros da unificacao do carne', 'reschedule', $4)`,
-      [companyId, customerId, jurosDaUnificacao, accountId]
+       VALUES ($1, $2, $5, 'debit', $3, NULL, 'Juros da unificacao do carne', 'reschedule', $4)`,
+      // sale_id: os juros sao da compra juntada (taxa x valor dela). Cancelar a
+      // compra apaga os debitos dela -- este junto -- e o cronograma encolhe
+      // pelo principal + juros. Cliente nao deve juros de compra cancelada.
+      [companyId, customerId, jurosDaUnificacao, accountId, saleId]
     );
   }
 

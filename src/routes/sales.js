@@ -1032,6 +1032,8 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     await client.query('ROLLBACK');
     // Recusas com code (o handler global so repassa a mensagem).
     if (err.isRefundError) return res.status(err.status).json(err.body);
+    // Trava do crediario (CREDIARIO_DIVERGENCIA): 409 com code e mensagem.
+    if (equilibrio.responderTrava(res, err)) return;
     throw err;
   } finally {
     client.release();

@@ -93,11 +93,42 @@ function erroDaTrava(code, message, conferencia) {
  * dono, 'admin' para a equipe Aura, ou o role_label do membro ('Gerente',
  * 'Caixa', 'Vendedor', 'Colaborador').
  */
-function podeAcertar(req) {
+//
+// "Gerente" no produto nao e so o rotulo: a tela de Equipe deixa a lojista
+// escolher o rotulo ("Gerente", "Colaborador"...) e as permissoes em separado,
+// e ha gerente de verdade cadastrada como "Colaborador". O modelo Gerente da
+// Equipe e "acesso amplo": o que o separa de Caixa e Vendedor e ter o
+// Financeiro. O criterio, entao:
+//   - dono (inclusive o dono do grupo, que e owner de cada loja) e equipe Aura;
+//   - rotulo "Gerente";
+//   - membro com as permissoes `financeiro` E `clientes` ligadas (quem ja mexe
+//     no dinheiro e na ficha do cliente).
+// Permissao ausente (NULL) NAO conta: precisa estar ligada de proposito.
+function papelPodeAcertar(papel, permissions) {
+  const p = String(papel || '').trim().toLowerCase();
+  if (p === 'owner' || p === 'admin' || p === 'gerente') return true;
+  const perms = permissions && typeof permissions === 'object' ? permissions : null;
+  return !!(perms && perms.financeiro === true && perms.clientes === true);
+}
+
+async function podeAcertar(req, q) {
   if (!req) return false;
   if (req.user && req.user.role === 'admin') return true;
-  const papel = String(req.companyRole || '').trim().toLowerCase();
-  return papel === 'owner' || papel === 'admin' || papel === 'gerente';
+  if (papelPodeAcertar(req.companyRole, null)) return true;
+  const companyId = req.params && req.params.id;
+  const userId = req.user && req.user.id;
+  if (!q || !companyId || !userId) return false;
+  try {
+    const { rows } = await q.query(
+      `SELECT permissions FROM company_members
+        WHERE company_id = $1 AND user_id = $2 AND status = 'active' AND is_active = true
+        LIMIT 1`,
+      [companyId, userId]
+    );
+    return papelPodeAcertar(req.companyRole, rows && rows[0] && rows[0].permissions);
+  } catch (_) {
+    return false;
+  }
 }
 
 /** Para o catch das rotas: responde o 409 da trava; false se o erro e outro. */
@@ -419,7 +450,8 @@ async function agendar(client, { companyId, customerId, accountId = null, amount
     // maior das abertas, a nova repetia o numero de uma parcela ja paga.
     `SELECT MIN(due_date) FILTER (WHERE status IN ('pending', 'overdue')
                                     AND due_date >= (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS proxima,
-            COALESCE(MAX(installment_number), 0) AS ultima
+            COALESCE(MAX(installment_number), 0) AS ultima,
+            COALESCE(MAX(total_installments), 0) AS total
        FROM credit_installments
       WHERE company_id = $1 AND customer_id = $2
         AND account_id IS NOT DISTINCT FROM $3
@@ -427,15 +459,17 @@ async function agendar(client, { companyId, customerId, accountId = null, amount
     [companyId, customerId, accountId]
   );
   const numero = (parseInt(ref[0] && ref[0].ultima, 10) || 0) + 1;
+  // "Parcela 4 de 4": o total e o do carne (nunca menor que o numero dela).
+  const totalDoCarne = Math.max(numero, parseInt(ref[0] && ref[0].total, 10) || 0);
   const { rows } = await client.query(
     `INSERT INTO credit_installments
        (company_id, sale_id, customer_id, installment_number, total_installments,
         amount_due, due_date, status, covered_amount, account_id, notes)
-     VALUES ($1, NULL, $2, $3, $3, $4,
+     VALUES ($1, NULL, $2, $3, $8, $4,
              COALESCE($5::date, ((NOW() AT TIME ZONE 'America/Sao_Paulo')::date + 30)),
              'pending', 0, $6, $7)
      RETURNING id, installment_number, amount_due, to_char(due_date, 'YYYY-MM-DD') AS due_date, account_id`,
-    [companyId, customerId, numero, valor, (ref[0] && ref[0].proxima) || null, accountId, nota]
+    [companyId, customerId, numero, valor, (ref[0] && ref[0].proxima) || null, accountId, nota, totalDoCarne]
   );
   const r = rows[0];
   return {
@@ -573,7 +607,59 @@ const NUNCA_PARCELADO_SQL = `
         WHERE i.company_id = t.company_id
           AND ((t.sale_id IS NOT NULL AND i.sale_id = t.sale_id) OR i.transaction_id = t.id))`;
 
-function classificar({ saldo, abertas, nuncaParcelado = 0, parcelasDeSempre = 0 }) {
+// JUROS FORA DO RAZAO (por desenho). Ate 18/10/2026 a venda parcelada com
+// juros debitava so o principal e as parcelas levavam os juros: as parcelas
+// dessas vendas somam mais que o saldo, e isso NAO e defeito. A fonte e o
+// plano gravado na venda (sales.credit_plan_snapshot): por venda com parcela
+// aberta, juros = min(parcelas - debitos, principal x taxa). O valor inteiro,
+// e nao a proporcao do que esta aberto: cada recebimento baixa o saldo pelo
+// valor da parcela (com juros), entao a distancia entre parcelas e saldo fica
+// a mesma ate a ultima parcela. Venda nova (debito ja com juros) da zero.
+// (Unificacao antiga com juros nao deixou registro do valor dos juros; desde
+// 06/12 eles entram no razao. Em producao nao ha nenhuma: nenhuma loja tem
+// taxa configurada.)
+const JUROS_FORA_SQL = `
+  SELECT COALESCE(SUM(LEAST(GREATEST(v.p - v.d, 0), v.teto)), 0) AS juros
+    FROM (
+      SELECT i.sale_id,
+             COALESCE(SUM(i.amount_due) FILTER (WHERE i.status <> 'cancelled'), 0) AS p,
+             COALESCE(SUM(GREATEST(i.amount_due - COALESCE(i.covered_amount, 0), 0))
+                        FILTER (WHERE i.status IN ('pending', 'overdue')), 0) AS aberto,
+             (SELECT COALESCE(SUM(t.amount), 0) FROM customer_credit_transactions t
+               WHERE t.company_id = $1 AND t.sale_id = i.sale_id AND t.type = 'debit'
+                 AND COALESCE(t.payment_method, '') <> 'credito_cliente') AS d,
+             MAX((s.credit_plan_snapshot ->> 'total_amount')::numeric
+                 * (s.credit_plan_snapshot ->> 'interest_rate')::numeric) + 0.01 AS teto
+        FROM credit_installments i
+        JOIN sales s ON s.id = i.sale_id AND s.company_id = i.company_id
+       WHERE i.company_id = $1 AND i.customer_id = $2
+         AND COALESCE((s.credit_plan_snapshot ->> 'interest_rate')::numeric, 0) > 0
+       GROUP BY i.sale_id
+    ) v
+   WHERE v.aberto > 0`;
+
+// A conferencia inteira em UMA ida ao banco (o Caixa passa por aqui em toda
+// venda no crediario): saldo, parcelas abertas, o que nunca teve parcela e os
+// juros por desenho. Comeca igual ao MEDIR_SQL de proposito.
+const CONFERIR_SQL = `${MEDIR_SQL.trimEnd()},
+         COALESCE((${NUNCA_SO_SQL()}), 0) AS nunca,
+         (SELECT COUNT(*) FROM credit_installments i
+           WHERE i.company_id = $1 AND i.customer_id = $2) AS parcelas_de_sempre,
+         COALESCE((${JUROS_FORA_SQL}), 0) AS juros`;
+
+function NUNCA_SO_SQL() {
+  return `SELECT SUM(t.amount)
+    FROM customer_credit_transactions t
+   WHERE t.company_id = $1 AND t.customer_id = $2 AND t.type = 'debit'
+     AND COALESCE(t.source, '') <> 'reschedule'
+     AND COALESCE(t.payment_method, '') <> 'credito_cliente'
+     AND NOT EXISTS (
+       SELECT 1 FROM credit_installments i
+        WHERE i.company_id = t.company_id
+          AND ((t.sale_id IS NOT NULL AND i.sale_id = t.sale_id) OR i.transaction_id = t.id))`;
+}
+
+function classificar({ saldo, abertas, nuncaParcelado = 0, parcelasDeSempre = 0, jurosForaDoRazao = 0 }) {
   const s = situacao(saldo, abertas);
   const base = {
     classe: 'ok',
@@ -585,10 +671,18 @@ function classificar({ saldo, abertas, nuncaParcelado = 0, parcelasDeSempre = 0 
     acoes: [],
   };
   if (s.sobra > TOLERANCIA) {
+    // Juros por desenho so explicam parcela a mais de quem DEVE (com credito
+    // na loja nao ha o que cobrar, com ou sem juros).
+    const juros = s.saldo < -TOLERANCIA ? 0 : round2(Math.min(s.sobra, Math.max(0, round2(jurosForaDoRazao))));
+    const defeito = round2(s.sobra - juros);
+    if (juros > TOLERANCIA && defeito <= TOLERANCIA) {
+      return { ...base, classe: 'juros', por_desenho: true, juros_nas_parcelas: juros };
+    }
     return {
       ...base,
       classe: s.saldo < -TOLERANCIA ? 'credito' : 'parcelas_a_mais',
-      diferenca: s.sobra,
+      diferenca: defeito,
+      ...(juros > TOLERANCIA ? { juros_nas_parcelas: juros } : {}),
       // Com credito na loja nao ha "somar ao saldo": a saida e tirar as parcelas.
       acoes: s.saldo < -TOLERANCIA ? ['tirar_das_parcelas'] : ['tirar_das_parcelas', 'somar_ao_saldo'],
     };
@@ -611,15 +705,15 @@ function classificar({ saldo, abertas, nuncaParcelado = 0, parcelasDeSempre = 0 
 
 /** Leitura (fora de transacao tambem): a conferencia de um cliente. */
 async function conferir(q, companyId, customerId) {
-  const m = await medir(q, companyId, customerId);
-  let nunca = 0;
-  let deSempre = 0;
-  if (m.semParcela > TOLERANCIA) {
-    const { rows } = await q.query(NUNCA_PARCELADO_SQL, [companyId, customerId]);
-    nunca = parseFloat(rows[0] && rows[0].nunca) || 0;
-    deSempre = parseInt(rows[0] && rows[0].parcelas_de_sempre, 10) || 0;
-  }
-  return classificar({ saldo: m.saldo, abertas: m.abertas, nuncaParcelado: nunca, parcelasDeSempre: deSempre });
+  const { rows } = await q.query(CONFERIR_SQL, [companyId, customerId]);
+  const r = (rows && rows[0]) || {};
+  return classificar({
+    saldo: parseFloat(r.saldo) || 0,
+    abertas: parseFloat(r.abertas) || 0,
+    nuncaParcelado: parseFloat(r.nunca) || 0,
+    parcelasDeSempre: parseInt(r.parcelas_de_sempre, 10) || 0,
+    jurosForaDoRazao: parseFloat(r.juros) || 0,
+  });
 }
 
 module.exports = {
@@ -628,6 +722,8 @@ module.exports = {
   COD_CONFERIR_ANTES,
   erroDaTrava,
   podeAcertar,
+  papelPodeAcertar,
+  CONFERIR_SQL,
   responderTrava,
   exigirConferida,
   TOLERANCIA,
