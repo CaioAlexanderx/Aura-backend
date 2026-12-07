@@ -1151,10 +1151,18 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
   }
 });
 
+// 07/12/2026: a lista virou listarEmissoes (abaixo) para o app da Aura no
+// ChatGPT conferir as MESMAS notas (services/mcp/ferramentas.js). Resposta igual.
 router.get('/', requireAuth, async (req, res) => {
-  const { status, start, end, tipo } = req.query;
   try {
-    const params = [req.params.id];
+    res.json(await listarEmissoes(req.params.id, req.query));
+  } catch (err) { res.status(500).json({ error: 'Erro ao listar emissoes' }); }
+});
+
+async function listarEmissoes(companyId, filtros) {
+  const { status, start, end, tipo } = filtros || {};
+  {
+    const params = [companyId];
     let where = 'WHERE company_id=$1';
     if (status) { params.push(status); where += ` AND status=$${params.length}`; }
     if (tipo)   { params.push(tipo);   where += ` AND tipo=$${params.length}`; }
@@ -1198,11 +1206,11 @@ router.get('/', requireAuth, async (req, res) => {
               COUNT(*) FILTER (WHERE tipo='nfce')::int         AS total_nfce,
               COALESCE(SUM(total_nfce) FILTER (WHERE status='autorizada'),0)::numeric AS total_value
          FROM nfce_emissions WHERE company_id=$1`,
-      [req.params.id]
+      [companyId]
     );
-    res.json({ emissions: rows, stats: stats[0] });
-  } catch (err) { res.status(500).json({ error: 'Erro ao listar emissoes' }); }
-});
+    return { emissions: rows, stats: stats[0] };
+  }
+}
 
 router.get('/diagnostico/:nuvemfiscalId', requireAuth, async (req, res) => {
   try {
@@ -1437,3 +1445,4 @@ router.get('/telemetry/resumo', requireAuth, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.listarEmissoes = listarEmissoes;
