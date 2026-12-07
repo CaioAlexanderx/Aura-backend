@@ -1398,18 +1398,37 @@ async function setStudentPhoto(dojoId, studentId, photoUrl, ctx = {}) {
 }
 
 // Tabelas que apontam para o aluno com ON DELETE CASCADE. Um DELETE real
-// destruiria trilha financeira, presenças que alimentam critérios de exame,
-// graduações e certificados JÁ EMITIDOS (com verify_token público que passaria
-// a devolver 404 para um documento entregue impresso).
-const STUDENT_HISTORY_PROBES = Object.freeze([
-  'SELECT 1 FROM karate_dojo_charges WHERE student_id = $1 LIMIT 1',
-  'SELECT 1 FROM karate_dojo_attendance WHERE student_id = $1 LIMIT 1',
-  'SELECT 1 FROM karate_dojo_belt_exam_results WHERE student_id = $1 LIMIT 1',
-  'SELECT 1 FROM karate_dojo_issued_certificates WHERE student_id = $1 LIMIT 1',
-  'SELECT 1 FROM karate_dojo_event_enrollments WHERE student_id = $1 LIMIT 1',
+// leva junto cobranças (pagas inclusive), presenças, resultados de exame,
+// certificados emitidos (o verify_token público passa a devolver 404) e
+// inscrições em eventos.
+//
+// #1207 — Diretriz do Caio: TODO dado do Aura Dojô é editável e deletável.
+// Então o histórico não BLOQUEIA mais a exclusão: ele exige CONFIRMAÇÃO.
+//   1) DELETE sem confirmação + aluno com histórico → 409 HAS_HISTORY com
+//      `impact` (o que vai junto), para a UI mostrar antes de apagar.
+//   2) GET .../students/:sid/delete-impact devolve o mesmo `impact`.
+//   3) DELETE ?confirm=true → delete real; o banco cascateia tudo acima.
+// Decisão (#1207): cobranças PAGAS vão junto (não anonimiza). O financeiro do
+// dojô vive só em karate_dojo_charges — nada é espelhado em outra tabela —,
+// então a confirmação mostra quantas foram pagas e o total, e quem quiser
+// preservar a trilha continua tendo o Inativar.
+const STUDENT_IMPACT_PROBES = Object.freeze([
+  ['charges',             'SELECT COUNT(*)::int AS n FROM karate_dojo_charges WHERE student_id = $1'],
+  ['attendance',          'SELECT COUNT(*)::int AS n FROM karate_dojo_attendance WHERE student_id = $1'],
+  ['belt_exam_results',   'SELECT COUNT(*)::int AS n FROM karate_dojo_belt_exam_results WHERE student_id = $1'],
+  ['issued_certificates', 'SELECT COUNT(*)::int AS n FROM karate_dojo_issued_certificates WHERE student_id = $1'],
+  ['event_enrollments',   'SELECT COUNT(*)::int AS n FROM karate_dojo_event_enrollments WHERE student_id = $1'],
 ]);
 
-async function deleteStudent(dojoId, studentId) {
+const PAID_CHARGES_SQL =
+  `SELECT COUNT(*)::int AS n, COALESCE(SUM(amount), 0)::numeric(12,2) AS total
+     FROM karate_dojo_charges WHERE student_id = $1 AND status = 'paid'`;
+
+function isTruthyFlag(v) {
+  return v === true || v === 'true' || v === '1' || v === 1;
+}
+
+async function assertStudentInDojo(dojoId, studentId) {
   const ex = await db.query(
     'SELECT id FROM karate_dojo_students WHERE id = $1 AND dojo_id = $2 LIMIT 1',
     [studentId, dojoId]
@@ -1417,30 +1436,61 @@ async function deleteStudent(dojoId, studentId) {
   if (!ex.rows.length) {
     throw svcError(404, 'NOT_FOUND', 'Aluno não encontrado neste dojô');
   }
+}
 
-  // Aluno COM histórico nunca é apagado — preserva a trilha. Espelha deleteClass.
-  // Para "tirar da lista", a UI usa Inativar (status='inactive'), que já existe.
-  let hasHistory = false;
-  for (const sql of STUDENT_HISTORY_PROBES) {
+// Conta o que uma exclusão levaria junto. Tabela/coluna ausente (42P01/42703,
+// deploy parcial) conta 0: se a tabela não existe, não há o que apagar nela.
+async function computeStudentDeleteImpact(studentId) {
+  const impact = {
+    charges: 0, charges_paid: 0, charges_paid_total: 0,
+    attendance: 0, belt_exam_results: 0, issued_certificates: 0, event_enrollments: 0,
+  };
+  for (const [key, sql] of STUDENT_IMPACT_PROBES) {
     try {
       const r = await db.query(sql, [studentId]);
-      if (r.rows.length) { hasHistory = true; break; }
+      impact[key] = Number((r.rows[0] || {}).n) || 0;
     } catch (e) {
-      // 42P01 tabela ausente (deploy parcial) / 42703 coluna ausente: não pode
-      // liberar a exclusão de um aluno que na verdade TEM histórico noutra
-      // tabela — mas essa sonda específica indisponível não prova histórico.
       if (e.code !== '42P01' && e.code !== '42703') throw e;
     }
   }
+  if (impact.charges > 0) {
+    try {
+      const r = await db.query(PAID_CHARGES_SQL, [studentId]);
+      const row = r.rows[0] || {};
+      impact.charges_paid = Number(row.n) || 0;
+      impact.charges_paid_total = Number(row.total) || 0;
+    } catch (e) {
+      if (e.code !== '42P01' && e.code !== '42703') throw e;
+    }
+  }
+  impact.has_history = STUDENT_IMPACT_PROBES.some(([k]) => impact[k] > 0);
+  return impact;
+}
 
-  if (hasHistory) {
-    throw svcError(
-      409, 'HAS_HISTORY',
-      'Aluno com histórico (cobranças, presenças, graduações ou certificados) não pode ser excluído. Inative-o para preservar o histórico.'
-    );
+async function getStudentDeleteImpact(dojoId, studentId) {
+  await assertStudentInDojo(dojoId, studentId);
+  return computeStudentDeleteImpact(studentId);
+}
+
+async function deleteStudent(dojoId, studentId, opts = {}) {
+  await assertStudentInDojo(dojoId, studentId);
+  const confirmed = isTruthyFlag(opts.confirm);
+
+  let impact = null;
+  if (!confirmed) {
+    impact = await computeStudentDeleteImpact(studentId);
+    if (impact.has_history) {
+      const err = svcError(
+        409, 'HAS_HISTORY',
+        'Este aluno tem histórico (cobranças, presenças, exames, certificados ou eventos). Confirme a exclusão para apagar tudo junto, ou inative-o para preservar o histórico.'
+      );
+      err.impact = impact;
+      throw err;
+    }
   }
 
-  // Sem histórico: delete real.
+  // Um único DELETE: o ON DELETE CASCADE do banco apaga o histórico na mesma
+  // instrução (atômico — ou vai tudo, ou nada).
   const del = await db.query(
     'DELETE FROM karate_dojo_students WHERE id = $1 AND dojo_id = $2 RETURNING id',
     [studentId, dojoId]
@@ -1448,7 +1498,7 @@ async function deleteStudent(dojoId, studentId) {
   if (!del.rows.length) {
     throw svcError(404, 'NOT_FOUND', 'Aluno não encontrado neste dojô');
   }
-  return { deleted: true, id: studentId };
+  return { deleted: true, id: studentId, cascade: confirmed };
 }
 
 // ============================================================
@@ -2748,6 +2798,7 @@ module.exports = {
   createStudent,
   updateStudent,
   deleteStudent,
+  getStudentDeleteImpact,
   importStudents,
   listGuardians,
   createGuardian,

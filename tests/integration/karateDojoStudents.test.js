@@ -408,14 +408,14 @@ describe('F2 — alunos do dojô (registro próprio)', () => {
   });
 
   test('DELETE de aluno SEM histórico faz delete real (200)', async () => {
-    // Fluxo: SELECT existência → 5 sondas de histórico (todas vazias) → DELETE.
+    // Fluxo: SELECT existência → 5 contagens de impacto (todas 0) → DELETE.
     db.query
       .mockResolvedValueOnce({ rows: [{ id: sid }] }) // existência
-      .mockResolvedValueOnce({ rows: [] })            // charges
-      .mockResolvedValueOnce({ rows: [] })            // attendance
-      .mockResolvedValueOnce({ rows: [] })            // belt_exam_results
-      .mockResolvedValueOnce({ rows: [] })            // issued_certificates
-      .mockResolvedValueOnce({ rows: [] })            // event_enrollments
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })    // charges
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })    // attendance
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })    // belt_exam_results
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })    // issued_certificates
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })    // event_enrollments
       .mockResolvedValueOnce({ rows: [{ id: sid }] }); // DELETE RETURNING
     const res = await request(app).delete(`${base}/students/${sid}`).set(canalA());
 
@@ -424,16 +424,58 @@ describe('F2 — alunos do dojô (registro próprio)', () => {
     expect(db.query.mock.calls[0][1]).toEqual([sid, dojoId]); // SELECT existência
   });
 
-  test('DELETE de aluno COM histórico → 409 HAS_HISTORY (nunca apaga a trilha)', async () => {
+  test('#1207 DELETE de aluno COM histórico sem confirmar → 409 HAS_HISTORY + impact (não apaga)', async () => {
     db.query
-      .mockResolvedValueOnce({ rows: [{ id: sid }] }) // existência
-      .mockResolvedValueOnce({ rows: [{ x: 1 }] });   // 1ª sonda (charges) tem histórico
+      .mockResolvedValueOnce({ rows: [{ id: sid }] })              // existência
+      .mockResolvedValueOnce({ rows: [{ n: 3 }] })                 // charges
+      .mockResolvedValueOnce({ rows: [{ n: 5 }] })                 // attendance
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })                 // belt_exam_results
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })                 // issued_certificates
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })                 // event_enrollments
+      .mockResolvedValueOnce({ rows: [{ n: 2, total: '300.00' }] }); // pagas
     const res = await request(app).delete(`${base}/students/${sid}`).set(canalA());
 
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('HAS_HISTORY');
-    // Nunca chegou a executar um DELETE (só existência + 1 sonda).
-    expect(db.query.mock.calls.length).toBe(2);
+    expect(res.body.impact).toMatchObject({
+      charges: 3, charges_paid: 2, charges_paid_total: 300, attendance: 5, has_history: true,
+    });
+    // Nenhum DELETE foi emitido.
+    expect(db.query.mock.calls.some(([sql]) => /^\s*DELETE/i.test(sql))).toBe(false);
+  });
+
+  test('#1207 DELETE ?confirm=true apaga aluno com histórico (cascata do banco)', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: sid }] })  // existência
+      .mockResolvedValueOnce({ rows: [{ id: sid }] }); // DELETE RETURNING
+    const res = await request(app).delete(`${base}/students/${sid}?confirm=true`).set(canalA());
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ deleted: true, cascade: true });
+    expect(db.query.mock.calls[1][0]).toMatch(/DELETE FROM karate_dojo_students/);
+    expect(db.query.mock.calls[1][1]).toEqual([sid, dojoId]);
+  });
+
+  test('#1207 GET delete-impact devolve as contagens', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: sid }] })
+      .mockResolvedValueOnce({ rows: [{ n: 1 }] })
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })
+      .mockResolvedValueOnce({ rows: [{ n: 0, total: '0' }] });
+    const res = await request(app).get(`${base}/students/${sid}/delete-impact`).set(canalA());
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ charges: 1, charges_paid: 0, has_history: true });
+  });
+
+  test('#1207 DELETE ?confirm=true de aluno de outro dojô → 404, sem DELETE', async () => {
+    db.query.mockResolvedValueOnce({ rows: [] });
+    const res = await request(app).delete(`${base}/students/${sid}?confirm=true`).set(canalA());
+    expect(res.status).toBe(404);
+    expect(db.query.mock.calls.length).toBe(1);
   });
 
   test('Canal B (portal): GET lista OK / POST 403 PORTAL_READ_ONLY', async () => {

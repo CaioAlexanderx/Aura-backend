@@ -90,6 +90,8 @@ function handleWriteError(res, e, ctx) {
     // o sensei precisa ver a lista inteira para saber o que corrigir.
     if (e.blockers) body.blockers = e.blockers;
     if (e.legacy_code) body.legacy_code = e.legacy_code;
+    // #1207: 409 HAS_HISTORY leva o impacto da exclusão para a confirmação.
+    if (e.impact) body.impact = e.impact;
     return res.status(e.status).json(body);
   }
   if (e && e.code === '23505') {
@@ -265,12 +267,26 @@ router.patch('/dojo/students/:sid', requireDojoAccess, requireChannelA, async (r
   }
 });
 
-// ── DELETE /federation/:id/dojo/students/:sid ──
-// Por ora DELETE REAL (aluno F2 não tem dependências). Quando a F3 criar
-// cobranças, deve virar 409 HAS_HISTORY (ver comentário no service).
+// ── GET /federation/:id/dojo/students/:sid/delete-impact ──
+// #1207 — o que uma exclusão levaria junto (contagens), para a confirmação.
+router.get('/dojo/students/:sid/delete-impact', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const impact = await svc.getStudentDeleteImpact(req.dojoId, req.params.sid);
+    return res.json(impact);
+  } catch (e) {
+    return handleWriteError(res, e, 'student delete impact');
+  }
+});
+
+// ── DELETE /federation/:id/dojo/students/:sid[?confirm=true] ──
+// #1207 — sem histórico: delete real. Com histórico: 409 HAS_HISTORY + impact,
+// a menos que venha ?confirm=true (ou body { confirm: true }); aí apaga o
+// aluno e o banco cascateia cobranças, presenças, exames, certificados e
+// inscrições.
 router.delete('/dojo/students/:sid', requireDojoAccess, requireChannelA, async (req, res) => {
   try {
-    const result = await svc.deleteStudent(req.dojoId, req.params.sid);
+    const confirm = (req.query || {}).confirm ?? (req.body || {}).confirm;
+    const result = await svc.deleteStudent(req.dojoId, req.params.sid, { confirm });
     return res.json(result);
   } catch (e) {
     return handleWriteError(res, e, 'delete student');
