@@ -179,12 +179,17 @@ function buildWhere(companyId, filters) {
 }
 
 // GET /companies/:id/sales
+// 07/12/2026: o corpo virou listarVendas (abaixo) para o app da Aura no
+// ChatGPT ler a MESMA lista (services/mcp/ferramentas.js). Resposta igual.
 router.get('/', asyncHandler(async (req, res) => {
-  const companyId = req.params.id;
+  res.json(await listarVendas(req.params.id, req.query));
+}));
+
+async function listarVendas(companyId, query) {
   const {
     date_from, date_to, status, seller_id, customer_id,
     q, product_barcode, limit, offset,
-  } = req.query;
+  } = query || {};
 
   const filters = { date_from, date_to, status, seller_id, customer_id, q, product_barcode };
   const { conds, vals } = buildWhere(companyId, filters);
@@ -258,7 +263,7 @@ router.get('/', asyncHandler(async (req, res) => {
   const { rows: statsRows } = await pool.query(statsQuery, vals);
   const stats = statsRows[0];
 
-  res.json({
+  return {
     total: total,
     limit: limitNum,
     offset: offsetNum,
@@ -298,8 +303,8 @@ router.get('/', asyncHandler(async (req, res) => {
       revenue: parseFloat(stats.revenue) || 0,
       avg_ticket: parseFloat(stats.avg_ticket) || 0,
     },
-  });
-}));
+  };
+}
 
 // GET /companies/:id/sales/:sale_id
 router.get('/:sale_id', asyncHandler(async (req, res) => {
@@ -1036,3 +1041,4 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
 }));
 
 module.exports = router;
+module.exports.listarVendas = listarVendas;

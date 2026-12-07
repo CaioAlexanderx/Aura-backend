@@ -61,6 +61,11 @@ router.use('/usage', require('./usagePdvTiming'));
 // 18/10/2026 (t3-05): GET /fiscal/ncm/:codigo — o NCM existe na tabela da Receita?
 router.use('/fiscal', require('./fiscalNcm'));
 
+// 07/12/2026: app da Aura no ChatGPT (MCP). Tela de autorizacao e
+// "Conexoes com IA". O OAuth e o /mcp ficam na raiz do host (routes/mcpRaiz.js).
+router.use('/oauth', require('./mcpConexoes').pedidosRouter);
+router.use('/conexoes-ia', require('./mcpConexoes').conexoesRouter);
+
 router.use('/companies/:id', privateCompaniesRouter);
 
 // ── WhatsApp Cloud API por company (FONTE ÚNICA: connect, status,

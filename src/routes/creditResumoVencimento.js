@@ -219,4 +219,5 @@ meRouter.get('/installments/resumo-vencimento', async (req, res) => {
   }
 });
 
-module.exports = { companyRouter, meRouter, resolvePeriodo, janeiroDoAnoQueVem };
+// calcular: usado tambem pelo app da Aura no ChatGPT (07/12/2026).
+module.exports = { companyRouter, meRouter, resolvePeriodo, janeiroDoAnoQueVem, calcular };

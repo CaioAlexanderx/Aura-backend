@@ -381,6 +381,11 @@ app.get('/', function(req, res) {
   res.json({ name: 'Aura. API', version: env.GIT_SHA || '1.0.0', status: 'online' });
 });
 
+// ── App da Aura no ChatGPT (MCP), 07/12/2026 ────────────
+// /.well-known/*, /oauth/* e /mcp na RAIZ do host, fora de /api/v1. Sem CORS
+// aberto (o ChatGPT chama servidor a servidor). Ver routes/mcpRaiz.js.
+app.use(require('./routes/mcpRaiz'));
+
 // ── Rotas da API ────────────────────────────────────
 // Limitadores ANTES do apiRouter (tq-71): o Express roda as camadas na
 // ordem em que foram registradas; registrado depois, a rota responde antes.

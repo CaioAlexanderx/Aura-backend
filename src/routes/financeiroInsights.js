@@ -731,4 +731,4 @@ meRouter.get('/insights', async (req, res) => {
   }
 });
 
-module.exports = { companyRouter, meRouter };
+module.exports = { companyRouter, meRouter, fetchTimeline };
