@@ -408,6 +408,7 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
       const r = await equilibrio.manter(client, {
         companyId: saleCompanyId, customerId, caminho: 'devolucao', antes,
         seSobrar: 'encolher', limite: foraDaVenda, accountId, faltaPermitida: Infinity,
+        exigir: false,   // o passo seguinte (cobrir) fecha a conta
       });
       if (r && r.ajuste) {
         for (const p of r.ajuste.parcelas) {
@@ -417,15 +418,21 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
         rem = round2(rem - r.ajuste.valor);
       }
     }
-    if (rem > 0.005) {
+    {
+      // Sempre roda, mesmo sem resto: e aqui que a trava na escrita confere.
       const r = await equilibrio.manter(client, {
         companyId: saleCompanyId, customerId, caminho: 'devolucao', antes,
-        seSobrar: 'cobrir', limite: rem, faltaPermitida: Infinity,
+        seSobrar: 'cobrir', limite: Math.max(0, rem), faltaPermitida: Infinity,
       });
       if (r && r.ajuste) {
         for (const p of r.ajuste.parcelas) {
           abated.push({ installment_id: p.id, action: 'covered_by_credit', amount: p.covered });
-          registra({ id: p.id, prev_status: p.prev_status, prev_amount_due: p.amount_due, prev_covered: p.prev_covered }, p.status, p.amount_due);
+          // `credito`: quanto ESTE credito cobriu. O desfazer tira so isso da
+          // parcela (um recebimento que veio depois fica onde esta).
+          abatementLog.installments.push({
+            id: p.id, credito: p.covered, prev_status: p.prev_status, prev_amount_due: p.amount_due,
+            prev_covered: p.prev_covered, new_status: p.status, new_amount_due: p.amount_due,
+          });
         }
         rem = round2(rem - r.ajuste.valor);
       }
@@ -589,6 +596,13 @@ async function cancelDevolucao(client, { companyId, devolucaoSaleId }) {
     stockRemoved.push({ product_id: r.product_id, variant_id: r.variant_id || null, quantity: qty });
   }
 
+  // Regra unica (equilibrio.js): trava do cliente e a foto de antes.
+  let antesDoDesfazer = null;
+  if (dev.customer_id) {
+    await equilibrio.travar(client, companyId, dev.customer_id);
+    antesDoDesfazer = await equilibrio.medir(client, companyId, dev.customer_id);
+  }
+
   // 2. Credito da devolucao (mesma nota que refundCreditSale grava).
   const { rows: refundDel } = await client.query(
     `DELETE FROM customer_credit_transactions
@@ -603,6 +617,26 @@ async function cancelDevolucao(client, { companyId, devolucaoSaleId }) {
   const restored = [];
   const skipped = [];
   for (const it of (log && log.installments) || []) {
+    // Parcela de OUTRA compra que o credito da devolucao cobriu: sai so o
+    // valor do credito. Restaurar o "coberto de antes" apagava o recebimento
+    // que entrou depois da devolucao.
+    if (it.credito != null) {
+      const { rowCount } = await client.query(
+        `UPDATE credit_installments
+            SET covered_amount = GREATEST(0, COALESCE(covered_amount, 0) - $3),
+                status = CASE WHEN status = 'paid'
+                               AND GREATEST(0, COALESCE(covered_amount, 0) - $3) < amount_due - 0.005
+                              THEN 'pending' ELSE status END,
+                paid_at = CASE WHEN status = 'paid'
+                                AND GREATEST(0, COALESCE(covered_amount, 0) - $3) < amount_due - 0.005
+                               THEN NULL ELSE paid_at END,
+                updated_at = NOW()
+          WHERE id = $1 AND company_id = $2 AND status IN ('pending', 'overdue', 'paid')`,
+        [it.id, companyId, it.credito]
+      );
+      (rowCount ? restored : skipped).push(it.id);
+      continue;
+    }
     const { rowCount } = await client.query(
       `UPDATE credit_installments
           SET status = $3, amount_due = $4, covered_amount = $5, updated_at = NOW()
@@ -653,11 +687,32 @@ async function cancelDevolucao(client, { companyId, devolucaoSaleId }) {
     receivableRestored = round2(receivableRestored + cut);
   }
 
+  // Regra unica: a divida da devolucao voltou ao razao. Se a parcela que o
+  // credito cobria nao existe mais (carne renegociado no meio tempo), o valor
+  // ganha uma parcela nova; o que so abatia fiado ou era credito a favor volta
+  // a ser o que era.
+  let equilibrioDoDesfazer = null;
+  if (antesDoDesfazer) {
+    const emParcelas = round2(((log && log.installments) || []).reduce((acc, it) => {
+      if (it.credito != null) return acc + (Number(it.credito) || 0);
+      if (it.new_status === 'cancelled') return acc + Math.max(0, (Number(it.prev_amount_due) || 0) - (Number(it.prev_covered) || 0));
+      return acc + Math.max(0, (Number(it.prev_amount_due) || 0) - (Number(it.new_amount_due) || 0));
+    }, 0));
+    const r = await equilibrio.manter(client, {
+      companyId, customerId: dev.customer_id, caminho: 'cancelar_devolucao', antes: antesDoDesfazer,
+      seSobrar: 'avisar', seFaltar: 'agendar',
+      faltaPermitida: round2(Math.max(0, creditRemoved - emParcelas)),
+      nota: 'Devolucao cancelada: o valor voltou a ser devido',
+    });
+    equilibrioDoDesfazer = r && r.ajuste ? r.ajuste : null;
+  }
+
   if (dev.customer_id) {
     try { await creditLedger._updateCreditUsed(client, companyId, dev.customer_id); } catch (_) {}
   }
 
   return {
+    ...(equilibrioDoDesfazer ? { equilibrio: equilibrioDoDesfazer } : {}),
     stock_removed: stockRemoved,
     credit_removed: creditRemoved,
     installments_restored: restored,

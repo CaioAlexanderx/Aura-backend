@@ -56,6 +56,7 @@ router.post('/sales/:saleId/refund', async (req, res) => {
     return res.status(201).json(result);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
+    if (require('../services/credit/equilibrio').responderTrava(res, err)) return;
     if (err.isRefundError) return res.status(err.status).json(err.body);
     console.error('[credit] refund error:', err.message);
     return res.status(500).json({ error: 'Erro ao registrar devolucao de crediario' });

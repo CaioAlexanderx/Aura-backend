@@ -664,6 +664,28 @@ const saldo = async (tabela, id) =>
   Number((await pool.query(`SELECT stock_qty FROM ${tabela} WHERE id = $1`, [id])).rows[0].stock_qty);
 
 // INC-2026-11-18-02: servico (unit 'srv') nunca e barrado nem baixado por saldo.
+// 06/12/2026 (regra unica do crediario, revisao do PR): o credito da cliente
+// paga uma parte e o resto vai no crediario parcelado. O credito e gasto UMA
+// vez (na baixa do credito); as parcelas novas nao sao abatidas por ele.
+describe('credito da cliente + crediario parcelado: o credito nao e gasto duas vezes', () => {
+  test.each(['fila', 'rapido'])('%s: falta pagar = parcelas abertas', async (caminho) => {
+    const c = CENARIOS.find((x) => x.nome === 'credito da cliente + crediario parcelado');
+    const r = await rodar(c, caminho);
+    expect(r.respostas[0].status).toBe(201);
+    const { rows: [m] } = await pool.query(
+      `SELECT (SELECT balance FROM customer_credit_balances WHERE company_id = $1 AND customer_id = $2) AS saldo,
+              (SELECT SUM(amount_due - COALESCE(covered_amount, 0)) FROM credit_installments
+                WHERE company_id = $1 AND customer_id = $2 AND status IN ('pending', 'overdue')) AS abertas,
+              (SELECT COUNT(*) FROM credit_installments
+                WHERE company_id = $1 AND customer_id = $2 AND status = 'paid') AS pagas`,
+      [ID.matriz, ID.cliente]);
+    // Carrinho de 60: 50 no credito, 10 em 2 x 5.
+    expect(Number(m.saldo)).toBe(10);
+    expect(Number(m.abertas)).toBe(10);
+    expect(Number(m.pagas)).toBe(0);
+  });
+});
+
 describe('servico nao tem saldo (os dois caminhos)', () => {
   test.each(['fila', 'rapido'])('%s: entra com saldo zero, sem baixa nem stock_movements do servico', async (caminho) => {
     const c = CENARIOS.find((x) => x.nome.startsWith('servico com saldo zero'));
@@ -816,7 +838,9 @@ describe('caminho novo: abertura da transacao em um envio', () => {
     ['o mesmo produto e a mesma variante em duas linhas', 6],
     ['caixa aberto, 3 formas de pagamento', 8],
     // J (17/11): +1 ida so na venda no crediario (o credito da cliente que sobra).
-    ['crediario em 3 parcelas', 22],
+    // 06/12: +1 ida so na venda no crediario (a conferencia da ficha, trava
+    // CREDIARIO_CONFERIR_ANTES: ficha com parcelas que nao fecham nao recebe venda nova).
+    ['crediario em 3 parcelas', 23],
   ])('%s: no maximo %i idas', async (nome, teto) => {
     const r = await rodar(cenario(nome), 'rapido');
     expect(r.respostas[0].status).toBe(201);

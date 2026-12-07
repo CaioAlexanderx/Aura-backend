@@ -172,7 +172,7 @@ async function reallocateCovered(client, companyId, customerId, accountId, amoun
 // ---------------------------------------------------------------
 async function undoManualEntry(client, { companyId, transactionId }) {
   const { rows: txRows } = await client.query(
-    `SELECT id, customer_id, type, amount, account_id, source, created_at
+    `SELECT id, customer_id, type, amount, account_id, source, notes, created_at
        FROM customer_credit_transactions
       WHERE id = $1 AND company_id = $2 AND sale_id IS NULL
       FOR UPDATE`,
@@ -196,6 +196,14 @@ async function undoManualEntry(client, { companyId, transactionId }) {
   // que faz o saldo acompanhar o cronograma novo. Apaga-lo deixava as
   // parcelas renegociadas inteiras e o saldo menor que elas -- o cliente
   // chegava a sumir da lista de em aberto. Para mudar o total, renegocia-se.
+  // 06/12/2026: o acerto feito pela lojista no aviso da ficha ("as parcelas
+  // estavam certas") e o que faz o saldo bater com as parcelas.
+  if (tx.source === 'reschedule' && /^Acerto da conta/.test(String(tx.notes || ''))) {
+    throw httpError(
+      'Este lançamento é um acerto da conta, feito pelo aviso da ficha para o saldo bater com as parcelas. Para mudar o total, renegocie o carnê.',
+      409, 'ACERTO_DA_CONTA'
+    );
+  }
   if (tx.source === 'reschedule') {
     throw httpError(
       'Este lancamento e o acrescimo de uma renegociacao. Para mudar o total, renegocie o carne de novo.',
@@ -204,6 +212,7 @@ async function undoManualEntry(client, { companyId, transactionId }) {
   }
 
   // Regra unica (equilibrio.js): a foto de antes de mexer.
+  await equilibrio.travar(client, companyId, tx.customer_id);
   const antes = await equilibrio.medir(client, companyId, tx.customer_id);
 
   const linked = await findLinkedInstallments(client, companyId, tx);
@@ -245,6 +254,7 @@ async function undoManualEntry(client, { companyId, transactionId }) {
     const r = await equilibrio.manter(client, {
       companyId, customerId: tx.customer_id, caminho: 'excluir_lancamento', antes,
       seSobrar: 'cobrir', limite: sobraDeCobertura, faltaPermitida: Infinity,
+      exigir: false,   // o passo seguinte (encolher) fecha a conta
     });
     if (r && r.ajuste) { ajustes.push(r.ajuste); cobertoFora = round2(r.ajuste.valor || 0); }
   }

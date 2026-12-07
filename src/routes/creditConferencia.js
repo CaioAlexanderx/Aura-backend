@@ -46,6 +46,7 @@ async function assertCrediarioEnabled(companyId) {
 }
 
 function falha(res, err, rotulo) {
+  if (equilibrio.responderTrava(res, err)) return res;
   if (err.status === 403) return res.status(403).json({ error: err.message, code: err.code });
   if (err.status === 404) return res.status(404).json({ error: err.message });
   if (err.status === 422) return res.status(422).json({ error: err.message, code: err.code });
@@ -58,7 +59,8 @@ router.get('/customers/:cid/conferencia', async (req, res) => {
     await assertCrediarioEnabled(req.params.id);
     const cust = await findOwnerScopedCustomer(db, req.params.id, req.params.cid, 'id');
     if (!cust) return res.status(404).json(CUSTOMER_NOT_FOUND_BODY);
-    return res.json(await equilibrio.conferir(db, req.params.id, req.params.cid));
+    const c = await equilibrio.conferir(db, req.params.id, req.params.cid);
+    return res.json({ ...c, pode_acertar: equilibrio.podeAcertar(req) });
   } catch (err) {
     return falha(res, err, 'GET');
   }
@@ -67,6 +69,12 @@ router.get('/customers/:cid/conferencia', async (req, res) => {
 router.post('/customers/:cid/conferencia/acertar', async (req, res) => {
   const companyId  = req.params.id;
   const customerId = req.params.cid;
+  if (!equilibrio.podeAcertar(req)) {
+    return res.status(403).json({
+      error: 'Só o dono ou o gerente da loja pode acertar a conta de um cliente. Chame um deles para concluir.',
+      code: 'SO_DONO_OU_GERENTE',
+    });
+  }
   const lado = String((req.body && req.body.lado) || '').trim();
   if (lado !== 'saldo' && lado !== 'parcelas') {
     return res.status(400).json({ error: "Informe qual número está certo: 'saldo' ou 'parcelas'.", code: 'LADO_INVALIDO' });

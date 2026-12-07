@@ -56,6 +56,74 @@ const MEDIR_SQL = `
                     WHERE company_id = $1 AND customer_id = $2
                       AND status IN ('pending', 'overdue')), 0) AS abertas`;
 
+// ------------------------------------------------------------
+// AS DUAS TRAVAS (decisao do Caio, 06/12/2026: "nao podemos permitir que
+// esses valores fiquem soltos, precisamos travar; senao vira bola de neve").
+//
+//   CREDIARIO_DIVERGENCIA     a escrita que esta rodando deixaria as parcelas
+//                             diferentes do que o cliente deve e o `manter`
+//                             nao conseguiu corrigir: nada e gravado (quem
+//                             chamou faz ROLLBACK da transacao inteira).
+//   CREDIARIO_CONFERIR_ANTES  a ficha JA esta divergente: enquanto a lojista
+//                             nao acertar a conta, nao entra venda nova no
+//                             crediario, lancamento, renegociacao, unificacao
+//                             nem juncao de carnes para esse cliente. Receber,
+//                             devolver, trocar e o proprio acerto nunca travam.
+//
+// So divergencia por DEFEITO trava. Fiado (divida sem data, por desenho) nunca.
+// ------------------------------------------------------------
+const CLASSES_DE_DEFEITO = ['parcelas_a_mais', 'parcelas_a_menos', 'credito'];
+const COD_DIVERGENCIA = 'CREDIARIO_DIVERGENCIA';
+const COD_CONFERIR_ANTES = 'CREDIARIO_CONFERIR_ANTES';
+
+function erroDaTrava(code, message, conferencia) {
+  const e = new Error(message);
+  e.status = 409;
+  e.statusCode = 409;
+  e.code = code;
+  e.isCrediarioTrava = true;
+  e.extra = conferencia ? { conferencia } : {};
+  e.body = { error: message, code, ...e.extra };
+  return e;
+}
+
+/**
+ * Quem pode acertar a conta de um cliente: dono e gerente (decisao do Caio,
+ * 06/12/2026). `req.companyRole` vem do requireCompanyAccess: 'owner' para o
+ * dono, 'admin' para a equipe Aura, ou o role_label do membro ('Gerente',
+ * 'Caixa', 'Vendedor', 'Colaborador').
+ */
+function podeAcertar(req) {
+  if (!req) return false;
+  if (req.user && req.user.role === 'admin') return true;
+  const papel = String(req.companyRole || '').trim().toLowerCase();
+  return papel === 'owner' || papel === 'admin' || papel === 'gerente';
+}
+
+/** Para o catch das rotas: responde o 409 da trava; false se o erro e outro. */
+function responderTrava(res, err) {
+  if (!err || !err.isCrediarioTrava) return false;
+  res.status(409).json(err.body);
+  return true;
+}
+
+/**
+ * Trava da ficha divergente. `acao` completa a frase para a lojista
+ * ("vender no crediario", "renegociar"...). Devolve a conferencia quando passa.
+ */
+async function exigirConferida(q, companyId, customerId, acao = 'continuar') {
+  if (!companyId || !customerId) return null;
+  const c = await conferir(q, companyId, customerId);
+  if (CLASSES_DE_DEFEITO.includes(c.classe)) {
+    throw erroDaTrava(
+      COD_CONFERIR_ANTES,
+      'As parcelas deste cliente não fecham com o que falta pagar. Acerte a conta na ficha dele antes de ' + acao + '.',
+      c
+    );
+  }
+  return c;
+}
+
 /** Conta pura: do saldo e das parcelas abertas para a sobra e o sem parcela. */
 function situacao(saldo, abertas) {
   const s = round2(saldo);
@@ -68,6 +136,29 @@ function situacao(saldo, abertas) {
     sobra: round2(Math.max(0, a - devido)),
     semParcela: round2(Math.max(0, devido - a)),
   };
+}
+
+/**
+ * A trava por cliente do crediario (a mesma da renegociacao, da juncao, da
+ * unificacao, da devolucao e do cancelamento de venda). Quem mede, grava e
+ * chama `manter` pega a trava ANTES de medir: duas escritas do mesmo cliente
+ * ao mesmo tempo nao leem a mesma foto de "antes".
+ */
+async function travar(client, companyId, customerId) {
+  if (!companyId || !customerId) return;
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
+}
+
+/** O carne onde uma parcela nova pode nascer: o proprio, se aberto; o que o absorveu, se juntado. */
+async function contaViva(client, companyId, accountId) {
+  if (!accountId) return null;
+  const { rows } = await client.query(
+    `SELECT CASE WHEN a.status = 'open' THEN a.id
+                 ELSE (to_jsonb(a) ->> 'merged_into_account_id')::uuid END AS id
+       FROM credit_accounts a WHERE a.id = $1 AND a.company_id = $2`,
+    [accountId, companyId]
+  );
+  return (rows && rows[0] && rows[0].id) || null;
 }
 
 /** Uma ida ao banco: saldo do razao e parcelas abertas do cliente. */
@@ -231,10 +322,11 @@ async function cobrir(client, { companyId, customerId, amount, transactionId = n
 // distribuicao. Parcela que nesse meio tempo foi cancelada fica como esta.
 // ------------------------------------------------------------
 async function descobrir(client, { companyId, transactionId }) {
-  const out = { devolvido: 0, parcelas: [] };
+  const out = { devolvido: 0, distribuido: 0, pulado: 0, conta: null, parcelas: [] };
   if (!companyId || !transactionId) return out;
   const { rows } = await client.query(
-    `SELECT a.installment_id, a.principal_paid, i.amount_due, i.covered_amount, i.status
+    `SELECT a.installment_id, a.principal_paid, i.amount_due, i.covered_amount, i.status,
+            to_jsonb(i) ->> 'account_id' AS account_id
        FROM credit_payment_allocations a
        JOIN credit_installments i ON i.id = a.installment_id
       WHERE a.company_id = $1 AND a.transaction_id = $2
@@ -242,7 +334,14 @@ async function descobrir(client, { companyId, transactionId }) {
     [companyId, transactionId]
   );
   for (const a of rows || []) {
-    if (a.status === 'cancelled') continue;
+    out.distribuido = round2(out.distribuido + round2(a.principal_paid));
+    // Parcela que nao existe mais (renegociada, juntada, cancelada): nao ha o
+    // que reabrir. Quem chamou decide o que fazer com esse valor (`pulado`).
+    if (a.status === 'cancelled' || a.status === 'replaced') {
+      out.pulado = round2(out.pulado + round2(a.principal_paid));
+      if (!out.conta) out.conta = a.account_id || null;
+      continue;
+    }
     const valor = round2(a.principal_paid);
     const novoCov = round2(Math.max(0, round2(a.covered_amount) - valor));
     const reabre = a.status === 'paid' && novoCov < round2(a.amount_due) - EPS;
@@ -268,6 +367,42 @@ async function descobrir(client, { companyId, transactionId }) {
 }
 
 // ------------------------------------------------------------
+// retirarCredito: um credito que tinha entrado no razao (troca, sinal) e
+// APAGADO -- a troca foi cancelada. O que ele tinha abatido de parcela volta;
+// se a parcela nao existe mais (o carne foi renegociado nesse meio tempo), o
+// valor ganha uma parcela nova, como no desfazer de recebimento. A parte do
+// credito que nunca tocou em parcela (abatia fiado, ou era credito a favor)
+// volta a ser o que era, sem parcela.
+// ------------------------------------------------------------
+async function retirarCredito(client, { companyId, transactionId, caminho = 'retirar_credito', nota = null }) {
+  const out = { retirado: 0, equilibrio: null };
+  if (!companyId || !transactionId) return out;
+  const { rows } = await client.query(
+    `SELECT customer_id, amount FROM customer_credit_transactions WHERE id = $1 AND company_id = $2`,
+    [transactionId, companyId]
+  );
+  if (!rows || !rows.length) return out;
+  const customerId = rows[0].customer_id;
+  const valor = round2(rows[0].amount);
+  await travar(client, companyId, customerId);
+  const antes = await medir(client, companyId, customerId);
+  const d = await descobrir(client, { companyId, transactionId });
+  await client.query(
+    `DELETE FROM customer_credit_transactions WHERE id = $1 AND company_id = $2`,
+    [transactionId, companyId]
+  );
+  out.retirado = valor;
+  out.equilibrio = await manter(client, {
+    companyId, customerId, caminho, antes,
+    seSobrar: 'avisar', seFaltar: 'agendar',
+    faltaPermitida: round2(Math.max(0, valor - d.distribuido)),
+    accountId: await contaViva(client, companyId, d.conta),
+    nota: nota || 'Credito desfeito: o valor voltou a ser devido',
+  });
+  return out;
+}
+
+// ------------------------------------------------------------
 // agendar: divida que VOLTOU ao razao e nao tem mais a parcela de origem
 // (o recebimento foi desfeito depois de o carne ser renegociado) ganha uma
 // parcela nova, no mesmo carne, para nao ficar sem data.
@@ -280,12 +415,15 @@ async function agendar(client, { companyId, customerId, accountId = null, amount
   const valor = round2(amount);
   if (!companyId || !customerId || valor <= EPS) return null;
   const { rows: ref } = await client.query(
-    `SELECT MIN(due_date) FILTER (WHERE due_date >= (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS proxima,
+    // O numero vem de TODAS as parcelas vivas do carne (abertas e pagas): pelo
+    // maior das abertas, a nova repetia o numero de uma parcela ja paga.
+    `SELECT MIN(due_date) FILTER (WHERE status IN ('pending', 'overdue')
+                                    AND due_date >= (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS proxima,
             COALESCE(MAX(installment_number), 0) AS ultima
        FROM credit_installments
       WHERE company_id = $1 AND customer_id = $2
         AND account_id IS NOT DISTINCT FROM $3
-        AND status IN ('pending', 'overdue')`,
+        AND status IN ('pending', 'overdue', 'paid')`,
     [companyId, customerId, accountId]
   );
   const numero = (parseInt(ref[0] && ref[0].ultima, 10) || 0) + 1;
@@ -329,6 +467,9 @@ async function manter(client, {
   companyId, customerId, caminho, antes,
   seSobrar = 'encolher', limite = null, accountId = null, transactionId = null,
   seFaltar = 'avisar', faltaPermitida = 0, nota = null,
+  // false so no passo que NAO e o ultimo do caminho (quem chama corrige em
+  // duas etapas e a segunda fecha a conta).
+  exigir = true,
 }) {
   if (!antes || !companyId || !customerId) return null;
   let depois = await medir(client, companyId, customerId);
@@ -371,6 +512,25 @@ async function manter(client, {
   if (out.ajuste) {
     depois = await medir(client, companyId, customerId);
     out.depois = depois;
+  }
+
+  // TRAVA NA ESCRITA: depois de tentar corrigir, a operacao ainda piorou a
+  // conta? Entao ela nao acontece. So por defeito: se o que cresceu e fiado
+  // (classe 'fiado'), segue.
+  if (exigir) {
+    const sobraNova = round2(depois.sobra - antes.sobra);
+    const faltaNova = Number.isFinite(teto) ? round2(depois.semParcela - antes.semParcela - teto) : 0;
+    if (sobraNova > TOLERANCIA || faltaNova > TOLERANCIA) {
+      const c = await conferir(client, companyId, customerId);
+      if (CLASSES_DE_DEFEITO.includes(c.classe)) {
+        registrar('travou', { caminho, companyId, customerId, valor: Math.max(sobraNova, faltaNova), feito: 'rollback' });
+        throw erroDaTrava(
+          COD_DIVERGENCIA,
+          'Não gravamos esta operação: ela deixaria as parcelas diferentes do que o cliente deve. Nada mudou na ficha. Tente de novo e, se o aviso voltar, fale com o suporte da Aura.',
+          c
+        );
+      }
+    }
   }
   return out;
 }
@@ -463,11 +623,21 @@ async function conferir(q, companyId, customerId) {
 }
 
 module.exports = {
+  CLASSES_DE_DEFEITO,
+  COD_DIVERGENCIA,
+  COD_CONFERIR_ANTES,
+  erroDaTrava,
+  podeAcertar,
+  responderTrava,
+  exigirConferida,
   TOLERANCIA,
   ABERTAS,
   MEDIR_SQL,
   NUNCA_PARCELADO_SQL,
   situacao,
+  travar,
+  contaViva,
+  retirarCredito,
   medir,
   encolher,
   cobrir,

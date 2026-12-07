@@ -46,6 +46,10 @@ function computeReschedulePlan({
   firstDueDate = null,
   periodUnit = 'month',
   periodCount = 1,
+  // So o "refazer pelo saldo" pode terminar sem parcela nenhuma (as parcelas
+  // passavam do saldo e o alvo deu zero). No pedido de sempre, total 0
+  // continua devolvendo as N parcelas de R$ 0,00 de antes.
+  semParcelaZerada = false,
 } = {}) {
   const openRem = round2(Math.max(0, Number(openRemaining) || 0));
   const target  = total == null ? openRem : round2(Math.max(0, Number(total) || 0));
@@ -62,7 +66,7 @@ function computeReschedulePlan({
 
   // Total zero (as parcelas do carne passavam do saldo e o acerto zerou o
   // carne): nao ha o que agendar -- nada de N parcelas de R$ 0,00.
-  const semNada = target <= 0.005;
+  const semNada = semParcelaZerada && target <= 0.005;
   return {
     open_remaining:     openRem,
     target_total:       target,
@@ -256,6 +260,7 @@ async function applyReschedule(client, {
     firstDueDate,
     periodUnit: periodUnit || 'month',
     periodCount: periodCount || 1,
+    semParcelaZerada: !!ajustarAoSaldo,
   });
 
   // 4. Cancela as parcelas substituidas (preserva historico; covered=0).

@@ -273,6 +273,8 @@ router.post('/customers/:cid/accounts/:accountId/unify', async (req, res) => {
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
     // Regra unica (equilibrio.js): a foto de antes.
     const antes = await equilibrio.medir(client, companyId, customerId);
+    // Trava (06/12): ficha divergente nao e reorganizada ate o acerto.
+    await equilibrio.exigirConferida(client, companyId, customerId, 'juntar a compra ao carnê');
 
     const result = await creditLedger.applyUnify(client, {
       companyId,
@@ -294,11 +296,10 @@ router.post('/customers/:cid/accounts/:accountId/unify', async (req, res) => {
     // parcelas; a divida dela ja entrou no razao na venda. Se as parcelas
     // passaram do saldo (o pedido chegou duas vezes, ou veio com um valor
     // maior que o debito da venda), a diferenca sai das ultimas parcelas.
-    // Com juros na unificacao as parcelas levam os juros de proposito: ali
-    // a regra so registra.
+    // (Os juros da unificacao entram no razao junto -- applyUnify -- entao
+    // nao contam como parcela a mais.)
     const eq = await equilibrio.manter(client, {
-      companyId, customerId, caminho: 'unificar', antes,
-      seSobrar: Number(terms.interestRate) > 0 ? 'avisar' : 'encolher', accountId,
+      companyId, customerId, caminho: 'unificar', antes, seSobrar: 'encolher', accountId,
     });
 
     await client.query('COMMIT');
@@ -306,6 +307,7 @@ router.post('/customers/:cid/accounts/:accountId/unify', async (req, res) => {
     return res.status(200).json(eq && eq.ajuste ? { ...corpo, equilibrio: eq.ajuste } : corpo);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
+    if (equilibrio.responderTrava(res, err)) return;
     console.error('[creditUnify] apply error:', err.code, err.message);
     return res.status(500).json({ error: 'Erro ao unificar carne' });
   } finally {

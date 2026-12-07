@@ -1297,6 +1297,9 @@ async function aplicar(q, ctx, plan, { userId = null, userName = null, reason = 
       });
     }
     const r = await creditLedger.createCreditSale(q, {
+      // Edicao de venda que ja existe: a trava da ficha divergente nao entra
+      // (a trava na escrita, do `manter`, vale do mesmo jeito).
+      exigirContaConferida: false,
       companyId,
       customerId: to.customer.id,
       saleId,

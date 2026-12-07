@@ -571,6 +571,8 @@ router.get('/customer/:cid', async (req, res) => {
     let conferencia = null;
     try {
       conferencia = await equilibrio.conferir(db, req.params.id, req.params.cid);
+      // So dono e gerente acertam a conta (decisao do Caio, 06/12).
+      conferencia.pode_acertar = equilibrio.podeAcertar(req);
     } catch (confErr) {
       console.error('[credit] conferencia error:', confErr.message);
     }
@@ -1844,6 +1846,9 @@ router.post('/manual-entry', async (req, res) => {
     }
     const custRows = [entryCust];
     // Regra unica (services/credit/equilibrio.js): a foto de antes.
+    await equilibrio.travar(client, companyId, custId);
+    // Trava (06/12): ficha divergente nao recebe lancamento novo ate o acerto.
+    await equilibrio.exigirConferida(client, companyId, custId, 'lançar uma compra nova');
     const antesDoLancamento = await equilibrio.medir(client, companyId, custId);
 
     // 2. F3: resolve account_id
@@ -1991,7 +1996,7 @@ router.post('/manual-entry', async (req, res) => {
     let creditoAbatido = 0;
     const eq = await equilibrio.manter(client, {
       companyId, customerId: custId, caminho: 'lancamento_manual', antes: antesDoLancamento,
-      seSobrar: 'cobrir', faltaPermitida: Infinity,
+      seSobrar: 'cobrir', faltaPermitida: 0,
     });
     if (eq && eq.ajuste && eq.ajuste.tipo === 'cobrir') {
       creditoAbatido = eq.ajuste.valor;
@@ -2024,6 +2029,7 @@ router.post('/manual-entry', async (req, res) => {
     });
   } catch (err) {
     await client.query('ROLLBACK');
+    if (equilibrio.responderTrava(res, err)) return;
     console.error('[credit] manual-entry error:', err.message);
     res.status(500).json({ error: 'Erro ao criar lancamento manual' });
   } finally {

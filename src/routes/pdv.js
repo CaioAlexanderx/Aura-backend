@@ -923,6 +923,10 @@ async function handleSale(req, res, opts = {}) {
         enforceCreditBlock: !opts.signalSale,
         productNames,
         createdBy:    req.user?.id || null,
+        // O credito da cliente usado nesta venda e baixado logo abaixo: ele
+        // nao pode abater tambem as parcelas novas (seria gasto duas vezes).
+        creditoAUsar: creditoUsado,
+        exigirContaConferida: !opts.signalSale,
       });
     }
     // INC-2026-11-17-03: baixa do credito da cliente, presa a venda (o

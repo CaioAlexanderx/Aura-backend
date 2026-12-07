@@ -169,6 +169,7 @@ async function cancelarPedido(db, { companyId, orderId, body, userId }) {
       // Regra unica do crediario (services/credit/equilibrio.js): credito que
       // entra no razao abate tambem as parcelas abertas da cliente.
       const equilibrio = require('./credit/equilibrio');
+      await equilibrio.travar(client, companyId, cliente.id);
       const antesDoCredito = await equilibrio.medir(client, companyId, cliente.id);
       const { rows: [c] } = await client.query(
         `INSERT INTO customer_credit_transactions

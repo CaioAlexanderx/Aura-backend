@@ -250,6 +250,7 @@ router.get('/customers/:cid/accounts/:accountId/reschedule/preview', async (req,
       firstDueDate: resolveFirstDueDate(firstDueDate),
       periodUnit:  periodUnit  || period.periodUnit,
       periodCount: periodCount || period.periodCount,
+      semParcelaZerada: ajustar,
     });
     return res.status(200).json({
       ...plan,
@@ -281,6 +282,13 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
   const periodUnit   = req.body?.period_unit  || null;
   const periodCount  = req.body?.period_count ? parseInt(req.body.period_count, 10) : null;
   const ajustarAoSaldo = querAjustarAoSaldo(req.body?.ajustar_ao_saldo);
+  // Refazer as parcelas pelo saldo e acertar a conta: so dono e gerente.
+  if (ajustarAoSaldo && !equilibrio.podeAcertar(req)) {
+    return res.status(403).json({
+      error: 'Só o dono ou o gerente da loja pode acertar a conta de um cliente. Chame um deles para concluir.',
+      code: 'SO_DONO_OU_GERENTE',
+    });
+  }
   const idempotencyKey = req.headers['idempotency-key']
     ? String(req.headers['idempotency-key']).trim()
     : null;
@@ -357,6 +365,13 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
     // vezes; com o lock, o segundo espera o primeiro commitar e cai no replay
     // logo abaixo. Advisory lock de transacao: solta sozinho no COMMIT/ROLLBACK.
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
+
+    // Trava (06/12): ficha divergente so pode ser renegociada PELO SALDO
+    // (`ajustar_ao_saldo`), que e o proprio acerto. A renegociacao comum
+    // carregaria a diferenca adiante.
+    if (!ajustarAoSaldo) {
+      await equilibrio.exigirConferida(client, companyId, customerId, 'renegociar');
+    }
 
     // Re-checagem DENTRO da transacao (o vencedor da corrida ja commitou).
     // Mesmas duas checagens da entrada -- a impressao digital vale com header.
@@ -436,6 +451,7 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
     return res.status(200).json(result);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
+    if (equilibrio.responderTrava(res, err)) return;
     if (err.status && err.code) {
       return res.status(err.status).json({ error: err.message, code: err.code });
     }

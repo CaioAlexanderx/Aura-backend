@@ -17,7 +17,11 @@ const creditLedger = require('../../src/services/creditLedger');
 // Helper: cria mock client com query sequencial
 function makeMockClient(responses = []) {
   let call = 0;
-  const query = jest.fn().mockImplementation(() => {
+  const query = jest.fn().mockImplementation((sql) => {
+    // 06/12/2026: a conferencia da ficha (trava CREDIARIO_CONFERIR_ANTES) le o
+    // saldo e as parcelas abertas. Aqui a ficha esta sempre certa; a leitura
+    // nao consome a fila de respostas.
+    if (/AS saldo,[^]*AS abertas/.test(String(sql))) return Promise.resolve({ rows: [{ saldo: 0, abertas: 0 }] });
     const res = responses[call] ?? { rows: [] };
     call++;
     return Promise.resolve(res);
@@ -32,7 +36,9 @@ const SALE_ID     = 'sale-0000-0000-0000-000000000001';
 describe('creditLedger.createCreditSale', () => {
   beforeEach(() => { jest.resetAllMocks(); });
 
-  test('venda simples (1 parcela): insere debit + A Receber', async () => {
+  // 06/12/2026 (decisao do Caio): toda venda no crediario nasce com parcela.
+  // 1x sem data = 1 parcela para daqui a 30 dias.
+  test('venda simples (1 parcela): insere debit + A Receber + 1 parcela para 30 dias', async () => {
     const debitRow = {
       id: 'tx-01', type: 'debit', amount: '100.00',
       company_id: COMPANY_ID, customer_id: CUSTOMER_ID, sale_id: SALE_ID,
@@ -42,6 +48,7 @@ describe('creditLedger.createCreditSale', () => {
       { rows: [{ id: 'conf-00', max_installments: 12 }] }, // _getOrCreatePlanConfig (topo)
       { rows: [debitRow] }, // INSERT customer_credit_transactions debit
       { rows: [] },         // INSERT transactions A Receber
+      { rows: [{ id: 'inst-1x' }] }, // INSERT credit_installments (a parcela de 30 dias)
       { rows: [] },         // UPDATE customer_credit_profiles (credit_used) -- M1 12/06: 1x tambem atualiza
     ]);
 
@@ -51,14 +58,16 @@ describe('creditLedger.createCreditSale', () => {
     });
 
     expect(result.debited).toEqual(debitRow);
-    expect(result.schedule).toHaveLength(0);
-    expect(client.query).toHaveBeenCalledTimes(5);
+    expect(result.schedule).toHaveLength(1);
+    expect(result.schedule[0].amount_due).toBe(100);
+    // perfil, conferencia da ficha, config, debito, A Receber, parcela, credit_used
+    expect(client.query).toHaveBeenCalledTimes(7);
 
-    const debitCall = client.query.mock.calls[2];
+    const debitCall = client.query.mock.calls[3];
     expect(debitCall[0]).toMatch(/INSERT INTO customer_credit_transactions/i);
     expect(debitCall[1]).toEqual(expect.arrayContaining([COMPANY_ID, CUSTOMER_ID, SALE_ID, 100]));
 
-    const arCall = client.query.mock.calls[3];
+    const arCall = client.query.mock.calls[4];
     expect(arCall[0]).toMatch(/Crediario - A Receber/i);
     expect(arCall[1]).toEqual(expect.arrayContaining(['pdv-credit-receivable-' + SALE_ID]));
   });
@@ -94,7 +103,7 @@ describe('creditLedger.createCreditSale', () => {
     expect(result.schedule[0].installment_number).toBe(1);
     expect(result.schedule[2].installment_number).toBe(3);
 
-    const inst1Call = client.query.mock.calls[4];
+    const inst1Call = client.query.mock.calls[5]; // +1: a conferencia da ficha
     expect(inst1Call[0]).toMatch(/INSERT INTO credit_installments/i);
     expect(inst1Call[0]).toMatch(/covered_amount/i);
   });
@@ -194,7 +203,7 @@ describe('creditLedger.createCreditSale', () => {
       installments: 2, interestRate: 0.02, firstDueDate: '2026-07-01',
     });
 
-    const inst1Insert = client.query.mock.calls[4];
+    const inst1Insert = client.query.mock.calls[5]; // +1: a conferencia da ficha
     const amt = inst1Insert[1][5]; // 6o parametro = amount_due
     // 13/08/2026 (feedback Caio): juros total FLAT sobre o valor, independente
     // de N -- total = 100 * (1 + 0.02) = 102, dividido em 2x = 51 cada
@@ -722,10 +731,10 @@ describe('createCreditSale -- venda 1x com vencimento combinado', () => {
     expect(upd[0][1]).toContain(1);     // total_installments
   });
 
-  // Guarda de regressao do PDV do Negocio: 1x sem data combinada e o caminho
-  // que ja existia. Se este teste falhar, toda venda 1x no crediario passou a
-  // gerar parcela -- efeito colateral que o gate por firstDueDate evita.
-  test('1x SEM firstDueDate: continua sem parcela e com A Receber vencendo hoje', async () => {
+  // 06/12/2026 (decisao do Caio): este teste era a guarda de "1x sem data
+  // continua sem parcela". A regra mudou de proposito: nenhum valor novo fica
+  // sem parcela. 1x sem data = 1 parcela para 30 dias. O A Receber fica como era.
+  test('1x SEM firstDueDate: 1 parcela para daqui a 30 dias, A Receber como antes, venda sem snapshot', async () => {
     const client = makeSqlClient();
 
     const result = await creditLedger.createCreditSale(client, {
@@ -733,13 +742,18 @@ describe('createCreditSale -- venda 1x com vencimento combinado', () => {
       amount: 240, installments: 1,
     });
 
-    expect(callsMatching(client, /INSERT INTO credit_installments/i)).toHaveLength(0);
+    const { todayBrt, isoAddDays } = require('../../src/services/credit/terms');
+    const em30 = isoAddDays(todayBrt(), 30);
+    const ins = callsMatching(client, /INSERT INTO credit_installments/i);
+    expect(ins).toHaveLength(1);
+    expect(ins[0][1][5]).toBe(240);
+    expect(ins[0][1][6]).toBe(em30);
     expect(callsMatching(client, /UPDATE sales/i)).toHaveLength(0);
-    expect(result.schedule).toHaveLength(0);
+    expect(result.schedule).toHaveLength(1);
 
     const ar = callsMatching(client, /Crediario - A Receber/i);
-    expect(ar[0][0]).toMatch(/America\/Sao_Paulo/);
-    expect(ar[0][1]).toHaveLength(5); // sem o 6o parametro de data
+    expect(ar[0][0]).toMatch(/America.Sao_Paulo/);
+    expect(ar[0][1]).toHaveLength(5); // sem o 6o parametro de data: o A Receber nao mudou
   });
 
   test('parcelado (3x) segue marcando is_installment = true', async () => {

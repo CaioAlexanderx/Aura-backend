@@ -262,6 +262,7 @@ async function undoPayment(client, { companyId, transactionId, windowHours = nul
   }
 
   // Regra unica (equilibrio.js): a foto de antes de mexer.
+  await equilibrio.travar(client, companyId, tx.customer_id);
   const antes = await equilibrio.medir(client, companyId, tx.customer_id);
 
   const config = await loadPlanConfig(client, companyId);
@@ -318,7 +319,7 @@ async function undoPayment(client, { companyId, transactionId, windowHours = nul
   const eq = await equilibrio.manter(client, {
     companyId, customerId: tx.customer_id, caminho: 'desfazer_recebimento', antes,
     seSobrar: 'avisar', seFaltar: 'agendar', faltaPermitida: semParcelaAntesDele,
-    accountId: await contaViva(client, companyId, trocada ? trocada.account_id : null),
+    accountId: await equilibrio.contaViva(client, companyId, trocada ? trocada.account_id : null),
     nota: 'Recebimento desfeito: o valor voltou a ser devido',
   });
   const reagendado = eq && eq.ajuste && eq.ajuste.agendado ? eq.ajuste.agendado : null;
@@ -341,18 +342,6 @@ async function undoPayment(client, { companyId, transactionId, windowHours = nul
     // Parcela nova criada porque a de origem ja nao existia (ou null).
     rescheduled:           reagendado,
   };
-}
-
-/** O carne onde a parcela nova entra: o proprio, se aberto; o que o absorveu, se juntado. */
-async function contaViva(client, companyId, accountId) {
-  if (!accountId) return null;
-  const { rows } = await client.query(
-    `SELECT CASE WHEN a.status = 'open' THEN a.id
-                 ELSE (to_jsonb(a) ->> 'merged_into_account_id')::uuid END AS id
-       FROM credit_accounts a WHERE a.id = $1 AND a.company_id = $2`,
-    [accountId, companyId]
-  );
-  return (rows && rows[0] && rows[0].id) || null;
 }
 
 module.exports = { undoPayment, UNDO_WINDOW_HOURS };

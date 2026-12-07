@@ -922,6 +922,7 @@ async function insertTrocaPayouts(client, trocaSaleId, companyId, sessaoId, cust
       // entra no razao e ja desconta a divida da cliente; se ela tem parcela
       // aberta, o mesmo valor abate as parcelas (a mais antiga primeiro).
       const equilibrio = require('./credit/equilibrio');
+      await equilibrio.travar(client, companyId, customerId);
       const antes = await equilibrio.medir(client, companyId, customerId);
       const { rows: txRows } = await client.query(
         `INSERT INTO customer_credit_transactions
