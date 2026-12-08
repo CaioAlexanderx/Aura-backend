@@ -59,12 +59,15 @@
 //   GET    /federation/:id/dojo/guardians            (+ contagem de alunos vinculados)
 //   POST   /federation/:id/dojo/guardians
 //   PATCH  /federation/:id/dojo/guardians/:gid       (F8 — sincroniza alunos adotados vinculados a este responsável)
+//   GET    /federation/:id/dojo/guardians/:gid/delete-impact (#1505)
+//   DELETE /federation/:id/dojo/guardians/:gid[?confirm=true] (#1505 — 409 HAS_LINKS + impact)
 // ============================================================
 'use strict';
 
 const router = require('express').Router({ mergeParams: true });
 const { requireDojoAccess } = require('../middleware/requireDojoAccess');
 const svc = require('../services/karateDojoStudentService');
+const guardianDelete = require('../services/karateDojoGuardianDelete');
 const identityLink = require('../services/karateStudentIdentityLink');
 const { isDojoLinked } = require('../services/karateDojoLinkStatus');
 const { uploadToR2 } = require('../utils/r2Storage');
@@ -528,6 +531,34 @@ router.patch('/dojo/guardians/:gid', requireDojoAccess, requireChannelA, async (
     return res.json(guardian);
   } catch (e) {
     return handleWriteError(res, e, 'update guardian');
+  }
+});
+
+// ── GET /federation/:id/dojo/guardians/:gid/delete-impact ──
+// #1505 — o que excluir este responsável muda: alunos que ficam sem ele,
+// quem passa a ser o financeiro, menores que ficam sem responsável e
+// plano/cobranças que ele paga. A UI mostra isso ANTES de confirmar.
+router.get('/dojo/guardians/:gid/delete-impact', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const impact = await guardianDelete.getGuardianDeleteImpact(req.dojoId, req.params.gid);
+    return res.json(impact);
+  } catch (e) {
+    return handleWriteError(res, e, 'guardian delete impact');
+  }
+});
+
+// ── DELETE /federation/:id/dojo/guardians/:gid[?confirm=true] ──
+// #1505 — padrão do #1207: sem vínculo/cobrança apaga direto; com, 409
+// HAS_LINKS + impact, a menos que venha ?confirm=true (ou body
+// { confirm: true }). Ao apagar, o financeiro de cada aluno passa para o
+// próximo responsável (ou o aluno fica sem) e o pagador do plano acompanha.
+router.delete('/dojo/guardians/:gid', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const confirm = (req.query || {}).confirm ?? (req.body || {}).confirm;
+    const result = await guardianDelete.deleteGuardian(req.dojoId, req.params.gid, { confirm });
+    return res.json(result);
+  } catch (e) {
+    return handleWriteError(res, e, 'delete guardian');
   }
 });
 
