@@ -191,7 +191,7 @@ const IDENTITY_COLS = [
 // exatamente o erro que uma lista única evitaria, ao contrário.
 const PARENTAGE_COLS = ['mother_name', 'father_name'];
 
-// #1486 — profissão do aluno (migration 491). Terceira família com probe
+// #1486 — profissão do aluno (migration 492). Terceira família com probe
 // PRÓPRIO, pelo mesmo motivo da filiação: boundary de migration diferente.
 // Nome igual ao de customers.occupation (migration 463). NÃO entra no
 // sync com a federação nesta versão (decisão de outro PR, como a F10).
@@ -235,7 +235,7 @@ let HAS_IS_FEDERATED_COL = true;      // migration 253
 let HAS_REQUEST_STUDENT_ID_COL = true; // migration 253
 let HAS_IDENTITY_COLS = true;          // migration 262 (F7.0)
 let HAS_PARENTAGE_COLS = true;         // migration 272 (F10)
-let HAS_OCCUPATION_COL = true;         // migration 491 (#1486)
+let HAS_OCCUPATION_COL = true;         // migration 492 (#1486)
 
 // Sem a coluna, practitioner_id NOT NULL é a melhor verdade disponível
 // (é o vínculo real; is_federated é só a declaração).
@@ -282,7 +282,7 @@ function parentageFields(p) {
   return PARENTAGE_COLS.map((c) => `${p}${c}`).join(', ');
 }
 
-// #1486 — mesma mecânica, para a profissão (migration 491).
+// #1486 — mesma mecânica, para a profissão (migration 492).
 function occupationFields(p) {
   if (!HAS_OCCUPATION_COL) {
     return OCCUPATION_COLS.map((c) => `NULL::text AS ${c}`).join(', ');
@@ -310,14 +310,14 @@ function isParentageSchemaError(e) {
   return new RegExp(`\\b(${PARENTAGE_COLS.join('|')})\\b`, 'i').test(e.message || '');
 }
 
-// #1486 — probe da migration 491. Devolve true quando ESTE erro era a
+// #1486 — probe da migration 492. Devolve true quando ESTE erro era a
 // coluna de profissão faltando (e já desliga a flag): quem chama só marca
 // que vale UMA retentativa, mesmo contrato de guardianLinks.noteSchemaError.
 function noteOccupationSchemaError(e, where) {
   if (!HAS_OCCUPATION_COL || !e || e.code !== '42703') return false;
   if (!new RegExp(`\\b(${OCCUPATION_COLS.join('|')})\\b`, 'i').test(e.message || '')) return false;
   HAS_OCCUPATION_COL = false;
-  console.warn(`[karateDojoStudentService] profissão ausente (migration 491 pendente) — ${where}:`, e.message);
+  console.warn(`[karateDojoStudentService] profissão ausente (migration 492 pendente) — ${where}:`, e.message);
   return true;
 }
 
@@ -512,7 +512,7 @@ function validateStudentPayload(body, { partial = false } = {}) {
     data[field] = b[field] != null && String(b[field]).trim() !== '' ? String(b[field]).trim() : null;
   }
 
-  // ── #1486: profissão (migration 491) ──
+  // ── #1486: profissão (migration 492) ──
   // Opcional, texto livre. Mesmo contrato: ausente é neutro, vazio/null
   // apaga, valor é trim(). Teto de 80 caracteres (igual a
   // customers.occupation) — passou disso é 422, nunca corte silencioso.
@@ -651,7 +651,7 @@ function shapeStudent(row) {
     // ── F10 (aditivo, migration 272): filiação — mãe e pai ──
     mother_name: row.mother_name || null,
     father_name: row.father_name || null,
-    // ── #1486 (aditivo, migration 491): profissão ──
+    // ── #1486 (aditivo, migration 492): profissão ──
     occupation: row.occupation || null,
     enrolled_at: row.enrolled_at || null,
     created_at: row.created_at,

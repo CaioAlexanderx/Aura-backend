@@ -1,5 +1,5 @@
 // ============================================================
-// AURA DOJÔ — #1486 (08/12/2026): PROFISSÃO do aluno (migration 491)
+// AURA DOJÔ — #1486 (08/12/2026): PROFISSÃO do aluno (migration 492)
 //
 // Mesma estratégia de karate.dojoStudentParentage.test.js: a validação é
 // testada nas funções puras. O fallback de schema (backend sobe ANTES da
@@ -56,7 +56,7 @@ describe('#1486 — validateStudentPayload: occupation', () => {
   });
 });
 
-describe('#1486 — migration 491 pendente: cadastro continua funcionando', () => {
+describe('#1486 — migration 492 pendente: cadastro continua funcionando', () => {
   test('createStudent: 42703 em occupation degrada e grava o aluno sem a profissão', async () => {
     const seen = [];
     db.query.mockImplementation(async (sql, params) => {

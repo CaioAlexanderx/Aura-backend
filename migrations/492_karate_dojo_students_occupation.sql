@@ -1,5 +1,5 @@
 -- ============================================================
--- 491 — Profissão do aluno do dojô (aura-app#1486, 08/12/2026)
+-- 492 — Profissão do aluno do dojô (aura-app#1486, 08/12/2026)
 --
 -- Pedido da Sensei: campo opcional "Profissão" no cadastro/edição do
 -- aluno, visível na ficha. Só aditiva, texto livre (até 80 caracteres,
