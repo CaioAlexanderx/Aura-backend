@@ -264,15 +264,112 @@ describe('F4 — turmas, matrículas e presença do dojô', () => {
   test('PUT attendance — upsert em lote re-salvável → { saved }', async () => {
     db.query
       .mockResolvedValueOnce({ rows: [{ id: cid, name: 'Infantil' }] }) // assertClass
-      .mockResolvedValueOnce({ rows: [{ id: 'att1' }] });               // upsert RETURNING
+      .mockResolvedValueOnce({ rows: [{ saved: 1, cleared: 0 }] });     // upsert (CTE) contadores
     const res = await request(app)
       .put(`${base}/classes/${cid}/attendance`)
       .set(canalA())
       .send({ date: '2026-07-20', records: [{ student_id: sid, present: true }] });
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ saved: 1 });
+    expect(res.body).toEqual({ saved: 1, cleared: 0 });
     // escopo por dojô do token no upsert
     expect(db.query.mock.calls[1][1][0]).toBe(dojoId);
+  });
+
+  // ── #1491: editar e excluir presenças ──
+  const aid = 'e1000000-0000-0000-0000-0000000000e1';
+  const cid2 = 'c2000000-0000-0000-0000-00000000000c';
+
+  test('PUT attendance com present null → "não marcado" APAGA o registro (cleared)', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: cid, name: 'Infantil' }] }) // assertClass
+      .mockResolvedValueOnce({ rows: [{ saved: 1, cleared: 1 }] });     // CTE delete+upsert
+    const other = 'a2000000-0000-0000-0000-00000000000b';
+    const res = await request(app)
+      .put(`${base}/classes/${cid}/attendance`)
+      .set(canalA())
+      .send({ date: '2026-12-03', records: [{ student_id: sid, present: null }, { student_id: other, present: false }] });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ saved: 1, cleared: 1 });
+    const params = db.query.mock.calls[1][1];
+    expect(params[0]).toBe(dojoId);
+    expect(params[3]).toEqual([other]);   // grava só quem tem true/false
+    expect(params[4]).toEqual([false]);
+    expect(params[5]).toEqual([sid]);     // null vai pra lista de exclusão
+    expect(db.query.mock.calls[1][0]).toMatch(/DELETE FROM karate_dojo_attendance/);
+  });
+
+  test('DELETE chamada do dia → apaga todos os registros da turma/data, escopo do token', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: cid, name: 'Iniciante' }] })           // assertClass
+      .mockResolvedValueOnce({ rows: [{ id: 'x1' }, { id: 'x2' }, { id: 'x3' }] }); // DELETE RETURNING
+    const res = await request(app).delete(`${base}/classes/${cid}/attendance?date=2026-12-03`).set(canalA());
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ deleted: 3, class_id: cid, date: '2026-12-03' });
+    expect(db.query.mock.calls[1][1]).toEqual([dojoId, cid, '2026-12-03']);
+  });
+
+  test('DELETE chamada do dia SEM date → 422 (nunca apaga tudo)', async () => {
+    db.query.mockResolvedValueOnce({ rows: [{ id: cid, name: 'Iniciante' }] }); // assertClass
+    const res = await request(app).delete(`${base}/classes/${cid}/attendance`).set(canalA());
+    expect(res.status).toBe(422);
+    expect(res.body.code).toBe('VALIDATION_ERROR');
+    expect(db.query).toHaveBeenCalledTimes(1);
+  });
+
+  test('PATCH presença: presente→ausente + nova data + nova turma', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: cid2, name: 'Avançado' }] }) // assertClass(destino)
+      .mockResolvedValueOnce({ rows: [{ id: aid, class_id: cid2, student_id: sid, date: '2026-12-04', present: false, method: 'qr' }] });
+    const res = await request(app)
+      .patch(`${base}/attendance/${aid}`)
+      .set(canalA())
+      .send({ present: false, date: '2026-12-04', class_id: cid2 });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ id: aid, class_id: cid2, student_id: sid, date: '2026-12-04', present: false, method: 'qr' });
+    const [sql, params] = db.query.mock.calls[1];
+    expect(sql).toMatch(/UPDATE karate_dojo_attendance/);
+    expect(params.slice(0, 2)).toEqual([aid, dojoId]);
+  });
+
+  test('PATCH presença colidindo com registro existente → 409 ATTENDANCE_CONFLICT', async () => {
+    const dup = Object.assign(new Error('dup'), { code: '23505' });
+    db.query.mockRejectedValueOnce(dup);
+    const res = await request(app).patch(`${base}/attendance/${aid}`).set(canalA()).send({ date: '2026-12-04' });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('ATTENDANCE_CONFLICT');
+  });
+
+  test('PATCH presença com present não-booleano → 422 (sem tocar o banco)', async () => {
+    const res = await request(app).patch(`${base}/attendance/${aid}`).set(canalA()).send({ present: null });
+    expect(res.status).toBe(422);
+    expect(db.query).not.toHaveBeenCalled();
+  });
+
+  test('PATCH presença de outro dojô / inexistente → 404', async () => {
+    db.query.mockResolvedValueOnce({ rows: [] });
+    const res = await request(app).patch(`${base}/attendance/${aid}`).set(canalA()).send({ present: true });
+    expect(res.status).toBe(404);
+  });
+
+  test('DELETE presença individual (ex.: check-in por QR) → deleted', async () => {
+    db.query.mockResolvedValueOnce({ rows: [{ id: aid }] });
+    const res = await request(app).delete(`${base}/attendance/${aid}`).set(canalA());
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ deleted: true, id: aid });
+    expect(db.query.mock.calls[0][1]).toEqual([aid, dojoId]);
+  });
+
+  test('DELETE presença com id inválido → 404 sem tocar o banco', async () => {
+    const res = await request(app).delete(`${base}/attendance/nao-e-uuid`).set(canalA());
+    expect(res.status).toBe(404);
+    expect(db.query).not.toHaveBeenCalled();
+  });
+
+  test('Canal B: DELETE presença → 403 PORTAL_READ_ONLY', async () => {
+    const res = await request(app).delete(`${base}/attendance/${aid}`).set(canalB());
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('PORTAL_READ_ONLY');
+    expect(db.query).not.toHaveBeenCalled();
   });
 
   test('PUT attendance date inválida → 422', async () => {
