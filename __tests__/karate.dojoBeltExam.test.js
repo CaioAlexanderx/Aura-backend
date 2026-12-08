@@ -983,13 +983,20 @@ describe('F10 — quesitos (kihon/kata/kumite), círculo > triângulo > quadrado
     expect(res.body.errors[0].code).toBe('QUESITO_INVALIDO');
   });
 
-  test('#1492 suggestResult: ⊗ ou △— reprova (um só basta); três notas sem eles aprova; faltando nota, sem sugestão', () => {
-    expect(svc.suggestResult({ kihon: 'xis', kata: 'triangulo', kumite: 'circulo' })).toBe('failed');
-    expect(svc.suggestResult({ kihon: 'triangulo_traco', kata: 'circulo', kumite: 'circulo' })).toBe('failed');
-    expect(svc.suggestResult({ kihon: 'triangulo_traco', kata: null, kumite: null })).toBe('failed');
-    expect(svc.suggestResult({ kihon: 'triangulo', kata: 'triangulo_plus', kumite: 'circulo_duplo' })).toBe('approved');
-    expect(svc.suggestResult({ kihon: 'circulo', kata: null, kumite: 'circulo' })).toBeNull();
-    expect(svc.suggestResult({})).toBeNull();
+  test('#1492 nenhuma aprovação/reprovação automática: notas ruins NÃO mudam o resultado escolhido (decisão da Sensei)', async () => {
+    const res = await postResults([
+      {
+        student_id: STUDENT_FED,
+        result: 'approved',
+        to_belt_level: 'azul_claro',
+        kihon: 'xis',
+        kata: 'triangulo_traco',
+        kumite: 'triangulo_traco',
+      },
+    ]);
+    expect(res.status).toBe(200);
+    expect(res.body.results[0].result).toBe('approved');
+    expect(svc.suggestResult).toBeUndefined();
   });
 
   test('normalizeQuesito: aceita maiúsculas/espaços; string vazia e null viram null', () => {

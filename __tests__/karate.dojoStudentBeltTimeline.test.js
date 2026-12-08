@@ -201,7 +201,6 @@ describe("#1485 — linha do tempo", () => {
     expect(res.body.data[0]).toMatchObject({
       exam_id: "e-1",
       date: "2026-06-21",
-      suggested_result: "approved",
       to_belt: { label: "Roxa" },
       location: "Dojô Kondei",
     });

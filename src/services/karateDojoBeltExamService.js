@@ -126,9 +126,9 @@ const EXAM_STATUS = ['draft', 'completed', 'cancelled'];
 //   'triangulo'       △  Regular
 //   'triangulo_traco' △— Insuficiente
 //   'xis'             ⊗  Reprovado
-// Regra da folha: APROVA a combinação que NÃO tenha ⊗ nem △—. Isso vira
-// só uma SUGESTÃO (suggestResult) — o `result` continua decisão explícita
-// do sensei, que pode confirmar ou trocar.
+// DECISÃO da Sensei (08/12/2026): NADA é aprovado ou reprovado
+// automaticamente pelas notas — nem como sugestão. O `result` é sempre
+// escolha explícita de quem examina ("deixe para o crivo do Sensei").
 const QUESITO_VALUES = Object.freeze([
   'circulo_duplo',
   'circulo',
@@ -148,20 +148,6 @@ const QUESITO_RANK = Object.freeze({
   triangulo_traco: 2,
   xis: 1,
 });
-
-// Notas que reprovam pela regra da folha oficial.
-const QUESITO_FAILING = Object.freeze(['triangulo_traco', 'xis']);
-
-// Sugestão de resultado a partir dos três quesitos:
-//   qualquer ⊗ ou △—            → 'failed'
-//   os três preenchidos, sem eles → 'approved'
-//   faltou nota                   → null (o sensei decide)
-function suggestResult(q) {
-  const vals = QUESITO_FIELDS.map((f) => normalizeQuesito(q && q[f]));
-  if (vals.some((v) => v && QUESITO_FAILING.indexOf(v) !== -1)) return 'failed';
-  if (vals.every((v) => v && QUESITO_VALUES.indexOf(v) !== -1)) return 'approved';
-  return null;
-}
 
 function normalizeQuesito(v) {
   if (v == null) return null;
@@ -647,8 +633,6 @@ async function getExam({ dojoId, examId }) {
       kata: r.kata || null,
       kumite: r.kumite || null,
     },
-    // #1492: o que a regra da folha oficial sugere (o sensei decide).
-    suggested_result: suggestResult(r),
     certificate: {
       requested: r.certificate_requested === true,
       order_id: r.certificate_order_id || null,
@@ -1660,8 +1644,6 @@ module.exports = {
   MAX_RESULTS,
   deleteResult,
   deleteExam,
-  suggestResult,
-  QUESITO_FAILING,
   createExam,
   updateExam,
   cancelExam,

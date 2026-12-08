@@ -14,13 +14,12 @@
 --       'triangulo'       △  Regular
 --       'triangulo_traco' △— Insuficiente
 --       'xis'             ⊗  Reprovado
---     Conversão dos resultados já gravados (proposta à Sensei, 08/12):
---       'circulo' antigo (Ótimo)      → 'circulo_duplo'
---       'triangulo'                   → 'triangulo' (sem mudança)
---       'quadrado' (A melhorar)       → 'triangulo_traco'
---     IDEMPOTÊNCIA: a conversão só roda enquanto o CHECK antigo existir
---     (sem 'circulo_duplo' na definição). Rodar de novo não promove o
---     'circulo' novo (Bom) a Ótimo.
+--     Resultados já gravados na escala antiga: a Sensei decidiu (08/12/2026)
+--     EXCLUIR os exames de teste em vez de converter. Por segurança, se
+--     sobrar algum 'quadrado' (inexistente na escala nova) ele vira NULL
+--     ("não avaliado") para o CHECK novo entrar; 'circulo' e 'triangulo'
+--     continuam válidos. Nada é aprovado/reprovado automaticamente pelas
+--     notas: o resultado é sempre decisão de quem examina.
 --
 -- (2) karate_dojo_belt_exams.location — local do exame (texto livre).
 --
@@ -42,33 +41,11 @@ END $$;
 -- ── (1) escala oficial ──────────────────────────────────────
 DO $$
 DECLARE
-  old_scale boolean;
   f text;
 BEGIN
-  SELECT NOT (pg_get_constraintdef(oid) LIKE '%circulo_duplo%')
-    INTO old_scale
-    FROM pg_constraint
-   WHERE conname = 'karate_dojo_exam_results_kihon_check'
-     AND conrelid = 'karate_dojo_belt_exam_results'::regclass;
-
-  -- old_scale NULL = constraint não existe (banco sem a 272 completa):
-  -- não há o que converter.
   FOREACH f IN ARRAY ARRAY['kihon', 'kata', 'kumite'] LOOP
     EXECUTE format('ALTER TABLE karate_dojo_belt_exam_results DROP CONSTRAINT IF EXISTS karate_dojo_exam_results_%s_check', f);
-  END LOOP;
-
-  IF old_scale IS TRUE THEN
-    FOREACH f IN ARRAY ARRAY['kihon', 'kata', 'kumite'] LOOP
-      EXECUTE format(
-        'UPDATE karate_dojo_belt_exam_results
-            SET %1$I = CASE %1$I WHEN ''circulo'' THEN ''circulo_duplo''
-                                 WHEN ''quadrado'' THEN ''triangulo_traco''
-                                 ELSE %1$I END
-          WHERE %1$I IN (''circulo'', ''quadrado'')', f);
-    END LOOP;
-  END IF;
-
-  FOREACH f IN ARRAY ARRAY['kihon', 'kata', 'kumite'] LOOP
+    EXECUTE format('UPDATE karate_dojo_belt_exam_results SET %1$I = NULL WHERE %1$I = ''quadrado''', f);
     EXECUTE format(
       'ALTER TABLE karate_dojo_belt_exam_results
          ADD CONSTRAINT karate_dojo_exam_results_%1$s_check
