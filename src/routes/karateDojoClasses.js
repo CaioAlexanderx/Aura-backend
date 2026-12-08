@@ -29,7 +29,9 @@
 //   GET      /federation/:id/dojo/classes/:cid/students
 //   POST     /federation/:id/dojo/classes/:cid/enroll             (409 ALREADY_ENROLLED / 422 inativo)
 //   DELETE   /federation/:id/dojo/classes/:cid/enroll/:studentId  (presenças ficam)
-//   GET/PUT  /federation/:id/dojo/classes/:cid/attendance         (?date=YYYY-MM-DD / upsert em lote)
+//   GET/PUT  /federation/:id/dojo/classes/:cid/attendance         (?date=YYYY-MM-DD / upsert em lote; present null = apaga)
+//   DELETE   /federation/:id/dojo/classes/:cid/attendance?date=   (#1491 — chamada inteira do dia)
+//   PATCH/DELETE /federation/:id/dojo/attendance/:aid             (#1491 — uma presença: present/date/class_id)
 //   GET      /federation/:id/dojo/students/:sid/attendance-summary
 //   GET      /federation/:id/dojo/students/:sid/qr                (token stateless, F4 — QR pessoal)
 // ============================================================
@@ -215,6 +217,35 @@ router.put('/dojo/classes/:cid/attendance', requireDojoAccess, requireChannelA, 
     return res.json(result);
   } catch (e) {
     return handleWriteError(res, e, 'put attendance');
+  }
+});
+
+// #1491 — excluir a chamada INTEIRA de um dia (?date= obrigatório).
+router.delete('/dojo/classes/:cid/attendance', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const result = await svc.deleteAttendanceDay(req.dojoId, req.params.cid, req.query.date);
+    return res.json(result);
+  } catch (e) {
+    return handleWriteError(res, e, 'delete attendance day');
+  }
+});
+
+// #1491 — editar / excluir UMA presença (manual ou QR), por id.
+router.patch('/dojo/attendance/:aid', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const result = await svc.updateAttendanceRecord(req.dojoId, req.params.aid, req.body || {});
+    return res.json(result);
+  } catch (e) {
+    return handleWriteError(res, e, 'update attendance');
+  }
+});
+
+router.delete('/dojo/attendance/:aid', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const result = await svc.deleteAttendanceRecord(req.dojoId, req.params.aid);
+    return res.json(result);
+  } catch (e) {
+    return handleWriteError(res, e, 'delete attendance');
   }
 });
 

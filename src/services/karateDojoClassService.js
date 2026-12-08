@@ -494,14 +494,28 @@ async function getAttendance(dojoId, classId, dateArg) {
   const date = dateArg != null && String(dateArg).trim() !== '' ? String(dateArg).trim() : brtNow().dateStr;
   if (!isValidDateStr(date)) throw svcError(422, 'VALIDATION_ERROR', 'date deve estar no formato YYYY-MM-DD');
 
+  // #1491: além dos MATRICULADOS (com ou sem presença), traz também quem
+  // TEM presença nesta turma/data mas não está mais matriculado (removido
+  // da turma depois, ou check-in sem matrícula atual). Sem isso o registro
+  // ficava invisível na chamada e impossível de corrigir por ela.
   const { rows } = await db.query(
-    `SELECT s.id AS student_id, s.full_name, s.belt_label, a.present, a.method
+    `SELECT s.id AS student_id, s.full_name, s.belt_label,
+            a.id AS attendance_id, a.present, a.method, true AS enrolled
        FROM karate_dojo_class_enrollments e
        JOIN karate_dojo_students s ON s.id = e.student_id
        LEFT JOIN karate_dojo_attendance a
               ON a.class_id = e.class_id AND a.student_id = e.student_id AND a.date = $3::date
       WHERE e.class_id = $1 AND e.dojo_id = $2
-      ORDER BY s.full_name ASC
+     UNION ALL
+     SELECT s.id, s.full_name, s.belt_label, a.id, a.present, a.method, false
+       FROM karate_dojo_attendance a
+       JOIN karate_dojo_students s ON s.id = a.student_id
+      WHERE a.class_id = $1 AND a.dojo_id = $2 AND a.date = $3::date
+        AND NOT EXISTS (
+          SELECT 1 FROM karate_dojo_class_enrollments e2
+           WHERE e2.class_id = a.class_id AND e2.student_id = a.student_id
+        )
+      ORDER BY full_name ASC
       LIMIT 2000`,
     [classId, dojoId, date]
   );
@@ -511,16 +525,23 @@ async function getAttendance(dojoId, classId, dateArg) {
       student_id: r.student_id,
       full_name: r.full_name,
       belt_label: r.belt_label || null,
+      attendance_id: r.attendance_id || null,
       present: r.present === null || r.present === undefined ? null : r.present === true,
       method: r.method || null,
+      enrolled: r.enrolled !== false,
     })),
   };
 }
 
-// Upsert em lote (chamada manual). Statement ÚNICO com unnest (atômico, sem
-// BEGIN → sem tx-poison). Só grava presença de quem está MATRICULADO na
-// turma (JOIN em enrollments); re-salvar sobrescreve (ON CONFLICT DO UPDATE,
-// method fixado em 'manual'). saved = linhas efetivamente gravadas.
+// Upsert em lote (chamada manual). Statement ÚNICO (CTEs de escrita —
+// atômico, sem BEGIN → sem tx-poison).
+//   • present true/false → grava/sobrescreve (ON CONFLICT DO UPDATE, method
+//     fixado em 'manual'). Só INSERE presença de quem está MATRICULADO na
+//     turma; quem já tem registro nessa turma/data (ex.: saiu da turma
+//     depois) pode ter o registro EDITADO mesmo sem matrícula (#1491).
+//   • present null → "não marcado": APAGA o registro do aluno nessa
+//     turma/data (#1491 — desfazer marcação errada, inclusive de QR).
+// saved = linhas gravadas; cleared = registros apagados.
 async function putAttendance(dojoId, classId, dateArg, records) {
   await assertClass(dojoId, classId);
   const date = dateArg != null && String(dateArg).trim() !== '' ? String(dateArg).trim() : null;
@@ -528,31 +549,141 @@ async function putAttendance(dojoId, classId, dateArg, records) {
   if (!Array.isArray(records)) {
     throw svcError(422, 'VALIDATION_ERROR', 'records deve ser um array de { student_id, present }');
   }
-  if (!records.length) return { saved: 0 };
+  if (!records.length) return { saved: 0, cleared: 0 };
 
   const ids = [];
   const presents = [];
+  const clearIds = [];
   for (const rec of records) {
     const r = rec || {};
     const sid = r.student_id != null ? String(r.student_id).trim() : '';
     if (!sid) continue;
+    if (r.present === null) {
+      clearIds.push(sid);
+      continue;
+    }
     ids.push(sid);
     presents.push(r.present === true || r.present === 'true');
   }
-  if (!ids.length) return { saved: 0 };
+  if (!ids.length && !clearIds.length) return { saved: 0, cleared: 0 };
 
   const { rows } = await db.query(
-    `INSERT INTO karate_dojo_attendance (dojo_id, class_id, student_id, date, present, method)
-     SELECT $1, $2, e.student_id, $3::date, v.present, 'manual'
-       FROM unnest($4::uuid[], $5::boolean[]) AS v(student_id, present)
-       JOIN karate_dojo_class_enrollments e
-         ON e.class_id = $2 AND e.dojo_id = $1 AND e.student_id = v.student_id
-     ON CONFLICT (class_id, student_id, date)
-     DO UPDATE SET present = EXCLUDED.present, method = 'manual'
-     RETURNING id`,
-    [dojoId, classId, date, ids, presents]
+    `WITH cleared AS (
+       DELETE FROM karate_dojo_attendance
+        WHERE dojo_id = $1 AND class_id = $2 AND date = $3::date
+          AND student_id = ANY($6::uuid[])
+       RETURNING id
+     ), saved AS (
+       INSERT INTO karate_dojo_attendance (dojo_id, class_id, student_id, date, present, method)
+       SELECT $1, $2, v.student_id, $3::date, v.present, 'manual'
+         FROM unnest($4::uuid[], $5::boolean[]) AS v(student_id, present)
+        WHERE EXISTS (
+                SELECT 1 FROM karate_dojo_class_enrollments e
+                 WHERE e.class_id = $2 AND e.dojo_id = $1 AND e.student_id = v.student_id
+              )
+           OR EXISTS (
+                SELECT 1 FROM karate_dojo_attendance x
+                 WHERE x.class_id = $2 AND x.dojo_id = $1 AND x.student_id = v.student_id
+                   AND x.date = $3::date
+              )
+       ON CONFLICT (class_id, student_id, date)
+       DO UPDATE SET present = EXCLUDED.present, method = 'manual'
+       RETURNING id
+     )
+     SELECT (SELECT count(*) FROM saved)::int AS saved,
+            (SELECT count(*) FROM cleared)::int AS cleared`,
+    [dojoId, classId, date, ids, presents, clearIds]
   );
-  return { saved: rows.length };
+  const r = rows[0] || {};
+  return { saved: Number(r.saved) || 0, cleared: Number(r.cleared) || 0 };
+}
+
+// #1491 — excluir a CHAMADA INTEIRA de um dia de uma turma (todos os
+// registros, manuais e de QR). date é OBRIGATÓRIA — nunca apaga "tudo".
+async function deleteAttendanceDay(dojoId, classId, dateArg) {
+  await assertClass(dojoId, classId);
+  const date = dateArg != null && String(dateArg).trim() !== '' ? String(dateArg).trim() : null;
+  if (!isValidDateStr(date)) throw svcError(422, 'VALIDATION_ERROR', 'date é obrigatória (YYYY-MM-DD)');
+  const { rows } = await db.query(
+    `DELETE FROM karate_dojo_attendance
+      WHERE dojo_id = $1 AND class_id = $2 AND date = $3::date
+      RETURNING id`,
+    [dojoId, classId, date]
+  );
+  return { deleted: rows.length, class_id: classId, date };
+}
+
+// #1491 — editar UMA presença (presente ↔ ausente, trocar data ou turma).
+// O method (manual/qr/qr_dojo) é preservado: é a ORIGEM do registro.
+// Trocar pra uma turma/data onde o aluno já tem registro → 409
+// ATTENDANCE_CONFLICT (o UNIQUE (turma, aluno, data) protege).
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function updateAttendanceRecord(dojoId, attendanceId, body) {
+  if (!UUID_RE.test(String(attendanceId || ''))) throw svcError(404, 'NOT_FOUND', 'Presença não encontrada neste dojô');
+  const b = body || {};
+  const sets = [];
+  const params = [attendanceId, dojoId];
+  if (b.present !== undefined) {
+    if (typeof b.present !== 'boolean') {
+      throw svcError(422, 'VALIDATION_ERROR', 'present deve ser true ou false (para "não marcado", exclua a presença)');
+    }
+    params.push(b.present);
+    sets.push(`present = $${params.length}`);
+  }
+  if (b.date !== undefined) {
+    const date = String(b.date || '').trim();
+    if (!isValidDateStr(date)) throw svcError(422, 'VALIDATION_ERROR', 'date deve estar no formato YYYY-MM-DD');
+    params.push(date);
+    sets.push(`date = $${params.length}::date`);
+  }
+  if (b.class_id !== undefined) {
+    const cid = String(b.class_id || '').trim();
+    if (!UUID_RE.test(cid)) throw svcError(422, 'VALIDATION_ERROR', 'class_id inválido');
+    await assertClass(dojoId, cid);
+    params.push(cid);
+    sets.push(`class_id = $${params.length}`);
+  }
+  if (!sets.length) throw svcError(422, 'VALIDATION_ERROR', 'Nada para alterar (present, date ou class_id)');
+
+  let rows;
+  try {
+    ({ rows } = await db.query(
+      `UPDATE karate_dojo_attendance
+          SET ${sets.join(', ')}
+        WHERE id = $1 AND dojo_id = $2
+        RETURNING id, class_id, student_id, to_char(date, 'YYYY-MM-DD') AS date, present, method`,
+      params
+    ));
+  } catch (e) {
+    if (e && e.code === '23505') {
+      throw svcError(409, 'ATTENDANCE_CONFLICT', 'Esse aluno já tem presença registrada nessa turma nessa data.');
+    }
+    throw e;
+  }
+  if (!rows.length) throw svcError(404, 'NOT_FOUND', 'Presença não encontrada neste dojô');
+  const r = rows[0];
+  return {
+    id: r.id,
+    class_id: r.class_id,
+    student_id: r.student_id,
+    date: r.date,
+    present: r.present === true,
+    method: r.method || null,
+  };
+}
+
+// #1491 — excluir UMA presença (inclui as que vieram do check-in por QR).
+async function deleteAttendanceRecord(dojoId, attendanceId) {
+  if (!UUID_RE.test(String(attendanceId || ''))) throw svcError(404, 'NOT_FOUND', 'Presença não encontrada neste dojô');
+  const { rows } = await db.query(
+    `DELETE FROM karate_dojo_attendance
+      WHERE id = $1 AND dojo_id = $2
+      RETURNING id`,
+    [attendanceId, dojoId]
+  );
+  if (!rows.length) throw svcError(404, 'NOT_FOUND', 'Presença não encontrada neste dojô');
+  return { deleted: true, id: attendanceId };
 }
 
 // ── Resumo de presença por aluno (alimenta critérios de exame — F5) ──
@@ -588,7 +719,7 @@ async function getAttendanceSummary(dojoId, studentId) {
   );
 
   const recent = await db.query(
-    `SELECT to_char(a.date, 'YYYY-MM-DD') AS date, c.name AS class_name, a.present, a.method
+    `SELECT a.id, a.class_id, to_char(a.date, 'YYYY-MM-DD') AS date, c.name AS class_name, a.present, a.method
        FROM karate_dojo_attendance a
        JOIN karate_dojo_classes c ON c.id = a.class_id
       WHERE a.dojo_id = $1 AND a.student_id = $2
@@ -609,6 +740,8 @@ async function getAttendanceSummary(dojoId, studentId) {
       last_present_date: r.last_present_date || null,
     })),
     recent: recent.rows.map((r) => ({
+      id: r.id || null,
+      class_id: r.class_id || null,
       date: r.date,
       class_name: r.class_name,
       present: r.present === true,
@@ -873,6 +1006,9 @@ module.exports = {
   // presença
   getAttendance,
   putAttendance,
+  deleteAttendanceDay,
+  updateAttendanceRecord,
+  deleteAttendanceRecord,
   getAttendanceSummary,
   // QR / settings
   getSettings,
