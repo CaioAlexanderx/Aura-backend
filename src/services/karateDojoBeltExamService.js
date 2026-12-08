@@ -118,12 +118,50 @@ const EXAM_STATUS = ['draft', 'completed', 'cancelled'];
 // aprovação: reprovado também pode ter os três marcados (é onde mais
 // importa — explica O QUE faltou).
 // ============================================================
-const QUESITO_VALUES = Object.freeze(['circulo', 'triangulo', 'quadrado']);
+// ── 493 (#1492, 08/12/2026): ESCALA OFICIAL da folha de exame ──────────
+// Substitui a escala 〇 △ □ acima. Da maior para a menor:
+//   'circulo_duplo'   ◎  Ótimo
+//   'circulo'         〇 Bom
+//   'triangulo_plus'  △° Regular +   (pedido do Caio; nome a confirmar com a Sensei)
+//   'triangulo'       △  Regular
+//   'triangulo_traco' △— Insuficiente
+//   'xis'             ⊗  Reprovado
+// Regra da folha: APROVA a combinação que NÃO tenha ⊗ nem △—. Isso vira
+// só uma SUGESTÃO (suggestResult) — o `result` continua decisão explícita
+// do sensei, que pode confirmar ou trocar.
+const QUESITO_VALUES = Object.freeze([
+  'circulo_duplo',
+  'circulo',
+  'triangulo_plus',
+  'triangulo',
+  'triangulo_traco',
+  'xis',
+]);
 const QUESITO_FIELDS = Object.freeze(['kihon', 'kata', 'kumite']);
 
-// Maior = melhor. círculo(3) > triângulo(2) > quadrado(1). Ausente (null)
-// NÃO tem rank — é desconhecido, nunca "pior que quadrado".
-const QUESITO_RANK = Object.freeze({ circulo: 3, triangulo: 2, quadrado: 1 });
+// Maior = melhor. Ausente (null) NÃO tem rank — é desconhecido.
+const QUESITO_RANK = Object.freeze({
+  circulo_duplo: 6,
+  circulo: 5,
+  triangulo_plus: 4,
+  triangulo: 3,
+  triangulo_traco: 2,
+  xis: 1,
+});
+
+// Notas que reprovam pela regra da folha oficial.
+const QUESITO_FAILING = Object.freeze(['triangulo_traco', 'xis']);
+
+// Sugestão de resultado a partir dos três quesitos:
+//   qualquer ⊗ ou △—            → 'failed'
+//   os três preenchidos, sem eles → 'approved'
+//   faltou nota                   → null (o sensei decide)
+function suggestResult(q) {
+  const vals = QUESITO_FIELDS.map((f) => normalizeQuesito(q && q[f]));
+  if (vals.some((v) => v && QUESITO_FAILING.indexOf(v) !== -1)) return 'failed';
+  if (vals.every((v) => v && QUESITO_VALUES.indexOf(v) !== -1)) return 'approved';
+  return null;
+}
 
 function normalizeQuesito(v) {
   if (v == null) return null;
@@ -247,10 +285,30 @@ async function resultCols() {
   return out;
 }
 
+// 493: karate_dojo_belt_exams.location. Mesma mecânica: só cacheia o "sim".
+let _examHasLocation = false;
+async function examHasLocation() {
+  if (_examHasLocation) return true;
+  try {
+    const { rows } = await db.query(
+      `-- f81:probe-exam-cols
+       SELECT column_name
+         FROM information_schema.columns
+        WHERE table_name = 'karate_dojo_belt_exams'
+          AND column_name = 'location'`
+    );
+    _examHasLocation = Boolean(rows && rows.length);
+  } catch (e) {
+    console.warn('[karateDojoBeltExam] probe de colunas do exame falhou:', e && e.message);
+  }
+  return _examHasLocation;
+}
+
 // Exposto só para o teste poder reencenar um banco sem as migrations.
 function __resetColumnCache() {
   _beltHistoryColsCache = null;
   _resultColsCache = null;
+  _examHasLocation = false;
 }
 
 // ============================================================
@@ -326,10 +384,11 @@ function beltView(level, kyu, dan) {
 
 async function loadExam(dojoId, examId) {
   if (!isUuid(examId)) return null;
+  const loc = (await examHasLocation()) ? 'location' : 'NULL::text AS location';
   const { rows } = await db.query(
     `-- f81:load-exam
      SELECT id, dojo_id, federation_id, exam_date::text AS exam_date, title,
-            examiner_name, notes, status, created_by, created_by_name,
+            examiner_name, ${loc}, notes, status, created_by, created_by_name,
             created_at, updated_at
        FROM karate_dojo_belt_exams
       WHERE id = $1 AND dojo_id = $2
@@ -349,6 +408,7 @@ function publicExam(row, extra) {
       exam_date: row.exam_date || null,
       title: row.title || null,
       examiner_name: row.examiner_name || null,
+      location: row.location || null,
       notes: row.notes || null,
       status: row.status,
       created_by_name: row.created_by_name || null,
@@ -371,62 +431,64 @@ async function createExam({ dojoId, federationId, body, createdBy, createdByName
   const title = trimOrNull(b.title);
   const examiner = trimOrNull(b.examiner_name);
   const notes = trimOrNull(b.notes);
+  const location = trimOrNull(b.location);
 
   if (errors.length) throw serviceError(422, 'VALIDATION_ERROR', errors[0], { errors });
 
+  const hasLoc = await examHasLocation();
+  const vals = [
+    dojoId,
+    federationId || null,
+    examDate.slice(0, 10),
+    title,
+    examiner,
+    notes,
+    createdBy || null,
+    createdByName || null,
+  ];
+  if (hasLoc) vals.push(location);
   const { rows } = await db.query(
     `-- f81:insert-exam
      INSERT INTO karate_dojo_belt_exams
-       (dojo_id, federation_id, exam_date, title, examiner_name, notes, status, created_by, created_by_name)
-     VALUES ($1, $2, $3::date, $4, $5, $6, 'draft', $7, $8)
+       (dojo_id, federation_id, exam_date, title, examiner_name, notes, status, created_by, created_by_name${hasLoc ? ', location' : ''})
+     VALUES ($1, $2, $3::date, $4, $5, $6, 'draft', $7, $8${hasLoc ? ', $9' : ''})
      RETURNING id, dojo_id, federation_id, exam_date::text AS exam_date, title,
-               examiner_name, notes, status, created_by_name, created_at, updated_at`,
-    [
-      dojoId,
-      federationId || null,
-      examDate.slice(0, 10),
-      title,
-      examiner,
-      notes,
-      createdBy || null,
-      createdByName || null,
-    ]
+               examiner_name, ${hasLoc ? 'location' : 'NULL::text AS location'}, notes, status,
+               created_by_name, created_at, updated_at`,
+    vals
   );
   return publicExam(rows[0], { results_count: 0, approved_count: 0 });
 }
 
-// ── updateExam — só enquanto NÃO concluído ──────────────────
-// Depois de concluído o exame descreve um fato que já aconteceu; editar
-// data/examinador aí em cima mudaria a data de graduação já gravada em
-// karate_belt_history sem tocar nela. 409, nunca 422: não é o corpo que
-// está errado, é o ESTADO.
+// ── updateExam — editável em QUALQUER estado (diretriz do Caio) ─────────
+// Até 08/12/2026 só rascunho era editável. Agora o exame concluído também
+// é: corrigir data, título, examinador ou local de um fato que já
+// aconteceu é exatamente o que a Sensei precisa (#1484). Para a data não
+// divergir do que já foi gravado, mudar exam_date de um exame concluído
+// leva junto o graduated_at das graduações que ESTE exame criou na
+// federação (source='exam_dojo', ligadas por belt_history_id).
 async function updateExam({ dojoId, examId, body }) {
   const exam = await loadExam(dojoId, examId);
   if (!exam) throw serviceError(404, 'EXAME_NAO_ENCONTRADO', 'Exame não encontrado neste dojô');
-  if (exam.status !== 'draft') {
-    throw serviceError(
-      409,
-      'EXAME_NAO_EDITAVEL',
-      exam.status === 'completed'
-        ? 'Este exame já foi concluído e não pode mais ser editado'
-        : 'Este exame foi cancelado e não pode mais ser editado'
-    );
-  }
 
   const b = body || {};
   const sets = [];
   const vals = [];
   const errors = [];
+  let newDate = null;
 
   if (b.exam_date !== undefined) {
     const v = trimOrNull(b.exam_date);
     if (!v || !isValidDateStr(v.slice(0, 10))) errors.push('exam_date inválida (use YYYY-MM-DD)');
     else {
-      vals.push(v.slice(0, 10));
+      newDate = v.slice(0, 10);
+      vals.push(newDate);
       sets.push(`exam_date = $${vals.length}::date`);
     }
   }
-  for (const col of ['title', 'examiner_name', 'notes']) {
+  const editable = ['title', 'examiner_name', 'notes'];
+  if (await examHasLocation()) editable.push('location');
+  for (const col of editable) {
     if (b[col] === undefined) continue;
     vals.push(trimOrNull(b[col]));
     sets.push(`${col} = $${vals.length}`);
@@ -442,6 +504,23 @@ async function updateExam({ dojoId, examId, body }) {
       WHERE id = $${vals.length - 1} AND dojo_id = $${vals.length}`,
     vals
   );
+
+  if (newDate && exam.status === 'completed' && newDate !== exam.exam_date) {
+    try {
+      await db.query(
+        `-- f81:update-exam-history-date
+         UPDATE karate_belt_history h
+            SET graduated_at = $1::date
+           FROM karate_dojo_belt_exam_results r
+          WHERE r.exam_id = $2 AND r.dojo_id = $3
+            AND r.belt_history_id = h.id`,
+        [newDate, examId, dojoId]
+      );
+    } catch (e) {
+      // Histórico da federação é acessório aqui: a data do exame já mudou.
+      console.error('[karateDojoBeltExam] não consegui mover graduated_at do histórico:', e && e.code, e && e.message);
+    }
+  }
   return getExam({ dojoId, examId });
 }
 
@@ -456,7 +535,7 @@ async function cancelExam({ dojoId, examId }) {
     throw serviceError(
       409,
       'EXAME_CONCLUIDO',
-      'Exame já concluído: as graduações foram registradas e o histórico de faixas é imutável. Cancelar aqui não desfaz graduação.'
+      'Exame já concluído: cancelar não desfaz graduação. Para desfazer, exclua o exame (as faixas voltam para a anterior).'
     );
   }
   await db.query(
@@ -471,6 +550,7 @@ async function cancelExam({ dojoId, examId }) {
 // ── listExams ──────────────────────────────────────────────
 async function listExams(dojoId, params) {
   const p = params || {};
+  const loc = (await examHasLocation()) ? 'e.location' : 'NULL::text AS location';
   const status = EXAM_STATUS.includes(p.status) ? p.status : null;
   const page = Math.max(parseInt(p.page, 10) || 1, 1);
   const pageSize = Math.min(Math.max(parseInt(p.pageSize, 10) || 50, 1), MAX_LIST_PAGE);
@@ -486,11 +566,13 @@ async function listExams(dojoId, params) {
   const { rows } = await db.query(
     `-- f81:list-exams
      SELECT e.id, e.dojo_id, e.federation_id, e.exam_date::text AS exam_date, e.title,
-            e.examiner_name, e.notes, e.status, e.created_by_name, e.created_at, e.updated_at,
+            e.examiner_name, ${loc}, e.notes, e.status, e.created_by_name, e.created_at, e.updated_at,
             (SELECT count(*) FROM karate_dojo_belt_exam_results r WHERE r.exam_id = e.id)::int
               AS results_count,
             (SELECT count(*) FROM karate_dojo_belt_exam_results r
-              WHERE r.exam_id = e.id AND r.result = 'approved')::int AS approved_count
+              WHERE r.exam_id = e.id AND r.result = 'approved')::int AS approved_count,
+            (SELECT count(*) FROM karate_dojo_belt_exam_results r
+              WHERE r.exam_id = e.id AND r.result = 'failed')::int AS failed_count
        FROM karate_dojo_belt_exams e
       WHERE ${where}
       ORDER BY e.exam_date DESC, e.created_at DESC
@@ -503,6 +585,7 @@ async function listExams(dojoId, params) {
       publicExam(r, {
         results_count: Number(r.results_count) || 0,
         approved_count: Number(r.approved_count) || 0,
+        failed_count: Number(r.failed_count) || 0,
       })
     ),
     page,
@@ -564,6 +647,8 @@ async function getExam({ dojoId, examId }) {
       kata: r.kata || null,
       kumite: r.kumite || null,
     },
+    // #1492: o que a regra da folha oficial sugere (o sensei decide).
+    suggested_result: suggestResult(r),
     certificate: {
       requested: r.certificate_requested === true,
       order_id: r.certificate_order_id || null,
@@ -672,6 +757,59 @@ function fallbackTarget(from) {
   return { level: 'branca', kyu: scale.kyuFromColor('branca', scale.BELT_SCHEMA_FPKT), label: 'Branca' };
 }
 
+// A faixa de partida gravada numa linha de resultado (null = desconhecida).
+function previousFrom(row) {
+  if (!row || !row.from_belt_level) return null;
+  const level = scale.normalizeBeltLevel(row.from_belt_level);
+  if (!level) return null;
+  const kyu = row.from_belt_kyu != null ? Number(row.from_belt_kyu) : null;
+  const dan = row.from_belt_dan != null ? Number(row.from_belt_dan) : null;
+  return { source: 'exam_row', level, kyu, dan, rank: ladderRank(level, kyu, dan) };
+}
+
+function rowToLabel(row) {
+  return row.to_belt_name || scale.beltLabel(row.to_belt_level, { kyu: row.to_belt_kyu });
+}
+
+// ── Desfazer uma graduação deste exame (correção ou exclusão) ───────────
+// A faixa do aluno só volta se AINDA for a que este exame deu: se ele já
+// subiu de novo depois (outro exame, edição na ficha), não se mexe — e a
+// resposta diz o motivo.
+async function revertStudentBelt(q, dojoId, studentId, row) {
+  const toLabel = rowToLabel(row);
+  const from = previousFrom(row);
+  if (!from) return { reverted: false, reason: 'FAIXA_ANTERIOR_DESCONHECIDA' };
+  const fromLabel = scale.beltLabel(from.level, { kyu: from.kyu, dan: from.dan });
+  const r = await q.query(
+    `-- f81:revert-student-belt
+     UPDATE karate_dojo_students
+        SET belt_label = $1, belt_order = $2, updated_at = now()
+      WHERE id = $3 AND dojo_id = $4 AND belt_label = $5`,
+    [fromLabel, scale.beltDisplayRank(from.level, { kyu: from.kyu, dan: from.dan }), studentId, dojoId, toLabel]
+  );
+  return r && r.rowCount ? { reverted: true, belt_label: fromLabel } : { reverted: false, reason: 'FAIXA_JA_MUDOU' };
+}
+
+// Solta a graduação que ESTE exame espelhou na federação. Só apaga linha de
+// karate_belt_history com source='exam_dojo' (nunca import/banca); sem a
+// coluna source (262 pendente) só desliga o vínculo.
+async function dropExamHistory(q, row, cols, resCols) {
+  const sets = ['belt_history_id = NULL'];
+  if (resCols && resCols.certificate_requested) sets.push('certificate_requested = false', 'certificate_order_id = NULL');
+  await q.query(
+    `-- f81:unlink-result-history
+     UPDATE karate_dojo_belt_exam_results SET ${sets.join(', ')} WHERE id = $1`,
+    [row.id]
+  );
+  if (!row.belt_history_id || !cols || !cols.source) return false;
+  const del = await q.query(
+    `-- f81:delete-exam-history
+     DELETE FROM karate_belt_history WHERE id = $1 AND source = 'exam_dojo'`,
+    [row.belt_history_id]
+  );
+  return Boolean(del && del.rowCount);
+}
+
 // ============================================================
 // Planejamento do lançamento — VALIDAÇÃO PURA, antes do BEGIN
 //
@@ -761,7 +899,7 @@ async function planResults({ dojoId, federationId, examId, items }) {
       errors.push({
         student_id: sid,
         code: 'QUESITO_INVALIDO',
-        message: `${quesitoInvalidField}: use 'circulo', 'triangulo' ou 'quadrado' (ou omita — quesito é opcional)`,
+        message: `${quesitoInvalidField}: use ${QUESITO_VALUES.map((v) => `'${v}'`).join(', ')} (ou omita — quesito é opcional)`,
       });
       continue;
     }
@@ -857,6 +995,28 @@ async function planResults({ dojoId, federationId, examId, items }) {
     for (const r of rows || []) studentsById.set(r.id, r);
   }
 
+  // Relançar/corrigir um aluno que JÁ tem resultado neste exame (exame
+  // concluído agora é editável — #1484). A faixa "de onde ele partiu" é a
+  // que ficou gravada na linha, NUNCA a atual: a atual já é a que este
+  // mesmo exame deu, e compará-las recusaria toda correção como
+  // FAIXA_NAO_SUPERIOR.
+  const previousByStudent = new Map();
+  if (ids.length) {
+    try {
+      const { rows } = await db.query(
+        `-- f81:previous-results
+         SELECT id, student_id, result, from_belt_level, from_belt_kyu, from_belt_dan,
+                to_belt_level, to_belt_kyu, to_belt_name, belt_history_id
+           FROM karate_dojo_belt_exam_results
+          WHERE exam_id = $1 AND dojo_id = $2 AND student_id = ANY($3::uuid[])`,
+        [examId, dojoId, ids]
+      );
+      for (const r of rows || []) previousByStudent.set(r.student_id, r);
+    } catch (e) {
+      if (e && e.code !== '42P01' && e.code !== '42703') throw e;
+    }
+  }
+
   const plan = [];
   for (const entry of parsed) {
     const student = studentsById.get(entry.student_id);
@@ -869,7 +1029,8 @@ async function planResults({ dojoId, federationId, examId, items }) {
       continue;
     }
 
-    const from = await resolveCurrentBelt(student, federationId);
+    const previous = previousByStudent.get(entry.student_id) || null;
+    const from = previous ? previousFrom(previous) : await resolveCurrentBelt(student, federationId);
 
     if (entry.result === 'approved' && from && entry.to.rank != null && entry.to.rank <= from.rank) {
       errors.push({
@@ -882,7 +1043,7 @@ async function planResults({ dojoId, federationId, examId, items }) {
       continue;
     }
 
-    plan.push(Object.assign({}, entry, { student, from }));
+    plan.push(Object.assign({}, entry, { student, from, previous }));
   }
 
   return { exam, plan, errors };
@@ -904,6 +1065,24 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
       // Aprovado: o destino é a graduação. Reprovado: é a faixa pretendida
       // (informada ou deduzida) — nunca preta, nunca nula.
       const to = entry.to || fallbackTarget(from);
+
+      // Correção de quem já estava APROVADO neste exame: se agora reprovou
+      // ou mudou de faixa de destino, a graduação antiga sai ANTES do
+      // UPSERT (os CHECKs failed_has_no_history / cert_only_approved
+      // recusariam a linha com o vínculo antigo pendurado).
+      const prev = entry.previous;
+      let reverted = null;
+      if (prev && prev.result === 'approved') {
+        const prevKyu = prev.to_belt_kyu != null ? Number(prev.to_belt_kyu) : null;
+        const sameTarget =
+          isApproved &&
+          scale.normalizeBeltLevel(prev.to_belt_level) === to.level &&
+          prevKyu === (to.kyu != null ? to.kyu : null);
+        if (!sameTarget) {
+          await dropExamHistory(client, prev, cols, resCols);
+          if (!isApproved) reverted = await revertStudentBelt(client, dojoId, entry.student_id, prev);
+        }
+      }
 
       // 1) O RESULTADO. UNIQUE (exam_id, student_id) da 264 é a 1ª trava de
       //    idempotência: relançar faz UPDATE da mesma linha.
@@ -985,6 +1164,8 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
         belt_history: null, // 'created' | 'reused' | null
         belt_history_skipped_reason: null,
         student_belt_updated: false,
+        // Correção aprovado → reprovado: a faixa voltou? (null = não se aplica)
+        student_belt_reverted: reverted,
         // F10: eco do que foi REALMENTE gravado — se a 272 ainda não rodou
         // (colunas ausentes), a resposta é null: nunca finge que persistiu
         // um valor que na verdade não foi escrito no banco.
@@ -1334,8 +1515,153 @@ function beltLadder() {
   };
 }
 
+// ============================================================
+// Excluir — resultado de UM aluno, ou o exame inteiro (#1484)
+//
+// Diretriz do Caio: todo dado editável e deletável. Mesmo padrão do #1207:
+// histórico não BLOQUEIA a exclusão do exame; pede confirmação listando o
+// que vai junto (409 HAS_HISTORY + impact) e só apaga com confirm=true.
+// Graduação desfeita: a faixa do aluno volta para a de partida (se ainda
+// for a que o exame deu) e a linha espelhada na federação com
+// source='exam_dojo' sai junto.
+// ============================================================
+async function loadExamResultRows(q, dojoId, examId, resultId) {
+  const vals = [examId, dojoId];
+  let extra = '';
+  if (resultId) {
+    vals.push(resultId);
+    extra = ' AND r.id = $3';
+  }
+  const { rows } = await q.query(
+    `-- f81:load-results-for-delete
+     SELECT r.id, r.student_id, r.result, r.from_belt_level, r.from_belt_kyu, r.from_belt_dan,
+            r.to_belt_level, r.to_belt_kyu, r.to_belt_name, r.belt_history_id,
+            s.full_name AS student_name
+       FROM karate_dojo_belt_exam_results r
+       LEFT JOIN karate_dojo_students s ON s.id = r.student_id
+      WHERE r.exam_id = $1 AND r.dojo_id = $2${extra}
+      ORDER BY s.full_name ASC NULLS LAST`,
+    vals
+  );
+  return rows || [];
+}
+
+function impactOf(rows) {
+  return {
+    results: rows.length,
+    approved: rows.filter((r) => r.result === 'approved').length,
+    students: rows.map((r) => {
+      const from = previousFrom(r);
+      return {
+        student_id: r.student_id,
+        name: r.student_name || null,
+        result: r.result,
+        to_belt: rowToLabel(r),
+        // Para quem foi aprovado: a faixa para onde ele VOLTA.
+        reverts_to:
+          r.result === 'approved' && from ? scale.beltLabel(from.level, { kyu: from.kyu, dan: from.dan }) : null,
+      };
+    }),
+  };
+}
+
+async function undoRows(client, dojoId, rows) {
+  const cols = await beltHistoryCols();
+  const resCols = await resultCols();
+  const out = [];
+  for (const r of rows) {
+    if (r.result !== 'approved') {
+      out.push({ student_id: r.student_id, reverted: null, history_deleted: false });
+      continue;
+    }
+    const historyDeleted = await dropExamHistory(client, r, cols, resCols);
+    const rev = await revertStudentBelt(client, dojoId, r.student_id, r);
+    out.push({ student_id: r.student_id, reverted: rev, history_deleted: historyDeleted });
+  }
+  return out;
+}
+
+async function deleteResult({ dojoId, examId, resultId }) {
+  if (!isUuid(resultId)) throw serviceError(404, 'RESULTADO_NAO_ENCONTRADO', 'Resultado não encontrado neste exame');
+  const exam = await loadExam(dojoId, examId);
+  if (!exam) throw serviceError(404, 'EXAME_NAO_ENCONTRADO', 'Exame não encontrado neste dojô');
+
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const rows = await loadExamResultRows(client, dojoId, examId, resultId);
+    if (!rows.length) throw serviceError(404, 'RESULTADO_NAO_ENCONTRADO', 'Resultado não encontrado neste exame');
+    const undone = await undoRows(client, dojoId, rows);
+    await client.query(
+      `-- f81:delete-result
+       DELETE FROM karate_dojo_belt_exam_results WHERE id = $1 AND dojo_id = $2`,
+      [resultId, dojoId]
+    );
+    await client.query('COMMIT');
+    return { deleted: true, result_id: resultId, student: undone[0] };
+  } catch (e) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (_) {
+      /* conexão perdida */
+    }
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function deleteExam({ dojoId, examId, confirm }) {
+  const exam = await loadExam(dojoId, examId);
+  if (!exam) throw serviceError(404, 'EXAME_NAO_ENCONTRADO', 'Exame não encontrado neste dojô');
+
+  const preview = await loadExamResultRows(db, dojoId, examId);
+  if (preview.length && !confirm) {
+    throw serviceError(
+      409,
+      'HAS_HISTORY',
+      `Este exame tem ${preview.length} resultado(s). Confirme para excluir junto.`,
+      { impact: impactOf(preview) }
+    );
+  }
+
+  const client = await db.connect();
+  let undone = [];
+  try {
+    await client.query('BEGIN');
+    const rows = await loadExamResultRows(client, dojoId, examId);
+    undone = await undoRows(client, dojoId, rows);
+    await client.query(
+      `-- f81:delete-exam
+       DELETE FROM karate_dojo_belt_exams WHERE id = $1 AND dojo_id = $2`,
+      [examId, dojoId]
+    );
+    await client.query('COMMIT');
+  } catch (e) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (_) {
+      /* conexão perdida */
+    }
+    throw e;
+  } finally {
+    client.release();
+  }
+  return {
+    deleted: true,
+    exam_id: examId,
+    results_deleted: undone.length,
+    belts_reverted: undone.filter((u) => u.reverted && u.reverted.reverted).length,
+    students: undone,
+  };
+}
+
 module.exports = {
   MAX_RESULTS,
+  deleteResult,
+  deleteExam,
+  suggestResult,
+  QUESITO_FAILING,
   createExam,
   updateExam,
   cancelExam,

@@ -130,7 +130,22 @@ function baseState() {
     attachmentCount: 0,
     attachmentRows: [],
     // gravações observadas
-    calls: { beltHistoryInserts: [], studentBeltUpdates: [], upserts: [], attachmentInserts: [] },
+    calls: {
+      beltHistoryInserts: [],
+      studentBeltUpdates: [],
+      upserts: [],
+      attachmentInserts: [],
+      reverts: [],
+      historyDeletes: [],
+      unlinks: [],
+      deletes: [],
+      examUpdates: [],
+      historyDateUpdates: [],
+    },
+    // #1484: linhas de resultado JÁ gravadas neste exame (correção/exclusão)
+    previousResults: [],
+    // linhas que o UPDATE de reversão de faixa "acerta" (rowCount)
+    revertRowCount: 1,
   };
 }
 
@@ -189,6 +204,18 @@ function poolQuery(sql, params) {
       const r = state.currentBelt[p[0]];
       return Promise.resolve({ rows: r ? [r] : [] });
     }
+    case 'previous-results': {
+      const ids = p[2] || [];
+      return Promise.resolve({ rows: state.previousResults.filter((r) => ids.includes(r.student_id)) });
+    }
+    case 'load-results-for-delete':
+      return Promise.resolve({ rows: p[2] ? state.previousResults.filter((r) => r.id === p[2]) : state.previousResults });
+    case 'update-exam':
+      state.calls.examUpdates.push({ sql, params: p });
+      return Promise.resolve({ rows: [], rowCount: 1 });
+    case 'update-exam-history-date':
+      state.calls.historyDateUpdates.push(p);
+      return Promise.resolve({ rows: [], rowCount: 1 });
     case 'count-attachments':
       return Promise.resolve({ rows: [{ n: state.attachmentCount }] });
     case 'list-attachments':
@@ -235,6 +262,21 @@ function makeClient() {
         return Promise.resolve({ rows: [] });
       case 'belt-history-twin':
         return Promise.resolve({ rows: state.twinHistoryId ? [{ id: state.twinHistoryId }] : [] });
+      case 'load-results-for-delete':
+        return Promise.resolve({ rows: p[2] ? state.previousResults.filter((r) => r.id === p[2]) : state.previousResults });
+      case 'revert-student-belt':
+        state.calls.reverts.push(p);
+        return Promise.resolve({ rows: [], rowCount: state.revertRowCount });
+      case 'unlink-result-history':
+        state.calls.unlinks.push({ sql: s, params: p });
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      case 'delete-exam-history':
+        state.calls.historyDeletes.push(p);
+        return Promise.resolve({ rows: [], rowCount: 1 });
+      case 'delete-result':
+      case 'delete-exam':
+        state.calls.deletes.push({ tag: tagOf(s), params: p });
+        return Promise.resolve({ rows: [], rowCount: 1 });
       case 'insert-belt-history':
         seq += 1;
         state.calls.beltHistoryInserts.push({ sql: s, params: p });
@@ -769,15 +811,27 @@ describe('F8.1 — ciclo do exame', () => {
     expect(res.body.code).toBe('VALIDATION_ERROR');
   });
 
-  test('editar exame CONCLUÍDO é 409 (estado, não corpo)', async () => {
+  test('#1484: exame CONCLUÍDO também é editável; mudar a data leva junto o graduated_at da federação', async () => {
     state.exam.status = 'completed';
     const res = await request(buildApp())
       .patch(`/federation/${FED_ID}/dojo/graduation-exams/${EXAM_ID}`)
       .set('Authorization', 'Bearer ' + tokenA)
-      .send({ title: 'tentando editar' });
+      .send({ title: 'corrigido', exam_date: '2026-07-20' });
 
-    expect(res.status).toBe(409);
-    expect(res.body.code).toBe('EXAME_NAO_EDITAVEL');
+    expect(res.status).toBe(200);
+    expect(state.calls.examUpdates).toHaveLength(1);
+    expect(state.calls.examUpdates[0].params).toContain('corrigido');
+    expect(state.calls.historyDateUpdates).toEqual([['2026-07-20', EXAM_ID, DOJO_ID]]);
+  });
+
+  test('#1484: editar só o título de exame concluído NÃO mexe no histórico da federação', async () => {
+    state.exam.status = 'completed';
+    const res = await request(buildApp())
+      .patch(`/federation/${FED_ID}/dojo/graduation-exams/${EXAM_ID}`)
+      .set('Authorization', 'Bearer ' + tokenA)
+      .send({ title: 'só o título' });
+    expect(res.status).toBe(200);
+    expect(state.calls.historyDateUpdates).toHaveLength(0);
   });
 
   test('exame CANCELADO não aceita lançamento de resultado', async () => {
@@ -847,20 +901,20 @@ describe('F10 — quesitos (kihon/kata/kumite), círculo > triângulo > quadrado
         student_id: STUDENT_FED,
         result: 'approved',
         to_belt_level: 'azul_claro',
-        kihon: 'circulo',
-        kata: 'triangulo',
-        kumite: 'quadrado',
+        kihon: 'circulo_duplo',
+        kata: 'triangulo_plus',
+        kumite: 'circulo',
       },
     ]);
 
     expect(res.status).toBe(200);
     const up = state.calls.upserts[0];
+    expect(up.params).toContain('circulo_duplo');
+    expect(up.params).toContain('triangulo_plus');
     expect(up.params).toContain('circulo');
-    expect(up.params).toContain('triangulo');
-    expect(up.params).toContain('quadrado');
     // Nunca o símbolo Unicode gravado como valor.
-    expect(up.sql).not.toMatch(/[〇△□]/);
-    expect(res.body.results[0].quesitos).toEqual({ kihon: 'circulo', kata: 'triangulo', kumite: 'quadrado' });
+    expect(up.sql).not.toMatch(/[〇△□◎⊗]/);
+    expect(res.body.results[0].quesitos).toEqual({ kihon: 'circulo_duplo', kata: 'triangulo_plus', kumite: 'circulo' });
   });
 
   test('os três quesitos são OPCIONAIS — omitir não bloqueia e a resposta traz null (dado faltante é neutro)', async () => {
@@ -889,15 +943,15 @@ describe('F10 — quesitos (kihon/kata/kumite), círculo > triângulo > quadrado
         student_id: STUDENT_FED,
         result: 'failed',
         to_belt_level: 'azul_claro',
-        kihon: 'quadrado',
-        kata: 'quadrado',
-        kumite: 'quadrado',
+        kihon: 'triangulo_traco',
+        kata: 'xis',
+        kumite: 'circulo',
       },
     ]);
 
     expect(res.status).toBe(200);
     expect(res.body.results[0].result).toBe('failed');
-    expect(res.body.results[0].quesitos).toEqual({ kihon: 'quadrado', kata: 'quadrado', kumite: 'quadrado' });
+    expect(res.body.results[0].quesitos).toEqual({ kihon: 'triangulo_traco', kata: 'xis', kumite: 'circulo' });
   });
 
   test('sem as colunas da 272, os quesitos saem degradados: schema_degraded, UPSERT sem kihon, resposta com null (nunca finge que gravou)', async () => {
@@ -913,9 +967,29 @@ describe('F10 — quesitos (kihon/kata/kumite), círculo > triângulo > quadrado
     expect(res.body.results[0].quesitos).toEqual({ kihon: null, kata: null, kumite: null });
   });
 
-  test('QUESITO_RANK: círculo > triângulo > quadrado — fonte única, nunca um mapa reinventado', () => {
-    expect(svc.QUESITO_RANK.circulo).toBeGreaterThan(svc.QUESITO_RANK.triangulo);
-    expect(svc.QUESITO_RANK.triangulo).toBeGreaterThan(svc.QUESITO_RANK.quadrado);
+  test('#1492 QUESITO_RANK segue a folha oficial: ◎ > 〇 > △° > △ > △— > ⊗', () => {
+    const order = ['circulo_duplo', 'circulo', 'triangulo_plus', 'triangulo', 'triangulo_traco', 'xis'];
+    expect(svc.QUESITO_VALUES).toEqual(order);
+    for (let i = 1; i < order.length; i++) {
+      expect(svc.QUESITO_RANK[order[i - 1]]).toBeGreaterThan(svc.QUESITO_RANK[order[i]]);
+    }
+  });
+
+  test('#1492 escala antiga (quadrado) não é mais aceita', async () => {
+    const res = await postResults([
+      { student_id: STUDENT_FED, result: 'approved', to_belt_level: 'azul_claro', kumite: 'quadrado' },
+    ]);
+    expect(res.status).toBe(422);
+    expect(res.body.errors[0].code).toBe('QUESITO_INVALIDO');
+  });
+
+  test('#1492 suggestResult: ⊗ ou △— reprova (um só basta); três notas sem eles aprova; faltando nota, sem sugestão', () => {
+    expect(svc.suggestResult({ kihon: 'xis', kata: 'triangulo', kumite: 'circulo' })).toBe('failed');
+    expect(svc.suggestResult({ kihon: 'triangulo_traco', kata: 'circulo', kumite: 'circulo' })).toBe('failed');
+    expect(svc.suggestResult({ kihon: 'triangulo_traco', kata: null, kumite: null })).toBe('failed');
+    expect(svc.suggestResult({ kihon: 'triangulo', kata: 'triangulo_plus', kumite: 'circulo_duplo' })).toBe('approved');
+    expect(svc.suggestResult({ kihon: 'circulo', kata: null, kumite: 'circulo' })).toBeNull();
+    expect(svc.suggestResult({})).toBeNull();
   });
 
   test('normalizeQuesito: aceita maiúsculas/espaços; string vazia e null viram null', () => {
@@ -923,5 +997,141 @@ describe('F10 — quesitos (kihon/kata/kumite), círculo > triângulo > quadrado
     expect(svc.normalizeQuesito('')).toBeNull();
     expect(svc.normalizeQuesito(null)).toBeNull();
     expect(svc.normalizeQuesito(undefined)).toBeNull();
+  });
+});
+
+// ============================================================
+// #1484 — corrigir e excluir exame já concluído (diretriz: tudo editável
+// e deletável). A faixa volta para a de partida; a graduação espelhada na
+// federação (source='exam_dojo') sai junto.
+// ============================================================
+const RESULT_ID = '88888888-8888-4888-8888-888888888888';
+
+function approvedRow(extra) {
+  return Object.assign(
+    {
+      id: RESULT_ID,
+      student_id: STUDENT_FED,
+      student_name: 'Aluna Federada',
+      result: 'approved',
+      from_belt_level: 'verde',
+      from_belt_kyu: 7,
+      from_belt_dan: null,
+      to_belt_level: 'azul_claro',
+      to_belt_kyu: 6,
+      to_belt_name: 'Azul Claro',
+      belt_history_id: 'history-old',
+    },
+    extra || {}
+  );
+}
+
+describe('#1484 — corrigir resultado de exame concluído', () => {
+  test('aprovado → reprovado: desfaz a graduação (faixa volta, histórico exam_dojo sai) ANTES do upsert', async () => {
+    state.exam.status = 'completed';
+    state.students[STUDENT_FED].belt_label = 'Azul Claro';
+    state.previousResults = [approvedRow()];
+
+    const res = await postResults([{ student_id: STUDENT_FED, result: 'failed', to_belt_level: 'azul_claro' }]);
+
+    expect(res.status).toBe(200);
+    expect(state.calls.unlinks).toHaveLength(1);
+    expect(state.calls.historyDeletes).toEqual([['history-old']]);
+    expect(state.calls.reverts).toHaveLength(1);
+    expect(state.calls.reverts[0].slice(0, 1)).toEqual(['Verde']);
+    expect(state.calls.reverts[0][4]).toBe('Azul Claro');
+    expect(state.calls.studentBeltUpdates).toHaveLength(0);
+    expect(res.body.results[0].student_belt_reverted).toEqual({ reverted: true, belt_label: 'Verde' });
+  });
+
+  test('relançar aprovado para a MESMA faixa usa a faixa de partida gravada (não recusa como FAIXA_NAO_SUPERIOR)', async () => {
+    state.exam.status = 'completed';
+    state.students[STUDENT_FED].belt_label = 'Azul Claro';
+    state.lastDojoResult[STUDENT_FED] = { to_belt_level: 'azul_claro', to_belt_kyu: 6 };
+    state.previousResults = [approvedRow()];
+    state.existingHistoryByStudent[STUDENT_FED] = 'history-old';
+
+    const res = await postResults([
+      { student_id: STUDENT_FED, result: 'approved', to_belt_level: 'azul_claro', kihon: 'circulo' },
+    ]);
+
+    expect(res.status).toBe(200);
+    expect(state.calls.unlinks).toHaveLength(0);
+    expect(state.calls.reverts).toHaveLength(0);
+    expect(res.body.results[0].belt_history).toBe('reused');
+  });
+
+  test('aprovado para OUTRA faixa: troca a graduação na federação, sem reverter a faixa', async () => {
+    state.exam.status = 'completed';
+    state.previousResults = [approvedRow()];
+
+    const res = await postResults([{ student_id: STUDENT_FED, result: 'approved', to_belt_level: 'roxo' }]);
+
+    expect(res.status).toBe(200);
+    expect(state.calls.historyDeletes).toEqual([['history-old']]);
+    expect(state.calls.reverts).toHaveLength(0);
+    expect(state.calls.beltHistoryInserts).toHaveLength(1);
+  });
+});
+
+describe('#1484 — excluir resultado e exame', () => {
+  test('excluir exame com resultados sem confirmar → 409 HAS_HISTORY com impacto (nada apagado)', async () => {
+    state.exam.status = 'completed';
+    state.previousResults = [approvedRow()];
+    const res = await request(buildApp())
+      .delete(`/federation/${FED_ID}/dojo/graduation-exams/${EXAM_ID}`)
+      .set('Authorization', 'Bearer ' + tokenA);
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('HAS_HISTORY');
+    expect(res.body.impact.approved).toBe(1);
+    expect(res.body.impact.students[0]).toMatchObject({ name: 'Aluna Federada', reverts_to: 'Verde' });
+    expect(state.calls.deletes).toHaveLength(0);
+  });
+
+  test('excluir exame com confirm=true desfaz as graduações e apaga o exame', async () => {
+    state.exam.status = 'completed';
+    state.previousResults = [approvedRow()];
+    const res = await request(buildApp())
+      .delete(`/federation/${FED_ID}/dojo/graduation-exams/${EXAM_ID}?confirm=true`)
+      .set('Authorization', 'Bearer ' + tokenA);
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ deleted: true, results_deleted: 1, belts_reverted: 1 });
+    expect(state.calls.historyDeletes).toEqual([['history-old']]);
+    expect(state.calls.deletes.map((d) => d.tag)).toEqual(['delete-exam']);
+  });
+
+  test('exame sem resultados é excluído direto, sem pedir confirmação', async () => {
+    const res = await request(buildApp())
+      .delete(`/federation/${FED_ID}/dojo/graduation-exams/${EXAM_ID}`)
+      .set('Authorization', 'Bearer ' + tokenA);
+    expect(res.status).toBe(200);
+    expect(state.calls.deletes.map((d) => d.tag)).toEqual(['delete-exam']);
+  });
+
+  test('faixa que já mudou depois do exame NÃO é revertida (e a resposta diz o motivo)', async () => {
+    state.previousResults = [approvedRow()];
+    state.revertRowCount = 0;
+    const res = await request(buildApp())
+      .delete(`/federation/${FED_ID}/dojo/graduation-exams/${EXAM_ID}/results/${RESULT_ID}`)
+      .set('Authorization', 'Bearer ' + tokenA);
+    expect(res.status).toBe(200);
+    expect(res.body.student.reverted).toEqual({ reverted: false, reason: 'FAIXA_JA_MUDOU' });
+    expect(state.calls.deletes.map((d) => d.tag)).toEqual(['delete-result']);
+  });
+
+  test('excluir resultado inexistente → 404', async () => {
+    const res = await request(buildApp())
+      .delete(`/federation/${FED_ID}/dojo/graduation-exams/${EXAM_ID}/results/${RESULT_ID}`)
+      .set('Authorization', 'Bearer ' + tokenA);
+    expect(res.status).toBe(404);
+  });
+
+  test('Canal B (portal) não exclui', async () => {
+    const res = await request(buildApp())
+      .delete(`/federation/${FED_ID}/dojo/graduation-exams/${EXAM_ID}?confirm=true`)
+      .set('Authorization', 'Bearer ' + tokenB);
+    expect(res.status).toBe(403);
   });
 });
