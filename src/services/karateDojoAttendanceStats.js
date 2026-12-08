@@ -144,6 +144,8 @@ function computeAttendanceStats({ students, classes, enrollments, records, from,
       student_id: s.id,
       full_name: s.full_name,
       belt_label: s.belt_label || null,
+      // escala única do #1481 (Branca 10 … Preta 91+): o app ordena por faixa
+      belt_order: s.belt_order != null ? Number(s.belt_order) : null,
       marked,
       present,
       absent: marked - present,

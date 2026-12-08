@@ -771,7 +771,7 @@ async function loadStatsRows(dojoId, { from, to, classId = null, studentId = nul
     [dojoId, classId]
   );
   const students = await db.query(
-    `SELECT s.id, s.full_name, s.belt_label
+    `SELECT s.id, s.full_name, s.belt_label, s.belt_order
        FROM karate_dojo_students s
       WHERE s.dojo_id = $1 AND s.status = 'active'
         AND ($2::uuid IS NULL OR s.id = $2::uuid)

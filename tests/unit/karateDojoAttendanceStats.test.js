@@ -6,7 +6,7 @@ const {
 } = require('../../src/services/karateDojoAttendanceStats');
 
 const C1 = 'c1'; const C2 = 'c2';
-const A = { id: 'a', full_name: 'Ana', belt_label: 'Branca' };
+const A = { id: 'a', full_name: 'Ana', belt_label: 'Branca', belt_order: 10 };
 const B = { id: 'b', full_name: 'Bruno', belt_label: 'Amarela' };
 const classes = [{ id: C1, name: 'Iniciante' }, { id: C2, name: 'Avançada' }];
 const rec = (class_id, student_id, date, present) => ({ class_id, student_id, date, present });
@@ -29,7 +29,7 @@ describe('computeAttendanceStats', () => {
     });
     const a = r.students.find((s) => s.student_id === 'a');
     const b = r.students.find((s) => s.student_id === 'b');
-    expect(a).toMatchObject({ marked: 3, present: 2, absent: 1, pct: 66.7, absence_streak: 1 });
+    expect(a).toMatchObject({ belt_order: 10, marked: 3, present: 2, absent: 1, pct: 66.7, absence_streak: 1 });
     expect(b).toMatchObject({ marked: 2, present: 2, absent: 0, pct: 100, absence_streak: 0 });
     expect(r.classes.find((c) => c.class_id === C1)).toMatchObject({ sessions: 3, marked: 5, present: 4, pct: 80 });
     expect(r.classes.find((c) => c.class_id === C2)).toMatchObject({ sessions: 0, pct: null });
