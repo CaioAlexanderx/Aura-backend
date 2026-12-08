@@ -61,6 +61,13 @@ function intOrNull(v) {
   return Number.isInteger(n) ? n : NaN;
 }
 
+// 495: dan da preta de controle, lido do rótulo gravado ("Preta 2º dan").
+function danFromName(level, name) {
+  if (!name || !scale.isBlackBelt(scale.normalizeBeltLevel(level))) return null;
+  const p = exams.parseBeltLabel(name);
+  return p && p.dan != null ? p.dan : null;
+}
+
 function beltView(level, kyu, dan) {
   const l = scale.normalizeBeltLevel(level);
   if (!l) return null;
@@ -194,7 +201,7 @@ async function timeline({ dojoId, studentId }) {
       `-- f85:timeline-exams
        SELECT r.id AS result_id, r.exam_id, r.result, r.notes,
               r.from_belt_level, r.from_belt_kyu, r.from_belt_dan,
-              r.to_belt_level, r.to_belt_kyu,
+              r.to_belt_level, r.to_belt_kyu, r.to_belt_name,
               ${q("kihon")}, ${q("kata")}, ${q("kumite")},
               e.exam_date::text AS exam_date, e.title, e.examiner_name,
               ${withLocation ? "e.location" : "NULL::text AS location"}, e.status, r.created_at
@@ -227,7 +234,12 @@ async function timeline({ dojoId, studentId }) {
           r.from_belt_kyu,
           r.from_belt_dan,
         ),
-        to_belt: beltView(r.to_belt_level, r.to_belt_kyu, null),
+        // 495: a preta de controle guarda o dan no rótulo (to_belt_name).
+        to_belt: beltView(
+          r.to_belt_level,
+          r.to_belt_kyu,
+          danFromName(r.to_belt_level, r.to_belt_name),
+        ),
         quesitos: {
           kihon: r.kihon || null,
           kata: r.kata || null,

@@ -126,6 +126,7 @@ function baseState() {
     // hasResultCertCols: são migrations diferentes (265 × 272) e um
     // deploy pode ter uma sem a outra.
     hasQuesitoCols: true,
+    hasDanCol: true,
     // anexos existentes no exame
     attachmentCount: 0,
     attachmentRows: [],
@@ -172,6 +173,7 @@ function poolQuery(sql, params) {
       if (state.hasQuesitoCols) {
         rows.push({ column_name: 'kihon' }, { column_name: 'kata' }, { column_name: 'kumite' });
       }
+      if (state.hasDanCol) rows.push({ column_name: 'to_belt_dan' });
       return Promise.resolve({ rows });
     }
     case 'load-exam':
@@ -325,29 +327,40 @@ beforeEach(() => {
 // ============================================================
 // 1) O TETO DO SENSEI
 // ============================================================
-describe('F8.1 — o teto do sensei é o 1º kyu', () => {
-  test('destino Preta é RECUSADO e nada é gravado', async () => {
+describe('F8.1 + 495 — teto do sensei e preta de controle', () => {
+  test('sem a migration 495, destino Preta é recusado e nada é gravado', async () => {
+    state.hasDanCol = false;
     const res = await postResults([
-      { student_id: STUDENT_FED, result: 'approved', to_belt_level: 'preta' },
+      { student_id: STUDENT_FED, result: 'approved', to_belt_level: 'preta', to_belt_dan: 1 },
     ]);
-
     expect(res.status).toBe(422);
-    expect(res.body.errors[0]).toMatchObject({ student_id: STUDENT_FED, code: 'TETO_DO_SENSEI' });
-    // A mensagem tem de EXPLICAR, não só recusar: é a nota da própria
-    // tabela de requisitos da FPKT no degrau 1kyu → 1dan.
-    expect(res.body.errors[0].message).toMatch(/banca/i);
-    // Recusa em leitura pura: a transação nem chega a abrir.
+    expect(res.body.errors[0]).toMatchObject({ student_id: STUDENT_FED, code: 'PRETA_PENDENTE' });
     expect(db.connect).not.toHaveBeenCalled();
   });
 
-  test('destino Preta também é recusado para quem REPROVOU (o CHECK do banco proíbe em qualquer linha)', async () => {
-    const res = await postResults([
-      { student_id: STUDENT_FED, result: 'failed', to_belt_level: 'preta' },
-    ]);
-
+  test('preta sem dan → GRAU_OBRIGATORIO', async () => {
+    state.students[STUDENT_FED].belt_label = 'Marrom 1º kyu';
+    const res = await postResults([{ student_id: STUDENT_FED, result: 'approved', to_belt_level: 'preta' }]);
     expect(res.status).toBe(422);
-    expect(res.body.errors[0].code).toBe('TETO_DO_SENSEI');
+    expect(res.body.errors[0].code).toBe('GRAU_OBRIGATORIO');
     expect(db.connect).not.toHaveBeenCalled();
+  });
+
+  test('preta com dan é SÓ CONTROLE: muda a faixa no dojô, sem espelho na federação e sem certificado', async () => {
+    state.students[STUDENT_FED].belt_label = 'Marrom 1º kyu';
+    const res = await postResults([
+      { student_id: STUDENT_FED, result: 'approved', to_belt_level: 'preta', to_belt_dan: 1, request_certificate: true },
+    ]);
+    expect(res.status).toBe(200);
+    const r = res.body.results[0];
+    expect(r.to_belt).toMatchObject({ level: 'preta', dan: 1, label: 'Preta 1º dan' });
+    expect(r.belt_history_skipped_reason).toBe('PRETA_SO_CONTROLE');
+    expect(r.certificate.requested).toBe(false);
+    expect(state.calls.beltHistoryInserts).toHaveLength(0);
+    expect(state.calls.studentBeltUpdates[0][0]).toBe('Preta 1º dan');
+    const up = state.calls.upserts[0];
+    expect(up.sql).toMatch(/to_belt_dan/);
+    expect(up.params[up.params.length - 1]).toBe(1);
   });
 
   test('Marrom 1º kyu — o último degrau do sensei — é ACEITO', async () => {
@@ -360,16 +373,17 @@ describe('F8.1 — o teto do sensei é o 1º kyu', () => {
     expect(res.body.results[0].to_belt).toMatchObject({ level: 'marrom', kyu: 1, label: 'Marrom 1º kyu' });
   });
 
-  test('a escada devolvida à UI marca a Preta como NÃO concedível pelo dojô', async () => {
+  test('a escada devolvida à UI: preta selecionável, marcada como só controle', async () => {
     const res = await request(buildApp())
       .get(`/federation/${FED_ID}/dojo/belt-ladder`)
       .set('Authorization', 'Bearer ' + tokenA);
 
     expect(res.status).toBe(200);
-    const grantable = res.body.data.filter((s) => s.grantable_by_dojo);
-    const blocked = res.body.data.filter((s) => !s.grantable_by_dojo);
-    expect(grantable[grantable.length - 1]).toMatchObject({ level: 'marrom', kyu: 1 });
-    expect(blocked.every((s) => s.level === 'preta')).toBe(true);
+    const control = res.body.data.filter((s) => s.control_only);
+    const normal = res.body.data.filter((s) => !s.control_only);
+    expect(control.length).toBeGreaterThan(0);
+    expect(control.every((s) => s.level === 'preta' && s.grantable_by_dojo && s.dan >= 1)).toBe(true);
+    expect(normal[normal.length - 1]).toMatchObject({ level: 'marrom', kyu: 1 });
     expect(res.body.ceiling).toMatchObject({ level: 'marrom', kyu: 1 });
   });
 });

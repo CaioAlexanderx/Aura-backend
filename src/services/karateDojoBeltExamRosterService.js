@@ -50,6 +50,8 @@ function cleanDraft(raw) {
     out.to_belt_level = String(d.to_belt_level).slice(0, 40);
     const kyu = Number(d.to_belt_kyu);
     if (Number.isInteger(kyu) && kyu >= 1 && kyu <= 10) out.to_belt_kyu = kyu;
+    const dan = Number(d.to_belt_dan);
+    if (Number.isInteger(dan) && dan >= 1 && dan <= 10) out.to_belt_dan = dan; // 495: preta de controle
   }
   if (d.request_certificate === true) out.request_certificate = true;
   if (typeof d.notes === 'string' && d.notes.trim()) out.notes = d.notes.trim().slice(0, MAX_NOTES);

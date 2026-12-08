@@ -242,6 +242,8 @@ const RESULT_OPTIONAL_COLS = [
   'kihon',
   'kata',
   'kumite',
+  // 495 (08/12/2026): faixa preta com dan no exame do dojô, só controle.
+  'to_belt_dan',
 ];
 let _resultColsCache = null;
 
@@ -268,6 +270,7 @@ async function resultCols() {
     kihon: found.includes('kihon'),
     kata: found.includes('kata'),
     kumite: found.includes('kumite'),
+    to_belt_dan: found.includes('to_belt_dan'),
   };
   if (RESULT_OPTIONAL_COLS.every((c) => out[c])) _resultColsCache = out;
   return out;
@@ -621,7 +624,9 @@ async function getExam({ dojoId, examId }) {
     ', ' +
     (cols.kata ? 'r.kata' : 'NULL::text AS kata') +
     ', ' +
-    (cols.kumite ? 'r.kumite' : 'NULL::text AS kumite');
+    (cols.kumite ? 'r.kumite' : 'NULL::text AS kumite') +
+    ', ' +
+    (cols.to_belt_dan ? 'r.to_belt_dan' : 'NULL::int AS to_belt_dan');
 
   const { rows } = await db.query(
     `-- f81:list-results
@@ -648,7 +653,7 @@ async function getExam({ dojoId, examId }) {
     from_belt: beltView(r.from_belt_level, r.from_belt_kyu, r.from_belt_dan),
     // Para o REPROVADO isto é a faixa PRETENDIDA (a coluna é NOT NULL no
     // schema da 264 e guarda o que ele tentou), não uma graduação.
-    to_belt: r.to_belt_level ? beltView(r.to_belt_level, r.to_belt_kyu, null) : null,
+    to_belt: r.to_belt_level ? beltView(r.to_belt_level, r.to_belt_kyu, r.to_belt_dan != null ? Number(r.to_belt_dan) : null) : null,
     to_belt_name: r.to_belt_name || null,
     notes: r.notes || null,
     belt_history_id: r.belt_history_id || null,
@@ -778,7 +783,7 @@ function previousFrom(row) {
 }
 
 function rowToLabel(row) {
-  return row.to_belt_name || scale.beltLabel(row.to_belt_level, { kyu: row.to_belt_kyu });
+  return row.to_belt_name || scale.beltLabel(row.to_belt_level, { kyu: row.to_belt_kyu, dan: row.to_belt_dan });
 }
 
 // ── Desfazer uma graduação deste exame (correção ou exclusão) ───────────
@@ -835,6 +840,7 @@ async function dropExamHistory(q, row, cols, resCols) {
 // da transação, que é exatamente onde não se pode falhar.
 // ============================================================
 async function planResults({ dojoId, federationId, examId, items }) {
+  const resCols = await resultCols();
   const exam = await loadExam(dojoId, examId);
   if (!exam) throw serviceError(404, 'EXAME_NAO_ENCONTRADO', 'Exame não encontrado neste dojô');
   if (exam.status === 'cancelled') {
@@ -938,11 +944,37 @@ async function planResults({ dojoId, federationId, examId, items }) {
         continue;
       }
       if (scale.isBlackBelt(level)) {
-        errors.push({
-          student_id: sid,
-          code: 'TETO_DO_SENSEI',
-          message: `O dojô gradua até ${scale.DOJO_CEILING.label}. ${scale.DOJO_CEILING_REASON}`,
-        });
+        // 495 — decisão da Sensei (08/12/2026): Preta (com dan) entra no
+        // exame do dojô SÓ PARA CONTROLE (referência de tempo e ajuste da
+        // faixa no dojô). A homologação continua sendo da banca da
+        // federação: nada de espelho em karate_belt_history nem certificado.
+        if (!resCols.to_belt_dan) {
+          errors.push({
+            student_id: sid,
+            code: 'PRETA_PENDENTE',
+            message: 'Faixa preta no exame do dojô ainda não está disponível (migration 495 pendente)',
+          });
+          continue;
+        }
+        const dan = it.to_belt_dan != null && it.to_belt_dan !== '' ? Number(it.to_belt_dan) : null;
+        if (!Number.isInteger(dan) || dan < 1 || dan > scale.MAX_DAN) {
+          errors.push({
+            student_id: sid,
+            code: 'GRAU_OBRIGATORIO',
+            message: `Informe o dan da faixa preta (to_belt_dan, de 1 a ${scale.MAX_DAN})`,
+          });
+          continue;
+        }
+        entry.certificate_requested = false;
+        entry.to = {
+          level,
+          kyu: null,
+          dan,
+          label: scale.beltLabel(level, { dan }),
+          rank: ladderRank(level, null, dan),
+          control_only: true,
+        };
+        parsed.push(entry);
         continue;
       }
       const color = scale.colorOf(level);
@@ -1087,7 +1119,8 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
         const sameTarget =
           isApproved &&
           scale.normalizeBeltLevel(prev.to_belt_level) === to.level &&
-          prevKyu === (to.kyu != null ? to.kyu : null);
+          prevKyu === (to.kyu != null ? to.kyu : null) &&
+          (!prev.to_belt_name || prev.to_belt_name === to.label);
         if (!sameTarget) {
           await dropExamHistory(client, prev, cols, resCols);
           if (!isApproved) reverted = await revertStudentBelt(client, dojoId, entry.student_id, prev);
@@ -1137,14 +1170,25 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
         quesitoSet = ', kihon = EXCLUDED.kihon, kata = EXCLUDED.kata, kumite = EXCLUDED.kumite';
       }
 
+      // 495: dan do destino (só faixa preta de controle).
+      let danCol = '';
+      let danVal = '';
+      let danSet = '';
+      if (resCols.to_belt_dan) {
+        params.push(to.dan != null ? to.dan : null);
+        danCol = ', to_belt_dan';
+        danVal = `, $${params.length}`;
+        danSet = ', to_belt_dan = EXCLUDED.to_belt_dan';
+      }
+
       const upsert = await client.query(
         `-- f81:upsert-result
          INSERT INTO karate_dojo_belt_exam_results
            (exam_id, dojo_id, student_id, practitioner_id,
             from_belt_level, from_belt_kyu, from_belt_dan,
             to_belt_level, to_belt_name, to_belt_kyu,
-            belt_schema, result, notes${certCol}${quesitoCol})
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13${certVal}${quesitoVal})
+            belt_schema, result, notes${certCol}${quesitoCol}${danCol})
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13${certVal}${quesitoVal}${danVal})
          ON CONFLICT (exam_id, student_id) DO UPDATE
             SET practitioner_id = EXCLUDED.practitioner_id,
                 from_belt_level = EXCLUDED.from_belt_level,
@@ -1155,7 +1199,7 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
                 to_belt_kyu     = EXCLUDED.to_belt_kyu,
                 belt_schema     = EXCLUDED.belt_schema,
                 result          = EXCLUDED.result,
-                notes           = EXCLUDED.notes${certSet}${quesitoSet}
+                notes           = EXCLUDED.notes${certSet}${quesitoSet}${danSet}
          RETURNING id, belt_history_id`,
         params
       );
@@ -1169,7 +1213,7 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
         federated: Boolean(practitionerId),
         result: entry.result,
         from_belt: from ? beltView(from.level, from.kyu, from.dan) : null,
-        to_belt: beltView(to.level, to.kyu, null),
+        to_belt: beltView(to.level, to.kyu, to.dan != null ? to.dan : null),
         belt_history_id: resultRow.belt_history_id || null,
         belt_history: null, // 'created' | 'reused' | null
         belt_history_skipped_reason: null,
@@ -1208,9 +1252,16 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
          UPDATE karate_dojo_students
             SET belt_label = $1, belt_order = $2, updated_at = now()
           WHERE id = $3 AND dojo_id = $4`,
-        [to.label, scale.beltDisplayRank(to.level, { kyu: to.kyu }), entry.student_id, dojoId]
+        [to.label, scale.beltDisplayRank(to.level, { kyu: to.kyu, dan: to.dan }), entry.student_id, dojoId]
       );
       out.student_belt_updated = true;
+
+      // 495: preta de controle não espelha na federação (a banca homologa).
+      if (to.control_only) {
+        out.belt_history_skipped_reason = 'PRETA_SO_CONTROLE';
+        applied.push(out);
+        continue;
+      }
 
       // 3) O ESPELHO NA FEDERAÇÃO — só para quem é federado.
       if (!practitionerId) {
@@ -1520,7 +1571,10 @@ function beltLadder() {
       label: s.label,
       rank: s.rank,
       order: scale.levelRankOf(s.level),
-      grantable_by_dojo: s.grantable_by_dojo,
+      // 495 (decisão da Sensei, 08/12/2026): a preta entra no exame do
+      // dojô só para controle — selecionável, sem espelho na federação.
+      grantable_by_dojo: s.grantable_by_dojo || scale.isBlackBelt(s.level),
+      control_only: scale.isBlackBelt(s.level),
     })),
   };
 }
