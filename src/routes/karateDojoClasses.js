@@ -32,7 +32,8 @@
 //   GET/PUT  /federation/:id/dojo/classes/:cid/attendance         (?date=YYYY-MM-DD / upsert em lote; present null = apaga)
 //   DELETE   /federation/:id/dojo/classes/:cid/attendance?date=   (#1491 — chamada inteira do dia)
 //   PATCH/DELETE /federation/:id/dojo/attendance/:aid             (#1491 — uma presença: present/date/class_id)
-//   GET      /federation/:id/dojo/students/:sid/attendance-summary
+//   GET      /federation/:id/dojo/students/:sid/attendance-summary  (#1496: + assiduidade %)
+//   GET      /federation/:id/dojo/attendance/stats?from&to&class_id (#1496 — % por aluno/turma)
 //   GET      /federation/:id/dojo/students/:sid/qr                (token stateless, F4 — QR pessoal)
 // ============================================================
 'use strict';
@@ -250,6 +251,20 @@ router.delete('/dojo/attendance/:aid', requireDojoAccess, requireChannelA, async
 });
 
 // ── Resumo de presença por aluno + QR do aluno ──
+// #1496 — assiduidade (%) do dojô no período: por aluno e por turma.
+// GET de leitura: nunca bloqueado por plano. Canal B (portal) também lê.
+router.get('/dojo/attendance/stats', requireDojoAccess, async (req, res) => {
+  try {
+    const result = await svc.getAttendanceStats(req.dojoId, req.query || {});
+    return res.json(result);
+  } catch (e) {
+    if (e && e.code === '42P01') {
+      return res.json({ classes: [], students: [], overall: null, schema_pending: true });
+    }
+    return handleWriteError(res, e, 'attendance stats');
+  }
+});
+
 router.get('/dojo/students/:sid/attendance-summary', requireDojoAccess, async (req, res) => {
   try {
     const result = await svc.getAttendanceSummary(req.dojoId, req.params.sid);

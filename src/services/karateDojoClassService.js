@@ -46,6 +46,7 @@
 
 const crypto = require('crypto');
 const db = require('../config/database');
+const stats = require('./karateDojoAttendanceStats');
 const { validateRuntimeEnv } = require('../config/env');
 
 const env = validateRuntimeEnv();
@@ -728,8 +729,18 @@ async function getAttendanceSummary(dojoId, studentId) {
     [dojoId, studentId]
   );
 
+  // #1496 — assiduidade (%): 30d, 90d, faltas seguidas e série mensal.
+  // Degrada para null se algo falhar (o resumo de contagens continua).
+  let assiduidade = null;
+  try {
+    assiduidade = await getStudentAssiduidade(dojoId, studentId, today);
+  } catch (e) {
+    console.error('[karateDojoClassService] assiduidade do aluno:', e.message);
+  }
+
   const t = totals.rows[0] || {};
   return {
+    assiduidade,
     total_present: Number(t.total_present) || 0,
     present_30d: Number(t.present_30d) || 0,
     present_90d: Number(t.present_90d) || 0,
@@ -747,6 +758,106 @@ async function getAttendanceSummary(dojoId, studentId) {
       present: r.present === true,
       method: r.method || null,
     })),
+  };
+}
+
+// ── #1496 — Assiduidade (%) ──
+// Regras e limites em karateDojoAttendanceStats.js (fonte única).
+async function loadStatsRows(dojoId, { from, to, classId = null, studentId = null }) {
+  const classes = await db.query(
+    `SELECT id, name, active FROM karate_dojo_classes
+      WHERE dojo_id = $1 AND ($2::uuid IS NULL OR id = $2::uuid)
+      ORDER BY name ASC`,
+    [dojoId, classId]
+  );
+  const students = await db.query(
+    `SELECT s.id, s.full_name, s.belt_label
+       FROM karate_dojo_students s
+      WHERE s.dojo_id = $1 AND s.status = 'active'
+        AND ($2::uuid IS NULL OR s.id = $2::uuid)
+        AND ($3::uuid IS NULL OR EXISTS (
+              SELECT 1 FROM karate_dojo_class_enrollments e
+               WHERE e.student_id = s.id AND e.class_id = $3::uuid))
+      ORDER BY s.full_name ASC
+      LIMIT 5000`,
+    [dojoId, studentId, classId]
+  );
+  const enrollments = await db.query(
+    `SELECT class_id, student_id, to_char(enrolled_at, 'YYYY-MM-DD') AS enrolled_at
+       FROM karate_dojo_class_enrollments
+      WHERE dojo_id = $1
+        AND ($2::uuid IS NULL OR class_id = $2::uuid)
+        AND ($3::uuid IS NULL OR student_id = $3::uuid)`,
+    [dojoId, classId, studentId]
+  );
+  // Presenças do período. Com aluno: só as turmas dele (matrícula ou
+  // registro) — mas de TODOS os alunos dessas turmas, porque é isso que
+  // diz se houve chamada no dia.
+  const records = await db.query(
+    `SELECT a.class_id, a.student_id, to_char(a.date, 'YYYY-MM-DD') AS date, a.present
+       FROM karate_dojo_attendance a
+      WHERE a.dojo_id = $1 AND a.date BETWEEN $2::date AND $3::date
+        AND ($4::uuid IS NULL OR a.class_id = $4::uuid)
+        AND ($5::uuid IS NULL OR a.class_id IN (
+              SELECT e.class_id FROM karate_dojo_class_enrollments e WHERE e.student_id = $5::uuid
+              UNION
+              SELECT x.class_id FROM karate_dojo_attendance x WHERE x.student_id = $5::uuid
+                 AND x.date BETWEEN $2::date AND $3::date))`,
+    [dojoId, from, to, classId, studentId]
+  );
+  return {
+    classes: classes.rows,
+    students: students.rows,
+    enrollments: enrollments.rows,
+    records: records.rows.map((r) => ({ ...r, present: r.present === true })),
+  };
+}
+
+async function getAttendanceStats(dojoId, query) {
+  const q = query || {};
+  const { from, to } = stats.resolvePeriod(q.from, q.to, brtNow().dateStr, isValidDateStr);
+  let classId = null;
+  if (q.class_id != null && String(q.class_id).trim() !== '') {
+    classId = String(q.class_id).trim();
+    if (!UUID_RE.test(classId)) throw svcError(422, 'VALIDATION_ERROR', 'class_id inválido');
+    await assertClass(dojoId, classId);
+  }
+  const rows = await loadStatsRows(dojoId, { from, to, classId });
+  const result = stats.computeAttendanceStats({ ...rows, from, to });
+  // turma inativa sem aula nem aluno no período não interessa
+  const activeById = new Map(rows.classes.map((c) => [c.id, c.active !== false]));
+  result.classes = result.classes.filter((c) => activeById.get(c.class_id) || c.sessions > 0 || c.students > 0);
+  result.class_id = classId;
+  return result;
+}
+
+async function getStudentAssiduidade(dojoId, studentId, today) {
+  const months = 6;
+  const [y, m] = today.split('-').map(Number);
+  const monthStart = new Date(Date.UTC(y, m - months, 1)).toISOString().slice(0, 10);
+  const d90 = stats.addDays(today, -89);
+  const from = monthStart < d90 ? monthStart : d90;
+  const rows = await loadStatsRows(dojoId, { from, to: today, studentId });
+  if (!rows.students.length) return null; // aluno inativo: sem %
+  const student = rows.students[0];
+  const calc = (days) => {
+    const r = stats.computeAttendanceStats({ ...rows, students: [student], from: stats.addDays(today, -(days - 1)), to: today });
+    const s = r.students[0];
+    return { s, out: { expected: s.expected, present: s.present, extra: s.extra, pct: s.pct } };
+  };
+  const d30 = calc(30);
+  const d90r = calc(90);
+  return {
+    pct_30d: d30.out.pct,
+    pct_90d: d90r.out.pct,
+    last_30d: d30.out,
+    last_90d: d90r.out,
+    absence_streak: d90r.s.absence_streak,
+    alert: d30.s.alert,
+    alert_reasons: d30.s.alert_reasons,
+    by_class_30d: d30.s.by_class,
+    monthly: stats.monthlySeries({ ...rows, student, today, months }),
+    thresholds: stats.THRESHOLDS,
   };
 }
 
@@ -1010,6 +1121,7 @@ module.exports = {
   updateAttendanceRecord,
   deleteAttendanceRecord,
   getAttendanceSummary,
+  getAttendanceStats,
   // QR / settings
   getSettings,
   putSettings,
