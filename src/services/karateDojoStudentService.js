@@ -635,6 +635,30 @@ const OVERDUE_EXISTS =
             WHERE kc.student_id = s.id AND kc.status = 'pending'
               AND kc.due_date < (now() AT TIME ZONE 'America/Sao_Paulo')::date)`;
 
+// #1482 — ordenação da lista (?sort=name|belt|age&order=asc|desc).
+// WHITELIST: o ORDER BY é montado só com estas strings fixas (nunca com o
+// valor da query), então não há injeção. Lixo vira o default (nome A→Z),
+// igual parsePaging: "dado faltante ≠ pendência".
+// - belt: belt_order na escala ÚNICA (#1481, Branca 10 … Preta 91+).
+// - age: "asc" = mais NOVO primeiro = birth_date mais recente primeiro.
+// - Sem faixa / sem nascimento vão SEMPRE pro fim (NULLS LAST nos dois
+//   sentidos); empate desempata por nome e id (paginação estável).
+const SORT_SQL = {
+  name: { asc: 's.full_name ASC', desc: 's.full_name DESC' },
+  belt: { asc: 's.belt_order ASC NULLS LAST', desc: 's.belt_order DESC NULLS LAST' },
+  age: { asc: 's.birth_date DESC NULLS LAST', desc: 's.birth_date ASC NULLS LAST' },
+};
+function parseSort({ sort, order } = {}) {
+  const key = Object.prototype.hasOwnProperty.call(SORT_SQL, String(sort)) ? String(sort) : 'name';
+  const dir = String(order).toLowerCase() === 'desc' ? 'desc' : 'asc';
+  return { sort: key, order: dir };
+}
+function orderByClause(opts = {}) {
+  const { sort, order } = parseSort(opts);
+  if (sort === 'name') return `${SORT_SQL.name[order]}, s.id ASC`;
+  return `${SORT_SQL[sort][order]}, s.full_name ASC, s.id ASC`;
+}
+
 async function listStudentsPaged(dojoId, opts = {}) {
   const { status = null, q = null, belt = null, federated = null, tag_id = null, overdue = null } = opts;
   const { limit, offset } = parsePaging(opts);
@@ -682,7 +706,7 @@ async function listStudentsPaged(dojoId, opts = {}) {
         AND ($5::boolean IS NULL OR ${isFederatedExpr('s.')} = $5)
         ${tagClause}
         ${overdueClause}
-      ORDER BY s.full_name ASC
+      ORDER BY ${orderByClause(opts)}
       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
     params
   ));
@@ -2814,6 +2838,8 @@ module.exports = {
   computeAge,
   isMinor,
   parsePaging,
+  parseSort,
+  orderByClause,
   touchedIdentityCols,
   validateStudentPayload,
   validateGuardianPayload,
