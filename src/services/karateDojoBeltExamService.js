@@ -275,6 +275,23 @@ async function resultCols() {
 
 // 493: karate_dojo_belt_exams.location. Mesma mecânica: só cacheia o "sim".
 let _examHasLocation = false;
+// 494: convocados (karate_dojo_belt_exam_roster). Só cacheia o "sim" —
+// depois de aplicar a migration o próximo request já enxerga.
+let _hasRoster = false;
+async function hasRosterTable() {
+  if (_hasRoster) return true;
+  try {
+    const { rows } = await db.query(
+      `-- f81:probe-roster
+       SELECT to_regclass('public.karate_dojo_belt_exam_roster') IS NOT NULL AS ok`
+    );
+    _hasRoster = Boolean(rows && rows[0] && rows[0].ok);
+  } catch (e) {
+    console.warn('[karateDojoBeltExam] probe da tabela de convocados falhou:', e && e.message);
+  }
+  return _hasRoster;
+}
+
 async function examHasLocation() {
   if (_examHasLocation) return true;
   try {
@@ -297,6 +314,7 @@ function __resetColumnCache() {
   _beltHistoryColsCache = null;
   _resultColsCache = null;
   _examHasLocation = false;
+  _hasRoster = false;
 }
 
 // ============================================================
@@ -539,6 +557,9 @@ async function cancelExam({ dojoId, examId }) {
 async function listExams(dojoId, params) {
   const p = params || {};
   const loc = (await examHasLocation()) ? 'e.location' : 'NULL::text AS location';
+  const roster = (await hasRosterTable())
+    ? '(SELECT count(*) FROM karate_dojo_belt_exam_roster c WHERE c.exam_id = e.id)::int AS roster_count'
+    : '0 AS roster_count';
   const status = EXAM_STATUS.includes(p.status) ? p.status : null;
   const page = Math.max(parseInt(p.page, 10) || 1, 1);
   const pageSize = Math.min(Math.max(parseInt(p.pageSize, 10) || 50, 1), MAX_LIST_PAGE);
@@ -560,7 +581,8 @@ async function listExams(dojoId, params) {
             (SELECT count(*) FROM karate_dojo_belt_exam_results r
               WHERE r.exam_id = e.id AND r.result = 'approved')::int AS approved_count,
             (SELECT count(*) FROM karate_dojo_belt_exam_results r
-              WHERE r.exam_id = e.id AND r.result = 'failed')::int AS failed_count
+              WHERE r.exam_id = e.id AND r.result = 'failed')::int AS failed_count,
+            ${roster}
        FROM karate_dojo_belt_exams e
       WHERE ${where}
       ORDER BY e.exam_date DESC, e.created_at DESC
@@ -574,6 +596,8 @@ async function listExams(dojoId, params) {
         results_count: Number(r.results_count) || 0,
         approved_count: Number(r.approved_count) || 0,
         failed_count: Number(r.failed_count) || 0,
+        // 494: convocados ainda sem resultado (rascunho).
+        roster_count: Number(r.roster_count) || 0,
       })
     ),
     page,

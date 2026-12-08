@@ -20,6 +20,8 @@
 //   DELETE /federation/:id/dojo/students/:sid/past-exams/:pid
 //   POST   /federation/:id/dojo/graduation-exams/:examId/cancel
 //   POST   /federation/:id/dojo/graduation-exams/:examId/results
+//   GET    /federation/:id/dojo/graduation-exams/:examId/roster   (convocados, 494)
+//   PUT    /federation/:id/dojo/graduation-exams/:examId/roster   (salva a lista inteira)
 //   GET    /federation/:id/dojo/graduation-exams/:examId/attachments
 //   POST   /federation/:id/dojo/graduation-exams/:examId/attachments
 //   DELETE /federation/:id/dojo/graduation-exams/:examId/attachments/:docId
@@ -57,6 +59,7 @@ const db = require('../config/database');
 const { requireDojoAccess } = require('../middleware/requireDojoAccess');
 const svc = require('../services/karateDojoBeltExamService');
 const timelineSvc = require('../services/karateDojoStudentBeltTimelineService');
+const rosterSvc = require('../services/karateDojoBeltExamRosterService');
 const { uploadToR2, getSignedUrl, deleteFromR2, generateDocKey } = require('../utils/r2Storage');
 
 // ── Limites do anexo, e por quê ────────────────────────────
@@ -248,6 +251,28 @@ router.get('/dojo/graduation-exams/:examId', requireDojoAccess, async (req, res)
   }
 });
 
+// ── GET / PUT /dojo/graduation-exams/:examId/roster ── (494, pedido do Caio)
+// Convocados do exame ANTES do resultado. GET → { data: [{ student_id,
+// name, belt_label, draft }], schema_pending }. PUT { items: [{ student_id,
+// draft? }] } substitui a lista inteira → { saved }. Não gradua ninguém.
+router.get('/dojo/graduation-exams/:examId/roster', requireDojoAccess, async (req, res) => {
+  try {
+    const out = await rosterSvc.getRoster({ dojoId: req.dojoId, examId: req.params.examId });
+    return res.json({ data: out.data, count: out.data.length, schema_pending: out.schema_pending });
+  } catch (e) {
+    return handleReadError(res, e, 'GET /dojo/graduation-exams/:examId/roster', { data: [] });
+  }
+});
+
+router.put('/dojo/graduation-exams/:examId/roster', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const out = await rosterSvc.saveRoster({ dojoId: req.dojoId, examId: req.params.examId, body: req.body });
+    return res.json(out);
+  } catch (e) {
+    return handleWriteError(res, e, 'PUT /dojo/graduation-exams/:examId/roster');
+  }
+});
+
 // ── PATCH /dojo/graduation-exams/:examId ── (qualquer estado, #1484)
 router.patch('/dojo/graduation-exams/:examId', requireDojoAccess, requireChannelA, async (req, res) => {
   try {
@@ -413,6 +438,13 @@ router.post('/dojo/graduation-exams/:examId/results', requireDojoAccess, require
       body: req.body,
       ...actor(req),
     });
+    // 494: quem recebeu resultado deixa de ser só "convocado" (best-effort).
+    const done = (Array.isArray(req.body && req.body.results) ? req.body.results : [])
+      .map((r) => r && r.student_id)
+      .filter(Boolean);
+    await rosterSvc
+      .clearStudents({ dojoId: req.dojoId, examId: req.params.examId, studentIds: done })
+      .catch((e) => console.warn('[karateDojoBeltExams] limpar convocados falhou:', e && e.code, e && e.message));
     return res.json(out);
   } catch (e) {
     return handleWriteError(res, e, 'POST /dojo/graduation-exams/:examId/results');
