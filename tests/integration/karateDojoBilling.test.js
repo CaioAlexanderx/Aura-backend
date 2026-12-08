@@ -246,3 +246,100 @@ describe('F3a — motor de mensalidades do dojô (charge-based)', () => {
     expect(res.body.pix_key_masked).not.toContain('345678'); // mascarado, não vaza o miolo
   });
 });
+
+describe('#1208 — plano Isento (R$ 0, sem vencimento, nunca cobra)', () => {
+  test('POST plano isento → 201 com amount 0 e due_day null (valor/dia do body ignorados)', async () => {
+    db.query.mockResolvedValueOnce({ rows: [{ id: 'p0', name: 'Isento', amount: '0.00', due_day: null, active: true, is_exempt: true }] });
+    const res = await request(app)
+      .post(`${base}/plans`)
+      .set(canalA())
+      .send({ name: 'Isento', is_exempt: true, amount: 99, due_day: 10 });
+
+    expect(res.status).toBe(201);
+    expect(res.body.is_exempt).toBe(true);
+    expect(res.body.amount).toBe(0);
+    expect(res.body.due_day).toBeNull();
+    // INSERT grava amount 0, due_day NULL, is_exempt true — escopo do token
+    const params = db.query.mock.calls[0][1];
+    expect(params).toEqual([dojoId, 'Isento', 0, null, true]);
+    expect(String(db.query.mock.calls[0][0])).toMatch(/is_exempt/);
+  });
+
+  test('POST plano isento com migration 491 pendente → 503 SCHEMA_PENDING', async () => {
+    db.query.mockRejectedValueOnce(Object.assign(new Error('column "is_exempt" does not exist'), { code: '42703' }));
+    const res = await request(app).post(`${base}/plans`).set(canalA()).send({ name: 'Isento', is_exempt: true });
+    expect(res.status).toBe(503);
+    expect(res.body.code).toBe('SCHEMA_PENDING');
+  });
+
+  test('PATCH plano is_exempt:false sem valor → 422 (não-isento exige valor e dia)', async () => {
+    const res = await request(app).patch(`${base}/plans/p0`).set(canalA()).send({ is_exempt: false });
+    expect(res.status).toBe(422);
+    expect(db.query).not.toHaveBeenCalled();
+  });
+
+  test('PATCH plano vira isento → assinaturas ativas do plano acompanham (sync)', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: 'p1' }] })  // UPDATE plano
+      .mockResolvedValueOnce({ rows: [] })              // sync assinaturas
+      .mockResolvedValueOnce({ rows: [{ id: 'p1', name: 'Bolsa', amount: '0.00', due_day: null, active: true, is_exempt: true, students_count: 3 }] });
+    const res = await request(app).patch(`${base}/plans/p1`).set(canalA()).send({ is_exempt: true });
+
+    expect(res.status).toBe(200);
+    expect(res.body.is_exempt).toBe(true);
+    expect(res.body.students_count).toBe(3);
+    const upd = String(db.query.mock.calls[0][0]);
+    expect(upd).toMatch(/is_exempt = \$\d/);
+    expect(db.query.mock.calls[0][1]).toEqual(expect.arrayContaining([0, null, true, 'p1', dojoId]));
+    expect(String(db.query.mock.calls[1][0])).toMatch(/UPDATE karate_dojo_subscriptions/);
+    expect(db.query.mock.calls[1][1]).toEqual(['p1', dojoId]);
+  });
+
+  test('subscribe em plano isento → assinatura isenta, amount 0, sem vencimento', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: sid }] })                                                       // aluno
+      .mockResolvedValueOnce({ rows: [{ id: 'p0', amount: '0.00', due_day: null, is_exempt: true }] })      // plano isento
+      .mockResolvedValueOnce({ rows: [] })                                                                  // sem assinatura ativa
+      .mockResolvedValueOnce({ rows: [{ id: 'sub0', student_id: sid, plan_id: 'p0', amount: '0.00', due_day: null, payer_guardian_id: null, active_from: '2026-12-08', canceled_at: null, is_exempt: true }] });
+
+    const res = await request(app).post(`${base}/students/${sid}/subscribe`).set(canalA()).send({ plan_id: 'p0', amount: 140, due_day: 10 });
+
+    expect(res.status).toBe(201);
+    expect(res.body.is_exempt).toBe(true);
+    expect(res.body.amount).toBe(0);
+    expect(res.body.due_day).toBeNull();
+    // INSERT: amount 0, due_day null, is_exempt true (personalização do body ignorada)
+    expect(db.query.mock.calls[3][1]).toEqual([dojoId, 'p0', 0, null, null, true, sid]);
+  });
+
+  test('generate NUNCA cobra isento — count e INSERT filtram valor>0 e vencimento', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ n: 0 }] })
+      .mockResolvedValueOnce({ rows: [] });
+    const res = await request(app).post(`${base}/generate`).set(canalA()).send({ competence: '2026-12' });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ created: 0, skipped: 0 });
+    for (const i of [0, 1]) {
+      expect(String(db.query.mock.calls[i][0])).toMatch(/sub\.amount > 0 AND sub\.due_day IS NOT NULL/);
+    }
+  });
+
+  test('GET subscriptions → exempt_count conta os isentos à parte', async () => {
+    const subRow = (over) => ({
+      id: 's', student_id: sid, plan_id: 'p1', amount: '140.00', due_day: 10, payer_guardian_id: null,
+      active_from: '2026-12-01', canceled_at: null, is_exempt: false, student_name: 'Ana', guardian_name: null, ...over,
+    });
+    db.query.mockResolvedValueOnce({
+      rows: [
+        subRow({ id: 's1' }),
+        subRow({ id: 's2', plan_id: 'p0', amount: '0.00', due_day: null, is_exempt: true, student_name: 'Bia' }),
+      ],
+    });
+    const res = await request(app).get(`${base}/subscriptions`).set(canalA());
+    expect(res.status).toBe(200);
+    expect(res.body.count).toBe(2);
+    expect(res.body.exempt_count).toBe(1);
+    expect(res.body.data.find((d) => d.id === 's2').is_exempt).toBe(true);
+  });
+});
+
