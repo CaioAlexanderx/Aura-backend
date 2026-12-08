@@ -47,7 +47,7 @@
 // Defensivo 42P01 (migration 242 pendente): GETs de lista devolvem vazio +
 // schema_pending; writes e ficha devolvem 503 SCHEMA_PENDING.
 //
-//   GET    /federation/:id/dojo/students             (?status=&q=&belt=&federated=&tag_id=&summary=1&limit=&offset=)
+//   GET    /federation/:id/dojo/students             (?status=&q=&belt=&federated=&tag_id=&sort=name|belt|age&order=asc|desc&summary=1&limit=&offset=)
 //   POST   /federation/:id/dojo/students             (422 inválido / menor sem responsável)
 //   POST   /federation/:id/dojo/students/import      ({rows:[...]}, máx 500)
 //   GET    /federation/:id/dojo/students/:sid        (ficha + responsável)
@@ -161,6 +161,9 @@ router.get('/dojo/students', requireDojoAccess, async (req, res) => {
       federated,
       tag_id: tagId,
       overdue,
+      // #1482: ordenação no servidor — vale pra lista inteira, não só a página.
+      sort: req.query.sort,
+      order: req.query.order,
       limit: req.query.limit,
       offset: req.query.offset,
     });
