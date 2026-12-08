@@ -1,0 +1,14 @@
+-- ============================================================
+-- 491 — Profissão do aluno do dojô (aura-app#1486, 08/12/2026)
+--
+-- Pedido da Sensei: campo opcional "Profissão" no cadastro/edição do
+-- aluno, visível na ficha. Só aditiva, texto livre (até 80 caracteres,
+-- validado no backend). Mesmo nome da coluna de customers (migration 463)
+-- para facilitar um futuro sync com a ficha da federação.
+-- Sem índice: não entra em busca.
+--
+-- O backend sobe antes desta migration: sem a coluna, a lista/ficha
+-- devolvem occupation: null e o POST/PATCH gravam o resto do aluno
+-- (OCCUPATION_COLS em src/services/karateDojoStudentService.js).
+-- ============================================================
+ALTER TABLE karate_dojo_students ADD COLUMN IF NOT EXISTS occupation TEXT;

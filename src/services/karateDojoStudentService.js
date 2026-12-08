@@ -191,6 +191,13 @@ const IDENTITY_COLS = [
 // exatamente o erro que uma lista única evitaria, ao contrário.
 const PARENTAGE_COLS = ['mother_name', 'father_name'];
 
+// #1486 — profissão do aluno (migration 491). Terceira família com probe
+// PRÓPRIO, pelo mesmo motivo da filiação: boundary de migration diferente.
+// Nome igual ao de customers.occupation (migration 463). NÃO entra no
+// sync com a federação nesta versão (decisão de outro PR, como a F10).
+const OCCUPATION_COLS = ['occupation'];
+const OCCUPATION_MAX_LEN = 80;
+
 // F7.2 — quais colunas do ALUNO disparam sincronização com a federação.
 // NÃO é uma lista nova: vem de karateIdentitySync, que por sua vez a tira
 // de IDENTITY_FIELDS (F7.1). Nome, nascimento, CPF e sexo entram aqui e
@@ -228,6 +235,7 @@ let HAS_IS_FEDERATED_COL = true;      // migration 253
 let HAS_REQUEST_STUDENT_ID_COL = true; // migration 253
 let HAS_IDENTITY_COLS = true;          // migration 262 (F7.0)
 let HAS_PARENTAGE_COLS = true;         // migration 272 (F10)
+let HAS_OCCUPATION_COL = true;         // migration 491 (#1486)
 
 // Sem a coluna, practitioner_id NOT NULL é a melhor verdade disponível
 // (é o vínculo real; is_federated é só a declaração).
@@ -274,6 +282,14 @@ function parentageFields(p) {
   return PARENTAGE_COLS.map((c) => `${p}${c}`).join(', ');
 }
 
+// #1486 — mesma mecânica, para a profissão (migration 491).
+function occupationFields(p) {
+  if (!HAS_OCCUPATION_COL) {
+    return OCCUPATION_COLS.map((c) => `NULL::text AS ${c}`).join(', ');
+  }
+  return OCCUPATION_COLS.map((c) => `${p}${c}`).join(', ');
+}
+
 function isFederationSchemaError(e) {
   if (!e || (e.code !== '42703' && e.code !== '42P01')) return false;
   // Só degrada por causa das coisas NOVAS. 42P01 de karate_dojo_students
@@ -292,6 +308,17 @@ function isIdentitySchemaError(e) {
 function isParentageSchemaError(e) {
   if (!e || e.code !== '42703') return false;
   return new RegExp(`\\b(${PARENTAGE_COLS.join('|')})\\b`, 'i').test(e.message || '');
+}
+
+// #1486 — probe da migration 491. Devolve true quando ESTE erro era a
+// coluna de profissão faltando (e já desliga a flag): quem chama só marca
+// que vale UMA retentativa, mesmo contrato de guardianLinks.noteSchemaError.
+function noteOccupationSchemaError(e, where) {
+  if (!HAS_OCCUPATION_COL || !e || e.code !== '42703') return false;
+  if (!new RegExp(`\\b(${OCCUPATION_COLS.join('|')})\\b`, 'i').test(e.message || '')) return false;
+  HAS_OCCUPATION_COL = false;
+  console.warn(`[karateDojoStudentService] profissão ausente (migration 491 pendente) — ${where}:`, e.message);
+  return true;
 }
 
 // UMA única retentativa degradada (armadilha "retry chain 42P01": nunca
@@ -321,6 +348,8 @@ async function withStudentSchemaFallback(run) {
     // de ser servida. O módulo decide (e loga) — aqui só marcamos que
     // vale UMA retentativa.
     if (guardianLinks.noteSchemaError(e)) degraded = true;
+
+    if (noteOccupationSchemaError(e, 'degradando profissão')) degraded = true;
 
     if ((HAS_IS_FEDERATED_COL || HAS_REQUEST_STUDENT_ID_COL) && isFederationSchemaError(e)) {
       HAS_IS_FEDERATED_COL = false;
@@ -483,6 +512,16 @@ function validateStudentPayload(body, { partial = false } = {}) {
     data[field] = b[field] != null && String(b[field]).trim() !== '' ? String(b[field]).trim() : null;
   }
 
+  // ── #1486: profissão (migration 491) ──
+  // Opcional, texto livre. Mesmo contrato: ausente é neutro, vazio/null
+  // apaga, valor é trim(). Teto de 80 caracteres (igual a
+  // customers.occupation) — passou disso é 422, nunca corte silencioso.
+  if (b.occupation !== undefined) {
+    const v = b.occupation != null ? String(b.occupation).trim() : '';
+    if (v.length > OCCUPATION_MAX_LEN) errors.push(`occupation deve ter no máximo ${OCCUPATION_MAX_LEN} caracteres`);
+    else data.occupation = v || null;
+  }
+
   if (b.guardian_id !== undefined) {
     data.guardian_id = b.guardian_id != null && String(b.guardian_id).trim() !== '' ? String(b.guardian_id).trim() : null;
   }
@@ -549,7 +588,7 @@ function studentFields(p) {
     `${p}cpf, ${p}sex, ${p}phone, ${p}email, ${p}photo_url, ${p}belt_label, ${p}belt_order, ` +
     `${p}status, ${p}guardian_id, ${p}consent_lgpd, ${p}notes, ${p}practitioner_id, ` +
     `to_char(${p}enrolled_at, 'YYYY-MM-DD') AS enrolled_at, ${p}created_at, ${p}updated_at, ` +
-    identityFields(p) + ', ' + parentageFields(p)
+    identityFields(p) + ', ' + parentageFields(p) + ', ' + occupationFields(p)
   );
 }
 
@@ -612,6 +651,8 @@ function shapeStudent(row) {
     // ── F10 (aditivo, migration 272): filiação — mãe e pai ──
     mother_name: row.mother_name || null,
     father_name: row.father_name || null,
+    // ── #1486 (aditivo, migration 491): profissão ──
+    occupation: row.occupation || null,
     enrolled_at: row.enrolled_at || null,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -1037,7 +1078,7 @@ async function createStudent(dojoId, data) {
     data.enrolled_at !== undefined ? data.enrolled_at : null,
   ];
 
-  const attempt = (withIdentity, withParentage) => {
+  const attempt = (withIdentity, withParentage, withOccupation) => {
     let cols = CREATE_BASE_COLS;
     let values = CREATE_BASE_VALUES;
     const params = baseParams.slice();
@@ -1055,6 +1096,13 @@ async function createStudent(dojoId, data) {
         values += `, $${params.length}`;
       }
     }
+    if (withOccupation) {
+      for (const c of OCCUPATION_COLS) {
+        params.push(data[c] !== undefined ? data[c] : null);
+        cols += `, ${c}`;
+        values += `, $${params.length}`;
+      }
+    }
     return db.query(
       `INSERT INTO karate_dojo_students (${cols})
        VALUES (${values})
@@ -1065,7 +1113,7 @@ async function createStudent(dojoId, data) {
 
   let rows;
   try {
-    ({ rows } = await attempt(HAS_IDENTITY_COLS, HAS_PARENTAGE_COLS));
+    ({ rows } = await attempt(HAS_IDENTITY_COLS, HAS_PARENTAGE_COLS, HAS_OCCUPATION_COL));
   } catch (e) {
     // Defensivo (CLAUDE.md #1): o backend sobe antes das migrations 262/272.
     // Avalia as DUAS famílias no mesmo catch (mesmo espírito de
@@ -1083,8 +1131,9 @@ async function createStudent(dojoId, data) {
       degraded = true;
       console.warn('[karateDojoStudentService] filiação F10 ausente (migration 272 pendente) — aluno criado sem mãe/pai:', e.message);
     }
+    if (noteOccupationSchemaError(e, 'aluno criado sem profissão')) degraded = true;
     if (!degraded) throw e;
-    ({ rows } = await attempt(HAS_IDENTITY_COLS, HAS_PARENTAGE_COLS));
+    ({ rows } = await attempt(HAS_IDENTITY_COLS, HAS_PARENTAGE_COLS, HAS_OCCUPATION_COL));
   }
 
   // Aluno recém-criado nunca nasce federado nem com solicitação pendente:
@@ -1115,6 +1164,7 @@ function updatableCols() {
   let cols = UPDATABLE_COLS;
   if (HAS_IDENTITY_COLS) cols = cols.concat(IDENTITY_COLS);
   if (HAS_PARENTAGE_COLS) cols = cols.concat(PARENTAGE_COLS);
+  if (HAS_OCCUPATION_COL) cols = cols.concat(OCCUPATION_COLS);
   return cols;
 }
 
@@ -1221,6 +1271,7 @@ async function updateStudent(dojoId, studentId, data, ctx = {}) {
         degraded = true;
         console.warn('[karateDojoStudentService] filiação F10 ausente (migration 272 pendente) — PATCH aplicado sem mãe/pai:', e.message);
       }
+      if (noteOccupationSchemaError(e, 'PATCH aplicado sem profissão')) degraded = true;
       if (!degraded) throw e;
       upd = await runUpdate();
     }
@@ -1250,6 +1301,7 @@ async function updateStudent(dojoId, studentId, data, ctx = {}) {
         degraded = true;
         console.warn('[karateDojoStudentService] filiação F10 ausente (migration 272 pendente) — PATCH refeito sem sync:', e.message);
       }
+      if (noteOccupationSchemaError(e, 'PATCH refeito sem sync')) degraded = true;
       if (!degraded) throw e;
       upd = await runUpdate();
       syncResult = { status: 'skipped', synced: false, fields: [], reason: 'SCHEMA_PENDING' };
@@ -2834,6 +2886,7 @@ module.exports = {
   LIST_MAX_LIMIT,
   IDENTITY_COLS,
   PARENTAGE_COLS,
+  OCCUPATION_COLS,
   SYNCED_IDENTITY_COLS,
   computeAge,
   isMinor,
