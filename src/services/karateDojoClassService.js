@@ -777,10 +777,14 @@ async function loadStatsRows(dojoId, { from, to, classId = null, studentId = nul
         AND ($2::uuid IS NULL OR s.id = $2::uuid)
         AND ($3::uuid IS NULL OR EXISTS (
               SELECT 1 FROM karate_dojo_class_enrollments e
-               WHERE e.student_id = s.id AND e.class_id = $3::uuid))
+               WHERE e.student_id = s.id AND e.class_id = $3::uuid)
+            OR EXISTS (
+              SELECT 1 FROM karate_dojo_attendance x
+               WHERE x.student_id = s.id AND x.class_id = $3::uuid
+                 AND x.date BETWEEN $4::date AND $5::date))
       ORDER BY s.full_name ASC
       LIMIT 5000`,
-    [dojoId, studentId, classId]
+    [dojoId, studentId, classId, from, to]
   );
   const enrollments = await db.query(
     `SELECT class_id, student_id, to_char(enrolled_at, 'YYYY-MM-DD') AS enrolled_at
@@ -790,19 +794,13 @@ async function loadStatsRows(dojoId, { from, to, classId = null, studentId = nul
         AND ($3::uuid IS NULL OR student_id = $3::uuid)`,
     [dojoId, classId, studentId]
   );
-  // Presenças do período. Com aluno: só as turmas dele (matrícula ou
-  // registro) — mas de TODOS os alunos dessas turmas, porque é isso que
-  // diz se houve chamada no dia.
+  // Marcações do período (não marcado não tem linha, e não conta nada).
   const records = await db.query(
     `SELECT a.class_id, a.student_id, to_char(a.date, 'YYYY-MM-DD') AS date, a.present
        FROM karate_dojo_attendance a
       WHERE a.dojo_id = $1 AND a.date BETWEEN $2::date AND $3::date
         AND ($4::uuid IS NULL OR a.class_id = $4::uuid)
-        AND ($5::uuid IS NULL OR a.class_id IN (
-              SELECT e.class_id FROM karate_dojo_class_enrollments e WHERE e.student_id = $5::uuid
-              UNION
-              SELECT x.class_id FROM karate_dojo_attendance x WHERE x.student_id = $5::uuid
-                 AND x.date BETWEEN $2::date AND $3::date))`,
+        AND ($5::uuid IS NULL OR a.student_id = $5::uuid)`,
     [dojoId, from, to, classId, studentId]
   );
   return {
@@ -832,30 +830,36 @@ async function getAttendanceStats(dojoId, query) {
 }
 
 async function getStudentAssiduidade(dojoId, studentId, today) {
-  const months = 6;
+  const months = 12;
   const [y, m] = today.split('-').map(Number);
   const monthStart = new Date(Date.UTC(y, m - months, 1)).toISOString().slice(0, 10);
-  const d90 = stats.addDays(today, -89);
-  const from = monthStart < d90 ? monthStart : d90;
+  const longest = stats.addDays(today, -(stats.SUMMARY_WINDOWS[stats.SUMMARY_WINDOWS.length - 1].days - 1));
+  const from = monthStart < longest ? monthStart : longest;
   const rows = await loadStatsRows(dojoId, { from, to: today, studentId });
   if (!rows.students.length) return null; // aluno inativo: sem %
   const student = rows.students[0];
-  const calc = (days) => {
-    const r = stats.computeAttendanceStats({ ...rows, students: [student], from: stats.addDays(today, -(days - 1)), to: today });
+  const windows = {};
+  let first = null;
+  let last = null;
+  for (const w of stats.SUMMARY_WINDOWS) {
+    const r = stats.computeAttendanceStats({ ...rows, students: [student], from: stats.addDays(today, -(w.days - 1)), to: today });
     const s = r.students[0];
-    return { s, out: { expected: s.expected, present: s.present, extra: s.extra, pct: s.pct } };
-  };
-  const d30 = calc(30);
-  const d90r = calc(90);
+    if (!first) first = s;
+    last = s;
+    windows[w.key] = { days: w.days, marked: s.marked, present: s.present, absent: s.absent, pct: s.pct, by_class: s.by_class };
+  }
   return {
-    pct_30d: d30.out.pct,
-    pct_90d: d90r.out.pct,
-    last_30d: d30.out,
-    last_90d: d90r.out,
-    absence_streak: d90r.s.absence_streak,
-    alert: d30.s.alert,
-    alert_reasons: d30.s.alert_reasons,
-    by_class_30d: d30.s.by_class,
+    windows,
+    pct_30d: windows['30d'].pct,
+    // faltas seguidas e última presença olham a janela mais longa (12m);
+    // o alerta junta % baixo nos 30 dias + faltas seguidas.
+    absence_streak: last.absence_streak,
+    last_present_date: last.last_present_date,
+    alert: first.alert_reasons.includes('low_pct') || last.absence_streak >= stats.ABSENCE_STREAK_ALERT,
+    alert_reasons: [
+      ...(first.alert_reasons.includes('low_pct') ? ['low_pct'] : []),
+      ...(last.absence_streak >= stats.ABSENCE_STREAK_ALERT ? ['absence_streak'] : []),
+    ],
     monthly: stats.monthlySeries({ ...rows, student, today, months }),
     thresholds: stats.THRESHOLDS,
   };

@@ -14,64 +14,60 @@ const rec = (class_id, student_id, date, present) => ({ class_id, student_id, da
 describe('computeAttendanceStats', () => {
   const base = { classes, from: '2026-12-01', to: '2026-12-31' };
 
-  test('aula = dia com chamada; não marcado conta como falta', () => {
+  test('não marcado não conta nada: nem presença, nem falta, nem aula', () => {
     const r = computeAttendanceStats({
       ...base,
       students: [A, B],
       enrollments: [
-        { class_id: C1, student_id: 'a', enrolled_at: '2026-01-01' },
-        { class_id: C1, student_id: 'b', enrolled_at: '2026-01-01' },
+        { class_id: C1, student_id: 'a' }, { class_id: C1, student_id: 'b' },
       ],
       records: [
         rec(C1, 'a', '2026-12-02', true), rec(C1, 'b', '2026-12-02', true),
-        rec(C1, 'a', '2026-12-04', true), // b não marcado → falta
+        rec(C1, 'a', '2026-12-04', true), // b não marcado → ignorado
         rec(C1, 'a', '2026-12-09', false), rec(C1, 'b', '2026-12-09', true),
       ],
     });
     const a = r.students.find((s) => s.student_id === 'a');
     const b = r.students.find((s) => s.student_id === 'b');
-    expect(a).toMatchObject({ expected: 3, present: 2, pct: 66.7, absence_streak: 1 });
-    expect(b).toMatchObject({ expected: 3, present: 2, pct: 66.7, absence_streak: 0 });
-    expect(r.classes.find((c) => c.class_id === C1)).toMatchObject({ sessions: 3, expected: 6, present: 4, pct: 66.7 });
+    expect(a).toMatchObject({ marked: 3, present: 2, absent: 1, pct: 66.7, absence_streak: 1 });
+    expect(b).toMatchObject({ marked: 2, present: 2, absent: 0, pct: 100, absence_streak: 0 });
+    expect(r.classes.find((c) => c.class_id === C1)).toMatchObject({ sessions: 3, marked: 5, present: 4, pct: 80 });
     expect(r.classes.find((c) => c.class_id === C2)).toMatchObject({ sessions: 0, pct: null });
   });
 
-  test('aulas antes da matrícula não contam, salvo se o aluno tem registro', () => {
-    const r = computeAttendanceStats({
-      ...base,
-      students: [A, B],
-      enrollments: [
-        { class_id: C1, student_id: 'a', enrolled_at: '2026-01-01' },
-        { class_id: C1, student_id: 'b', enrolled_at: '2026-12-10' },
-      ],
-      records: [
-        rec(C1, 'a', '2026-12-02', true),
-        rec(C1, 'a', '2026-12-04', true), rec(C1, 'b', '2026-12-04', true), // retroativa
-        rec(C1, 'a', '2026-12-11', true), rec(C1, 'b', '2026-12-11', true),
-      ],
-    });
-    expect(r.students.find((s) => s.student_id === 'b')).toMatchObject({ expected: 2, present: 2, pct: 100 });
-  });
-
-  test('presença em turma sem matrícula é bônus no geral, limitado a 100%', () => {
+  test('caso da Sensei: Iniciante seg/qua + Geral sex, dias não marcados na outra turma não pesam', () => {
     const r = computeAttendanceStats({
       ...base,
       students: [A],
-      enrollments: [{ class_id: C1, student_id: 'a', enrolled_at: '2026-01-01' }],
+      enrollments: [{ class_id: C1, student_id: 'a' }, { class_id: C2, student_id: 'a' }],
       records: [
-        rec(C1, 'a', '2026-12-02', true), rec(C1, 'a', '2026-12-04', false),
-        rec(C2, 'a', '2026-12-05', true), rec(C2, 'a', '2026-12-06', true),
-        rec(C2, 'a', '2026-12-07', false), // falta em turma extra: ignorada
+        rec(C1, 'a', '2026-12-07', true), rec(C1, 'a', '2026-12-09', true), // seg/qua Iniciante
+        rec(C2, 'a', '2026-12-11', false), // sex Geral
+        // na Geral seg/qua e na Iniciante sex: não marcado
       ],
     });
     const a = r.students[0];
-    expect(a).toMatchObject({ expected: 2, present: 1, extra: 2, pct: 100 });
-    expect(a.by_class.find((c) => c.class_id === C2)).toMatchObject({ enrolled: false, present: 2, pct: null });
-    expect(r.classes.find((c) => c.class_id === C2).students).toBe(0);
+    expect(a).toMatchObject({ marked: 3, present: 2, pct: 66.7 });
+    expect(a.by_class.map((c) => [c.class_name, c.marked, c.pct])).toEqual([
+      ['Avançada', 1, 0], ['Iniciante', 2, 100],
+    ]);
   });
 
-  test('alerta por % baixo exige mínimo de aulas; alerta por faltas seguidas', () => {
-    const enr = [{ class_id: C1, student_id: 'a', enrolled_at: '2026-01-01' }];
+  test('presença em turma sem matrícula conta normalmente e aparece separada', () => {
+    const r = computeAttendanceStats({
+      ...base,
+      students: [A],
+      enrollments: [{ class_id: C1, student_id: 'a' }],
+      records: [rec(C1, 'a', '2026-12-02', true), rec(C1, 'a', '2026-12-04', false), rec(C2, 'a', '2026-12-05', true)],
+    });
+    const a = r.students[0];
+    expect(a).toMatchObject({ marked: 3, present: 2, pct: 66.7 });
+    expect(a.by_class.find((c) => c.class_id === C2)).toMatchObject({ enrolled: false, marked: 1, pct: 100 });
+    expect(a.by_class.find((c) => c.class_id === C1)).toMatchObject({ enrolled: true, pct: 50 });
+  });
+
+  test('alerta por % baixo exige mínimo de marcações; alerta por faltas seguidas', () => {
+    const enr = [{ class_id: C1, student_id: 'a' }];
     const days = ['2026-12-01', '2026-12-03', '2026-12-05', '2026-12-08', '2026-12-10'];
     const few = computeAttendanceStats({
       ...base, students: [A], enrollments: enr,
@@ -89,13 +85,10 @@ describe('computeAttendanceStats', () => {
     expect(many.classes.find((c) => c.class_id === C1).alerts).toBe(1);
   });
 
-  test('sem chamada no período → % nulo, sem alerta; ordena alertas primeiro', () => {
+  test('sem marcação no período → % nulo, sem alerta; alertas primeiro na lista', () => {
     const r = computeAttendanceStats({
       ...base, students: [A, B],
-      enrollments: [
-        { class_id: C1, student_id: 'a', enrolled_at: '2026-01-01' },
-        { class_id: C2, student_id: 'b', enrolled_at: '2026-01-01' },
-      ],
+      enrollments: [{ class_id: C1, student_id: 'a' }, { class_id: C2, student_id: 'b' }],
       records: ['2026-12-01', '2026-12-02', '2026-12-03'].map((d) => rec(C2, 'b', d, false)),
     });
     expect(r.students[0].student_id).toBe('b');
@@ -104,11 +97,10 @@ describe('computeAttendanceStats', () => {
 
   test('registros fora do período são ignorados', () => {
     const r = computeAttendanceStats({
-      ...base, students: [A],
-      enrollments: [{ class_id: C1, student_id: 'a', enrolled_at: '2026-01-01' }],
+      ...base, students: [A], enrollments: [],
       records: [rec(C1, 'a', '2026-11-30', false), rec(C1, 'a', '2026-12-01', true)],
     });
-    expect(r.students[0]).toMatchObject({ expected: 1, pct: 100 });
+    expect(r.students[0]).toMatchObject({ marked: 1, pct: 100 });
   });
 });
 
@@ -116,14 +108,14 @@ describe('monthlySeries', () => {
   test('um ponto por mês, o mês corrente até hoje', () => {
     const out = monthlySeries({
       student: A, classes,
-      enrollments: [{ class_id: C1, student_id: 'a', enrolled_at: '2026-01-01' }],
+      enrollments: [{ class_id: C1, student_id: 'a' }],
       records: [rec(C1, 'a', '2026-11-10', true), rec(C1, 'a', '2026-11-12', false), rec(C1, 'a', '2026-12-03', true)],
       today: '2026-12-08', months: 3,
     });
     expect(out.map((m) => m.month)).toEqual(['2026-10', '2026-11', '2026-12']);
     expect(out[0].pct).toBeNull();
-    expect(out[1]).toMatchObject({ expected: 2, present: 1, pct: 50 });
-    expect(out[2]).toMatchObject({ expected: 1, pct: 100 });
+    expect(out[1]).toMatchObject({ marked: 2, present: 1, pct: 50 });
+    expect(out[2]).toMatchObject({ marked: 1, pct: 100 });
   });
 });
 
@@ -137,6 +129,6 @@ describe('resolvePeriod', () => {
     expect(() => resolvePeriod('2024-01-01', '2026-12-08', '2026-12-08', valid)).toThrow(/máximo/);
   });
   test('limites expostos', () => {
-    expect(THRESHOLDS).toEqual({ low_pct: 60, low_pct_min_expected: 4, absence_streak: 3 });
+    expect(THRESHOLDS).toEqual({ low_pct: 60, low_pct_min_marked: 4, absence_streak: 3 });
   });
 });

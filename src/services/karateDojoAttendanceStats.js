@@ -1,51 +1,56 @@
 // ============================================================
 // AURA DOJÔ — #1496: assiduidade (%) por aluno e por turma
 //
-// Assiduidade = presenças ÷ aulas esperadas, num período [from, to].
+// Assiduidade = presenças ÷ aulas MARCADAS, num período [from, to].
 //
-// REGRAS (propostas à Sensei em 08/12/2026 — se ela mudar alguma, é
+// REGRAS (definidas pela Sensei em 08/12/2026 — se ela mudar alguma, é
 // AQUI que se ajusta; nenhum outro lugar do código decide isso):
 //
-//  1. AULA = um DIA COM CHAMADA da turma: uma data em que a turma tem
-//     pelo menos um registro em karate_dojo_attendance (manual ou QR).
-//     Dia de turma sem nenhum registro (feriado, aula cancelada, sensei
-//     esqueceu) NÃO conta para ninguém.
-//  2. AULA ESPERADA para o aluno numa turma em que ele está matriculado:
-//     toda aula da turma a partir da data de matrícula (enrolled_at) —
-//     e também qualquer aula em que ele TEM registro, mesmo antes da
-//     matrícula (chamada retroativa).
-//  3. Aluno matriculado, aula com chamada, mas ele NÃO foi marcado
-//     (nem presente nem ausente) → conta como FALTA.
-//  4. Presença numa turma em que o aluno NÃO está matriculado (aula
-//     extra, ou turma antiga de onde saiu) entra como BÔNUS no % geral
-//     (soma no numerador, não no denominador), limitado a 100%. Falta
-//     registrada nessa turma é ignorada.
-//  5. ALERTA de baixa frequência: % < LOW_PCT (com pelo menos
-//     LOW_PCT_MIN_EXPECTED aulas esperadas, pra não alarmar aluno novo)
-//     OU ABSENCE_STREAK_ALERT faltas seguidas nas turmas matriculadas.
+//  1. Só conta o que foi MARCADO. Cada registro em karate_dojo_attendance
+//     é uma aula do aluno: present=true soma presença, present=false soma
+//     falta. "Não marcado" (sem registro) NÃO conta nada: nem presença,
+//     nem falta, nem aula. Motivo: o aluno fica matriculado em mais de uma
+//     turma (ex.: Iniciante seg/qua + Geral sex) só pra poder receber a
+//     presença; nos dias em que ele não faz aquela turma, fica não marcado
+//     e isso não pode derrubar o %.
+//  2. A matrícula não muda a conta: presença em qualquer turma vale. O %
+//     é mostrado por turma (by_class) e o geral junta todas.
+//  3. % da turma = presenças ÷ marcações de todos os alunos naquela turma.
+//  4. ALERTA de baixa frequência: % < LOW_PCT (com pelo menos
+//     LOW_PCT_MIN_MARKED aulas marcadas, pra não alarmar aluno novo)
+//     OU ABSENCE_STREAK_ALERT faltas seguidas (marcadas).
+//  5. Assiduidade NÃO bloqueia exame por enquanto (só é mostrada).
+//
+// Períodos padrão do app: 30 dias, 3, 6 e 12 meses (intervalos usuais
+// entre exames) + datas livres.
 //
 // O cálculo é uma função PURA (computeAttendanceStats) sobre linhas já
-// buscadas — testável sem banco. As queries ficam em loadStatsRows.
-// Datas sempre como STRING 'YYYY-MM-DD' (comparação lexicográfica é
-// cronológica nesse formato; nada de new Date('YYYY-MM-DD')).
+// buscadas — testável sem banco. Datas sempre como STRING 'YYYY-MM-DD'
+// (comparação lexicográfica é cronológica; nada de new Date('YYYY-MM-DD')).
 // ============================================================
 'use strict';
 
 const LOW_PCT = 60;
-const LOW_PCT_MIN_EXPECTED = 4;
+const LOW_PCT_MIN_MARKED = 4;
 const ABSENCE_STREAK_ALERT = 3;
 const DEFAULT_PERIOD_DAYS = 30;
 const MAX_PERIOD_DAYS = 400;
+const SUMMARY_WINDOWS = Object.freeze([
+  { key: '30d', days: 30 },
+  { key: '3m', days: 90 },
+  { key: '6m', days: 180 },
+  { key: '12m', days: 365 },
+]);
 
 const THRESHOLDS = Object.freeze({
   low_pct: LOW_PCT,
-  low_pct_min_expected: LOW_PCT_MIN_EXPECTED,
+  low_pct_min_marked: LOW_PCT_MIN_MARKED,
   absence_streak: ABSENCE_STREAK_ALERT,
 });
 
 function pct(num, den) {
   if (!den) return null;
-  return Math.min(100, Math.round((num / den) * 1000) / 10);
+  return Math.round((num / den) * 1000) / 10;
 }
 
 // 'YYYY-MM-DD' ± n dias, tz-safe (UTC puro sobre a string).
@@ -65,131 +70,83 @@ function daysBetween(a, b) {
  * @param {object} p
  * @param {Array<{id,full_name,belt_label}>} p.students   alunos considerados (ativos)
  * @param {Array<{id,name}>} p.classes
- * @param {Array<{class_id,student_id,enrolled_at}>} p.enrollments  matrículas atuais
- * @param {Array<{class_id,student_id,date,present}>} p.records     presenças NO período
+ * @param {Array<{class_id,student_id}>} p.enrollments  matrículas atuais (só informativo)
+ * @param {Array<{class_id,student_id,date,present}>} p.records
  * @param {string} p.from  'YYYY-MM-DD'
  * @param {string} p.to    'YYYY-MM-DD'
  */
 function computeAttendanceStats({ students, classes, enrollments, records, from, to }) {
-  const inRange = (d) => d >= from && d <= to;
-  const recs = (records || []).filter((r) => r && inRange(r.date));
-
-  // aulas (dias com chamada) por turma, ordenadas
-  const sessionsByClass = new Map();
-  for (const r of recs) {
-    if (!sessionsByClass.has(r.class_id)) sessionsByClass.set(r.class_id, new Set());
-    sessionsByClass.get(r.class_id).add(r.date);
-  }
-  const sessionList = (cid) => [...(sessionsByClass.get(cid) || [])].sort();
-
-  // registro por (turma|aluno|data)
-  const recKey = (cid, sid, d) => `${cid}|${sid}|${d}`;
-  const recMap = new Map();
-  for (const r of recs) recMap.set(recKey(r.class_id, r.student_id, r.date), r.present === true);
-
-  const enrolledBy = new Map(); // sid -> Map(cid -> enrolled_at)
-  for (const e of enrollments || []) {
-    if (!enrolledBy.has(e.student_id)) enrolledBy.set(e.student_id, new Map());
-    enrolledBy.get(e.student_id).set(e.class_id, e.enrolled_at || '0000-01-01');
-  }
-
+  const recs = (records || []).filter((r) => r && r.date >= from && r.date <= to);
   const className = new Map((classes || []).map((c) => [c.id, c.name]));
   const studentIds = new Set((students || []).map((s) => s.id));
 
-  // presenças "extra" (turma sem matrícula) por aluno/turma
-  const extraBy = new Map(); // sid -> Map(cid -> count)
+  const enrolled = new Set((enrollments || []).map((e) => `${e.student_id}|${e.class_id}`));
+  const recsBy = new Map(); // sid -> registros
   for (const r of recs) {
-    if (!studentIds.has(r.student_id) || r.present !== true) continue;
-    const enr = enrolledBy.get(r.student_id);
-    if (enr && enr.has(r.class_id)) continue;
-    if (!extraBy.has(r.student_id)) extraBy.set(r.student_id, new Map());
-    const m = extraBy.get(r.student_id);
-    m.set(r.class_id, (m.get(r.class_id) || 0) + 1);
+    if (!studentIds.has(r.student_id)) continue;
+    if (!recsBy.has(r.student_id)) recsBy.set(r.student_id, []);
+    recsBy.get(r.student_id).push(r);
   }
 
-  const classAgg = new Map(); // cid -> { expected, present, students:Set }
-  const outStudents = [];
+  const classAgg = new Map(); // cid -> { marked, present, students:Set, dates:Set, alerts }
+  const agg = (cid) => {
+    if (!classAgg.has(cid)) classAgg.set(cid, { marked: 0, present: 0, students: new Set(), dates: new Set(), alerts: 0 });
+    return classAgg.get(cid);
+  };
+  for (const e of enrollments || []) if (studentIds.has(e.student_id)) agg(e.class_id).students.add(e.student_id);
 
+  const outStudents = [];
   for (const s of students || []) {
-    const enr = enrolledBy.get(s.id) || new Map();
-    const timeline = []; // { date, present } das aulas esperadas (todas as turmas)
-    const byClass = [];
-    let expected = 0;
+    const mine = (recsBy.get(s.id) || []).slice().sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+    const per = new Map(); // cid -> { marked, present }
     let present = 0;
     let lastPresent = null;
-
-    for (const [cid, enrolledAt] of enr) {
-      let ce = 0;
-      let cp = 0;
-      for (const d of sessionList(cid)) {
-        const k = recKey(cid, s.id, d);
-        const has = recMap.has(k);
-        if (d < enrolledAt && !has) continue;
-        const p = has ? recMap.get(k) : false; // não marcado = falta
-        ce += 1;
-        if (p) cp += 1;
-        timeline.push({ date: d, present: p });
-      }
-      expected += ce;
-      present += cp;
-      byClass.push({
-        class_id: cid,
-        class_name: className.get(cid) || null,
-        enrolled: true,
-        expected: ce,
-        present: cp,
-        pct: pct(cp, ce),
-      });
-      if (!classAgg.has(cid)) classAgg.set(cid, { expected: 0, present: 0, students: new Set(), low: 0 });
-      const a = classAgg.get(cid);
-      a.expected += ce;
-      a.present += cp;
+    for (const r of mine) {
+      if (!per.has(r.class_id)) per.set(r.class_id, { marked: 0, present: 0 });
+      const c = per.get(r.class_id);
+      c.marked += 1;
+      const a = agg(r.class_id);
+      a.marked += 1;
       a.students.add(s.id);
+      a.dates.add(r.date);
+      if (r.present === true) {
+        c.present += 1;
+        a.present += 1;
+        present += 1;
+        if (!lastPresent) lastPresent = r.date;
+      }
     }
-
-    let extra = 0;
-    for (const [cid, n] of extraBy.get(s.id) || []) {
-      extra += n;
-      byClass.push({
-        class_id: cid,
-        class_name: className.get(cid) || null,
-        enrolled: false,
-        expected: 0,
-        present: n,
-        pct: null,
-      });
-    }
-
-    for (const r of recs) {
-      if (r.student_id === s.id && r.present === true && (!lastPresent || r.date > lastPresent)) lastPresent = r.date;
-    }
-
-    // faltas seguidas: das aulas esperadas mais recentes para trás, até a
-    // primeira presença. Duas turmas no mesmo dia = duas aulas.
-    timeline.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+    // faltas seguidas: das marcações mais recentes para trás, até a 1ª presença
     let streak = 0;
-    for (const t of timeline) {
-      if (t.present) break;
+    for (const r of mine) {
+      if (r.present === true) break;
       streak += 1;
     }
-
-    const p = pct(present + extra, expected);
-    const lowPct = p != null && expected >= LOW_PCT_MIN_EXPECTED && p < LOW_PCT;
-    const lowStreak = streak >= ABSENCE_STREAK_ALERT;
+    const marked = mine.length;
+    const p = pct(present, marked);
     const reasons = [];
-    if (lowPct) reasons.push('low_pct');
-    if (lowStreak) reasons.push('absence_streak');
+    if (p != null && marked >= LOW_PCT_MIN_MARKED && p < LOW_PCT) reasons.push('low_pct');
+    if (streak >= ABSENCE_STREAK_ALERT) reasons.push('absence_streak');
 
-    byClass.sort((a, b) => (a.enrolled === b.enrolled ? String(a.class_name).localeCompare(String(b.class_name)) : a.enrolled ? -1 : 1));
+    const byClass = [...per.entries()].map(([cid, c]) => ({
+      class_id: cid,
+      class_name: className.get(cid) || null,
+      enrolled: enrolled.has(`${s.id}|${cid}`),
+      marked: c.marked,
+      present: c.present,
+      absent: c.marked - c.present,
+      pct: pct(c.present, c.marked),
+    })).sort((a, b) => String(a.class_name).localeCompare(String(b.class_name)));
+
+    if (reasons.length) for (const cid of per.keys()) agg(cid).alerts += 1;
 
     outStudents.push({
       student_id: s.id,
       full_name: s.full_name,
       belt_label: s.belt_label || null,
-      expected,
+      marked,
       present,
-      extra,
-      absent: expected - present,
+      absent: marked - present,
       pct: p,
       last_present_date: lastPresent,
       absence_streak: streak,
@@ -197,27 +154,23 @@ function computeAttendanceStats({ students, classes, enrollments, records, from,
       alert_reasons: reasons,
       by_class: byClass,
     });
-
-    if (reasons.length) {
-      for (const cid of enr.keys()) classAgg.get(cid).low += 1;
-    }
   }
 
   const outClasses = (classes || []).map((c) => {
-    const a = classAgg.get(c.id) || { expected: 0, present: 0, students: new Set(), low: 0 };
+    const a = classAgg.get(c.id) || { marked: 0, present: 0, students: new Set(), dates: new Set(), alerts: 0 };
     return {
       class_id: c.id,
       class_name: c.name,
-      sessions: (sessionsByClass.get(c.id) || new Set()).size,
+      sessions: a.dates.size, // dias com pelo menos uma marcação
       students: a.students.size,
-      expected: a.expected,
+      marked: a.marked,
       present: a.present,
-      pct: pct(a.present, a.expected),
-      alerts: a.low,
+      pct: pct(a.present, a.marked),
+      alerts: a.alerts,
     };
   });
 
-  const totExpected = outStudents.reduce((n, s) => n + s.expected, 0);
+  const totMarked = outStudents.reduce((n, s) => n + s.marked, 0);
   const totPresent = outStudents.reduce((n, s) => n + s.present, 0);
 
   // ordem padrão: quem precisa de atenção primeiro (alerta, menor %)
@@ -233,9 +186,9 @@ function computeAttendanceStats({ students, classes, enrollments, records, from,
     period: { from, to, days: daysBetween(from, to) + 1 },
     thresholds: THRESHOLDS,
     overall: {
-      expected: totExpected,
+      marked: totMarked,
       present: totPresent,
-      pct: pct(totPresent, totExpected),
+      pct: pct(totPresent, totMarked),
       alerts: outStudents.filter((s) => s.alert).length,
       students: outStudents.length,
     },
@@ -277,15 +230,16 @@ function monthlySeries({ student, classes, enrollments, records, today, months =
     const to = last > today ? today : last;
     const st = computeAttendanceStats({ students: [student], classes, enrollments, records, from, to });
     const s = st.students[0];
-    out.push({ month: from.slice(0, 7), expected: s.expected, present: s.present, extra: s.extra, pct: s.pct });
+    out.push({ month: from.slice(0, 7), marked: s.marked, present: s.present, pct: s.pct });
   }
   return out;
 }
 
 module.exports = {
   LOW_PCT,
-  LOW_PCT_MIN_EXPECTED,
+  LOW_PCT_MIN_MARKED,
   ABSENCE_STREAK_ALERT,
+  SUMMARY_WINDOWS,
   DEFAULT_PERIOD_DAYS,
   MAX_PERIOD_DAYS,
   THRESHOLDS,
