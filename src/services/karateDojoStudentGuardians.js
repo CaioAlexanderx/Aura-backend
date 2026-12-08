@@ -400,6 +400,58 @@ async function syncPrimaryColumn(exec, dojoId, studentId, primaryGuardianId) {
   );
 }
 
+// #1487 (08/12/2026) — o PRINCIPAL é o RESPONSÁVEL FINANCEIRO.
+// Pedido da Sensei: com vários responsáveis (mãe E pai), UM deles é
+// marcado como quem paga — e é ele que cobranças e lembretes (e-mail/
+// WhatsApp) usam. Esse papel já era o do principal (espelha
+// students.guardian_id, que é o default do pagador do plano), então o
+// app passa a chamá-lo de "financeiro" em vez de criar um segundo flag
+// que poderia divergir do primeiro.
+//
+// O que faltava: trocar o financeiro na ficha NÃO mexia no plano. A
+// assinatura guarda o pagador próprio (payer_guardian_id) e as cobranças
+// em aberto copiam esse pagador — a mãe continuaria recebendo a cobrança
+// depois de a Sensei marcar o pai. Aqui o pagador ACOMPANHA o financeiro:
+//   • só a assinatura ATIVA e só quando o pagador JÁ era um responsável
+//     (payer_guardian_id NULL = "o aluno paga", escolha explícita que
+//     não é desfeita por trocar responsável);
+//   • só cobranças PENDENTES daquela assinatura — paga/cancelada é
+//     histórico e fica com quem pagou;
+//   • aluno que ficou sem responsável → pagador volta a ser o aluno.
+// Degrada em 42P01/42703 (billing da migration 243 ausente): trocar o
+// responsável nunca pode falhar por causa do módulo de cobrança.
+async function syncSubscriptionPayer(exec, dojoId, studentId, newPrimaryId) {
+  try {
+    const subs = await exec.query(
+      `-- tag:student_guardian_payer_sync
+       UPDATE karate_dojo_subscriptions
+          SET payer_guardian_id = $3, updated_at = now()
+        WHERE dojo_id = $1 AND student_id = $2 AND canceled_at IS NULL
+          AND payer_guardian_id IS NOT NULL
+          AND payer_guardian_id IS DISTINCT FROM $3
+        RETURNING id`,
+      [dojoId, studentId, newPrimaryId || null]
+    );
+    const ids = (subs.rows || []).map((r) => r.id);
+    if (!ids.length) return { subscriptions: 0, charges: 0 };
+    const ch = await exec.query(
+      `-- tag:student_guardian_charge_payer_sync
+       UPDATE karate_dojo_charges
+          SET guardian_id = $3, updated_at = now()
+        WHERE dojo_id = $1 AND subscription_id = ANY($2::uuid[])
+          AND status = 'pending'`,
+      [dojoId, ids, newPrimaryId || null]
+    );
+    return { subscriptions: ids.length, charges: ch.rowCount || 0 };
+  } catch (e) {
+    if (e && (e.code === '42P01' || e.code === '42703')) {
+      console.warn('[karateDojoStudentGuardians] billing ausente — pagador não sincronizado:', e.message);
+      return null;
+    }
+    throw e;
+  }
+}
+
 // Leitura avulsa (rotas de vínculo). Escopo pelo DOJÔ DO ALUNO — o JOIN
 // com students é o que impede ler vínculo de aluno de outro dojô.
 async function listForStudent(dojoId, studentId, exec = db) {
@@ -439,5 +491,6 @@ module.exports = {
   demotePrimary,
   replaceLinks,
   syncPrimaryColumn,
+  syncSubscriptionPayer,
   listForStudent,
 };

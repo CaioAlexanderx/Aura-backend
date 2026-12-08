@@ -1273,6 +1273,11 @@ async function updateStudent(dojoId, studentId, data, ctx = {}) {
   if (syncResult) s.identity_sync = syncResult;
   if (resolvedGuardians) {
     applyGuardianListToShape(s, await persistGuardianLinks(dojoId, studentId, resolvedGuardians));
+    // #1487: trocou o FINANCEIRO (principal)? O pagador do plano e as
+    // cobranças pendentes acompanham — ver syncSubscriptionPayer.
+    if ((data.guardian_id || null) !== (cur.guardian_id || null)) {
+      await guardianLinks.syncSubscriptionPayer(db, dojoId, studentId, data.guardian_id || null);
+    }
   }
   return s;
 }
