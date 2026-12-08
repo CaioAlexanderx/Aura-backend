@@ -129,6 +129,8 @@ const EXAM_STATUS = ['draft', 'completed', 'cancelled'];
 // DECISÃO da Sensei (08/12/2026): NADA é aprovado ou reprovado
 // automaticamente pelas notas — nem como sugestão. O `result` é sempre
 // escolha explícita de quem examina ("deixe para o crivo do Sensei").
+// Regra da folha (Sensei, 08/12/2026), só como referência/aviso no app:
+// reprova com ⊗ em algum quesito ou △— em 2+ quesitos; um △— só não reprova.
 const QUESITO_VALUES = Object.freeze([
   'circulo_duplo',
   'circulo',
