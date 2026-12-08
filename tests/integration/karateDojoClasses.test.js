@@ -397,6 +397,45 @@ describe('F4 — turmas, matrículas e presença do dojô', () => {
     expect(res.body.recent[0].method).toBe('manual');
   });
 
+  test('#1496 GET attendance-summary inclui assiduidade (% 30d/3m/6m/12m, faltas seguidas, série mensal)', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: sid }] })
+      .mockResolvedValueOnce({ rows: [{ total_present: 1, present_30d: 1, present_90d: 1 }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      // loadStatsRows: turmas, alunos, matrículas, presenças
+      .mockResolvedValueOnce({ rows: [{ id: cid, name: 'Infantil', active: true }] })
+      .mockResolvedValueOnce({ rows: [{ id: sid, full_name: 'Ana', belt_label: 'Branca' }] })
+      .mockResolvedValueOnce({ rows: [{ class_id: cid, student_id: sid, enrolled_at: '2020-01-01' }] })
+      .mockResolvedValueOnce({ rows: [] });
+    const res = await request(app).get(`${base}/students/${sid}/attendance-summary`).set(canalA());
+    expect(res.status).toBe(200);
+    expect(res.body.assiduidade).toMatchObject({ pct_30d: null, absence_streak: 0, alert: false });
+    expect(Object.keys(res.body.assiduidade.windows)).toEqual(['30d', '3m', '6m', '12m']);
+    expect(res.body.assiduidade.monthly).toHaveLength(12);
+  });
+
+  test('#1496 GET attendance/stats → % por aluno e por turma, período padrão 30 dias', async () => {
+    db.query
+      .mockResolvedValueOnce({ rows: [{ id: cid, name: 'Infantil', active: true }] })
+      .mockResolvedValueOnce({ rows: [{ id: sid, full_name: 'Ana', belt_label: 'Branca' }] })
+      .mockResolvedValueOnce({ rows: [{ class_id: cid, student_id: sid, enrolled_at: '2020-01-01' }] })
+      .mockResolvedValueOnce({ rows: [] });
+    const res = await request(app).get(`${base}/attendance/stats`).set(canalB());
+    expect(res.status).toBe(200);
+    expect(res.body.period.days).toBe(30);
+    expect(res.body.students[0]).toMatchObject({ student_id: sid, marked: 0, pct: null });
+    expect(res.body.classes[0]).toMatchObject({ class_id: cid, sessions: 0 });
+    // escopo SEMPRE pelo dojô do token
+    expect(db.query.mock.calls[0][1][0]).toBe(dojoId);
+  });
+
+  test('#1496 GET attendance/stats com período invertido → 422 sem tocar o banco', async () => {
+    const res = await request(app).get(`${base}/attendance/stats?from=2026-12-10&to=2026-12-01`).set(canalA());
+    expect(res.status).toBe(422);
+    expect(db.query).not.toHaveBeenCalled();
+  });
+
   test('GET student qr → token stateless (2 partes)', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ id: sid }] }); // aluno existe
     const res = await request(app).get(`${base}/students/${sid}/qr`).set(canalA());
