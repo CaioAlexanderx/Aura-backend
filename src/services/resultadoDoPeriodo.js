@@ -92,6 +92,17 @@ const VENDAS_DO_PERIODO = `
      AND s.created_at >= ($2::date::timestamp AT TIME ZONE 'America/Sao_Paulo')
      AND s.created_at <  (($3::date + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo')`;
 
+// Pedaços do rateio, exportados (09/12/2026) para o lucro por venda
+// (services/lucroDasVendas.js) fazer a MESMA conta. O texto do SQL daqui
+// continua idêntico ao de antes.
+// Bruto da linha: sem total_price (dado antigo), preço × quantidade − desconto do item.
+const SQL_BRUTO_DA_LINHA = `COALESCE(si.total_price::numeric,
+                    si.unit_price::numeric * si.quantity::numeric - COALESCE(si.discount::numeric, 0))`;
+// Item com custo (alias l da CTE linha): custo 0 e custo vazio são "sem custo".
+const SQL_COM_CUSTO = '(l.custo_unit IS NOT NULL AND l.custo_unit > 0)';
+// Receita do item: o bruto da linha rateado pelo total da venda (s = soma).
+const SQL_RECEITA_RATEADA = 'CASE WHEN s.bruto_venda > 0 THEN l.bruto * l.total / s.bruto_venda ELSE 0 END';
+
 // Item com a receita rateada. Linha sem total_price (dado antigo) usa
 // preço × quantidade − desconto do item.
 const ITENS_DO_PERIODO = `
@@ -100,8 +111,7 @@ const ITENS_DO_PERIODO = `
     SELECT v.id AS sale_id, v.company_id, v.total, si.product_id,
            si.product_name_snapshot, si.quantity::numeric AS qtd,
            si.unit_cost::numeric AS custo_unit,
-           COALESCE(si.total_price::numeric,
-                    si.unit_price::numeric * si.quantity::numeric - COALESCE(si.discount::numeric, 0)) AS bruto
+           ${SQL_BRUTO_DA_LINHA} AS bruto
       FROM v JOIN sale_items si ON si.sale_id = v.id
   ),
   soma AS (
@@ -109,8 +119,8 @@ const ITENS_DO_PERIODO = `
   ),
   item AS (
     SELECT l.company_id, l.product_id, l.product_name_snapshot, l.qtd, l.custo_unit,
-           (l.custo_unit IS NOT NULL AND l.custo_unit > 0) AS com_custo,
-           CASE WHEN s.bruto_venda > 0 THEN l.bruto * l.total / s.bruto_venda ELSE 0 END AS receita
+           ${SQL_COM_CUSTO} AS com_custo,
+           ${SQL_RECEITA_RATEADA} AS receita
       FROM linha l JOIN soma s ON s.sale_id = l.sale_id
   )`;
 
@@ -344,4 +354,7 @@ module.exports = {
   CAT_TROCA_DEVOLUCAO,
   CAT_DEVOLUCAO_SINAL,
   _sql: { SQL_VENDAS, SQL_LANCAMENTOS, SQL_PRODUTOS_SEM_CUSTO },
+  SQL_BRUTO_DA_LINHA,
+  SQL_COM_CUSTO,
+  SQL_RECEITA_RATEADA,
 };
