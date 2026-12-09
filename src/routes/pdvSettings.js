@@ -234,6 +234,10 @@ const LABEL_CUSTOM_FIELDS = {
   // 0 = sem dobra, e a medida NAO ganha a chave (o que ja esta gravado nao
   // muda). Precisa ser menor que alturaMm (conferido depois do laco).
   dobraMm:       { min: 0,  max: 300, opcional: true },
+  // 09/12/2026: desce (positivo) ou sobe (negativo) SO o preco, em mm, sem
+  // mexer no resto da etiqueta (tag que encaixa o preco no picote). Opcional
+  // sem padrao: ausente/0 = sem a chave, a etiqueta sai como antes.
+  precoYMm:      { min: -5, max: 5,   opcional: true },
 };
 
 // Espelha aura-app labelPrinterPrefs.ts + buildLabelHtml.ts: so os modelos
