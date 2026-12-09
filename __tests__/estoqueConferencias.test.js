@@ -3,8 +3,8 @@
 //
 // O caminho completo (snapshot, aplicar, desfazer, grupo, transferencia)
 // roda contra Postgres real em estoqueConferencias.banco.test.js. Aqui:
-//   1. a regra do ajuste, pura: venda depois do bipe mantida, piso 0,
-//      zerar nao contados, desfazer com o mesmo piso
+//   1. a regra do ajuste, pura: venda depois do bipe mantida, sem piso
+//      (D5: saldo pode ficar negativo), zerar nao contados, desfazer
 //   2. leitura do corpo: escopo, quantidade, modo
 //   3. rota montada em private.js: 503 MIGRATION_PENDING antes da migration
 //      (sem abrir transacao), 403 sem acesso ao estoque, 403 sem permissao
@@ -94,9 +94,9 @@ describe('regra do ajuste', () => {
     expect(svc.calcularAjuste({ contado: 4, estoqueNoBipe: 4, estoqueAtual: 1 })).toEqual({ diferenca: 0, novo: 1, aplicada: 0 });
   });
 
-  test('piso 0: a diferenca aplicada e a efetiva', () => {
-    expect(svc.calcularAjuste({ contado: 0, estoqueNoBipe: 5, estoqueAtual: 2 })).toEqual({ diferenca: -5, novo: 0, aplicada: -2 });
-    expect(svc.calcularAjuste({ contado: 1.5, estoqueNoBipe: 2.25, estoqueAtual: 0.5 })).toEqual({ diferenca: -0.75, novo: 0, aplicada: -0.5 });
+  test('sem piso (D5): vendeu depois do bipe mais do que sobrou, o saldo fica negativo', () => {
+    expect(svc.calcularAjuste({ contado: 0, estoqueNoBipe: 5, estoqueAtual: 2 })).toEqual({ diferenca: -5, novo: -3, aplicada: -5 });
+    expect(svc.calcularAjuste({ contado: 1.5, estoqueNoBipe: 2.25, estoqueAtual: 0.5 })).toEqual({ diferenca: -0.75, novo: -0.25, aplicada: -0.75 });
   });
 
   test('zerar nao contado: vai a 0, inclusive o negativo', () => {
@@ -105,9 +105,9 @@ describe('regra do ajuste', () => {
     expect(svc.calcularZerar(0)).toMatchObject({ novo: 0, aplicada: 0 });
   });
 
-  test('desfazer: inverso do aplicado sobre o atual, mesmo piso', () => {
+  test('desfazer: inverso do aplicado sobre o atual, sem piso', () => {
     expect(svc.calcularDesfazer({ estoqueAtual: 1, diferencaAplicada: -7 })).toEqual({ novo: 8, efetiva: 7 });
-    expect(svc.calcularDesfazer({ estoqueAtual: 1, diferencaAplicada: 3 })).toEqual({ novo: 0, efetiva: -1 });
+    expect(svc.calcularDesfazer({ estoqueAtual: 1, diferencaAplicada: 3 })).toEqual({ novo: -2, efetiva: -3 });
   });
 
   test('esperado: sistema menos com clientes, sem piso (negativo = inconsistente)', () => {

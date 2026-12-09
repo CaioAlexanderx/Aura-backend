@@ -453,7 +453,7 @@ router.patch('/:oid/status', guard, async (req, res) => {
 
           await client.query(
             `UPDATE products
-             SET stock_qty = GREATEST(0, stock_qty - $1),
+             SET stock_qty = stock_qty - $1,
                  updated_at = NOW()
              WHERE id=$2 AND company_id=$3`,
             [totalDeduct, recipe.product_id, req.params.id]

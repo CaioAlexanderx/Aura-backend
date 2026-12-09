@@ -8,7 +8,7 @@
 //   1. desligada: saldo menor que a quantidade => 409, nada e gravado
 //   2. ligada: a venda passa com saldo zero (produto e variante)
 //   3. so `true` literal liga -- "true" (texto) ou 1 nao liga
-//   4. a baixa nunca deixa o saldo negativo (GREATEST(0, ...))
+//   4. a baixa nao tem piso: o saldo pode ficar negativo (D5, 05/12/2026)
 //   5. venda COM estoque nao faz consulta a mais de pdv_settings
 //   6. a chave e lida uma vez por venda, nao uma por item
 //   7. /pdv-settings: default false, aceita boolean, recusa o resto,
@@ -149,14 +149,15 @@ describe('Caixa (POST /pdv/sale) -- chave ligada', () => {
     expect(callsMatching(client, /INSERT INTO sale_items/i)).toHaveLength(1);
   });
 
-  test('a baixa nao deixa o saldo negativo', async () => {
+  test('a baixa nao tem piso: o saldo pode ficar negativo (D5)', async () => {
     const client = usar(mockClient({ pdvSettings: LIGADA, stock: '0' }));
 
     await sell(umItem);
 
     const baixa = callsMatching(client, /UPDATE products SET stock_qty/i);
     expect(baixa).toHaveLength(1);
-    expect(baixa[0][0]).toMatch(/GREATEST\(0,\s*stock_qty-\$1\)/);
+    expect(baixa[0][0]).toMatch(/SET stock_qty=stock_qty-\$1/);
+    expect(baixa[0][0]).not.toMatch(/GREATEST/);
   });
 
   test('variante com saldo zero tambem passa', async () => {
@@ -167,7 +168,7 @@ describe('Caixa (POST /pdv/sale) -- chave ligada', () => {
     expect(res.status).toBe(201);
     const baixa = callsMatching(client, /UPDATE product_variants SET stock_qty/i);
     expect(baixa).toHaveLength(1);
-    expect(baixa[0][0]).toMatch(/GREATEST\(0,/);
+    expect(baixa[0][0]).not.toMatch(/GREATEST/);
   });
 
   test('a chave e lida uma vez por venda, nao uma por item', async () => {
@@ -338,14 +339,14 @@ describe('Financeiro (POST /transactions/:tx/sale-items)', () => {
     expect(callsMatching(client, /INSERT INTO sale_items/i)).toHaveLength(0);
   });
 
-  test('ligada: saldo zero passa e a baixa tem piso zero', async () => {
+  test('ligada: saldo zero passa e a baixa nao tem piso (D5)', async () => {
     const client = usar(mockFinanceiro({ pdvSettings: LIGADA, stock: '0' }));
     const res = await add();
     expect(res.status).toBe(201);
     expect(callsMatching(client, /INSERT INTO sale_items/i)).toHaveLength(1);
     const baixa = callsMatching(client, /UPDATE products SET stock_qty/i);
     expect(baixa).toHaveLength(1);
-    expect(baixa[0][0]).toMatch(/GREATEST\(0, COALESCE\(stock_qty, 0\) - \$1\)/);
+    expect(baixa[0][0]).toMatch(/SET stock_qty = COALESCE\(stock_qty, 0\) - \$1/);
   });
 
   test('INC-2026-11-18-02: servico com saldo zero e a chave desligada => 201, sem baixa', async () => {

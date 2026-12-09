@@ -27,9 +27,9 @@ function banco({ pedido, itens, estoques }) {
       if (/FROM digital_order_items/.test(s)) return { rows: itens };
       if (/SET delivered_at = NOW\(\)/.test(s)) { estado.pedido.delivered_at = new Date(); return { rows: [] }; }
       if (/SET stock_deducted = TRUE/.test(s)) { estado.pedido.stock_deducted = true; return { rows: [] }; }
-      if (/UPDATE products SET stock_qty = GREATEST/.test(s)) {
+      if (/UPDATE products\s+SET stock_qty = stock_qty - \$1/.test(s)) {
         const [qtd, pid] = params;
-        estado.estoques[pid] = Math.max(0, estado.estoques[pid] - Number(qtd));
+        estado.estoques[pid] = estado.estoques[pid] - Number(qtd);
         return { rows: [{ id: pid, name: 'Caneca', stock_qty: estado.estoques[pid], stock_min: 0 }] };
       }
       if (/^INSERT INTO stock_movements/.test(s)) { estado.movimentos.push(params); return { rows: [], rowCount: 1 }; }
@@ -147,7 +147,7 @@ describe('baixarEstoqueDoPedido (o mesmo da confirmacao da loja online)', () => 
     const r = await baixarEstoqueDoPedido(client, { id: 'o1', stock_deducted: false },
       [{ product_id: 'p1', variant_id: 'v1', quantity: 3 }]);
     expect(r.baixou).toBe(true);
-    expect(calls[0][0]).toMatch(/^UPDATE product_variants SET stock_qty = GREATEST\(0, stock_qty - \$1\)/);
+    expect(calls[0][0]).toMatch(/^UPDATE product_variants SET stock_qty = stock_qty - \$1/);
     expect(calls[0][1]).toEqual([3, 'v1']);
     expect(calls[1][0]).toMatch(/^INSERT INTO stock_movements .* 'out', \$2, \$3, \$4, 'digital_order'/);
     expect(calls[1][1].slice(0, 4)).toEqual(['p1', 3, 'v1', 'o1']);
