@@ -60,6 +60,16 @@ Toda resposta de `/sync/push` e `/sync/pull` renova a licença (`licenca` no cor
 `DELETE /sync/devices/:id` revoga. Aparelho revogado recebe 403 `DEVICE_REVOKED` e
 para de vender quando a licença local vencer.
 
+Implementado no ap-07 (migration 497, `sync_devices`), sob `/companies/:id`:
+
+- `GET /sync/devices` lista os aparelhos da empresa (tela Aparelhos, ap-35).
+- `POST /sync/devices/:id/renovar` renova a licença por mais 7 dias até o push/pull existirem.
+- `DELETE /sync/devices/:id` só para dono ou admin; repetir não muda nada.
+- Erros com `code`: `PLAN_WITHOUT_CAIXA` (403), `DEVICE_REVOKED` (403), `DEVICE_NOT_FOUND` (404),
+  `NOME_INVALIDO` / `PLATAFORMA_INVALIDA` (400), `LICENSE_NOT_CONFIGURED` (503, falta a chave no servidor).
+- O payload também traz `v: 1` e `aviso_a_partir_de`. Horários sempre em `-03:00`.
+- `OFFLINE_LICENSE_PRIVATE_KEY`: chave Ed25519 PKCS#8, em PEM (aceita `\n` literal) ou DER em base64.
+
 ## 2. Subida: POST /sync/push
 
 Lote de operações de **um** aparelho, em ordem de `device_seq`. Até 100 operações ou
