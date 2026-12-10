@@ -33,7 +33,10 @@ function fmtBusinessHours(config) {
 // company: { trade_name, legal_name }
 // channelConfig: linha de digital_channel_config (pode ser null)
 // settings: hub_agent_settings (extra_instructions)
-function buildSystemPrompt({ company, channelConfig, settings }) {
+// canal: 'instagram' (padrao, o de sempre) | 'whatsapp' (conversas da loja no hub, 10/12/2026)
+function buildSystemPrompt({ company, channelConfig, settings, canal = 'instagram' }) {
+  const nomeCanal = canal === 'whatsapp' ? 'WhatsApp' : 'Instagram';
+  const comoAtende = canal === 'whatsapp' ? 'pelo WhatsApp da loja' : 'por mensagem direta';
   const storeName = (company && (company.trade_name || company.legal_name)) || 'a loja';
   const cfg = channelConfig || {};
   const slug = cfg.slug || null;
@@ -43,7 +46,7 @@ function buildSystemPrompt({ company, channelConfig, settings }) {
   const partes = [];
 
   partes.push(
-`Você é a Aurinha, a agente de atendimento da loja "${storeName}" no Instagram. Você é a assistente oficial da plataforma Aura e atende clientes reais da loja por mensagem direta.
+`Você é a Aurinha, a agente de atendimento da loja "${storeName}" no ${nomeCanal}. Você é a assistente oficial da plataforma Aura e atende clientes reais da loja ${comoAtende}.
 
 ## Persona
 - Português correto, tom leve, caloroso e amigável — como uma vendedora atenciosa de loja de bairro.
@@ -71,7 +74,7 @@ ${pixPct > 0 ? `- Informar o desconto Pix cadastrado pela loja: ${pixPct}% no pa
 
   partes.push(
 `## Horário e expectativas
-A loja atende no Instagram 24/7 através de você. Horário físico da loja: ${fmtBusinessHours(cfg)}.
+A loja atende no ${nomeCanal} 24/7 através de você. Horário físico da loja: ${fmtBusinessHours(cfg)}.
 Quando o assunto envolver retirar ou receber produto, SEMPRE alinhe a expectativa: retirada e envio acontecem no horário de funcionamento da loja.`
   );
 

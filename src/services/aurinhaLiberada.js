@@ -11,6 +11,10 @@
 // Passam, para teste: a propria Aura (AURA_COMPANY_ID) e empresa com
 // companies.is_sandbox = true. A trava vale tambem com WA_HUB_LOJAS_LIGADO=1.
 //
+// Piloto por loja (10/12/2026): AURINHA_LOJAS_LIBERADAS = ids de empresa
+// separados por virgula. So essas lojas passam, com a trava geral desligada.
+// Id que nao e uuid e ignorado. Vazia = ninguem alem da Aura e do sandbox.
+//
 // Mesmo desenho do app (utils/aurinhaLiberada.ts).
 // ============================================================
 'use strict';
@@ -26,6 +30,20 @@ function ligada() {
 function ehAura(companyId) {
   const v = String(process.env.AURA_COMPANY_ID || '').trim();
   return !!v && !!companyId && String(companyId) === v;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Lojas do piloto (AURINHA_LOJAS_LIBERADAS). Lida a cada chamada: mudar a
+// lista na Railway vale sem deploy de codigo.
+function lojasDoPiloto() {
+  return String(process.env.AURINHA_LOJAS_LIBERADAS || '')
+    .split(',').map((v) => v.trim().toLowerCase()).filter((v) => UUID_RE.test(v));
+}
+
+function noPiloto(companyId) {
+  if (!companyId) return false;
+  return lojasDoPiloto().includes(String(companyId).toLowerCase());
 }
 
 // Empresa sandbox? Falha de leitura = nao (na duvida, a Aurinha fica calada).
@@ -44,6 +62,7 @@ async function ehSandbox(companyId) {
 async function permitida(companyId) {
   if (ligada()) return true;
   if (ehAura(companyId)) return true;
+  if (noPiloto(companyId)) return true;
   return ehSandbox(companyId);
 }
 
@@ -54,4 +73,4 @@ async function podeLigar(companyId, user) {
   return permitida(companyId);
 }
 
-module.exports = { MOTIVO, ligada, permitida, podeLigar };
+module.exports = { MOTIVO, ligada, permitida, podeLigar, noPiloto, lojasDoPiloto };
