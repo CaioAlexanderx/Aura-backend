@@ -17,9 +17,12 @@
 // A Aurinha fica atras da trava AURINHA_WA_LIBERADA (28/11/2026): aqui ela esta ligada.
 process.env.AURINHA_WA_LIBERADA = '1';
 
-jest.mock('../src/services/aurinhaAgent', () => ({
-  responderSuporte: jest.fn(async () => ({ texto: 'Oi! Aqui e a Aurinha.' })),
-}));
+// A empresa do hub aqui e uma LOJA: desde 10/12/2026 ela fala pela persona da
+// loja (responderLoja). As duas apontam para o mesmo mock.
+jest.mock('../src/services/aurinhaAgent', () => {
+  const responder = jest.fn(async () => ({ texto: 'Oi! Aqui e a Aurinha.' }));
+  return { responderSuporte: responder, responderLoja: responder };
+});
 
 const { Pool } = require('pg');
 const { v4: uuid } = require('uuid');

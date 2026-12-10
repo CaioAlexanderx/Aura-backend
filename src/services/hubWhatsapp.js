@@ -147,6 +147,32 @@ async function responderNoHub(conversa, { agora = new Date(), config = null } = 
   }
 
   const companyId = conversa.company_id || auraCompanyId();
+
+  // Conversa de LOJA (10/12/2026): a Aurinha atende a cliente da loja com a
+  // persona de vendas (aurinhaAgent.responderLoja). Falhou: nada de texto
+  // fixo (ele fala do Caio e das 8h); a conversa vai para a lojista.
+  if (companyId && companyId !== auraCompanyId()) {
+    try {
+      const { responderLoja } = require('./aurinhaAgent');
+      const r = await responderLoja({ companyId, conversa, agora });
+      return r.texto || null;
+    } catch (e) {
+      console.error('[HUB-WA] Aurinha da loja falhou conv=%s: %s', conversa.id, e.message);
+      await logEvent(companyId, conversa.id, 'erro', {
+        origem: 'aurinha_loja', message: String(e.message || e).slice(0, 500),
+      });
+      await db.query(
+        `-- hubwa:loja-falhou
+         UPDATE hub_conversations
+            SET status = 'precisa_humano', handoff_reason = 'A Aurinha não conseguiu responder: a conversa ficou com você.',
+                updated_at = NOW()
+          WHERE id = $1 AND status = 'ia'`,
+        [conversa.id]
+      ).catch(() => {});
+      return null;
+    }
+  }
+
   try {
     const { responderSuporte } = require('./aurinhaAgent');
     const r = await responderSuporte({ companyId, conversa, agora });
@@ -416,6 +442,64 @@ async function registrarInbound(tenant, msg, { nome = null, agora = new Date() }
   }
 }
 
+// ── Aurinha nas conversas das LOJAS (10/12/2026) ─────────────
+// O WhatsApp da loja grava a conversa pelo registrarInbound (sempre com
+// enabled:false: só grava) e, depois que as Respostas da Aura e o toque de
+// tamanho tiveram a vez, o webhook chama avaliarLoja. Assim as duas nunca
+// respondem a mesma fala.
+//
+// tenantDaLoja diz se a Aurinha atende esta loja agora: o interruptor da
+// loja (hub_agent_settings.enabled) E a trava (aurinhaLiberada: geral,
+// lista do piloto ou sandbox). Conversa nova (ou resolvida que reabre)
+// nasce 'ia' só quando atende; senão segue "precisa de você", como hoje.
+async function tenantDaLoja(companyId) {
+  const base = { companyId, enabled: false, plantao: null, statusAberto: 'precisa_humano', aurinha: false };
+  if (!companyId) return base;
+  let row = null;
+  try {
+    const { rows } = await db.query(
+      `-- hubwa:loja-settings
+       SELECT enabled, plantao FROM hub_agent_settings WHERE company_id = $1 LIMIT 1`,
+      [companyId]
+    );
+    row = rows[0] || null;
+  } catch (e) {
+    if (isMissingSchema(e)) return base;
+    throw e;
+  }
+  if (!row || !row.enabled) return base;
+  if (!(await aurinhaLiberada.permitida(companyId))) return base;
+  return { ...base, plantao: row.plantao || null, statusAberto: 'ia', aurinha: true };
+}
+
+async function avaliarLoja(tenant, conversationId, { agora = new Date() } = {}) {
+  if (!tenant || !tenant.aurinha || !conversationId) return { avaliado: false, motivo: 'DESATIVADA' };
+  const { rows } = await db.query(
+    `-- hubwa:loja-conv
+     SELECT id, company_id, external_id, customer_name, status, category,
+            last_inbound_at, ultima_mensagem_humana_em, aguardando_resposta_desde
+       FROM hub_conversations
+      WHERE id = $1 AND company_id = $2 AND channel = 'whatsapp' LIMIT 1`,
+    [conversationId, tenant.companyId]
+  );
+  const conv = rows[0];
+  if (!conv) return { avaliado: false, motivo: 'SEM_CONVERSA' };
+  if (conv.status !== 'ia') return { avaliado: false, motivo: 'CONVERSA_NAO_IA' };
+  if (!conv.aguardando_resposta_desde) return { avaliado: false, motivo: 'NADA_AGUARDANDO' };
+  const r = await avaliarConversa(conv, tenant, { agora, registrarAgendamento: true });
+  return { avaliado: true, ...r };
+}
+
+// Alguém (as Respostas da Aura) já respondeu esta fala: a Aurinha não entra.
+async function limparPendencia(conversationId) {
+  await db.query(
+    `-- hubwa:limpa-pendencia
+     UPDATE hub_conversations SET aguardando_resposta_desde = NULL, updated_at = NOW()
+      WHERE id = $1 AND aguardando_resposta_desde IS NOT NULL`,
+    [conversationId]
+  ).catch((e) => { if (!isMissingSchema(e)) throw e; });
+}
+
 // ── Eco do app do celular (coexistência) ─────────────────────
 // echo: item de value.message_echoes (smb_message_echoes).
 async function registrarEcho(tenant, echo, { agora = new Date() } = {}) {
@@ -640,10 +724,21 @@ async function cancelarRespostasDaAurinha(conversationId) {
 }
 
 // ── Job por minuto: reavalia o que ficou esperando ───────────
+// Lojas entram no job só com o hub das lojas ligado (WA_HUB_LOJAS_LIGADO=1).
+// Conversa de loja só fica 'ia' e aguardando quando a Aurinha atende a loja
+// (tenantDaLoja), então o job não acha nada nas outras.
+function lojasDoJob() {
+  return process.env.WA_HUB_LOJAS_LIGADO === '1';
+}
+
+// Pega a Aura (pelo número cadastrado) e as lojas com a Aurinha ligada; a
+// trava de cada loja é conferida de novo em avaliarConversa (loja fora do
+// piloto tem a pendência limpa e a conversa vai para a lojista).
 async function processarPendentes({ agora = new Date(), limit = 50 } = {}) {
   const out = { picked: 0, respondidas: 0, aguardando: 0, outras: 0, erros: 0 };
   const companyId = auraCompanyId();
-  if (!companyId) return { ...out, dormente: true };
+  const lojas = lojasDoJob();
+  if (!companyId && !lojas) return { ...out, dormente: true };
 
   let rows;
   try {
@@ -654,15 +749,17 @@ async function processarPendentes({ agora = new Date(), limit = 50 } = {}) {
               s.plantao
          FROM hub_conversations c
          JOIN hub_agent_settings s ON s.company_id = c.company_id
-        WHERE c.company_id = $1
-          AND c.channel = 'whatsapp'
+        WHERE c.channel = 'whatsapp'
           AND c.status = 'ia'
           AND c.aguardando_resposta_desde IS NOT NULL
           AND s.enabled = true
-          AND s.wa_phone_number_id IS NOT NULL
+          AND ((c.company_id = $1 AND s.wa_phone_number_id IS NOT NULL)
+               OR ($3::boolean AND c.company_id IS DISTINCT FROM $1
+                   -- fala velha de loja não é respondida (a janela de 24h já fechou ou vai fechar)
+                   AND c.last_inbound_at > NOW() - interval '6 hours'))
         ORDER BY c.aguardando_resposta_desde ASC
         LIMIT $2`,
-      [companyId, limit]
+      [companyId, limit, !!lojas]
     ));
   } catch (e) {
     if (isMissingSchema(e)) return { ...out, dormente: true };
@@ -691,5 +788,6 @@ module.exports = {
   auraCompanyId, resolveTenant,
   registrarInbound, registrarEcho, registrarHistorico, conversasDoHistorico, marcarRespostaHumana,
   responderNoHub, avaliarConversa, processarPendentes,
+  tenantDaLoja, avaliarLoja, limparPendencia,
   TEXTO_FIXO, TEXTO_STUB, MAX_RESPOSTAS_POR_HORA,
 };
