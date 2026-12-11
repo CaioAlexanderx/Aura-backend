@@ -98,7 +98,7 @@ describe('POST /subscribe com Essencial', () => {
 
     expect(res.status).toBe(400);
     expect(res.body).toEqual({
-      error: 'O Aura Studio exige o plano Negocio ou superior.',
+      error: 'A Aura Studio exige o plano Negocio ou superior.',
       stage: 'plan_vertical',
       vertical_active: 'studio',
       allowed_plans: ['negocio', 'expansao'],
@@ -115,7 +115,7 @@ describe('POST /subscribe com Essencial', () => {
 
     expect(res.status).toBe(400);
     expect(res.body).toEqual({
-      error: 'O Aura Studio exige o plano Negocio ou superior.',
+      error: 'A Aura Studio exige o plano Negocio ou superior.',
       stage: 'plan_vertical',
       vertical_active: null,
       allowed_plans: ['negocio', 'expansao'],

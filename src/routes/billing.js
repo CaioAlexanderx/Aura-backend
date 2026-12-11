@@ -808,7 +808,7 @@ router.post('/subscribe', requireAuth, requireRole('client', 'admin'), async (re
     if (!planoPermitido(company, plan)) {
       const allowed = planosExigidos(company);
       return res.status(400).json({
-        error: 'O Aura Studio exige o plano Negocio ou superior.',
+        error: 'A Aura Studio exige o plano Negocio ou superior.',
         stage: 'plan_vertical',
         vertical_active: company.vertical_active,
         allowed_plans: allowed,

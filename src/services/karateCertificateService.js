@@ -115,7 +115,7 @@ async function fireTransitionEmail(order, toStatus, { federationData, dojoEmail,
       </p>
       <p style="font-size:16px;font-weight:700;color:#1c1917;margin:0 0 14px;">→ ${stateLabel}</p>
       ${refuseBlock}
-      <p style="font-size:12.5px;color:#78716c;line-height:20px;margin:16px 0 0;">Acompanhe o estado dos pedidos pelo painel do dojô no Aura Karatê.</p>
+      <p style="font-size:12.5px;color:#78716c;line-height:20px;margin:16px 0 0;">Acompanhe o estado dos pedidos pelo painel do dojô na Aura Karatê.</p>
     `;
 
     await sendKarateEmail(to, {
