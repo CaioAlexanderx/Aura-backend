@@ -64,17 +64,17 @@ router.post('/:dojoId/claim-invite', ...guards.staffWrite(), async (req, res) =>
     try {
       if (karateMailer && karateMailer.sendKarateEmail) {
         await karateMailer.sendKarateEmail(email, {
-          subject: `Convite: assuma a conta do ${result.dojo_name} no Aura Karatê`,
+          subject: `Convite: assuma a conta do ${result.dojo_name} na Aura Karatê`,
           heading: 'Convite para assumir a conta do dojô',
           bodyHtml:
             `<p style="font-size:14px;color:#44403c;line-height:22px;margin:0 0 14px;">` +
             `A ${esc(result.federation_name)} convidou você a assumir a conta do ` +
-            `<strong>${esc(result.dojo_name)}</strong> no Aura Karatê.</p>` +
+            `<strong>${esc(result.dojo_name)}</strong> na Aura Karatê.</p>` +
             `<p style="font-size:13px;color:#78716c;line-height:21px;margin:0;">` +
             `O link vale por ${claimService.INVITE_TTL_DAYS} dias. Ao abrir, você define sua senha ` +
             `e passa a ser o responsável pela conta do dojô.</p>`,
           text:
-            `A ${result.federation_name} convidou você a assumir a conta do ${result.dojo_name} no Aura Karatê. ` +
+            `A ${result.federation_name} convidou você a assumir a conta do ${result.dojo_name} na Aura Karatê. ` +
             `Defina sua senha em: ${link} (válido por ${claimService.INVITE_TTL_DAYS} dias).`,
           ctaUrl: link,
           ctaLabel: 'Definir minha senha',
