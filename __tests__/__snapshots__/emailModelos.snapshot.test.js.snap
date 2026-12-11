@@ -778,7 +778,7 @@ exports[`e-mails que já saíam, no modelo único convite de equipe (nomes escap
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="color-scheme" content="light dark">
 <meta name="supported-color-schemes" content="light dark">
-<title>Voce foi convidado para Loja &lt;b&gt;X&lt;/b&gt; no Aura.</title>
+<title>Voce foi convidado para Loja &lt;b&gt;X&lt;/b&gt; na Aura.</title>
 <style>
   :root { color-scheme: light dark; supported-color-schemes: light dark; }
   @media (prefers-color-scheme: dark) {

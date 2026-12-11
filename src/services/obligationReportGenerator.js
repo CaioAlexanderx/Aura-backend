@@ -617,7 +617,7 @@ COMO GERAR:
 4. Assinar digitalmente com certificado A1/A3
 5. Transmitir via Receitanet
 
-ATENCAO: ECD nao eh gerada pelo Aura. Voce precisa de um sistema
+ATENCAO: ECD nao eh gerada pela Aura. Voce precisa de um sistema
 contabil completo ou contador externo. Aura fornece dados-fonte
 (receitas, despesas, transactions) via export CSV pra alimentar
 o sistema contabil.
@@ -629,7 +629,7 @@ DICAS:
     summary: `ECD ${ano} - exige sistema contabil. Aura fornece dados-fonte via export.`,
     instructions: [
       '1. Verificar se empresa esta obrigada (Lucro Real ou casos especificos)',
-      '2. Exportar dados do Aura (CSV de transactions) pra contador',
+      '2. Exportar dados da Aura (CSV de transactions) pra contador',
       '3. Contador gera ECD no sistema contabil',
       '4. Transmitir via Receitanet ate ultimo dia util de junho',
     ],
@@ -680,7 +680,7 @@ PENALIDADES:
     summary: `ECF ${ano} - exige sistema contabil + ECD entregue antes.`,
     instructions: [
       '1. Garantir ECD entregue antes (prazo junho)',
-      '2. Exportar dados-fonte do Aura',
+      '2. Exportar dados-fonte da Aura',
       '3. Contador gera ECF no sistema contabil',
       '4. Transmitir via Receitanet ate ultimo dia util de julho',
     ],
@@ -734,7 +734,7 @@ PENALIDADES:
 - Nao apresentar: R$1.500 a R$1.500.000`,
     summary: `EFD-Contribuicoes ${start.getMonth() + 1}/${start.getFullYear()} - receita ${fmtBRL(receita)}`,
     instructions: [
-      '1. Exportar receitas/despesas do Aura',
+      '1. Exportar receitas/despesas da Aura',
       '2. Contador gera EFD-Contribuicoes no sistema contabil',
       '3. Validar no PVA',
       '4. Transmitir ate 10o dia util do segundo mes subsequente',
@@ -875,7 +875,7 @@ Como renovar:
 3. Solicitar renovacao do alvara
 4. Pagar taxa municipal
 5. Aguardar inspecao
-6. Receber novo alvara - cadastrar nova data de validade no Aura
+6. Receber novo alvara - cadastrar nova data de validade na Aura
 
 Documentos comuns exigidos:
 - Contrato social atualizado
