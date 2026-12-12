@@ -169,6 +169,42 @@ describe('pdv_settings -- label_custom_specs', () => {
   });
 });
 
+describe('pdv_settings -- label_custom_specs.precoYMm (so o preco desce ou sobe)', () => {
+  const MEDIDA = {
+    id: 'mtag35x60v1', nome: 'Tag 35x60 (3 col)', colunas: 3, alturaMm: 60, larguraMm: 35,
+    ajusteXMm: 0, ajusteYMm: 0, espacoLadoMm: 0, espacoLinhaMm: 0, dobraMm: 40,
+  };
+
+  test.each([[undefined], [null], [0], [''], ['0']])('PUT: precoYMm %p = sem a chave', async (valor) => {
+    mockSql({});
+    const res = await put({ label_custom_specs: [{ ...MEDIDA, precoYMm: valor }] });
+    expect(res.status).toBe(200);
+    const salvo = gravado().label_custom_specs[0];
+    expect(salvo).toEqual(MEDIDA);
+    expect(Object.prototype.hasOwnProperty.call(salvo, 'precoYMm')).toBe(false);
+  });
+
+  test('PUT: grava meio milimetro para baixo, com virgula, e para cima', async () => {
+    mockSql({});
+    let res = await put({ label_custom_specs: [{ ...MEDIDA, precoYMm: '0,5' }] });
+    expect(res.status).toBe(200);
+    expect(gravado().label_custom_specs).toEqual([{ ...MEDIDA, precoYMm: 0.5 }]);
+    jest.resetAllMocks();
+    mockSql({});
+    res = await put({ label_custom_specs: [{ ...MEDIDA, precoYMm: -1.2 }] });
+    expect(res.status).toBe(200);
+    expect(gravado().label_custom_specs[0].precoYMm).toBe(-1.2);
+  });
+
+  test.each([[6], [-6], ['muito']])('PUT: precoYMm %p => 400 e nada gravado', async (valor) => {
+    mockSql({ label_custom_specs: [MEDIDA] });
+    const res = await put({ label_custom_specs: [{ ...MEDIDA, precoYMm: valor }] });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body)).toMatch(/precoYMm/);
+    expect(updates()).toHaveLength(0);
+  });
+});
+
 describe('pdv_settings -- label_custom_specs.dobraMm (linha de dobra da tag)', () => {
   // Medida real da Doce Encanto (tag couche 35x60, 3 colunas), como esta gravada.
   const TAG = {

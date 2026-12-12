@@ -22,6 +22,10 @@
 //   POST   /federation/:id/dojo/graduation-exams/:examId/results
 //   GET    /federation/:id/dojo/graduation-exams/:examId/roster   (convocados, 494)
 //   PUT    /federation/:id/dojo/graduation-exams/:examId/roster   (salva a lista inteira)
+//   GET    /federation/:id/dojo/graduation-exams/:examId/export/kyu-request.docx (JKA-SP)
+//   GET    /federation/:id/dojo/senseis                        (ficha de sensei, 497)
+//   PUT    /federation/:id/dojo/students/:sid/sensei
+//   DELETE /federation/:id/dojo/students/:sid/sensei
 //   GET    /federation/:id/dojo/graduation-exams/:examId/attachments
 //   POST   /federation/:id/dojo/graduation-exams/:examId/attachments
 //   DELETE /federation/:id/dojo/graduation-exams/:examId/attachments/:docId
@@ -60,6 +64,8 @@ const { requireDojoAccess } = require('../middleware/requireDojoAccess');
 const svc = require('../services/karateDojoBeltExamService');
 const timelineSvc = require('../services/karateDojoStudentBeltTimelineService');
 const rosterSvc = require('../services/karateDojoBeltExamRosterService');
+const senseiSvc = require('../services/karateDojoSenseiService');
+const kyuDocx = require('../services/karateDojoKyuRequestDocx');
 const { uploadToR2, getSignedUrl, deleteFromR2, generateDocKey } = require('../utils/r2Storage');
 
 // ── Limites do anexo, e por quê ────────────────────────────
@@ -270,6 +276,52 @@ router.put('/dojo/graduation-exams/:examId/roster', requireDojoAccess, requireCh
     return res.json(out);
   } catch (e) {
     return handleWriteError(res, e, 'PUT /dojo/graduation-exams/:examId/roster');
+  }
+});
+
+// ── GET /dojo/graduation-exams/:examId/export/kyu-request.docx ── (pedido da Sensei, 08/12)
+// "Solicitação de Diplomas (Kyu)" da JKA-SP preenchida (modelo em
+// templates/). Só os APROVADOS com kyu de destino; header
+// X-Aura-Aprovados diz quantos entraram (o app avisa quando é zero).
+router.get('/dojo/graduation-exams/:examId/export/kyu-request.docx', requireDojoAccess, async (req, res) => {
+  try {
+    const out = await kyuDocx.buildForExam({ dojoId: req.dojoId, examId: req.params.examId });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.setHeader('X-Aura-Aprovados', String(out.aprovados));
+    res.setHeader('Access-Control-Expose-Headers', 'X-Aura-Aprovados, Content-Disposition');
+    return res.send(out.buf);
+  } catch (e) {
+    return handleWriteError(res, e, 'GET /dojo/graduation-exams/:examId/export/kyu-request.docx');
+  }
+});
+
+// ── Ficha de sensei (497) ── Professor(es) + Supervisor Técnico do Word.
+//   GET    /dojo/senseis                → { data: [{ student_id, name, belt_label, technical_supervisor }] }
+//   PUT    /dojo/students/:sid/sensei   { technical_supervisor? } → marca/atualiza
+//   DELETE /dojo/students/:sid/sensei   → desmarca (a ficha do aluno fica)
+router.get('/dojo/senseis', requireDojoAccess, async (req, res) => {
+  try {
+    const out = await senseiSvc.listSenseis({ dojoId: req.dojoId });
+    return res.json({ data: out.data, count: out.data.length, schema_pending: out.schema_pending });
+  } catch (e) {
+    return handleReadError(res, e, 'GET /dojo/senseis');
+  }
+});
+
+router.put('/dojo/students/:sid/sensei', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    return res.json(await senseiSvc.setSensei({ dojoId: req.dojoId, studentId: req.params.sid, body: req.body }));
+  } catch (e) {
+    return handleWriteError(res, e, 'PUT /dojo/students/:sid/sensei');
+  }
+});
+
+router.delete('/dojo/students/:sid/sensei', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    return res.json(await senseiSvc.unsetSensei({ dojoId: req.dojoId, studentId: req.params.sid }));
+  } catch (e) {
+    return handleWriteError(res, e, 'DELETE /dojo/students/:sid/sensei');
   }
 });
 

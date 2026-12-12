@@ -794,13 +794,17 @@ async function revertStudentBelt(q, dojoId, studentId, row) {
   const toLabel = rowToLabel(row);
   const from = previousFrom(row);
   if (!from) return { reverted: false, reason: 'FAIXA_ANTERIOR_DESCONHECIDA' };
-  const fromLabel = scale.beltLabel(from.level, { kyu: from.kyu, dan: from.dan });
+  // #1529: grava no formato da federação; casa a faixa atual nas DUAS
+  // grafias (exames antigos gravaram "Marrom 1º kyu").
+  const fromLabel = scale.storedBeltName(from.level, { kyu: from.kyu, dan: from.dan });
+  const toStored = scale.storedBeltName(row.to_belt_level, { kyu: row.to_belt_kyu, dan: row.to_belt_dan });
+  const toLabels = [...new Set([toLabel, toStored].filter(Boolean))];
   const r = await q.query(
     `-- f81:revert-student-belt
      UPDATE karate_dojo_students
         SET belt_label = $1, belt_order = $2, updated_at = now()
-      WHERE id = $3 AND dojo_id = $4 AND belt_label = $5`,
-    [fromLabel, scale.beltDisplayRank(from.level, { kyu: from.kyu, dan: from.dan }), studentId, dojoId, toLabel]
+      WHERE id = $3 AND dojo_id = $4 AND belt_label = ANY($5::text[])`,
+    [fromLabel, scale.beltDisplayRank(from.level, { kyu: from.kyu, dan: from.dan }), studentId, dojoId, toLabels]
   );
   return r && r.rowCount ? { reverted: true, belt_label: fromLabel } : { reverted: false, reason: 'FAIXA_JA_MUDOU' };
 }
@@ -1252,7 +1256,9 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
          UPDATE karate_dojo_students
             SET belt_label = $1, belt_order = $2, updated_at = now()
           WHERE id = $3 AND dojo_id = $4`,
-        [to.label, scale.beltDisplayRank(to.level, { kyu: to.kyu, dan: to.dan }), entry.student_id, dojoId]
+        // #1529: nome no formato da federação ("Marrom 1°kyu", "Preta 1°").
+        [scale.storedBeltName(to.level, { kyu: to.kyu, dan: to.dan }) || to.label,
+          scale.beltDisplayRank(to.level, { kyu: to.kyu, dan: to.dan }), entry.student_id, dojoId]
       );
       out.student_belt_updated = true;
 
@@ -1325,7 +1331,7 @@ async function applyResults({ dojoId, federationId, exam, plan, cols, resCols })
           practitionerId,
           federationId,
           to.level,
-          to.label,
+          scale.storedBeltName(to.level, { kyu: to.kyu, dan: to.dan }) || to.label, // #1529
           scale.BELT_SCHEMA_FPKT,
           exam.exam_date,
           entry.notes || `Exame do dojô${exam.title ? ': ' + exam.title : ''}`,

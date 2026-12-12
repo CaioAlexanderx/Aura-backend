@@ -51,6 +51,13 @@
 //   /companies/:id/sales). A troca SEMPRE apareceu na listagem (sem
 //   filtro de type); so faltava o campo no retorno. Agregados de receita
 //   seguem excluindo troca (analytics/dashboard) — sem mudanca.
+//
+// 09/12/2026 (lucro por venda): /me/sales aceita ?lucro=1, ?itens=1 e
+//   ?todas=1 com o mesmo contrato do per-company (routes/sales.js). Com
+//   lucro=1 vem pode_ver_custo; se em QUALQUER loja da lista a pessoa nao e
+//   dona/staff e podeVerCusto da false, a resposta inteira sai sem lucro.
+//   Com permissao: sales[i].lucro, stats.lucro e breakdown[i].lucro.
+//   Sem lucro=1, nada muda. Regras em services/lucroDasVendas.js.
 // ============================================================
 const router = require('express').Router();
 const { requireAuth, requirePlan } = require('../middleware/auth');
@@ -68,6 +75,8 @@ const {
 const catSql = require('../utils/categoriaDoLancamento');
 const { nomeDaLoja } = require('../utils/nomeDaLoja');
 const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
+const lucroDasVendas = require('../services/lucroDasVendas');
+const { podeVerCusto } = require('../middleware/estoqueSoConsulta');
 
 // 09/11/2026: address_reference e da migration 433. Sem ela, a lista
 // consolidada segue sem o ponto de referencia (mesmo contrato do
@@ -75,6 +84,43 @@ const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
 let meReferenceColumnAvailable = null;
 
 router.use(requireAuth);
+
+function lerPermissoesDoMembro(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') return raw;
+  try { return JSON.parse(raw); } catch (_) { return null; }
+}
+
+// 09/12/2026 (lucro por venda): a pessoa ve custo em TODAS as lojas da
+// lista? Staff (role admin) ve tudo. Uma consulta so: dono pela companies,
+// o resto pela permissao do membro (mesma regra de
+// middleware/estoqueSoConsulta.js e de relatorioProdutos.lojasDoConsolidado).
+// Falha ao ler: nao ve (a lista segue sem lucro).
+async function veCustoEmTodas(user, companyIds) {
+  if (!user || !companyIds.length) return false;
+  if (user.role === 'admin') return true;
+  try {
+    const { rows } = await db.query(
+      `SELECT c.id, (c.owner_id = $2) AS is_owner, cm.role_label, cm.permissions
+         FROM companies c
+         LEFT JOIN company_members cm
+           ON cm.company_id = c.id AND cm.user_id = $2
+          AND cm.status = 'active' AND cm.is_active = true
+        WHERE c.id = ANY($1::uuid[])`,
+      [companyIds, user.id]
+    );
+    const porLoja = new Map(rows.map((r) => [String(r.id), r]));
+    return companyIds.every((id) => {
+      const r = porLoja.get(String(id));
+      if (!r) return false;
+      if (r.is_owner === true) return true;
+      return podeVerCusto({ isOwner: r.is_owner, roleLabel: r.role_label, permissions: lerPermissoesDoMembro(r.permissions) });
+    });
+  } catch (err) {
+    console.error('[meAggregates] permissao de custo:', err.message);
+    return false;
+  }
+}
 
 // ──────────────────────────────────────────────────────────
 // Helper: lista IDs e nomes das empresas que o user tem acesso
@@ -689,15 +735,20 @@ router.get('/sales', async (req, res) => {
     const userId = req.user.id;
     const companies = await getUserCompanies(userId);
 
-    const limitNum = Math.min(parseInt(req.query.limit) || 50, 200);
+    // 09/12/2026: ?todas=1 (planilha) sobe o teto de 200 para 5000.
+    const comLucro = lucroDasVendas.ligado(req.query.lucro);
+    const teto = lucroDasVendas.ligado(req.query.todas) ? 5000 : 200;
+    const limitNum = Math.min(parseInt(req.query.limit) || 50, teto);
     const offsetNum = parseInt(req.query.offset) || 0;
 
     if (companies.length === 0) {
-      return res.json({
+      const vazio = {
         sales: [], total: 0, limit: limitNum, offset: offsetNum,
         stats: { total_sales: 0, active_sales: 0, cancelled_sales: 0, revenue: 0, avg_ticket: 0 },
         breakdown: [], company_count: 0, filtered_company_id: null,
-      });
+      };
+      if (comLucro) vazio.pode_ver_custo = false;
+      return res.json(vazio);
     }
 
     let companyIds = companies.map(c => c.id);
@@ -866,7 +917,7 @@ router.get('/sales', async (req, res) => {
       };
     });
 
-    res.json({
+    const resposta = {
       sales,
       total,
       limit: limitNum,
@@ -881,7 +932,28 @@ router.get('/sales', async (req, res) => {
       breakdown,
       company_count: companies.length,
       filtered_company_id: filterCompanyId,
-    });
+    };
+
+    // 09/12/2026: lucro por venda (so com ?lucro=1).
+    if (comLucro) {
+      const veCusto = await veCustoEmTodas(req.user, companyIds);
+      resposta.pode_ver_custo = veCusto;
+      if (veCusto) {
+        const totais = await lucroDasVendas.anexarLucro(db, {
+          sales,
+          companyIds,
+          conds: whereClause,
+          vals,
+          comItens: lucroDasVendas.ligado(req.query.itens),
+        });
+        resposta.stats.lucro = totais.total;
+        for (const b of breakdown) {
+          b.lucro = totais.porEmpresa.get(String(b.company_id)) || lucroDasVendas.lucroDoTotal(null);
+        }
+      }
+    }
+
+    res.json(resposta);
   } catch (err) {
     console.error('[meAggregates] /sales error:', err.message, err.stack);
     res.status(500).json({ error: 'Erro ao listar vendas consolidadas' });

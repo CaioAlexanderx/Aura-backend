@@ -74,6 +74,16 @@
 //     `nota` { situacao, mensagem, ... } quando a venda tem nota autorizada:
 //     'cancelada' | 'nao_cancelada' | 'mantida' | 'fora_do_prazo'. Nada e
 //     emitido sozinho: a NF-e de devolucao continua pelo Caixa (Trocar).
+//
+// 09/12/2026 (lucro por venda) — opt-in, sem ele a resposta nao muda (o app
+//   da Aura no ChatGPT le listarVendas e nao passa lucro):
+//   - GET / ?lucro=1: pode_ver_custo; com permissao, sales[i].lucro e
+//     stats.lucro (filtro inteiro). ?itens=1 traz sales[i].itens. ?todas=1
+//     sobe o teto do limit de 200 para 5000 (planilha).
+//   - GET /:sale_id?lucro=1: pode_ver_custo; com permissao, sale.lucro e
+//     items[i].lucro (null em troca, cancelada e devolucao).
+//   Quem nao ve custo (lerConsulta: ocultarCusto) recebe pode_ver_custo:false
+//   e nenhum campo de lucro. Regras e consultas em services/lucroDasVendas.js.
 // ============================================================
 
 const router = require('express').Router({ mergeParams: true });
@@ -95,6 +105,21 @@ const { TEXTOS_PRAZO_NFCE } = require('../services/textosPrazoNfce');
 const recebeVendaPix = require('../services/recebeVendaPix');
 // 17/11/2026 (B5a): a venda que concluiu um pedido do balcao nao se cancela.
 const { recusaDoCancelamento } = require('../services/pedidoSaleHooks');
+// 09/12/2026: lucro por venda (opt-in por ?lucro=1).
+const lucroDasVendas = require('../services/lucroDasVendas');
+const { lerConsulta } = require('../middleware/estoqueSoConsulta');
+
+// Quem pode ver custo nesta loja. Falha ao ler a permissao: nao ve (a lista
+// segue; so o lucro fica de fora).
+async function podeVerCustoNaLoja(req) {
+  try {
+    const consulta = await lerConsulta(req);
+    return !consulta.ocultarCusto;
+  } catch (err) {
+    console.error('[sales] permissao de custo:', err.message);
+    return false;
+  }
+}
 
 // Prazo de cancelamento de uma nota autorizada da venda (null nos outros casos).
 function cancelamentoDaNota(r, now) {
@@ -181,20 +206,29 @@ function buildWhere(companyId, filters) {
 // GET /companies/:id/sales
 // 07/12/2026: o corpo virou listarVendas (abaixo) para o app da Aura no
 // ChatGPT ler a MESMA lista (services/mcp/ferramentas.js). Resposta igual.
+// 09/12/2026: com ?lucro=1 a rota decide se a pessoa ve custo e passa a
+// resposta para listarVendas; sem ele, nenhuma leitura de permissao a mais.
 router.get('/', asyncHandler(async (req, res) => {
-  res.json(await listarVendas(req.params.id, req.query));
+  const opts = {};
+  if (lucroDasVendas.ligado(req.query.lucro)) opts.podeVerCusto = await podeVerCustoNaLoja(req);
+  res.json(await listarVendas(req.params.id, req.query, opts));
 }));
 
-async function listarVendas(companyId, query) {
+// opts.podeVerCusto: so vale com query.lucro=1 (a rota decide; ausente = nao ve).
+async function listarVendas(companyId, query, opts) {
   const {
     date_from, date_to, status, seller_id, customer_id,
     q, product_barcode, limit, offset,
   } = query || {};
+  const comLucro = lucroDasVendas.ligado(query && query.lucro);
+  const veCusto = comLucro && !!(opts && opts.podeVerCusto === true);
 
   const filters = { date_from, date_to, status, seller_id, customer_id, q, product_barcode };
   const { conds, vals } = buildWhere(companyId, filters);
 
-  const limitNum = Math.min(parseInt(limit) || 50, 200);
+  // 09/12/2026: ?todas=1 (planilha) sobe o teto de 200 para 5000.
+  const teto = lucroDasVendas.ligado(query && query.todas) ? 5000 : 200;
+  const limitNum = Math.min(parseInt(limit) || 50, teto);
   const offsetNum = parseInt(offset) || 0;
 
   // Matcon M1: has_pending_delivery vem dentro do listQuery. As sondagens
@@ -263,7 +297,7 @@ async function listarVendas(companyId, query) {
   const { rows: statsRows } = await pool.query(statsQuery, vals);
   const stats = statsRows[0];
 
-  return {
+  const resposta = {
     total: total,
     limit: limitNum,
     offset: offsetNum,
@@ -304,6 +338,20 @@ async function listarVendas(companyId, query) {
       avg_ticket: parseFloat(stats.avg_ticket) || 0,
     },
   };
+  if (!comLucro) return resposta;
+
+  // 09/12/2026: lucro por venda. Sem permissao, so o aviso.
+  resposta.pode_ver_custo = veCusto;
+  if (!veCusto) return resposta;
+  const totais = await lucroDasVendas.anexarLucro(pool, {
+    sales: resposta.sales,
+    companyIds: [companyId],
+    conds: conds,
+    vals: vals,
+    comItens: lucroDasVendas.ligado(query.itens),
+  });
+  resposta.stats.lucro = totais.total;
+  return resposta;
 }
 
 // GET /companies/:id/sales/:sale_id
@@ -326,6 +374,15 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
   );
   if (!saleRes.rows.length) throw new AppError('Venda nao encontrada', 404);
   const sale = saleRes.rows[0];
+
+  // 09/12/2026: ?lucro=1 — a consulta do lucro corre junto com as do detalhe.
+  // O erro fica guardado (sem rejeicao solta) e sobe no fim.
+  const comLucro = lucroDasVendas.ligado(req.query.lucro);
+  const veCusto = comLucro ? await podeVerCustoNaLoja(req) : false;
+  const lucroPromise = veCusto
+    ? lucroDasVendas.lucroDoDetalhe(pool, { saleId: saleId, companyId: companyId })
+      .then(function(v) { return { v: v }; }, function(e) { return { e: e }; })
+    : null;
 
   const itemsRes = await pool.query(
     'SELECT si.id, si.product_id, si.variant_id, si.quantity, si.unit_price, ' +
@@ -514,7 +571,7 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
     }).lista;
   }
 
-  res.json({
+  const corpo = {
     sale: {
       id: sale.id,
       sale_number: sale.sale_number == null ? null : parseInt(sale.sale_number, 10),
@@ -553,7 +610,24 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
     // Devolucoes/trocas ativas desta venda (cancelar a venda exige desfaze-las).
     returns: activeReturns,
     fiscal: fiscal,
-  });
+  };
+
+  // 09/12/2026: lucro por venda (so com ?lucro=1).
+  if (comLucro) {
+    corpo.pode_ver_custo = veCusto;
+    if (veCusto) {
+      const res1 = await lucroPromise;
+      if (res1.e) throw res1.e;
+      const det = res1.v;
+      corpo.sale.lucro = det.lucro;
+      const anulada = !det.lucro || det.lucro.situacao === 'troca' || det.lucro.situacao === 'cancelada';
+      corpo.items.forEach(function(it) {
+        it.lucro = anulada ? null : (det.porItem.get(String(it.id)) || null);
+      });
+    }
+  }
+
+  res.json(corpo);
 }));
 
 // ── Editar venda (09/11/2026) ────────────────────────────────

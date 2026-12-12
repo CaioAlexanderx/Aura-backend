@@ -141,13 +141,27 @@ app.use('/api/v1/public/karate', function(req, res, next) {
 });
 
 // ── CORS global (rotas autenticadas) ──────────────────────
+// 12/12/2026 (ap-23b): o app da Aura para PC (Electron) serve o painel pelo
+// endereco proprio app://aura, e toda requisicao dele chega com essa Origin.
+// Ela entra SEMPRE, alem da lista do ALLOWED_ORIGINS (mudar a variavel no
+// Railway exige o dono). So a string exata: nada de curinga, 'null' ou
+// file://. O cors() compara cada item da lista com === (Origin app://evil
+// ou app://aura.evil.com nao passam). Fica fora do CSP (connectSrc): ali e
+// para onde as paginas servidas POR ESTA API podem conectar, nao quem chama.
+const { ORIGEM_DO_APP_DESKTOP } = require('./utils/appMode');
+const origensDoCors = allowedOrigins.includes(ORIGEM_DO_APP_DESKTOP)
+  ? allowedOrigins
+  : [...allowedOrigins, ORIGEM_DO_APP_DESKTOP];
 app.use(cors({
-  origin: env.ALLOWED_ORIGINS === '*' ? '*' : allowedOrigins,
+  origin: env.ALLOWED_ORIGINS === '*' ? '*' : origensDoCors,
   credentials: true,
   methods:        ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
   // X-Aura-App (22/09/2026, PWA Fase 2): o painel instalado se identifica em
-  // toda requisicao. Sem ele aqui o preflight recusa e NADA funciona pelo app.
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID', 'X-Idempotency-Key', 'Idempotency-Key', 'X-Aura-App'],
+  // toda requisicao (standalone no PWA, desktop/<versao> no app para PC).
+  // Sem ele aqui o preflight recusa e NADA funciona pelo app.
+  // X-Aura-Device e X-Aura-Contract (12/12/2026, ap-23b): os outros dois
+  // cabecalhos do contrato de sync (docs/CONTRACT_SYNC_OFFLINE.md secao 1).
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID', 'X-Idempotency-Key', 'Idempotency-Key', 'X-Aura-App', 'X-Aura-Device', 'X-Aura-Contract'],
   exposedHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'],
   maxAge:         600,
 }));

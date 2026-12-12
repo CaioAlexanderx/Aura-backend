@@ -35,6 +35,28 @@ Todo pedido destas rotas leva:
 | `X-Aura-App` | `desktop/1.4.0` | Plataforma e versão. Abaixo de `MIN_CLIENT_VERSION` a resposta é 426 (ap-14). |
 | `X-Aura-Contract` | `1` | Versão deste contrato. |
 
+### Endereço próprio e sessão de 30 dias (ap-23b)
+
+O app para PC serve o painel pelo endereço `app://aura` (esquema próprio, registrado como
+`standard` + `secure`), então o navegador dele manda `Origin: app://aura` em toda chamada.
+
+- **CORS:** o backend aceita sempre a origem exata `app://aura`, além da lista do
+  `ALLOWED_ORIGINS` (com credenciais). Nada de curinga: `app://outra`, `null` e `file://` não
+  passam. `X-Aura-App`, `X-Aura-Device` e `X-Aura-Contract` estão liberados no preflight.
+- **Identificação:** mandar `X-Aura-App: desktop/<versão>` (ex.: `desktop/1.4.0`) em **toda**
+  requisição, inclusive `/auth/login`, `/auth/register`, `/auth/2fa/validate` e `/auth/refresh`.
+  Sem o cabeçalho, a `Origin: app://aura` sozinha já basta; o cabeçalho é o caminho preferido
+  (versão para o 426 do ap-14, e não depende de a Origin chegar). Não depende da detecção de
+  `display-mode: standalone` do PWA.
+- **Sessão:** com isso o login sai com o refresh token deslizante (`sl: 1`): vale 30 dias **sem
+  uso**, contados do último `/auth/refresh`; o navegador comum segue com 7 dias do login. A linha
+  em `refresh_tokens` fica com `app_mode = 'desktop'`.
+- **Refresh token no corpo:** o cookie `aura_refresh` é `SameSite=Strict` e `app://aura` é outro
+  site para a API, então o cookie **não** vai. O app guarda o `refresh_token` da resposta do
+  login (e o novo, quando o `/auth/refresh` devolver `refresh_token`) e o manda no corpo de
+  `POST /auth/refresh` e `POST /auth/logout`. Uma resposta de refresh perdida não desloga: o
+  token antigo continua valendo até o próprio prazo.
+
 ### POST /sync/devices (ap-07)
 
 Cadastra o aparelho e devolve a licença offline.
