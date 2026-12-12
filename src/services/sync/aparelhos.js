@@ -1,5 +1,5 @@
 // ============================================================
-// AURA. — Aparelhos do modo offline (ap-07, migration 497)
+// AURA. — Aparelhos do modo offline (ap-07, migration 498)
 //
 // Cadastro, lista, renovação da licença e revogação. O plano e os módulos
 // vêm do BANCO, nunca do JWT (plano no JWT fica velho: CLAUDE.md, armadilha 9).

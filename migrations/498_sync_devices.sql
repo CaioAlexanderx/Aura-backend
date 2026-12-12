@@ -1,5 +1,5 @@
 -- ============================================================
--- 497 — sync_devices: computadores (e depois celulares) cadastrados para o
+-- 498 — sync_devices: computadores (e depois celulares) cadastrados para o
 -- modo offline. Card ap-07 do plano Apps Aura (09/12/2026).
 -- Contrato: docs/CONTRACT_SYNC_OFFLINE.md, secao 1.
 --

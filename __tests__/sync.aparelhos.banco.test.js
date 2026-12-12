@@ -1,5 +1,5 @@
 // ============================================================
-// AURA. — Aparelhos do modo offline (ap-07, migration 497) — Postgres real
+// AURA. — Aparelhos do modo offline (ap-07, migration 498) — Postgres real
 //
 //   1. cadastrar grava a linha com a validade da licença e quem cadastrou
 //   2. listar mostra o nome de quem cadastrou e os bloqueados por último

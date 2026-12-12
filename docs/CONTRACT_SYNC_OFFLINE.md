@@ -82,7 +82,7 @@ Toda resposta de `/sync/push` e `/sync/pull` renova a licença (`licenca` no cor
 `DELETE /sync/devices/:id` revoga. Aparelho revogado recebe 403 `DEVICE_REVOKED` e
 para de vender quando a licença local vencer.
 
-Implementado no ap-07 (migration 497, `sync_devices`), sob `/companies/:id`:
+Implementado no ap-07 (migration 498, `sync_devices`), sob `/companies/:id`:
 
 - `GET /sync/devices` lista os aparelhos da empresa (tela Aparelhos, ap-35).
 - `POST /sync/devices/:id/renovar` renova a licença por mais 7 dias até o push/pull existirem.
