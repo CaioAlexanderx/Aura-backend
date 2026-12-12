@@ -57,11 +57,28 @@
 // (4 com parcelas e nenhum lancamento, 2 so com o desconto da renegociacao).
 // Nada e consertado aqui; e caso de Tecnologia, um a um.
 //
+// DIVERGENCIA SO DE CALCULO (29/11/2026, decisao do Caio)
+// Razao do carne abaixo das parcelas nao trava mais em dois casos, conferidos
+// na conta do cliente (services/credit/conta.js) antes e depois:
+//   a) JUROS PROVADOS: todas as parcelas abertas sao de lancamentos do proprio
+//      carne (transaction_id). A conta tem de cair EXATAMENTE o aberto dele.
+//   b) CARNE ORFAO: sem lancamento nenhum no razao. As parcelas dele nao contam
+//      na conta (regra da prova viva), entao a conta nao pode mexer: so saem
+//      parcelas que cobravam o que a lojista ja tinha excluido ou cancelado.
+//      So quando NENHUMA compra fora dele esta descoberta (dividaDescoberta):
+//      senao o cronograma pode ser o "Parcelar saldo" dela, e excluir o carne
+//      faria a divida reaparecer sem parcela.
+// Qualquer outra divergencia: 409 CARNE_DIVERGENTE como antes, e nada muda.
+// Fica travado, por seguranca, o orfao legitimo de cliente com fiado sem
+// parcela, mesmo ja quitado: o razao nao diz o que cada pagamento quitou.
+//
 // Chamar DENTRO de uma transacao do chamador (client ja em BEGIN).
 // ============================================================
 'use strict';
 
 const { reallocateCovered } = require('./undoManualEntry');
+const conta = require('./conta');
+const { CONTA_VIEW } = require('./conta');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const num = (v) => { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; };
@@ -140,6 +157,57 @@ async function findReceipts(client, companyId, accountId) {
 }
 
 /**
+ * Quanto das compras FORA do carne nao tem parcela viva que as cubra (> 0 =
+ * o cronograma deste carne pode ser delas). A cobertura precisa SOMAR a
+ * divida, carne a carne:
+ *   - parcela ligada (venda ou transaction_id) cobre a propria compra, ate o
+ *     valor dela;
+ *   - parcela solta (renegociacao, juncao) cobre, dentro do mesmo carne, o que
+ *     sobrou descoberto das compras dele, ate a soma.
+ * Compra = debito, menos a devolucao da mesma venda. Renegociacao (acrescimo e
+ * desconto) entra no total do carne dela. Credito usado nao e compra. Pagamento
+ * nao desconta: nao da para saber se quitou a compra ou uma parcela orfa.
+ */
+async function dividaDescoberta(client, { companyId, customerId, accountId }) {
+  const { rows } = await client.query(
+    `WITH compras AS (
+       SELECT t.id, t.account_id, t.sale_id, t.amount
+              - CASE WHEN t.sale_id IS NULL THEN 0 ELSE COALESCE((
+                  SELECT SUM(d.amount) FROM customer_credit_transactions d
+                   WHERE d.company_id = t.company_id AND d.customer_id = t.customer_id
+                     AND d.sale_id = t.sale_id AND d.type = 'refund'), 0) END AS valor
+         FROM customer_credit_transactions t
+        WHERE t.company_id = $1 AND t.customer_id = $2 AND t.type = 'debit'
+          AND t.account_id IS DISTINCT FROM $3
+          AND t.source IS DISTINCT FROM 'reschedule'
+          AND t.payment_method IS DISTINCT FROM 'credito_cliente'
+     ), falta AS (
+       SELECT c.account_id,
+              GREATEST(0, c.valor - COALESCE((
+                SELECT SUM(i.amount_due) FROM credit_installments i
+                 WHERE i.company_id = $1 AND i.customer_id = $2 AND i.status <> 'cancelled'
+                   AND i.account_id IS DISTINCT FROM $3
+                   AND (i.transaction_id = c.id OR i.sale_id = c.sale_id)), 0)) AS valor
+         FROM compras c
+     ), por_carne AS (
+       SELECT account_id, SUM(valor) AS valor FROM falta GROUP BY account_id
+     )
+     SELECT COALESCE(SUM(GREATEST(0, p.valor
+              + COALESCE((SELECT SUM(CASE t.type WHEN 'debit' THEN t.amount ELSE -t.amount END)
+                            FROM customer_credit_transactions t
+                           WHERE t.company_id = $1 AND t.customer_id = $2 AND t.source = 'reschedule'
+                             AND t.account_id IS NOT DISTINCT FROM p.account_id), 0)
+              - COALESCE((SELECT SUM(i.amount_due) FROM credit_installments i
+                           WHERE i.company_id = $1 AND i.customer_id = $2 AND i.status <> 'cancelled'
+                             AND i.sale_id IS NULL AND i.transaction_id IS NULL
+                             AND i.account_id IS NOT DISTINCT FROM p.account_id), 0))), 0) AS valor
+       FROM por_carne p WHERE p.valor > 0`,
+    [companyId, customerId, accountId]
+  );
+  return round2(num(rows[0] && rows[0].valor));
+}
+
+/**
  * Exclui o carne `accountId` do cliente `customerId` da empresa `companyId`.
  * @returns {Promise<{deleted:true, account_id:string, customer_id:string,
  *   removed_amount:number, cancelled_installments:number,
@@ -172,7 +240,7 @@ async function deleteCarne(client, { companyId, customerId, accountId }) {
   // 2. Parcelas do carne, travadas: um recebimento simultaneo espera aqui e,
   //    depois do COMMIT, ja nao encontra parcela aberta neste carne.
   const { rows: insts } = await client.query(
-    `SELECT id, sale_id, status, amount_due, covered_amount
+    `SELECT id, sale_id, status, amount_due, covered_amount, transaction_id
        FROM credit_installments
       WHERE company_id = $1 AND account_id = $2
       FOR UPDATE`,
@@ -218,11 +286,14 @@ async function deleteCarne(client, { companyId, customerId, accountId }) {
   const openInsts = insts.filter((i) => OPEN_STATUSES.includes(i.status));
   const scheduleOpen = round2(openInsts.reduce(
     (s, i) => s + Math.max(0, num(i.amount_due) - num(i.covered_amount)), 0));
-  if (Math.abs(ledgerOpen - scheduleOpen) >= CENT) {
-    throw carneError(409, 'CARNE_DIVERGENTE',
-      'As parcelas deste carne nao batem com a divida dele. Fale com o suporte da Aura antes de excluir.',
-      { ledger_open: ledgerOpen, installments_open: scheduleOpen });
-  }
+  //    28/11/2026: nao bater deixou de travar por si so -- a conta do cliente
+  //    decide no fim (passo 12).
+  const divergente = Math.abs(ledgerOpen - scheduleOpen) >= CENT;
+  const antes = divergente ? await conta.contaDoCliente(client, companyId, customerId) : null;
+  const contaAntes = antes ? antes.saldo : null;
+  // Recusa no passo 12 volta tudo daqui em diante, mesmo que o chamador nao
+  // desfaca a transacao dele.
+  if (divergente) await client.query('SAVEPOINT excluir_carne_divergente');
 
   // 7. Cancela as parcelas abertas. Pagas e ja canceladas ficam como estao
   //    (nenhuma divida antiga reabre).
@@ -259,8 +330,33 @@ async function deleteCarne(client, { companyId, customerId, accountId }) {
 
   // 11. credit_used + saldo novo.
   await require('./ledger')._updateCreditUsed(client, companyId, customerId);
+
+  // 12. Carne divergente: so os dois casos do cabecalho seguem.
+  if (divergente) {
+    const contaDepois = await conta.saldo(client, companyId, customerId);
+    const caiu = round2(contaAntes - contaDepois);
+    const doCarne = new Set(txIds);
+    const jurosProvados = openInsts.length > 0
+      && openInsts.every((i) => i.transaction_id && doCarne.has(i.transaction_id));
+    const extra = { ledger_open: ledgerOpen, installments_open: scheduleOpen, conta_drop: caiu };
+    let segue = false;
+    if (jurosProvados) {
+      segue = Math.abs(caiu - scheduleOpen) < CENT;
+    } else if (!ledgerRows.length && Math.abs(caiu) < CENT) {
+      extra.outside_debt = await dividaDescoberta(client, { companyId, customerId, accountId });
+      segue = extra.outside_debt < CENT;
+    }
+    if (!segue) {
+      await client.query('ROLLBACK TO SAVEPOINT excluir_carne_divergente');
+      throw carneError(409, 'CARNE_DIVERGENTE',
+        'As parcelas deste carne nao batem com a divida dele. Fale com o suporte da Aura antes de excluir.',
+        extra);
+    }
+    await client.query('RELEASE SAVEPOINT excluir_carne_divergente');
+  }
+
   const { rows: bal } = await client.query(
-    `SELECT balance FROM customer_credit_balances
+    `SELECT balance FROM ${CONTA_VIEW}
       WHERE customer_id = $1 AND company_id = $2`,
     [customerId, companyId]
   );
@@ -269,7 +365,9 @@ async function deleteCarne(client, { companyId, customerId, accountId }) {
     deleted:                true,
     account_id:             accountId,
     customer_id:            customerId,
-    removed_amount:         ledgerOpen,
+    // Carne divergente: o aberto das parcelas que sairam. No orfao o saldo nao
+    // cai (elas nao contavam na conta); new_balance diz o saldo.
+    removed_amount:         divergente ? scheduleOpen : ledgerOpen,
     cancelled_installments: openIds.length,
     removed_transactions:   txIds.length,
     reallocated_amount:     reallocated,

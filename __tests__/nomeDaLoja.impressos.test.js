@@ -118,7 +118,7 @@ function despachar(loja, { venda = VENDA_ROW, itens = VENDA_ITENS, payments = []
     if (/FROM customers WHERE id/i.test(s)) {
       return Promise.resolve({ rows: [{ id: CLIENTE, name: 'Carlos', phone: '11988881234', cpf_cnpj: null }] });
     }
-    if (/FROM customer_credit_balances/i.test(s)) return Promise.resolve({ rows: [{ balance: '100.00' }] });
+    if (/FROM customer_credit_(?:balances|conta)/i.test(s)) return Promise.resolve({ rows: [{ balance: '100.00' }] });
     if (/FROM credit_installments/i.test(s) && !/credit_payment_allocations/i.test(s)) {
       return Promise.resolve({ rows: PARCELAS.map(p => ({ ...p })) });
     }

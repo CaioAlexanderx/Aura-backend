@@ -37,6 +37,7 @@
 
 const { overdueSql, signalGraceDays } = require('./overdue');
 const { _recalculateScore } = require('./score');
+const { CONTA_VIEW } = require('./conta');
 
 /**
  * Janela (horas) para quem pedir prazo explicitamente via `windowHours`.
@@ -304,7 +305,7 @@ async function undoPayment(client, { companyId, transactionId, windowHours = nul
   await _recalculateScore(client, companyId, tx.customer_id);
 
   const { rows: bal } = await client.query(
-    `SELECT balance FROM customer_credit_balances
+    `SELECT balance FROM ${CONTA_VIEW}
       WHERE customer_id = $1 AND company_id = $2`,
     [tx.customer_id, companyId]
   );

@@ -42,6 +42,7 @@ const {
   selectDebitsForTarget, buildPurchaseLines,
 } = require('./carnePurchases');
 const overdueRule = require('./overdue');
+const { CONTA_VIEW, RAZAO_VIEW } = require('./conta');
 
 function num(v) {
   const n = parseFloat(v);
@@ -216,9 +217,11 @@ function summarizeCarnes({
 //              está em transação — qualquer erro aqui aborta a transação, e é
 //              isso mesmo que a junção quer (não junta às cegas).
 //   withItems: traz os itens das vendas (ficha). A junção não precisa.
+//   conta:     o saldo do cliente sai da conta (customer_credit_conta, 28/11)
+//              em vez do razão. A ficha usa; a junção (escrita) segue no razão.
 // Sem forUpdate, tabela/coluna ausente (42P01/42703) vira lista vazia.
 // ------------------------------------------------------------
-async function loadCarneContext(q, companyId, customerId, { forUpdate = false, withItems = false } = {}) {
+async function loadCarneContext(q, companyId, customerId, { forUpdate = false, withItems = false, conta = false } = {}) {
   const lock = forUpdate ? ' FOR UPDATE' : '';
   const tolerante = async (fn, vazio) => {
     if (forUpdate) return fn();
@@ -270,7 +273,7 @@ async function loadCarneContext(q, companyId, customerId, { forUpdate = false, w
 
   const balRows = await tolerante(async () => (await q.query(
     `SELECT COALESCE(balance, 0) AS balance
-       FROM customer_credit_balances
+       FROM ${conta ? CONTA_VIEW : RAZAO_VIEW}
       WHERE company_id = $1 AND customer_id = $2`,
     [companyId, customerId]
   )).rows, []);

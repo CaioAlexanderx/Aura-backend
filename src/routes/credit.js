@@ -55,6 +55,7 @@ const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/c
 // 10/10/2026: um carne por compra -- detalhe por carne na ficha e nome automatico.
 const carneSummary = require('../services/credit/carneSummary');
 const carneAuto    = require('../services/credit/carneAuto');
+const { CONTA_VIEW } = require('../services/credit/conta');
 
 async function assertCrediarioEnabled(companyId) {
   const { rows } = await db.query(
@@ -303,8 +304,10 @@ router.get('/customer/:cid', async (req, res) => {
     const cust = [custRow];
 
     const { rows: balanceRows } = await db.query(
-      `SELECT balance, total_debited, total_paid, last_activity_at
-         FROM customer_credit_balances WHERE customer_id = $1 AND company_id = $2`,
+      // 28/11/2026: a conta do cliente (services/credit/conta.js) -- o razao
+      // vem junto em ledger_balance, so para auditoria e para a regra de atraso.
+      `SELECT balance, total_debited, total_paid, last_activity_at, ledger_balance
+         FROM ${CONTA_VIEW} WHERE customer_id = $1 AND company_id = $2`,
       [req.params.cid, req.params.id]
     );
     const b = balanceRows[0] || {};
@@ -496,7 +499,7 @@ router.get('/customer/:cid', async (req, res) => {
     // Carne cancelado (ficou vazio) ou juntado em outro sai da lista.
     // Opcional: falha aqui devolve os campos zerados, nunca derruba a ficha.
     try {
-      const ctx = await carneSummary.loadCarneContext(db, req.params.id, req.params.cid, { withItems: true });
+      const ctx = await carneSummary.loadCarneContext(db, req.params.id, req.params.cid, { withItems: true, conta: true });
       const detail = carneSummary.summarizeCarnes(ctx);
       const accById = {};
       for (const a of ctx.accounts) accById[a.id] = a;
@@ -537,7 +540,7 @@ router.get('/customer/:cid', async (req, res) => {
         `SELECT cb.company_id,
                 COALESCE(co.trade_name, co.legal_name) AS company_name,
                 cb.balance
-           FROM customer_credit_balances cb
+           FROM ${CONTA_VIEW} cb
            JOIN companies co ON co.id = cb.company_id
           WHERE cb.customer_id = $1
             AND cb.company_id <> $2
@@ -560,7 +563,14 @@ router.get('/customer/:cid', async (req, res) => {
     // saldo do razao. Com divergencia o app mostra "Conferir" em vez de
     // "Em atraso" / "Em dia" -- e a classificacao de cada parcela abaixo
     // recebe o saldo (condicao 5), igual a lista.
-    const ledgerBalance = parseFloat(b.balance) || 0;
+    //
+    // 28/11/2026: `balance` e a CONTA do cliente (customer_credit_conta). A
+    // condicao 5 da regra de atraso continua no razao (ledger_balance) -- a
+    // mesma da regua de cobranca e da lista; trocar e decisao a parte
+    // (docs/crediario-fonte-unica.md). ledger_mismatch agora diz se as
+    // parcelas abertas cobram MAIS que a conta.
+    const contaBalance  = parseFloat(b.balance) || 0;
+    const ledgerBalance = b.ledger_balance === undefined ? contaBalance : (parseFloat(b.ledger_balance) || 0);
     const openInstallmentsTotal = Math.round(installmentRows.reduce((acc, i) => {
       return acc + Math.max(0, (parseFloat(i.amount_due) || 0) - (parseFloat(i.covered_amount) || 0));
     }, 0) * 100) / 100;
@@ -568,12 +578,14 @@ router.get('/customer/:cid', async (req, res) => {
     res.json({
       customer:          cust[0],
       group_open:        groupOpen,
-      balance:           ledgerBalance,
+      balance:           contaBalance,
+      ledger_balance:    ledgerBalance,
+      calc_adjustment:   Math.round((contaBalance - ledgerBalance) * 100) / 100,
       total_debited:     parseFloat(b.total_debited) || 0,
       total_paid:        parseFloat(b.total_paid) || 0,
       last_activity_at:  b.last_activity_at || null,
       open_installments_total: openInstallmentsTotal,
-      ledger_mismatch:   openInstallmentsTotal - ledgerBalance > overdueRule.LEDGER_MIN_DEBT,
+      ledger_mismatch:   openInstallmentsTotal - contaBalance > overdueRule.LEDGER_MIN_DEBT,
       accounts,
       transactions: txs.map(t => ({
         id: t.id, sale_id: t.sale_id, type: t.type,
@@ -841,7 +853,7 @@ router.post('/customer/:cid/payment', async (req, res) => {
 
       // Retorna novo saldo consolidado
       const { rows: balRows } = await db.query(
-        `SELECT COALESCE(balance, 0) AS balance FROM customer_credit_balances
+        `SELECT COALESCE(balance, 0) AS balance FROM ${CONTA_VIEW}
          WHERE customer_id = $1 AND company_id = $2`,
         [req.params.cid, req.params.id]
       );
@@ -1354,7 +1366,7 @@ router.get('/customers/:cid/payments/preview', async (req, res) => {
     let currentBalance = 0;
     try {
       const { rows: balRows } = await db.query(
-        `SELECT COALESCE(balance, 0) AS balance FROM customer_credit_balances
+        `SELECT COALESCE(balance, 0) AS balance FROM ${CONTA_VIEW}
          WHERE customer_id = $1 AND company_id = $2`,
         [customerId, companyId]
       );
@@ -1703,7 +1715,7 @@ async function buildManualEntryReplay(companyId, tx) {
     [companyId, tx.customer_id, tx.account_id || null]
   );
   const { rows: balRows } = await db.query(
-    `SELECT balance FROM customer_credit_balances WHERE customer_id = $1 AND company_id = $2`,
+    `SELECT balance FROM ${CONTA_VIEW} WHERE customer_id = $1 AND company_id = $2`,
     [tx.customer_id, companyId]
   );
   return {
@@ -1975,7 +1987,7 @@ router.post('/manual-entry', async (req, res) => {
     await client.query('COMMIT');
 
     const { rows: balRows } = await db.query(
-      `SELECT balance FROM customer_credit_balances WHERE customer_id = $1 AND company_id = $2`,
+      `SELECT balance FROM ${CONTA_VIEW} WHERE customer_id = $1 AND company_id = $2`,
       [custId, companyId]
     );
 
