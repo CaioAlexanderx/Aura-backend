@@ -305,9 +305,52 @@ Primeira carga e recarga depois de cursor inválido. Paginado por entidade:
 - Entidades da fase 1: `produto`, `variante`, `categoria`, `cliente`, `vendedor`, `promocao`, `forma_pagamento`, `config_caixa`, `saldo`, `crediario_limite`.
 - **Cadastro e saldo separados** (ap-08a): saldo muda a cada venda e não pode arrastar o cadastro inteiro.
 - `remover` vale também para arquivado (`is_active = false`) e para o que saiu da visibilidade do grupo (`productVisibilityWhere`).
-- **Cursor seguro** (ap-08b): o servidor só entrega até a menor transação ainda aberta (`pg_snapshot_xmin`). Uma transação atrasada nunca é pulada.
+- **Cursor seguro** (ap-08b): o servidor só entrega até a menor transação ainda aberta (`pg_snapshot_xmin`). Uma transação atrasada nunca é pulada. Regra exata abaixo.
 - `410 CURSOR_EXPIRED`: o aparelho refaz o snapshot.
 - **Saldo no aparelho** = saldo do servidor + operações locais ainda não confirmadas. O aparelho reaplica a fila sobre o valor que desceu.
+
+#### Cursor seguro: a regra (ap-08b)
+
+`seq` sai do BIGSERIAL no INSERT, não no COMMIT: a transação A grava `seq` 10 e demora, B grava
+`seq` 11 e commita. Quem guardou "li até 11" perde o 10. Filtrar por `xid < xmin` e seguir em
+ordem de `seq` também perde: se B ganhou o `xid` antes de A, a linha de B passa no filtro com A
+ainda aberta. Por isso a ordem da descida é a da **transação**, não a do `seq`:
+
+1. **Horizonte** = `pg_snapshot_xmin(pg_current_snapshot())`. Só saem linhas com `xid < horizonte`
+   (transações já terminadas; esse conjunto não muda mais).
+2. **Ordem e cursor** = par `(xid, seq)`. O cursor guarda o par da última linha entregue; o
+   próximo pull pega `(xid, seq) > cursor`, em ordem `(xid, seq)`, até `limite`.
+3. Linha que ainda vai aparecer é de transação aberta ou futura, logo tem `xid >= horizonte >`
+   `xid` do cursor: cai depois do cursor e não é pulada; o que já passou não se repete.
+
+Consequências:
+
+- Dentro de uma transação as linhas saem em ordem de `seq`; entre transações, em ordem de `xid`.
+  O `seq` da resposta pode vir menor que um já recebido: o aparelho **não** usa `seq` como cursor,
+  só o `cursor` opaco.
+- Uma transação que gravou e ficou aberta segura a descida de todos até terminar: o pull volta
+  vazio (`tem_mais: false`), sem erro, e anda quando ela acabar. Leitura sem gravação não segura.
+- `tem_mais: true` = há mais linhas prontas agora (pedir de novo já). `false` não garante que
+  nada está a caminho.
+- Pull vazio devolve o mesmo posicionamento; o aparelho guarda sempre o `cursor` recebido.
+- Ler sempre no primário (réplica tem outro horizonte).
+
+**Formato do cursor** (opaco para o aparelho): `<payload base64url>.<HMAC-SHA256 base64url>`, com
+payload `{ "v": 1, "x": "<xid>", "s": "<seq>" }`. O HMAC usa `JWT_SECRET` e cobre a `company_id`
+da URL. Sem cursor = desde o começo. Cursor malformado, adulterado, de outra versão ou de outra
+empresa → **400** `{ "code": "CURSOR_INVALIDO", "motivo": "formato" | "assinatura" | "versao" }`:
+o aparelho refaz o snapshot. (A consulta sempre filtra `company_id`, então nem um cursor válido
+de outra empresa vazaria dados.) `410 CURSOR_EXPIRED` fica para quando houver limpeza da
+`sync_changes`.
+
+**O snapshot (ap-09)** pega o cursor inicial com `cursorDoInstante` na **mesma** transação
+REPEATABLE READ em que lê as tabelas: posição `(horizonte, 0)`. Tudo com `xid < horizonte` já está
+na carga; o resto vem no pull (repetir um upsert é inofensivo).
+
+Backend: `src/services/sync/cursor.js` (`lerMudancas(db, companyId, cursor, limite)` →
+`{ mudancas, proximo_cursor, tem_mais }`; `limite` 1 a 1000, padrão 500; tabela ausente → 503
+`MIGRATION_PENDENTE`). Índice `(company_id, xid, seq)` na migration 500. A rota `GET /sync/pull`
+(com `dados`, licença e `freioDaSync()`) é do ap-09.
 
 ## 5. Pendências (tela Para conferir)
 
