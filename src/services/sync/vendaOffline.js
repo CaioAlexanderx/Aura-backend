@@ -1,0 +1,347 @@
+// ============================================================
+// AURA. — Venda offline: operação venda.criar do /sync/push (ap-12a, migration 500)
+//
+// Contrato: docs/CONTRACT_SYNC_OFFLINE.md, seção 3 (venda.criar).
+//
+// A venda NÃO tem regra própria: o pedido do aparelho é traduzido para o
+// corpo do POST /pdv/sale e passa pelo mesmo handleSale (routes/pdv.js), com
+// `opts.offline` dizendo o que muda:
+//   - id da venda = sale_id do aparelho (chave de idempotência junto do op_id);
+//   - created_at = feito_em, a hora real da venda (com fuso). A data dela em
+//     São Paulo vai como sale_date, então receita, carnê e taxa da maquininha
+//     caem no mesmo dia da venda (armadilha 6). sale_payments e
+//     stock_movements também ficam com a hora da venda;
+//   - preço do momento: unit_price = preco_unit como veio. Nada é recalculado
+//     com o preço de hoje (PRECO_DIVERGENTE é do ap-12b);
+//   - sessão do caixa = a ligada ao sessao_local_id, nunca a aberta na chegada;
+//   - estoque sem piso e sem 409 (D5). Pendências gravadas são do ap-12b;
+//   - nenhuma nota fiscal sai daqui (D3: a NFC-e da venda offline é o ap-38b).
+//
+// Fora deste card (a operação fica na fila do aparelho com `adiar`, nada se
+// perde): crediário (ap-12c) e cliente criado offline (ap-13a).
+// ============================================================
+'use strict';
+
+const db = require('../../config/database');
+const { productVisibilityWhere } = require('../../utils/companyGroup');
+const vendaNaPromocao = require('../vendaNaPromocao');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Hora com fuso obrigatório (Z ou ±hh:mm): sem fuso não dá para saber a hora real.
+const FEITO_EM_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$/;
+// Formas de pagamento que a venda offline aceita. crediario: ap-12c.
+// credito_cliente fica fora: o saldo a favor da cliente só o servidor conhece.
+const METODOS = ['dinheiro', 'pix', 'cartao', 'debito'];
+const MAX_ITENS = 500;
+// Contrato, seção 2: mais de 10 minutos no futuro = relógio errado.
+const FOLGA_RELOGIO_MS = 10 * 60 * 1000;
+// Operação parada até o card que a trata subir: espera longa, nada se perde.
+const ESPERA_CARD_FUTURO_S = 3600;
+
+const ehUuid = (v) => typeof v === 'string' && UUID_RE.test(v);
+const numero = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
+function rejeitar(code, mensagem, extra = {}) {
+  return { status: 'rejeitada', erro: { code, mensagem, ...extra } };
+}
+function adiar(code, mensagem, retry_after = ESPERA_CARD_FUTURO_S) {
+  return { status: 'adiar', erro: { code, mensagem, retry_after } };
+}
+
+/** Lê o feito_em. null = fora do formato. */
+function lerFeitoEm(v) {
+  if (typeof v !== 'string' || !FEITO_EM_RE.test(v)) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+/** Data (AAAA-MM-DD) do instante em São Paulo. */
+function dataEmSaoPaulo(d) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(d);
+}
+
+/**
+ * Hora que a venda grava em created_at. Relógio incoerente (mais de 10 min no
+ * futuro, ou antes do cadastro do aparelho, quando a primeira licença saiu):
+ * a venda entra mesmo assim, na hora da chegada, com pendência RELOGIO e o
+ * feito_em original guardado em sales.feito_em.
+ */
+function horaDaVenda(feitoEm, { agora, aparelhoCriadoEm }) {
+  const futuro = feitoEm.getTime() > agora.getTime() + FOLGA_RELOGIO_MS;
+  const antes = aparelhoCriadoEm
+    && feitoEm.getTime() < new Date(aparelhoCriadoEm).getTime() - FOLGA_RELOGIO_MS;
+  if (!futuro && !antes) return { criadoEm: feitoEm, pendencias: [] };
+  return {
+    criadoEm: agora,
+    pendencias: [{ tipo: 'RELOGIO', feito_em: feitoEm.toISOString(), recebido_em: agora.toISOString() }],
+  };
+}
+
+/**
+ * Confere o payload do venda.criar sem ir ao banco. Devolve { venda } ou um
+ * resultado (rejeitada/adiar) pronto para a resposta.
+ */
+function lerVenda(payload) {
+  const p = payload;
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return rejeitar('PAYLOAD_INVALIDO', 'payload ausente.');
+  // D6: cupom não entra offline.
+  if (p.coupon_code !== undefined && p.coupon_code !== null && p.coupon_code !== '') {
+    return rejeitar('CUPOM_OFFLINE', 'Cupom de desconto não vale na venda offline.');
+  }
+  if (!ehUuid(p.sale_id)) return rejeitar('PAYLOAD_INVALIDO', 'sale_id deve ser um UUID.', { campo: 'sale_id' });
+
+  if (!Array.isArray(p.itens) || !p.itens.length || p.itens.length > MAX_ITENS) {
+    return rejeitar('PAYLOAD_INVALIDO', `A venda precisa de 1 a ${MAX_ITENS} itens.`, { campo: 'itens' });
+  }
+  const itens = [];
+  for (const [i, it] of p.itens.entries()) {
+    const campo = `itens[${i}]`;
+    if (!it || typeof it !== 'object') return rejeitar('PAYLOAD_INVALIDO', 'Item inválido.', { campo });
+    if (!ehUuid(it.product_id)) return rejeitar('PAYLOAD_INVALIDO', 'product_id deve ser um UUID.', { campo: `${campo}.product_id` });
+    if (it.variant_id != null && !ehUuid(it.variant_id)) return rejeitar('PAYLOAD_INVALIDO', 'variant_id deve ser um UUID.', { campo: `${campo}.variant_id` });
+    const quantidade = numero(it.quantidade);
+    if (quantidade === null || quantidade <= 0) return rejeitar('PAYLOAD_INVALIDO', 'quantidade deve ser maior que zero.', { campo: `${campo}.quantidade` });
+    const precoUnit = numero(it.preco_unit);
+    if (precoUnit === null || precoUnit < 0) return rejeitar('PAYLOAD_INVALIDO', 'preco_unit inválido.', { campo: `${campo}.preco_unit` });
+    const precoLista = it.preco_lista == null ? null : numero(it.preco_lista);
+    if (it.preco_lista != null && (precoLista === null || precoLista < 0)) return rejeitar('PAYLOAD_INVALIDO', 'preco_lista inválido.', { campo: `${campo}.preco_lista` });
+    const promo = it.promocao && typeof it.promocao === 'object' ? it.promocao : null;
+    const validaAte = promo && promo.valida_ate != null ? lerFeitoEm(promo.valida_ate) : null;
+    if (promo && promo.valida_ate != null && !validaAte) return rejeitar('PAYLOAD_INVALIDO', 'promocao.valida_ate inválida.', { campo: `${campo}.promocao` });
+    itens.push({
+      product_id: it.product_id.toLowerCase(),
+      variant_id: it.variant_id ? it.variant_id.toLowerCase() : null,
+      quantidade, preco_unit: precoUnit, preco_lista: precoLista,
+      promocao: promo ? { id: promo.id || null, valida_ate: validaAte } : null,
+    });
+  }
+
+  if (!Array.isArray(p.pagamentos) || !p.pagamentos.length) {
+    return rejeitar('PAYLOAD_INVALIDO', 'Informe ao menos um pagamento.', { campo: 'pagamentos' });
+  }
+  const pagamentos = [];
+  for (const [i, pg] of p.pagamentos.entries()) {
+    const campo = `pagamentos[${i}]`;
+    const metodo = pg && typeof pg.method === 'string' ? pg.method.toLowerCase() : '';
+    if (metodo === 'crediario') return adiar('CREDIARIO_OFFLINE_AINDA_NAO', 'Venda a prazo offline chega no ap-12c.');
+    if (!METODOS.includes(metodo)) return rejeitar('PAYLOAD_INVALIDO', 'Forma de pagamento inválida na venda offline.', { campo: `${campo}.method`, aceitas: METODOS });
+    const valor = numero(pg.value);
+    if (valor === null || valor < 0) return rejeitar('PAYLOAD_INVALIDO', 'value inválido.', { campo: `${campo}.value` });
+    // `value` é o que fica no caixa; `troco` é só informação do cupom.
+    pagamentos.push({ method: metodo, value: valor });
+  }
+
+  if (p.customer_id != null && !ehUuid(p.customer_id)) return rejeitar('PAYLOAD_INVALIDO', 'customer_id deve ser um UUID.', { campo: 'customer_id' });
+  if (!p.customer_id && p.customer_local_id) {
+    return adiar('CLIENTE_LOCAL_AINDA_NAO', 'Cliente criado offline chega no ap-13a.');
+  }
+  for (const campo of ['seller_id', 'employee_id']) {
+    if (p[campo] != null && !ehUuid(p[campo])) return rejeitar('PAYLOAD_INVALIDO', `${campo} deve ser um UUID.`, { campo });
+  }
+  let desconto = null;
+  if (p.desconto_manual != null) {
+    const d = p.desconto_manual;
+    if (typeof d !== 'object' || !['fixed', 'percent'].includes(d.discount_type) || numero(d.discount_value) === null) {
+      return rejeitar('PAYLOAD_INVALIDO', 'desconto_manual inválido.', { campo: 'desconto_manual' });
+    }
+    desconto = { discount_type: d.discount_type, discount_value: d.discount_value };
+  }
+  if (p.notes != null && typeof p.notes !== 'string') return rejeitar('PAYLOAD_INVALIDO', 'notes deve ser texto.', { campo: 'notes' });
+
+  return {
+    venda: {
+      sale_id: p.sale_id.toLowerCase(),
+      itens, pagamentos, desconto,
+      customer_id: p.customer_id || null,
+      seller_id: p.seller_id || null,
+      employee_id: p.employee_id || null,
+      notes: p.notes ? p.notes.slice(0, 1000) : null,
+    },
+  };
+}
+
+/** "De" e promoção do jeito que o aparelho viu na hora da venda. */
+function marcacoesDoAparelho(itens, feitoEm) {
+  return itens.map((it) => {
+    if (!it.promocao) return { preco_lista: null, em_promocao: false };
+    const valida = !it.promocao.valida_ate || feitoEm.getTime() <= it.promocao.valida_ate.getTime();
+    return valida ? { preco_lista: it.preco_lista, em_promocao: true } : { preco_lista: null, em_promocao: false };
+  });
+}
+
+/** Corpo do POST /pdv/sale equivalente à venda do aparelho. */
+function corpoDaVenda(venda, { sellerId, saleDate }) {
+  return {
+    items: venda.itens.map((it) => ({
+      product_id: it.product_id, variant_id: it.variant_id,
+      quantity: it.quantidade, unit_price: it.preco_unit,
+    })),
+    payments: venda.pagamentos,
+    payment_method: venda.pagamentos[0].method,
+    customer_id: venda.customer_id,
+    seller_id: sellerId,
+    employee_id: venda.employee_id,
+    notes: venda.notes,
+    sale_date: saleDate,
+    ...(venda.desconto || {}),
+  };
+}
+
+// ── leituras (fora da transação da venda, só conferência) ─────
+
+/** Produto de fora da empresa (ou do grupo) e variante de outro produto: rejeitada. */
+async function conferirProdutos(companyId, itens) {
+  const pids = [...new Set(itens.map((i) => i.product_id))];
+  const { rows } = await db.query(
+    `SELECT p.id FROM products p WHERE p.id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2', 'p.')}`,
+    [pids, companyId]
+  );
+  const visiveis = new Set(rows.map((r) => String(r.id)));
+  const fora = pids.find((id) => !visiveis.has(id));
+  if (fora) return rejeitar('PRODUTO_INVALIDO', 'Produto não encontrado nesta empresa.', { product_id: fora });
+
+  const vids = [...new Set(itens.filter((i) => i.variant_id).map((i) => i.variant_id))];
+  if (vids.length) {
+    const { rows: vs } = await db.query(
+      'SELECT id, product_id FROM product_variants WHERE id = ANY($1::uuid[])', [vids]
+    );
+    const dono = new Map(vs.map((v) => [String(v.id), String(v.product_id)]));
+    const errada = itens.find((i) => i.variant_id && dono.get(i.variant_id) !== i.product_id);
+    if (errada) return rejeitar('VARIANTE_INVALIDA', 'Variante não pertence ao produto.', { product_id: errada.product_id, variant_id: errada.variant_id });
+  }
+  return null;
+}
+
+/**
+ * Quem vendeu: seller_id do payload, senão o user_id da operação (quem estava
+ * no aparelho), senão quem fez o push. Só vale id de usuário que existe
+ * (sales.seller_id → users): um id torto não pode derrubar a venda.
+ */
+async function vendedorDaVenda(candidatos, padrao) {
+  const ids = candidatos.filter(ehUuid);
+  if (!ids.length) return padrao;
+  const { rows } = await db.query('SELECT id FROM users WHERE id = ANY($1::uuid[])', [ids]);
+  const existe = new Set(rows.map((r) => String(r.id).toLowerCase()));
+  return ids.find((id) => existe.has(id.toLowerCase())) || padrao;
+}
+
+/**
+ * Sessão do caixa no servidor para o sessao_local_id do aparelho:
+ *   1. é o próprio id de uma caixa_sessoes da empresa (o caixa foi aberto
+ *      online e a internet caiu depois): essa sessão, aberta ou não;
+ *   2. senão, o mapa sync_sessoes_caixa (preenchido pelo caixa.abrir, ap-13b);
+ *   3. senão, null: a venda entra sem sessão (o fechamento não a conta).
+ */
+async function sessaoDoCaixa(companyId, sessaoLocalId) {
+  if (!sessaoLocalId || typeof sessaoLocalId !== 'string') return null;
+  if (ehUuid(sessaoLocalId)) {
+    const { rows } = await db.query(
+      'SELECT id FROM caixa_sessoes WHERE id = $1 AND company_id = $2', [sessaoLocalId, companyId]
+    );
+    if (rows.length) return rows[0].id;
+  }
+  try {
+    const { rows } = await db.query(
+      'SELECT sessao_id FROM sync_sessoes_caixa WHERE company_id = $1 AND sessao_local_id = $2',
+      [companyId, sessaoLocalId]
+    );
+    return rows.length ? rows[0].sessao_id : null;
+  } catch (e) {
+    if (e.code === '42P01') return null;
+    throw e;
+  }
+}
+
+// ── resposta capturada do handleSale ──────────────────────────
+
+function respostaCapturada() {
+  return {
+    statusCode: 200,
+    corpo: undefined,
+    headersSent: false,
+    status(c) { this.statusCode = c; return this; },
+    json(b) { this.corpo = b; this.headersSent = true; return this; },
+    setHeader() { return this; },
+  };
+}
+
+/**
+ * Aplica a venda. `ctx`: { companyId, user, aparelho, agora }; `op`: a operação
+ * crua; `registrar(client, resultado)`: grava sync_ops dentro da transação.
+ * Devolve o resultado da operação para a resposta, ou { conflito: true }
+ * quando o sale_id já existe (o chamador procura a operação que o gravou).
+ */
+async function aplicar(ctx, op, { registrar }) {
+  const feitoEm = lerFeitoEm(op.feito_em);
+  if (!feitoEm) return rejeitar('FEITO_EM_INVALIDO', 'feito_em precisa de data, hora e fuso (ex.: 2026-12-05T14:32:10-03:00).');
+  const lida = lerVenda(op.payload);
+  if (!lida.venda) return lida;
+  const venda = lida.venda;
+
+  const recusa = await conferirProdutos(ctx.companyId, venda.itens);
+  if (recusa) return recusa;
+
+  const { criadoEm, pendencias } = horaDaVenda(feitoEm, { agora: ctx.agora, aparelhoCriadoEm: ctx.aparelho.criado_em });
+  const padrao = ctx.user && ctx.user.id ? ctx.user.id : null;
+  const sellerId = await vendedorDaVenda([venda.seller_id, op.user_id], padrao);
+  const sessaoId = await sessaoDoCaixa(ctx.companyId, op.sessao_local_id);
+  const comMarcacao = await vendaNaPromocao.colunasPresentes((sql, params) => db.query(sql, params));
+
+  const req = {
+    params: { id: ctx.companyId },
+    body: corpoDaVenda(venda, { sellerId, saleDate: dataEmSaoPaulo(criadoEm) }),
+    user: ctx.user,
+    headers: {},
+  };
+  const res = respostaCapturada();
+  const offline = {
+    saleId: venda.sale_id,
+    feitoEm: feitoEm.toISOString(),
+    criadoEm: criadoEm.toISOString(),
+    deviceId: ctx.aparelho.id,
+    sessaoId,
+    marcacoes: comMarcacao ? marcacoesDoAparelho(venda.itens, feitoEm) : null,
+    antesDoCommit: async (client, sale) => {
+      // A hora da venda também no pagamento e na baixa do estoque: caixa e
+      // estoque contam a venda quando ela aconteceu, não quando chegou.
+      await client.query('UPDATE sale_payments SET created_at = $2 WHERE sale_id = $1', [sale.id, offline.criadoEm]);
+      await client.query(
+        `UPDATE stock_movements SET created_at = $2, notes = 'Venda offline'
+          WHERE reference_id = $1 AND reference_type = 'sale'`,
+        [sale.id, offline.criadoEm]
+      );
+      await registrar(client, {
+        status: pendencias.length ? 'pendente' : 'aplicada', server_id: sale.id, pendencias,
+        feito_em: offline.feitoEm,
+      });
+    },
+  };
+  // Carregado aqui: routes/pdv.js puxa muita coisa e o teste unitário do
+  // lote não precisa dele.
+  const { handleSale } = require('../../routes/pdv');
+  await handleSale(req, res, { offline });
+
+  if (res.statusCode === 201 && res.corpo && res.corpo.sale) {
+    return { status: pendencias.length ? 'pendente' : 'aplicada', server_id: res.corpo.sale.id, pendencias };
+  }
+  const e = offline.erro;
+  if (e && e.code === '23505') return { conflito: true, sale_id: venda.sale_id };
+  if (res.statusCode >= 400 && res.statusCode < 500) {
+    const c = res.corpo || {};
+    return rejeitar(c.code || 'VENDA_RECUSADA', c.error || 'Venda recusada.');
+  }
+  // Dado que o banco recusa (classe 22 / 23): nunca vai passar, rejeitada.
+  if (e && typeof e.code === 'string' && /^2[23]/.test(e.code)) {
+    return rejeitar('DADO_INVALIDO', 'O banco recusou um dado da venda.', { pg: e.code });
+  }
+  // Qualquer outra falha é tratada como temporária: a venda fica na fila.
+  if (e) console.error('[sync/push] venda.criar falhou:', e.message);
+  return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 30 } };
+}
+
+module.exports = {
+  aplicar, lerVenda, lerFeitoEm, horaDaVenda, dataEmSaoPaulo, marcacoesDoAparelho,
+  corpoDaVenda, sessaoDoCaixa, METODOS,
+};

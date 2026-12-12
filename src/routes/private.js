@@ -57,6 +57,9 @@ router.use('/caixa', require('./caixa'));
 // 09/12/2026 (ap-07, migration 498): aparelhos do modo offline e licença
 // assinada. Sem requirePlan no prefixo: o plano vem do banco dentro do serviço.
 router.use('/sync/devices', require('./syncDevices'));
+// 12/12/2026 (ap-12a, migration 500): subida do modo offline (POST /sync/push).
+// Neste card só venda.criar é aplicada; o freio de versão/sync desligada é o ap-14.
+router.use('/sync/push', require('./syncPush'));
 // 13/10/2026 — Placar do dia no WhatsApp do dono (migration 377): GET/PUT da
 // preferencia. Gate de dono/admin dentro do router.
 router.use('/placar-do-dia', require('./placarDoDia'));
