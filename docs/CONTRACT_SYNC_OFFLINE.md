@@ -92,6 +92,60 @@ Implementado no ap-07 (migration 498, `sync_devices`), sob `/companies/:id`:
 - O payload também traz `v: 1` e `aviso_a_partir_de`. Horários sempre em `-03:00`.
 - `OFFLINE_LICENSE_PRIVATE_KEY`: chave Ed25519 PKCS#8, em PEM (aceita `\n` literal) ou DER em base64.
 
+### Freio de emergência: versão mínima e sync desligada (ap-14)
+
+O servidor pode, sem versão nova do app, exigir atualização ou pausar a sincronização.
+É a defesa contra versão ruim: o app para PC sai pela Microsoft Store, sem volta de versão.
+
+**Versão mínima (`MIN_CLIENT_VERSION`, Railway).**
+
+- Vale só para o app para PC: `X-Aura-App: desktop` ou `desktop/<versão>`, ou, sem esse
+  cabeçalho, `Origin: app://aura`. O navegador (e o PWA, `standalone`) não é afetado.
+- Comparação `major.minor.patch` número a número; sufixo (`-beta.2`, `+build`) é ignorado
+  (`0.2.0-beta.1` conta como `0.2.0`). Faltando partes, viram 0 (`1.4` = `1.4.0`).
+- Com mínimo `0.0.0` ninguém é barrado. Acima disso, versão ausente ou ilegível de quem é
+  desktop conta como abaixo do mínimo.
+- Variável ausente ou inválida vale `0.0.0` (uma variável errada não tranca os caixas).
+- Abaixo do mínimo: **426** `{ "error": "...", "code": "CLIENT_TOO_OLD", "min_version": "0.2.0" }`.
+  O app mostra "Atualize o app" e **a fila fica**.
+
+**Sincronização desligada.**
+
+- Global: `SYNC_ENABLED` (Railway). Só um "não" explícito desliga (`false`, `0`, `off`, `no`);
+  ausente = ligada.
+- Por empresa: `companies.sync_desligado_em` preenchido (migration 499), com motivo e quem
+  desligou. Só a equipe Aura liga e desliga (abaixo).
+- Desligada: **423** `{ "error": "...", "code": "SYNC_DISABLED", "escopo": "global" | "empresa" }`.
+  O aparelho guarda a fila e tenta mais tarde (mesma espera dos 5xx). Como a licença só se
+  renova pelo push/pull/renovar, com a sync desligada por mais de 7 dias a licença vence (D4).
+
+**Onde vale.** Ordem: versão primeiro (426), depois sync ligada (423).
+
+| Rota | 426 (versão) | 423 (sync desligada) |
+| --- | --- | --- |
+| `POST /sync/devices`, `POST /sync/devices/:id/renovar` | sim | sim |
+| `GET /sync/devices`, `DELETE /sync/devices/:id` | sim | **não** (listar e bloquear aparelho funcionam sempre) |
+| `POST /sync/push`, `GET /sync/pull`, `GET /sync/snapshot` (próximos cards) | sim | sim |
+| `GET /sync/estado` | não | não |
+
+Backend: regras em `src/services/sync/freio.js`; nas rotas, `freioDaSync()` (os dois),
+`exigirVersaoMinima()` ou `exigirSyncLigada()` de `src/middleware/freioDaSync.js`. Os cards de
+push, pull e snapshot montam o router sob `/companies/:id` e põem `freioDaSync()` na frente.
+
+**`GET /companies/:id/sync/estado`** (qualquer pessoa da loja; não passa pelo freio). O app
+consulta ao abrir e antes de sincronizar:
+
+```json
+{ "sync_ligada": false, "global_ligada": true, "empresa_ligada": false,
+  "empresa_desligada_em": "2026-12-12T18:00:00.000Z", "motivo": "...", "min_version": "0.2.0" }
+```
+
+**`PUT /companies/:id/sync/estado`** `{ "ligada": false, "motivo": "..." }` — só equipe Aura
+(`users.is_staff` ou `users.role = 'admin'`, lidos do banco). Erros: `SOMENTE_EQUIPE_AURA` (403),
+`LIGADA_INVALIDA` (400), `MIGRATION_PENDENTE` (503, migration 499 ainda não aplicada).
+Desligar de novo mantém o "desde quando"; religar limpa motivo e autor. Enquanto a migration
+499 não estiver aplicada, toda empresa conta como ligada (só a trava global vale).
+
 ## 2. Subida: POST /sync/push
 
 Lote de operações de **um** aparelho, em ordem de `device_seq`. Até 100 operações ou
@@ -152,8 +206,8 @@ Mesmo `op_id` com conteúdo diferente: `rejeitada` com `OP_ID_REUSED` (mesma ide
 | 401 | `TOKEN_EXPIRED` | Renova o token e reenvia o **mesmo** lote. Hoje um 401 perde a venda; aqui não. |
 | 403 | `DEVICE_REVOKED` | Para de sincronizar e avisa. |
 | 409 | `SEQ_GAP` | Faltou um `device_seq` anterior: reenvia a partir de `esperado_seq` do corpo. |
-| 423 | `SYNC_DISABLED` | Sincronização desligada para a empresa (`SYNC_ENABLED`, ap-14). Guarda e tenta mais tarde. |
-| 426 | `CLIENT_TOO_OLD` | Versão abaixo de `MIN_CLIENT_VERSION`: atualizar o app (a fila fica). |
+| 423 | `SYNC_DISABLED` | Sincronização desligada (global por `SYNC_ENABLED` ou da empresa, campo `escopo`; ap-14, seção 1). Guarda e tenta mais tarde. |
+| 426 | `CLIENT_TOO_OLD` | Versão abaixo de `MIN_CLIENT_VERSION` (`min_version` no corpo): atualizar o app (a fila fica). |
 | 429 / 5xx | | Espera exponencial, com teto de 5 minutos. |
 
 ## 3. Tipos de operação (fase 1)
