@@ -310,3 +310,20 @@ describe('F8.0 — guarda-corpo: uma escala só', () => {
     expect(ofensores).toEqual([]);
   });
 });
+
+// #1529 — nome gravado no formato da federação
+describe('storedBeltName (#1529)', () => {
+  const scale = require('../src/utils/karateBeltScale');
+  test('marrom com kyu e preta com dan no formato da federação', () => {
+    expect(scale.storedBeltName('marrom', { kyu: 1 })).toBe('Marrom 1°kyu');
+    expect(scale.storedBeltName('marrom', { kyu: 3 })).toBe('Marrom 3°kyu');
+    expect(scale.storedBeltName('preta', { dan: 2 })).toBe('Preta 2°');
+    expect(scale.storedBeltName('preta', {})).toBe('Preta');
+    expect(scale.storedBeltName('laranja', { kyu: 8 })).toBe('Laranja');
+  });
+  test('o nome gravado volta ao mesmo grau na leitura', () => {
+    const d = scale.parseDegreeFromName('marrom', scale.storedBeltName('marrom', { kyu: 2 }));
+    expect(d.kyu).toBe(2);
+    expect(scale.parseDegreeFromName('preta', 'Preta 4°').dan).toBe(4);
+  });
+});

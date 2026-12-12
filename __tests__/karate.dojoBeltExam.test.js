@@ -357,7 +357,7 @@ describe('F8.1 + 495 — teto do sensei e preta de controle', () => {
     expect(r.belt_history_skipped_reason).toBe('PRETA_SO_CONTROLE');
     expect(r.certificate.requested).toBe(false);
     expect(state.calls.beltHistoryInserts).toHaveLength(0);
-    expect(state.calls.studentBeltUpdates[0][0]).toBe('Preta 1º dan');
+    expect(state.calls.studentBeltUpdates[0][0]).toBe('Preta 1°') // #1529: gravado no formato da federação;
     const up = state.calls.upserts[0];
     expect(up.sql).toMatch(/to_belt_dan/);
     expect(up.params[up.params.length - 1]).toBe(1);
@@ -1060,7 +1060,7 @@ describe('#1484 — corrigir resultado de exame concluído', () => {
     expect(state.calls.historyDeletes).toEqual([['history-old']]);
     expect(state.calls.reverts).toHaveLength(1);
     expect(state.calls.reverts[0].slice(0, 1)).toEqual(['Verde']);
-    expect(state.calls.reverts[0][4]).toBe('Azul Claro');
+    expect(state.calls.reverts[0][4]).toEqual(['Azul Claro']);
     expect(state.calls.studentBeltUpdates).toHaveLength(0);
     expect(res.body.results[0].student_belt_reverted).toEqual({ reverted: true, belt_label: 'Verde' });
   });
