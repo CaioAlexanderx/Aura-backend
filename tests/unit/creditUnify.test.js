@@ -168,6 +168,7 @@ describe('applyUnify', () => {
     ];
     const insertedIds = ['inst-new-1', 'inst-new-2', 'inst-new-3'];
     const client = makeMockClient([
+      { rows: [] },                   // (06/12) tira a parcela propria da compra (sale_id), se houver
       { rows: openRows },             // 0 SELECT abertos FOR UPDATE
       { rows: [] },                   // 1 UPDATE cancelled
       { rows: [{ id: insertedIds[0] }] }, // 2 INSERT parcela 1
@@ -196,20 +197,20 @@ describe('applyUnify', () => {
     expect(result.applied_installment_ids).toEqual(insertedIds);
 
     // Query 0: SELECT parcelas
-    expect(client.query).toHaveBeenCalledTimes(5);
-    const selectCall = client.query.mock.calls[0];
+    expect(client.query).toHaveBeenCalledTimes(6);
+    const selectCall = client.query.mock.calls[1];
     expect(selectCall[0]).toMatch(/SELECT.*credit_installments/is);
     expect(selectCall[0]).toMatch(/FOR UPDATE/i);
     expect(selectCall[0]).toMatch(/status IN/i);
 
     // Query 1: UPDATE cancelled
-    const updateCall = client.query.mock.calls[1];
+    const updateCall = client.query.mock.calls[2];
     expect(updateCall[0]).toMatch(/UPDATE credit_installments/i);
     expect(updateCall[0]).toMatch(/cancelled/i);
     expect(updateCall[1][0]).toEqual(['inst-old-1', 'inst-old-2']); // $1 = ids array
 
     // Query 2: INSERT primeira parcela (amount_due = 50)
-    const insertCall = client.query.mock.calls[2];
+    const insertCall = client.query.mock.calls[3];
     expect(insertCall[0]).toMatch(/INSERT INTO credit_installments/i);
     expect(insertCall[0]).toMatch(/covered_amount/i);
     const insertParams = insertCall[1];

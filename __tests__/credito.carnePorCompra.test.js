@@ -183,14 +183,17 @@ describe('POST /pdv/sale — a venda no crediário nasce num carnê', () => {
     expect(params(/INSERT INTO credit_accounts/i)[2]).toBe('Compra de 13/09');
   });
 
-  test('1x/fiado: sem parcela (como sempre), mas o carnê nasce com o débito ligado', async () => {
+  // 06/12/2026 (decisão do Caio): 1x sem data nasce com 1 parcela para 30 dias.
+  test('1x sem data: 1 parcela no carnê novo, com o débito ligado', async () => {
     despachar();
     const res = await vender({});
     expect(res.status).toBe(201);
     expect(houve(/INSERT INTO credit_accounts/i)).toBe(true);
     expect(params(/INSERT INTO customer_credit_transactions/i)[6]).toBe(CARNE_NOVO);
-    expect(houve(/INSERT INTO credit_installments/i)).toBe(false);
-    expect(res.body.credit).toMatchObject({ account_id: CARNE_NOVO, installments: [] });
+    expect(houve(/INSERT INTO credit_installments/i)).toBe(true);
+    expect(params(/INSERT INTO credit_installments/i)[7]).toBe(CARNE_NOVO);
+    expect(res.body.credit).toMatchObject({ account_id: CARNE_NOVO });
+    expect(res.body.credit.installments).toHaveLength(1);
   });
 
   test('parte no crediário (pagamento dividido): o carnê cobre só a parte a prazo', async () => {

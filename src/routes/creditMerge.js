@@ -228,6 +228,8 @@ router.post('/customers/:cid/accounts/merge', async (req, res) => {
     // Mesmo lock da renegociacao (mesma chave): juncao e renegociacao do
     // mesmo cliente nunca correm juntas -- as duas reescrevem cronograma.
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
+    // Trava (06/12): ficha divergente nao e reorganizada ate o acerto.
+    await require('../services/credit/equilibrio').exigirConferida(client, companyId, customerId, 'juntar os carnês');
 
     // Re-checagem DENTRO da transacao (o vencedor da corrida ja commitou).
     const priorInTx = await loadReceipt(companyId, customerId, idempotencyKey, fingerprint, client);
@@ -295,6 +297,7 @@ router.post('/customers/:cid/accounts/merge', async (req, res) => {
     return res.status(200).json(result);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
+    if (require('../services/credit/equilibrio').responderTrava(res, err)) return;
     if (err.isMergeError) return sendMergeError(res, err);
     console.error('[creditMerge] apply error:', err.code, err.message);
     return res.status(500).json({ error: 'Erro ao juntar os carnes' });

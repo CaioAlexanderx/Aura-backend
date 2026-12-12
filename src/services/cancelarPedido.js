@@ -166,6 +166,11 @@ async function cancelarPedido(db, { companyId, orderId, body, userId }) {
           'Para deixar o sinal como crédito, o pedido precisa de uma cliente cadastrada. Devolva o sinal de outra forma.',
           'CREDITO_EXIGE_CLIENTE');
       }
+      // Regra unica do crediario (services/credit/equilibrio.js): credito que
+      // entra no razao abate tambem as parcelas abertas da cliente.
+      const equilibrio = require('./credit/equilibrio');
+      await equilibrio.travar(client, companyId, cliente.id);
+      const antesDoCredito = await equilibrio.medir(client, companyId, cliente.id);
       const { rows: [c] } = await client.query(
         `INSERT INTO customer_credit_transactions
            (company_id, customer_id, sale_id, type, amount, payment_method, notes, source, created_by, idempotency_key)
@@ -174,6 +179,10 @@ async function cancelarPedido(db, { companyId, orderId, body, userId }) {
         [companyId, cliente.id, sinal, `Crédito do sinal do pedido ${pedido.order_number} (cancelado)`,
           userId || null, CHAVE_CREDITO(orderId)]
       );
+      await equilibrio.manter(client, {
+        companyId, customerId: cliente.id, caminho: 'credito_do_sinal', antes: antesDoCredito,
+        seSobrar: 'cobrir', transactionId: c.id, faltaPermitida: Infinity,
+      });
       cancelamento.refund_kind = 'credito';
       cancelamento.credito_id = c.id;
     } else if (kind === 'devolucao') {

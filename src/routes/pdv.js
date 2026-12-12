@@ -923,6 +923,10 @@ async function handleSale(req, res, opts = {}) {
         enforceCreditBlock: !opts.signalSale,
         productNames,
         createdBy:    req.user?.id || null,
+        // O credito da cliente usado nesta venda e baixado logo abaixo: ele
+        // nao pode abater tambem as parcelas novas (seria gasto duas vezes).
+        creditoAUsar: creditoUsado,
+        exigirContaConferida: !opts.signalSale,
       });
     }
     // INC-2026-11-17-03: baixa do credito da cliente, presa a venda (o
@@ -1571,6 +1575,8 @@ router.delete('/sale/:saleId', async (req, res) => {
     resposta = { ok: true, cancelled: req.params.saleId, items_restored: items.filter(i => i.product_id).length, amount_reversed: parseFloat(sale.total_amount) };
   } catch (e) {
     await client.query('ROLLBACK');
+    // Trava do crediario (CREDIARIO_DIVERGENCIA): 409 com code e mensagem.
+    if (e && e.isCrediarioTrava) return res.status(409).json(e.body);
     return res.status(500).json({ error: 'Erro ao cancelar venda' });
   } finally { client.release(); }
   // 25/11/2026 (RA-10): Pix pelo Recebe da venda, DEPOIS de devolver a

@@ -322,6 +322,8 @@ router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditRefun
 router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditUnify'));
 // Item 2 (16/06/2026): renegociacao de parcelas -- GET+POST /credit/customers/:cid/accounts/:accountId/reschedule
 router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditReschedule'));
+// 06/12/2026: conferencia saldo x parcelas -- GET /credit/customers/:cid/conferencia + POST .../acertar
+router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditConferencia'));
 // 10/10/2026: juntar carnes -- GET+POST /credit/customers/:cid/accounts/merge
 // ('merge' e segmento fixo: nao colide com /accounts/:accountId/unify|reschedule, que tem um segmento a mais).
 router.use('/credit', requirePlan('negocio', 'expansao'), require('./creditMerge'));

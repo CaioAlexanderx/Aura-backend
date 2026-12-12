@@ -4,13 +4,14 @@
 // =============================================================
 
 const pool = require('../../config/database');
-const { resolvePeriod, dueDateForIndex, resolveTerms, round2, MAX_INSTALLMENTS_CEILING } = require('./terms');
+const { resolvePeriod, dueDateForIndex, resolveTerms, round2, MAX_INSTALLMENTS_CEILING, todayBrt, isoAddDays, PRAZO_PADRAO_DIAS } = require('./terms');
 const { computeLateCharges } = require('./lateCharges');
 const { scoreLabel, scoreWarning, _recalculateScore } = require('./score');
 const { computeUnifyPlan } = require('./unify');
 const carneAuto = require('./carneAuto');
 const { returnReleasedCoverage } = require('./releasedCoverage');
 const { shrinkMergedCarne } = require('./shrinkMergedCarne');
+const equilibrio = require('./equilibrio');
 
 const SP_DATE_NOW = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
 
@@ -126,9 +127,10 @@ async function _getOrCreatePlanConfig(client, companyId) {
   }
 }
 
+// Devolve o credit_used gravado (= max(0, saldo)) ou null quando nao ha perfil.
 async function _updateCreditUsed(client, companyId, customerId) {
   try {
-    await client.query(
+    const res = await client.query(
       `UPDATE customer_credit_profiles
          SET credit_used = COALESCE((
            SELECT GREATEST(0, balance)
@@ -136,11 +138,14 @@ async function _updateCreditUsed(client, companyId, customerId) {
            WHERE company_id = $1 AND customer_id = $2
          ), 0),
          updated_at = NOW()
-       WHERE company_id = $1 AND customer_id = $2`,
+       WHERE company_id = $1 AND customer_id = $2
+       RETURNING credit_used`,
       [companyId, customerId]
     );
+    const row = res && res.rows && res.rows[0];
+    return row && row.credit_used != null ? Number(row.credit_used) : null;
   } catch (err) {
-    if (err.code === '42P01' || err.code === '42703') return;
+    if (err.code === '42P01' || err.code === '42703') return null;
     throw err;
   }
 }
@@ -157,6 +162,14 @@ async function createCreditSale(client, {
   // naquele shell nem existe fiado. Default true -- o PDV do Negocio
   // continua barrando exatamente como antes.
   enforceCreditBlock = true,
+  // 06/12/2026 (revisao): quanto do CREDITO da cliente esta mesma venda ainda
+  // vai gastar (o Caixa baixa o credito DEPOIS de criar a venda no crediario).
+  // Esse credito ja tem dono: nao pode abater tambem as parcelas novas.
+  creditoAUsar = 0,
+  // 06/12/2026 (trava): ficha divergente por defeito nao recebe venda nova no
+  // crediario ate a lojista acertar a conta. Nao vale para a venda com sinal
+  // (o dinheiro ja entrou) nem para a edicao de uma venda que ja existe.
+  exigirContaConferida = true,
 }) {
   // 0. Bloqueio manual (UNICO impeditivo) + aviso de score (NAO-impeditivo).
   //    Carrega profile/config de forma defensiva (tabela/coluna podem faltar
@@ -176,6 +189,9 @@ async function createCreditSale(client, {
     err.code       = 'CUSTOMER_BLOCKED';
     err.reason     = _profile.blocked_reason || 'Bloqueio manual';
     throw err;
+  }
+  if (exigirContaConferida) {
+    await equilibrio.exigirConferida(client, companyId, customerId, 'vender no crediário');
   }
   try {
     _config = await _getOrCreatePlanConfig(client, companyId);
@@ -228,6 +244,15 @@ async function createCreditSale(client, {
   // comportamento antigo fica intacto.
   // Monta os params em ordem, pra numeracao nunca depender de quais opcionais
   // entraram. $1..$5 fixos; customerId e firstDueDate entram na sequencia.
+  // 06/12/2026: a venda em 1x sem data escolhida vence em 30 dias (ver o passo
+  // 3). O A Receber do Financeiro NAO muda aqui: sem data escolhida continua
+  // nascendo com a data de hoje (o Painel conta o A Receber pelo vencimento;
+  // mexer nisso e decisao a parte).
+  const nRequested = Math.max(1, parseInt(installments, 10) || 1);
+  const vencimentoPadrao = (!firstDueDate && nRequested === 1)
+    ? isoAddDays(todayBrt(), PRAZO_PADRAO_DIAS)
+    : null;
+  const arDue = firstDueDate;
   const arWithRef = await _hasReferenceCols();
   const arParams = [
     companyId, amount,
@@ -237,8 +262,8 @@ async function createCreditSale(client, {
   ];
   if (arWithRef) arParams.push(customerId);
   const arRefIdx = arWithRef ? arParams.length : null;
-  if (firstDueDate) arParams.push(firstDueDate);
-  const arDueExpr = firstDueDate ? `$${arParams.length}::date` : SP_DATE_NOW;
+  if (arDue) arParams.push(arDue);
+  const arDueExpr = arDue ? `$${arParams.length}::date` : SP_DATE_NOW;
   await client.query(
     `INSERT INTO transactions
        (company_id, type, status, amount, description, category,
@@ -263,9 +288,15 @@ async function createCreditSale(client, {
   // comportamento do PDV do Negocio (venda 1x no crediario, sem data
   // combinada, continua sem parcela e sem mexer em relatorio/teste existente)
   // e atende quem pede vencimento -- a venda com sinal do Studio.
-  const nRequested = Math.max(1, parseInt(installments, 10) || 1);
+  //
+  // 06/12/2026 (decisao do Caio): "novos lancamentos nao podem ficar errados,
+  // nao podem ficar valores soltos e sem parcela". O gate acima caiu: TODA
+  // venda no crediario nasce com parcela e vencimento. A venda em 1x sem data
+  // escolhida vira 1 parcela para daqui a 30 dias (PRAZO_PADRAO_DIAS). O fiado
+  // antigo, ja gravado sem parcela, fica como esta.
   const schedule = [];
-  if (nRequested > 1 || firstDueDate) {
+  let totalDasParcelas = amount;   // com juros, quando houver (ver abaixo)
+  {
     // Hub F1.4: reusa profile/config ja carregados no topo (evita queries duplicadas).
     const config = _config;
 
@@ -295,9 +326,13 @@ async function createCreditSale(client, {
     // crediario da empresa. Mesmo idioma ja usado em /manual-entry
     // (routes/credit.js). Sem o parametro (null/undefined) nada muda: config manda.
     const rateGiven = interestRate !== null && interestRate !== undefined && interestRate !== '';
-    const effectiveRate = rateGiven
-      ? (parseFloat(interestRate) || 0)
-      : parseFloat(accountTerms?.interest_rate || config?.interest_rate) || 0;
+    // A venda em 1x sem data escolhida (vencimento padrao) continua SEM juros,
+    // como era quando nao tinha parcela: so ganhou a data.
+    const effectiveRate = vencimentoPadrao
+      ? 0
+      : rateGiven
+        ? (parseFloat(interestRate) || 0)
+        : parseFloat(accountTerms?.interest_rate || config?.interest_rate) || 0;
     // 21/08/2026 -- NUNCA cortar em silencio. Ate aqui era
     // `Math.min(nRequested, maxN, 100)`: uma venda pedida em 54x virava 12x
     // gravada como se fosse o que a lojista escolheu, sem erro no response nem
@@ -322,7 +357,7 @@ async function createCreditSale(client, {
       config
     );
 
-    const due1 = firstDueDate || (() => {
+    const due1 = firstDueDate || vencimentoPadrao || (() => {
       const d = new Date();
       d.setMonth(d.getMonth() + 1);
       return d.toISOString().split('T')[0];
@@ -337,6 +372,7 @@ async function createCreditSale(client, {
       ? parseFloat((amount * (1 + effectiveRate)).toFixed(2))
       : amount;
 
+    totalDasParcelas = totalWithInterest;
     const baseAmount = Math.floor((totalWithInterest / n) * 100) / 100;
     const remainder  = Math.round((totalWithInterest - baseAmount * n) * 100) / 100;
 
@@ -395,7 +431,9 @@ async function createCreditSale(client, {
       if (upd && upd.rows && upd.rows.length) debitRows = upd.rows;
     }
 
-    try {
+    // 06/12/2026: a venda em 1x no prazo padrao nao escolheu plano nenhum; a
+    // venda fica sem snapshot, como sempre ficou (a edicao da venda conta com isso).
+    if (!vencimentoPadrao) try {
       await client.query(
         // 17/08/2026: `is_installment` passa a ser $5 em vez de `true` fixo.
         // Com a agenda de 1x, marcar a venda como parcelada mudaria o que
@@ -415,11 +453,67 @@ async function createCreditSale(client, {
     }
   }
 
+  // 06/12/2026 (regra unica, equilibrio.js): a cliente que ja tinha CREDITO na
+  // ficha (troca, devolucao, sobra de pagamento) compra parcelado. O razao
+  // desconta o credito da divida nova; as parcelas nasciam pelo valor cheio e
+  // passavam a cobrar mais do que ela deve. O credito abate as primeiras
+  // parcelas. Sem ida extra ao banco na venda de sempre: o saldo de agora sai
+  // do proprio _updateCreditUsed, e so quando ele e MENOR que o debito desta
+  // venda (ou seja: havia credito antes) e que a regra mede e abate. (O Caixa
+  // ja pede para usar o credito antes do crediario -- isto cobre os outros
+  // caminhos: editar venda, venda com sinal.)
   // M1 (auditoria 12/06): credit_used atualizado no caminho COMUM -- venda 1x
   // (sem agenda de parcelas) tambem conta; antes so installments > 1 atualizava.
-  await _updateCreditUsed(client, companyId, customerId);
+  const saldoAgora = await _updateCreditUsed(client, companyId, customerId);
+  const debitado = parseFloat(debitRows && debitRows[0] && debitRows[0].amount) || amount;
+  let creditoAbatido = null;
+  const reservado = round2(Math.max(0, Number(creditoAUsar) || 0));
+  // Trava na escrita, sem ida ao banco: as parcelas que acabaram de nascer
+  // somam exatamente o debito desta venda.
+  {
+    // (sem parcela nenhuma a soma e zero: debito novo sem parcela tambem trava)
+    const somaDasParcelas = round2(schedule.reduce((acc, p) => acc + (Number(p.amount_due) || 0), 0));
+    if (Math.abs(somaDasParcelas - round2(totalDasParcelas)) > equilibrio.TOLERANCIA) {
+      throw equilibrio.erroDaTrava(
+        equilibrio.COD_DIVERGENCIA,
+        'Não gravamos esta venda: as parcelas não somariam o valor da compra. Tente de novo e, se o aviso voltar, fale com o suporte da Aura.'
+      );
+    }
+  }
+  // Sem perfil de credito para ler (tabela ausente num deploy parcial) o
+  // credit_used nao volta: ai a regra mede direto, em vez de nao rodar.
+  const semLeitura = saldoAgora == null && !_profile;
+  if (schedule.length > 0
+      && (semLeitura || (saldoAgora != null && saldoAgora + reservado < debitado - equilibrio.TOLERANCIA))) {
+    // Caminho raro (havia credito): pega a trava do cliente antes de medir.
+    await equilibrio.travar(client, companyId, customerId);
+    const agora = await equilibrio.medir(client, companyId, customerId);
+    const parcelado = schedule.reduce((acc, p) => acc + (Number(p.amount_due) || 0), 0);
+    const antes = equilibrio.situacao(agora.saldo - debitado, agora.abertas - parcelado);
+    // Como a conta fica DEPOIS que o Caixa baixar o credito reservado.
+    const fim = equilibrio.situacao(agora.saldo + reservado, agora.abertas);
+    const cresceu = round2(fim.sobra - antes.sobra);
+    if (cresceu > equilibrio.TOLERANCIA) {
+      const r = await equilibrio.manter(client, {
+        companyId, customerId, caminho: 'venda_parcelada', antes, seSobrar: 'cobrir',
+        limite: cresceu, faltaPermitida: Infinity,
+        // A conta so fecha depois que o Caixa baixar o credito reservado: a
+        // trava desta venda e a conferencia logo abaixo, que ja conta com ele.
+        exigir: false,
+      });
+      const d = r ? r.depois : agora;
+      const fechou = equilibrio.situacao(d.saldo + reservado, d.abertas);
+      if (fechou.sobra - antes.sobra > equilibrio.TOLERANCIA) {
+        throw equilibrio.erroDaTrava(
+          equilibrio.COD_DIVERGENCIA,
+          'Não gravamos esta venda: as parcelas ficariam diferentes do que o cliente deve. Tente de novo e, se o aviso voltar, fale com o suporte da Aura.'
+        );
+      }
+      creditoAbatido = r && r.ajuste ? r.ajuste : null;
+    }
+  }
 
-  return { debited: debitRows[0], schedule, warnings };
+  return { debited: debitRows[0], schedule, warnings, ...(creditoAbatido ? { credito_abatido: creditoAbatido } : {}) };
 }
 
 // 27/08/2026 -- `saleId` (opcional): PRENDE os tres FIFOs deste pagamento a UMA
@@ -1068,6 +1162,18 @@ async function cancelCreditSale(client, { companyId, saleId }) {
   );
   const saleAccountIds = ((delDebit && delDebit.rows) || []).map(r => r.account_id).filter(Boolean);
 
+  // 06/12/2026 (regra unica, equilibrio.js): a foto de ANTES do cancelamento.
+  // Uma leitura so, logo depois do DELETE -- o saldo de antes e o de agora
+  // mais os debitos que acabaram de sair. Venda sem debito no crediario nao
+  // paga query nova.
+  const debitosApagados = (delDebit && delDebit.rows) || [];
+  let antes = null;
+  if (customerId && debitosApagados.length) {
+    const agora = await equilibrio.medir(client, companyId, customerId);
+    const soma = debitosApagados.reduce((acc, d) => acc + (parseFloat(d.amount) || 0), 0);
+    antes = equilibrio.situacao(agora.saldo + soma, agora.abertas);
+  }
+
   // Carne JUNTADO ou RENEGOCIADO: o debito da venda foi para o carne novo, cujo
   // cronograma nao tem o sale_id dela. O valor sai de la (ver shrinkMergedCarne).
   // Carne normal nao entra: o filtro exige parcela aberta sem venda na conta.
@@ -1091,11 +1197,24 @@ async function cancelCreditSale(client, { companyId, saleId }) {
     [companyId, 'pdv-credit-receivable-' + saleId + '-%']
   );
 
+  // 06/12/2026 -- CRONOGRAMA UNIFICADO. "Juntar ao carne" no Caixa (POST
+  // /unify) troca as parcelas abertas do carne por um cronograma novo que
+  // soma o saldo antigo + a compra nova, e marca TODAS as parcelas novas com o
+  // sale_id da compra nova. Cancelar essa compra cancelava o cronograma
+  // inteiro -- inclusive a parte que era da divida antiga, que continuava no
+  // razao sem parcela nenhuma (o "Falta pagar" maior que as parcelas).
+  // Quando as parcelas marcadas com a venda somam MAIS do que a venda debitou,
+  // sai do cronograma so o valor da venda (da ultima parcela para a primeira)
+  // e o que fica deixa de apontar para a venda cancelada.
+  const unificado = antes
+    ? await _encolheCronogramaUnificado(client, { companyId, customerId, saleId, debits: debitosApagados })
+    : null;
+
   // tq-21 (18/10/2026): todas as parcelas vivas da venda saem -- inclusive as
   // ja PAGAS, que antes ficavam 'paid' numa venda cancelada segurando o
   // dinheiro do cliente. A CTE devolve quanto cada uma tinha de cobertura
   // ANTES de zerar (o RETURNING de um UPDATE so ve o valor novo).
-  const cancelRes = await client.query(
+  const cancelRes = unificado ? { rows: [] } : await client.query(
     `WITH alvo AS (
        SELECT id, covered_amount AS prev_covered
          FROM credit_installments
@@ -1129,18 +1248,74 @@ async function cancelCreditSale(client, { companyId, saleId }) {
     companyId, accountIds: saleAccountIds,
   });
 
+  // Regra unica: o cancelamento tirou a divida do razao; se ainda sobrou
+  // parcela cobrando esse valor (o cronograma dela foi trocado por outro, sem
+  // o vinculo), sai agora -- do carne da venda primeiro.
+  const ajuste = await equilibrio.manter(client, {
+    companyId, customerId, caminho: 'cancelar_venda', antes,
+    seSobrar: 'encolher', accountId: saleAccountIds[0] || null,
+    seFaltar: 'agendar', nota: 'Compra cancelada: valor que continuou devido',
+  });
+
   if (customerId) {
     await _updateCreditUsed(client, companyId, customerId);
   }
 
   return {
     ok: true,
+    cronograma_unificado:  unificado,
+    equilibrio:            ajuste ? ajuste.ajuste : null,
     cancelled_account_ids: cancelledAccountIds,
     released_coverage:     coverage.released,
     reallocated_amount:    coverage.reallocated,
     credit_left:           coverage.credit_left,
     carne_ajuste:          carneAjuste,
   };
+}
+
+// Cronograma unificado (ver cancelCreditSale). Devolve null quando as parcelas
+// marcadas com a venda sao so dela -- o caso de sempre, que segue o caminho
+// antigo sem nenhuma escrita nova.
+//
+// Venda antiga COM juros (antes de 18/10/2026 o debito era so o principal e
+// as parcelas levavam os juros) tambem tem parcelas somando mais que o
+// debito, e nao e unificacao: fica no caminho antigo, que cancela tudo.
+async function _encolheCronogramaUnificado(client, { companyId, customerId, saleId, debits }) {
+  const daVenda = round2((debits || [])
+    .filter((d) => d.payment_method !== 'credito_cliente')
+    .reduce((acc, d) => acc + (parseFloat(d.amount) || 0), 0));
+  if (!(daVenda > 0.005)) return null;
+  const { rows } = await client.query(
+    `SELECT COALESCE((SELECT SUM(amount_due) FROM credit_installments
+                       WHERE sale_id = $1 AND company_id = $2
+                         AND status IN ('pending', 'overdue', 'paid')), 0) AS marcadas,
+            COALESCE((SELECT SUM(amount) FROM customer_credit_transactions
+                       WHERE sale_id = $1 AND company_id = $2 AND type = 'refund'), 0) AS devolvido,
+            COALESCE((SELECT (to_jsonb(s) -> 'credit_plan_snapshot' ->> 'interest_rate')::numeric
+                        FROM sales s WHERE s.id = $1 AND s.company_id = $2), 0) AS juros`,
+    [saleId, companyId]
+  );
+  const lin = (rows && rows[0]) || {};
+  const marcadas = round2(parseFloat(lin.marcadas) || 0);
+  const devolvido = round2(parseFloat(lin.devolvido) || 0);
+  if ((parseFloat(lin.juros) || 0) > 0) return null;
+  // Unificado = as parcelas marcadas com a venda (abertas E pagas) somam MAIS
+  // do que a venda inteira debitou. A devolucao NAO entra nesta conta: ela so
+  // diminui parcela, e descontar o devolvido fazia uma venda comum com parcela
+  // paga e devolucao parcial parecer unificada (a parcela paga ficava 'paid'
+  // sem venda e a cobertura dela nao era liberada -- regressao do tq-21).
+  if (!(marcadas > daVenda + equilibrio.TOLERANCIA)) return null;
+
+  const r = await equilibrio.encolher(client, {
+    companyId, customerId, amount: round2(daVenda - devolvido), saleId,
+  });
+  await client.query(
+    `UPDATE credit_installments SET sale_id = NULL, updated_at = NOW()
+      WHERE sale_id = $1 AND company_id = $2
+        AND status IN ('pending', 'overdue', 'paid')`,
+    [saleId, companyId]
+  );
+  return { removed: r.pedido, shrunk: r.encolhido, kept: round2(marcadas - r.encolhido), installments: r.parcelas };
 }
 
 // Por conta (carne) onde o debito da venda esta: debito - o que as parcelas
@@ -1295,6 +1470,31 @@ async function applyUnify(client, {
   interestRate = 0,
   saleId = null,
 }) {
+  // 06/12/2026: toda venda no crediario agora nasce com parcela (1x sem data
+  // = 1 parcela para 30 dias). A compra que vai ser juntada ao carne chega
+  // aqui com a parcela propria dela; ela sai de cena antes de o valor entrar
+  // no cronograma do carne, senao o valor ficaria nas parcelas duas vezes.
+  // So na PRIMEIRA unificacao da compra: se ela ja tem parcela cancelada (ja
+  // foi unificada, devolvida...), nada muda aqui e a regra unica cuida do resto.
+  if (saleId) {
+    try {
+      await client.query(
+        `UPDATE credit_installments i
+            SET status = 'cancelled', updated_at = NOW()
+          WHERE i.company_id = $1 AND i.customer_id = $2 AND i.sale_id = $3
+            AND i.status IN ('pending', 'overdue')
+            AND COALESCE(i.covered_amount, 0) <= 0.005
+            AND NOT EXISTS (
+              SELECT 1 FROM credit_installments x
+               WHERE x.company_id = $1 AND x.sale_id = $3
+                 AND x.status NOT IN ('pending', 'overdue'))`,
+        [companyId, customerId, saleId]
+      );
+    } catch (err) {
+      if (err.code !== '42P01' && err.code !== '42703') throw err;
+    }
+  }
+
   // 1. Carrega parcelas abertas do carne alvo FOR UPDATE (lock otimista).
   //    Escopo: account_id = valor OU account_id IS NULL (carne geral).
   let openRows;
@@ -1350,6 +1550,23 @@ async function applyUnify(client, {
     periodUnit,
     periodCount,
   });
+
+  // 06/12/2026 (regra unica): os juros da unificacao entram no razao, como os
+  // da venda desde o tq-22 (18/10). Antes ficavam so nas parcelas: a ficha
+  // mostrava parcelas cobrando mais que o saldo, e quem pagava tudo terminava
+  // com "credito" do valor dos juros.
+  const jurosDaUnificacao = round2(plan.interest_added);
+  if (jurosDaUnificacao > 0.005) {
+    await client.query(
+      `INSERT INTO customer_credit_transactions
+         (company_id, customer_id, sale_id, type, amount, payment_method, notes, source, account_id)
+       VALUES ($1, $2, $5, 'debit', $3, NULL, 'Juros da unificacao do carne', 'reschedule', $4)`,
+      // sale_id: os juros sao da compra juntada (taxa x valor dela). Cancelar a
+      // compra apaga os debitos dela -- este junto -- e o cronograma encolhe
+      // pelo principal + juros. Cliente nao deve juros de compra cancelada.
+      [companyId, customerId, jurosDaUnificacao, accountId, saleId]
+    );
+  }
 
   // 3. Cancela as parcelas substituidas (preserva covered_amount -- historico).
   if (plan.replaced_installment_ids.length > 0) {

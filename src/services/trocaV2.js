@@ -918,6 +918,12 @@ async function insertTrocaPayouts(client, trocaSaleId, companyId, sessaoId, cust
     let creditTxId = null;
     if (r.method === 'crediario_credito') {
       if (!customerId) throw new TrocaV2Error(422, { ...CREDITO_EXIGE_CLIENTE_BODY });
+      // Regra unica do crediario (services/credit/equilibrio.js): o credito
+      // entra no razao e ja desconta a divida da cliente; se ela tem parcela
+      // aberta, o mesmo valor abate as parcelas (a mais antiga primeiro).
+      const equilibrio = require('./credit/equilibrio');
+      await equilibrio.travar(client, companyId, customerId);
+      const antes = await equilibrio.medir(client, companyId, customerId);
       const { rows: txRows } = await client.query(
         `INSERT INTO customer_credit_transactions
            (company_id, customer_id, sale_id, type, amount, payment_method, notes, created_by)
@@ -926,6 +932,10 @@ async function insertTrocaPayouts(client, trocaSaleId, companyId, sessaoId, cust
         [companyId, customerId, trocaSaleId, amount, `Credito de troca (sale ${trocaSaleId.slice(0, 8)})`, userId || null]
       );
       creditTxId = txRows[0]?.id || null;
+      await equilibrio.manter(client, {
+        companyId, customerId, caminho: 'credito_de_troca', antes,
+        seSobrar: 'cobrir', transactionId: creditTxId, faltaPermitida: Infinity,
+      });
     }
     const { rows: poRows } = await client.query(
       `INSERT INTO troca_payouts
