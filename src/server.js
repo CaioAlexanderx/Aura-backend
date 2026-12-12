@@ -69,6 +69,12 @@ function startServer() {
     try { require('./services/emailLog').ligarRegistroNoMailer(); }
     catch (e) { console.error('[emailLog] registro nao ligado:', e.message); }
 
+    // Licença offline (ap-07b): sem OFFLINE_LICENSE_PRIVATE_KEY, carrega (ou
+    // cria) a chave guardada cifrada em sync_chave_licenca. Nunca derruba o boot.
+    require('./services/sync/licencaOffline')
+      .carregarChaveDoBanco(require('./config/database'))
+      .catch(() => {});
+
     // Iniciar scheduler de relatórios
     const { initReportScheduler } = require('./jobs/reportScheduler');
     initReportScheduler();

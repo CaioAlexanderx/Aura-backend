@@ -13,6 +13,12 @@
 // A chave privada vem de OFFLINE_LICENSE_PRIVATE_KEY: PEM (com \n
 // literal ou quebra real) ou o DER PKCS#8 em base64. Nunca vai para o
 // aparelho nem para o JWT_SECRET.
+//
+// ap-07b (12/12): sem a variável, o servidor usa a chave que ele mesmo
+// gerou e guardou na tabela sync_chave_licenca (migration 501), cifrada
+// com CERT_MASTER_KEY. carregarChaveDoBanco() busca (ou cria) essa chave;
+// roda no boot e antes de cada cadastro/renovação, e daí em diante a
+// assinatura segue síncrona. A variável, se existir, tem prioridade.
 // ============================================================
 'use strict';
 
@@ -51,9 +57,12 @@ function lerChavePrivada(valor) {
 // Cache por valor da variável: troca de chave no Railway reinicia o processo,
 // mas o teste troca process.env entre casos.
 let cache = { valor: null, privada: null, publica: null };
+// Chave gerada pelo servidor (ap-07b), já decifrada, em memória.
+let doBanco = null;
 
 function chaves(env = process.env) {
   const valor = env.OFFLINE_LICENSE_PRIVATE_KEY;
+  if ((!valor || !String(valor).trim()) && doBanco) return doBanco;
   if (cache.valor === valor && cache.privada) return cache;
   const privada = lerChavePrivada(valor);
   const publica = crypto.createPublicKey(privada);
@@ -121,7 +130,49 @@ function conferirLicenca(licenca, chavePublica, { agora = new Date() } = {}) {
   return payload;
 }
 
-function _limparCache() { cache = { valor: null, privada: null, publica: null }; }
+// ------------------------------------------------------------
+// ap-07b: chave gerada e guardada pelo próprio servidor
+// ------------------------------------------------------------
+
+/**
+ * Garante a chave da licença quando a variável não existe: lê a linha de
+ * sync_chave_licenca e decifra; se não houver, gera uma Ed25519, cifra com
+ * CERT_MASTER_KEY e grava (dois processos ao mesmo tempo: o segundo perde
+ * no ON CONFLICT e lê a do primeiro). Nunca lança: sem tabela (migration
+ * pendente), sem CERT_MASTER_KEY ou com erro, devolve false e a assinatura
+ * segue respondendo LicencaNaoConfigurada (503), como antes.
+ */
+async function carregarChaveDoBanco(db, { env = process.env } = {}) {
+  const valor = env.OFFLINE_LICENSE_PRIVATE_KEY;
+  if (valor && String(valor).trim()) return true; // a variável manda
+  if (doBanco) return true;
+  const secreto = require('../../utils/secretCrypto');
+  if (!secreto.hasMasterKey()) return false;
+  try {
+    let { rows } = await db.query('SELECT privada_cifrada FROM sync_chave_licenca WHERE id = 1');
+    if (!rows.length) {
+      const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
+      const der = privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64');
+      const pub = publicKey.export({ format: 'der', type: 'spki' });
+      await db.query(
+        `INSERT INTO sync_chave_licenca (id, privada_cifrada, publica)
+         VALUES (1, $1, $2) ON CONFLICT (id) DO NOTHING`,
+        [secreto.encryptString(der), 'ed25519:' + b64url(pub.subarray(pub.length - 32))]
+      );
+      ({ rows } = await db.query('SELECT privada_cifrada FROM sync_chave_licenca WHERE id = 1'));
+      if (!rows.length) return false;
+    }
+    const privada = lerChavePrivada(secreto.decryptString(rows[0].privada_cifrada));
+    doBanco = { valor: null, privada, publica: crypto.createPublicKey(privada) };
+    return true;
+  } catch (e) {
+    // 42P01 = migration 501 ainda não aplicada. Nada de ecoar a chave.
+    if (!(e && e.code === '42P01')) console.error('[licencaOffline] chave do banco indisponível:', e && (e.code || e.name));
+    return false;
+  }
+}
+
+function _limparCache() { cache = { valor: null, privada: null, publica: null }; doBanco = null; }
 
 module.exports = {
   DIAS_PADRAO,
@@ -131,5 +182,6 @@ module.exports = {
   conferirLicenca,
   chavePublicaTexto,
   isoSaoPaulo,
+  carregarChaveDoBanco,
   _limparCache,
 };

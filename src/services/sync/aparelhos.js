@@ -14,7 +14,7 @@ const crypto = require('crypto');
 const db = require('../../config/database');
 const AppError = require('../../errors/AppError');
 const { getVisibleModules } = require('../modules');
-const { assinarLicenca, chavePublicaTexto, isoSaoPaulo, LicencaNaoConfigurada } = require('./licencaOffline');
+const { assinarLicenca, chavePublicaTexto, isoSaoPaulo, LicencaNaoConfigurada, carregarChaveDoBanco } = require('./licencaOffline');
 
 const PLATAFORMAS = ['windows', 'mac', 'linux', 'ios', 'android'];
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -75,6 +75,7 @@ async function cadastrar(companyId, userId, body, { agora = new Date() } = {}) {
   const dados = validarCadastro(body);
   const { plano, modulos } = await planoDaEmpresa(companyId);
   const deviceId = novoDeviceId(agora.getTime());
+  await carregarChaveDoBanco(db); // ap-07b: sem a variável, a chave do servidor
   let assinada;
   try {
     assinada = assinarLicenca({ company_id: companyId, device_id: deviceId, user_id: userId, plano, modulos }, { agora });
@@ -104,6 +105,7 @@ async function renovar(companyId, deviceId, userId, { agora = new Date(), app_ve
   const aparelho = await buscar(companyId, deviceId);
   if (aparelho.revogado_em) throw new AppError('Este aparelho foi bloqueado pelo dono da loja.', 403, { code: 'DEVICE_REVOKED' });
   const { plano, modulos } = await planoDaEmpresa(companyId);
+  await carregarChaveDoBanco(db); // ap-07b
   let assinada;
   try {
     assinada = assinarLicenca({ company_id: companyId, device_id: deviceId, user_id: userId, plano, modulos }, { agora });
