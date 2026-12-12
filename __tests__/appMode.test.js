@@ -19,7 +19,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { appModeDoCabecalho, VALORES_DE_APP_MODE } = require('../src/utils/appMode');
+const { appModeDoCabecalho, appModeDaRequisicao, ehAppInstalado, VALORES_DE_APP_MODE } = require('../src/utils/appMode');
 
 const ler = (...p) => fs.readFileSync(path.join(__dirname, '..', ...p), 'utf8');
 
@@ -42,8 +42,43 @@ describe('appModeDoCabecalho', () => {
   });
 
   test('a lista de valores e fechada e cabe na coluna VARCHAR(20)', () => {
-    expect(Array.from(VALORES_DE_APP_MODE).sort()).toEqual(['browser', 'standalone']);
+    expect(Array.from(VALORES_DE_APP_MODE).sort()).toEqual(['browser', 'desktop', 'standalone']);
     VALORES_DE_APP_MODE.forEach((v) => expect(v.length).toBeLessThanOrEqual(20));
+  });
+});
+
+// 12/12/2026 (ap-23b): app da Aura para PC (Electron).
+describe('app para PC: desktop/<versao> e Origin app://aura', () => {
+  test('desktop e desktop/<versao> viram desktop', () => {
+    expect(appModeDoCabecalho('desktop')).toBe('desktop');
+    expect(appModeDoCabecalho('desktop/1.4.0')).toBe('desktop');
+    expect(appModeDoCabecalho(' Desktop/1.4.0-beta.2 ')).toBe('desktop');
+  });
+
+  test('desktop com lixo e null', () => {
+    expect(appModeDoCabecalho('desktop/')).toBeNull();
+    expect(appModeDoCabecalho('desktopx')).toBeNull();
+    expect(appModeDoCabecalho('desktop/../../x')).toBeNull();
+    expect(appModeDoCabecalho('desktop/1.4.0; drop')).toBeNull();
+    expect(appModeDoCabecalho('desktop/' + '1'.repeat(40))).toBeNull();
+  });
+
+  test('sem cabecalho, so a Origin exata app://aura vira desktop', () => {
+    expect(appModeDaRequisicao({ headers: { origin: 'app://aura' } })).toBe('desktop');
+    expect(appModeDaRequisicao({ headers: { origin: 'app://evil' } })).toBeNull();
+    expect(appModeDaRequisicao({ headers: { origin: 'null' } })).toBeNull();
+    expect(appModeDaRequisicao({ headers: { origin: 'https://app.getaura.com.br' } })).toBeNull();
+    expect(appModeDaRequisicao({ headers: {} })).toBeNull();
+    expect(appModeDaRequisicao(undefined)).toBeNull();
+    // cabecalho valido manda
+    expect(appModeDaRequisicao({ headers: { 'x-aura-app': 'standalone', origin: 'app://aura' } })).toBe('standalone');
+  });
+
+  test('app instalado = standalone ou desktop', () => {
+    expect(ehAppInstalado('standalone')).toBe(true);
+    expect(ehAppInstalado('desktop')).toBe(true);
+    expect(ehAppInstalado('browser')).toBe(false);
+    expect(ehAppInstalado(null)).toBe(false);
   });
 });
 
@@ -67,7 +102,9 @@ describe('login grava app_mode', () => {
     const i = auth.indexOf('async function storeRefreshToken(');
     expect(i).toBeGreaterThan(-1);
     const corpo = auth.slice(i, auth.indexOf('\n}', i));
-    expect(corpo).toMatch(/appModeDoCabecalho\(req\.headers\['x-aura-app'\]\)/);
+    // 12/12/2026 (ap-23b): appModeDaRequisicao le o X-Aura-App e, sem ele, a
+    // Origin app://aura do app para PC.
+    expect(corpo).toMatch(/appModeDaRequisicao\(req\)/);
     expect(corpo).toMatch(/refreshDeSessao\.gravarRefresh\(/);
     const j = sessao.indexOf('async function gravarRefresh(');
     const g = sessao.slice(j, sessao.indexOf('\n}', j));

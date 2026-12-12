@@ -25,6 +25,12 @@
 // O navegador comum não muda: 7 dias do login, sem deslizar, sem token novo.
 // Sem migration: usa as colunas que refresh_tokens já tem.
 //
+// 12/12/2026 (ap-23b): o app da Aura para PC (Electron) também é "app
+// instalado" e ganha o mesmo prazo deslizante. Ele é reconhecido por
+// X-Aura-App: desktop/<versão> ou pela Origin app://aura (utils/appMode.js)
+// e grava app_mode = 'desktop'. Antes, só X-Aura-App: standalone (o PWA,
+// pela detecção de display-mode no front) ligava o deslizante.
+//
 // 09/11/2026 (mais tarde): o /refresh mantém a EMPRESA em que a pessoa
 // estava. Antes ele sempre assinava o access token novo com o contexto
 // padrão (resolveDefaultContext): depois de 1 h, quem tinha escolhido outra
@@ -41,7 +47,7 @@
 
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
-const { appModeDoCabecalho } = require('../utils/appMode');
+const { appModeDaRequisicao, ehAppInstalado } = require('../utils/appMode');
 
 const DIA_MS = 24 * 60 * 60 * 1000;
 
@@ -57,9 +63,24 @@ const RENOVAR_QUANDO_RESTAR_MS = 30 * DIA_MS;
 
 function hashToken(token) { return crypto.createHash('sha256').update(token).digest('hex'); }
 
-/** O login/cadastro vem do app instalado? (cabeçalho X-Aura-App) */
+/**
+ * O login/cadastro vem do app instalado? PWA (X-Aura-App: standalone) ou
+ * app para PC (X-Aura-App: desktop/<versão> ou Origin app://aura).
+ * O nome ficou do tempo em que só existia o PWA.
+ */
 function ehStandalone(req) {
-  return appModeDoCabecalho(req && req.headers ? req.headers['x-aura-app'] : undefined) === 'standalone';
+  return ehAppInstalado(appModeDaRequisicao(req));
+}
+
+/**
+ * app_mode a gravar numa linha deslizante: o da requisição; sem ele, o da
+ * linha do token que chegou; sem nenhum, 'standalone' (o de antes).
+ */
+function appModeDeslizante(req, linha) {
+  const m = appModeDaRequisicao(req);
+  if (ehAppInstalado(m)) return m;
+  if (linha && ehAppInstalado(linha.app_mode)) return linha.app_mode;
+  return 'standalone';
 }
 
 /**
@@ -173,7 +194,7 @@ async function processarRefresh(p) {
       return r401('Sessao expirada por inatividade', 'REFRESH_EXPIRED');
     }
     // Token antigo (7 dias) de quem está no app instalado: passa a deslizar.
-    const deslizante = jaDeslizante || (linha && linha.app_mode === 'standalone') || ehStandalone(p.req);
+    const deslizante = jaDeslizante || (linha && ehAppInstalado(linha.app_mode)) || ehStandalone(p.req);
 
     // 3. O usuário. Desativado = 401 legítimo.
     const { rows: uRows } = await etapa('users', () => db.query(
@@ -220,7 +241,7 @@ async function processarRefresh(p) {
           await db.query('UPDATE refresh_tokens SET expires_at = $1 WHERE id = $2', [novoPrazo, linha.id]);
         } else {
           // Linha que não chegou a ser gravada no login: grava agora.
-          await gravarRefresh(db, { userId: user.id, token: p.token, expiresAt: novoPrazo, req: p.req, appMode: 'standalone' });
+          await gravarRefresh(db, { userId: user.id, token: p.token, expiresAt: novoPrazo, req: p.req, appMode: appModeDeslizante(p.req, linha) });
         }
       } catch (err) {
         console.warn('[refresh] prazo deslizante nao renovado:', err && err.message);
@@ -233,7 +254,7 @@ async function processarRefresh(p) {
     // desloga ninguém.
     try {
       const novo = assinarRefresh({ id: user.id }, p.secret, { deslizante: true, agora });
-      await gravarRefresh(db, { userId: user.id, token: novo.token, expiresAt: novo.expiresAt, req: p.req, appMode: 'standalone' });
+      await gravarRefresh(db, { userId: user.id, token: novo.token, expiresAt: novo.expiresAt, req: p.req, appMode: appModeDeslizante(p.req, linha) });
       return {
         status: 200,
         body: { ...body, refresh_token: novo.token, refresh_expires_at: novo.expiresAt.toISOString() },

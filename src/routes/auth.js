@@ -120,7 +120,7 @@ const { sendSelfServeSignupNotification } = require('../services/mailer');
 const { issueVerification } = require('./verification');
 const { resolveKarateContext } = require('../config/karateRoles');
 const { getExtraSeatsForCompany, getExtraSeatsMap } = require('../services/extraSeats');
-const { appModeDoCabecalho } = require('../utils/appMode');
+const { appModeDaRequisicao } = require('../utils/appMode');
 const trialRegra = require('../services/trialRegra');
 const waSaldo = require('../services/waSaldo');
 const { applySegment, isValidSegment, normalizeCnae, ALLOWED_EXTRAS } = require('../services/segment');
@@ -206,7 +206,8 @@ function parseSignupSegment(body) {
 function signAccessToken(payload) {
   return jwt.sign({ ...payload, type: 'access' }, JWT_SECRET, { expiresIn: ACCESS_TTL });
 }
-// 09/11/2026: refresh token do app instalado (X-Aura-App: standalone) e
+// 09/11/2026: refresh token do app instalado (X-Aura-App: standalone; desde
+// 12/12/2026 tambem o app para PC, X-Aura-App: desktop/<versao>) e
 // deslizante -- 30 dias sem uso, nao 7 dias do login. Regras e motivo em
 // services/refreshDeSessao.js. O navegador comum segue com os 7 dias.
 function signRefreshToken(payload, req) {
@@ -221,7 +222,9 @@ function clearRefreshCookie(res) { res.clearCookie('aura_refresh', { path: '/api
 async function storeRefreshToken(userId, refreshToken, req, expiresAt) {
   // 22/09/2026 (PWA Fase 2): por onde a pessoa abriu o painel (X-Aura-App),
   // para medir quem usa pelo app instalado. Coluna da migration 349.
-  const appMode = appModeDoCabecalho(req.headers['x-aura-app']);
+  // 12/12/2026 (ap-23b): app para PC = 'desktop' (X-Aura-App: desktop/<versao>
+  // ou Origin app://aura). Ver utils/appMode.js.
+  const appMode = appModeDaRequisicao(req);
   try {
     await refreshDeSessao.gravarRefresh(db, {
       userId, token: refreshToken, req, appMode,
