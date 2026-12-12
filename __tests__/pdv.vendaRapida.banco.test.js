@@ -64,7 +64,9 @@ const EMPRESAS = [ID.matriz, ID.filial, ID.fora];
 
 // Tabelas que recebem escrita DEPOIS da resposta, sem esperar (trial,
 // passos do cadastro, avisos): nao fazem parte da transacao da venda.
-const FORA_DO_RETRATO = /onboarding|notif|push|event|usage|trial|audit|_log|funnel|aviso/i;
+// sync_changes (ap-08a, migration 496): registro dos gatilhos de cadastro,
+// com xid e hora de cada transacao da fixture; nao e escrita da venda.
+const FORA_DO_RETRATO = /onboarding|notif|push|event|usage|trial|audit|_log|funnel|aviso|sync_changes/i;
 
 let TABELAS = [];
 let SQL_COM_LINHA = '';
