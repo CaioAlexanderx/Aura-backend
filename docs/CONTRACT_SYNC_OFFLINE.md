@@ -91,6 +91,7 @@ Implementado no ap-07 (migration 498, `sync_devices`), sob `/companies/:id`:
   `NOME_INVALIDO` / `PLATAFORMA_INVALIDA` (400), `LICENSE_NOT_CONFIGURED` (503, falta a chave no servidor).
 - O payload também traz `v: 1` e `aviso_a_partir_de`. Horários sempre em `-03:00`.
 - `OFFLINE_LICENSE_PRIVATE_KEY`: chave Ed25519 PKCS#8, em PEM (aceita `\n` literal) ou DER em base64.
+  Sem a variável (ap-07b, migration 501), o servidor gera a própria chave no primeiro uso e guarda em `sync_chave_licenca`, cifrada com `CERT_MASTER_KEY`. A variável, se existir, tem prioridade. Trocar de chave invalida as licenças em uso: o aparelho renova na próxima conexão.
 
 ### Freio de emergência: versão mínima e sync desligada (ap-14)
 
