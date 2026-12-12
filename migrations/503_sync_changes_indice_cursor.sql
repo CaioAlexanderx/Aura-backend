@@ -1,5 +1,5 @@
 -- ============================================================
--- 500 — sync_changes: indice do cursor seguro (ap-08b)
+-- 503 — sync_changes: indice do cursor seguro (ap-08b)
 -- Contrato: docs/CONTRACT_SYNC_OFFLINE.md, secao 4 ("Cursor seguro").
 --
 -- O pull le sync_changes em ordem (xid, seq) da empresa, so ate a menor

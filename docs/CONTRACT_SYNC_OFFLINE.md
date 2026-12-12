@@ -349,7 +349,7 @@ na carga; o resto vem no pull (repetir um upsert é inofensivo).
 
 Backend: `src/services/sync/cursor.js` (`lerMudancas(db, companyId, cursor, limite)` →
 `{ mudancas, proximo_cursor, tem_mais }`; `limite` 1 a 1000, padrão 500; tabela ausente → 503
-`MIGRATION_PENDENTE`). Índice `(company_id, xid, seq)` na migration 500. A rota `GET /sync/pull`
+`MIGRATION_PENDENTE`). Índice `(company_id, xid, seq)` na migration 503. A rota `GET /sync/pull`
 (com `dados`, licença e `freioDaSync()`) é do ap-09.
 
 ## 5. Pendências (tela Para conferir)
