@@ -615,6 +615,11 @@ function applyVerticalInvariants(settings, verticalActive) {
 // frente pela primeira vez (studio_enabled de desligado para ligado), grava
 // a hora. Regras em services/personalizadosAtivacao.js.
 function aplicarDataDeAtivacao(clean, saved, verticalActive) {
+  // loja_unica: fora das chaves que o lojista edita, como a data; o PUT
+  // mantém a do banco (13/12/2026).
+  if (saved[ativacao.CHAVE_LOJA_UNICA] !== undefined) {
+    clean[ativacao.CHAVE_LOJA_UNICA] = saved[ativacao.CHAVE_LOJA_UNICA];
+  }
   const gravada = saved[ativacao.CHAVE];
   if (ativacao.temValorGravado(gravada)) {
     clean[ativacao.CHAVE] = gravada;
@@ -625,7 +630,10 @@ function aplicarDataDeAtivacao(clean, saved, verticalActive) {
     verticalAntes: verticalActive,
     ligadaDepois: clean.studio_enabled === true,
   });
-  if (marca) clean[ativacao.CHAVE] = marca;
+  if (marca) {
+    clean[ativacao.CHAVE] = marca;
+    clean[ativacao.CHAVE_LOJA_UNICA] = true;
+  }
   return clean;
 }
 

@@ -201,7 +201,7 @@ describe('camada 3: `?_casca=` forca a busca, com limite de 10 s', () => {
   test('a rota passa o `_casca` da URL para a vitrine', () => {
     const rota = require('fs').readFileSync(require('path').join(__dirname, '..', 'src', 'routes', 'storefront.js'), 'utf8');
     expect(rota).toContain("typeof req.query._casca === 'string'");
-    expect(rota).toContain('montarVitrineStudio(slug, cabecalho, { forcarCasca })');
+    expect(rota).toContain('montarVitrineStudio(slug, cabecalho, { forcarCasca, unica })');
   });
 });
 

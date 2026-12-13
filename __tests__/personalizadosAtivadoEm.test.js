@@ -302,3 +302,13 @@ describe('gravarDataOriginalDoStudio (migracao, sem rodar em ninguem)', () => {
     expect(r).toMatchObject({ gravada: false, motivo: 'ja_tem_data' });
   });
 });
+
+describe('loja única: quem liga a frente agora já nasce nela (13/12/2026)', () => {
+  test('a primeira ativação grava a chave junto da data', () => {
+    expect(ativacao.sqlMarcaSeAusente('$2')).toContain("'loja_unica', true");
+  });
+
+  test('salvar as configurações não apaga a chave do banco', () => {
+    expect(ativacao.SQL_PRESERVA_DATA).toContain("pdv_settings->'loja_unica' IS NOT NULL");
+  });
+});

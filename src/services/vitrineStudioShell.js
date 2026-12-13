@@ -83,6 +83,21 @@ function ehLojaStudio(company) {
 }
 
 /**
+ * A empresa de Personalizados já usa a loja única (a comum)?
+ *
+ * 13/12/2026: a vitrine de personalizados vai sair. `pdv_settings.loja_unica`
+ * troca SÓ a loja publicada, sem desligar o `studio_enabled` (que também
+ * liga o menu, a Fila e os links com token). Quem liga a frente agora já
+ * nasce com a chave (services/personalizadosAtivacao.js); quem já tinha a
+ * vitrine no ar continua nela até a troca, e voltar é apagar a chave.
+ */
+function ehLojaUnica(company) {
+  const s = company && company.pdv_settings;
+  if (!s || typeof s !== 'object') return false;
+  return s.loja_unica === true || s.loja_unica === 'true';
+}
+
+/**
  * Aponta os caminhos do Expo para o host onde eles existem.
  *
  * A casca vem com `src="/_expo/static/js/web/entry-<hash>.js"`. Servida
@@ -106,9 +121,12 @@ function apontarParaOApp(html) {
  * o segundo serve para os links que a vitrine gera (compartilhar,
  * voltar para a home) nao pularem de dominio no meio da compra.
  */
-function recadoParaOApp(slug) {
+function recadoParaOApp(slug, { unica = false } = {}) {
   const seguro = JSON.stringify(String(slug));
-  return `<script>window.__AURA_VITRINE__={slug:${seguro},base:"/"};</script>`;
+  // `unica`: a loja publicada é a comum. O app só desenha a página pedida
+  // (pedido, aprovação) e, para voltar à loja, carrega o endereço dela.
+  const marca = unica ? ',unica:true' : '';
+  return `<script>window.__AURA_VITRINE__={slug:${seguro},base:"/"${marca}};</script>`;
 }
 
 /** O caminho do `entry-<hash>.js` que a casca carrega, ou null. */
@@ -410,13 +428,13 @@ function semRobotsDoApp(html) {
   return String(html).replace(/<meta\s+name="robots"[^>]*>\s*/gi, '');
 }
 
-async function montarVitrineStudio(slug, cabecalho = '', { forcarCasca = false } = {}) {
+async function montarVitrineStudio(slug, cabecalho = '', { forcarCasca = false, unica = false } = {}) {
   try {
     const casca = comCabecalhoDaLoja(
       semRobotsDoApp(apontarParaOApp(await buscarCasca({ forcar: forcarCasca }))),
       cabecalho,
     );
-    return casca.replace('</head>', () => recadoParaOApp(slug) + scriptDeAutocura() + '</head>');
+    return casca.replace('</head>', () => recadoParaOApp(slug, { unica }) + scriptDeAutocura() + '</head>');
   } catch (err) {
     console.warn('[vitrineStudio] casca indisponivel:', err.message);
     return null;
@@ -534,6 +552,7 @@ function _esperarAtualizacao() { return _atualizando || Promise.resolve(); }
 module.exports = {
   HOST_DO_APP,
   ehLojaStudio,
+  ehLojaUnica,
   apontarParaOApp,
   recadoParaOApp,
   montarVitrineStudio,
