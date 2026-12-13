@@ -91,6 +91,61 @@ Implementado no ap-07 (migration 498, `sync_devices`), sob `/companies/:id`:
   `NOME_INVALIDO` / `PLATAFORMA_INVALIDA` (400), `LICENSE_NOT_CONFIGURED` (503, falta a chave no servidor).
 - O payload também traz `v: 1` e `aviso_a_partir_de`. Horários sempre em `-03:00`.
 - `OFFLINE_LICENSE_PRIVATE_KEY`: chave Ed25519 PKCS#8, em PEM (aceita `\n` literal) ou DER em base64.
+  Sem a variável (ap-07b, migration 501), o servidor gera a própria chave no primeiro uso e guarda em `sync_chave_licenca`, cifrada com `CERT_MASTER_KEY`. A variável, se existir, tem prioridade. Trocar de chave invalida as licenças em uso: o aparelho renova na próxima conexão.
+
+### Freio de emergência: versão mínima e sync desligada (ap-14)
+
+O servidor pode, sem versão nova do app, exigir atualização ou pausar a sincronização.
+É a defesa contra versão ruim: o app para PC sai pela Microsoft Store, sem volta de versão.
+
+**Versão mínima (`MIN_CLIENT_VERSION`, Railway).**
+
+- Vale só para o app para PC: `X-Aura-App: desktop` ou `desktop/<versão>`, ou, sem esse
+  cabeçalho, `Origin: app://aura`. O navegador (e o PWA, `standalone`) não é afetado.
+- Comparação `major.minor.patch` número a número; sufixo (`-beta.2`, `+build`) é ignorado
+  (`0.2.0-beta.1` conta como `0.2.0`). Faltando partes, viram 0 (`1.4` = `1.4.0`).
+- Com mínimo `0.0.0` ninguém é barrado. Acima disso, versão ausente ou ilegível de quem é
+  desktop conta como abaixo do mínimo.
+- Variável ausente ou inválida vale `0.0.0` (uma variável errada não tranca os caixas).
+- Abaixo do mínimo: **426** `{ "error": "...", "code": "CLIENT_TOO_OLD", "min_version": "0.2.0" }`.
+  O app mostra "Atualize o app" e **a fila fica**.
+
+**Sincronização desligada.**
+
+- Global: `SYNC_ENABLED` (Railway). Só um "não" explícito desliga (`false`, `0`, `off`, `no`);
+  ausente = ligada.
+- Por empresa: `companies.sync_desligado_em` preenchido (migration 499), com motivo e quem
+  desligou. Só a equipe Aura liga e desliga (abaixo).
+- Desligada: **423** `{ "error": "...", "code": "SYNC_DISABLED", "escopo": "global" | "empresa" }`.
+  O aparelho guarda a fila e tenta mais tarde (mesma espera dos 5xx). Como a licença só se
+  renova pelo push/pull/renovar, com a sync desligada por mais de 7 dias a licença vence (D4).
+
+**Onde vale.** Ordem: versão primeiro (426), depois sync ligada (423).
+
+| Rota | 426 (versão) | 423 (sync desligada) |
+| --- | --- | --- |
+| `POST /sync/devices`, `POST /sync/devices/:id/renovar` | sim | sim |
+| `GET /sync/devices`, `DELETE /sync/devices/:id` | sim | **não** (listar e bloquear aparelho funcionam sempre) |
+| `POST /sync/push`, `GET /sync/pull`, `GET /sync/snapshot` (próximos cards) | sim | sim |
+| `GET /sync/estado` | não | não |
+
+Backend: regras em `src/services/sync/freio.js`; nas rotas, `freioDaSync()` (os dois),
+`exigirVersaoMinima()` ou `exigirSyncLigada()` de `src/middleware/freioDaSync.js`. Os cards de
+push, pull e snapshot montam o router sob `/companies/:id` e põem `freioDaSync()` na frente.
+
+**`GET /companies/:id/sync/estado`** (qualquer pessoa da loja; não passa pelo freio). O app
+consulta ao abrir e antes de sincronizar:
+
+```json
+{ "sync_ligada": false, "global_ligada": true, "empresa_ligada": false,
+  "empresa_desligada_em": "2026-12-12T18:00:00.000Z", "motivo": "...", "min_version": "0.2.0" }
+```
+
+**`PUT /companies/:id/sync/estado`** `{ "ligada": false, "motivo": "..." }` — só equipe Aura
+(`users.is_staff` ou `users.role = 'admin'`, lidos do banco). Erros: `SOMENTE_EQUIPE_AURA` (403),
+`LIGADA_INVALIDA` (400), `MIGRATION_PENDENTE` (503, migration 499 ainda não aplicada).
+Desligar de novo mantém o "desde quando"; religar limpa motivo e autor. Enquanto a migration
+499 não estiver aplicada, toda empresa conta como ligada (só a trava global vale).
 
 ## 2. Subida: POST /sync/push
 
@@ -152,8 +207,8 @@ Mesmo `op_id` com conteúdo diferente: `rejeitada` com `OP_ID_REUSED` (mesma ide
 | 401 | `TOKEN_EXPIRED` | Renova o token e reenvia o **mesmo** lote. Hoje um 401 perde a venda; aqui não. |
 | 403 | `DEVICE_REVOKED` | Para de sincronizar e avisa. |
 | 409 | `SEQ_GAP` | Faltou um `device_seq` anterior: reenvia a partir de `esperado_seq` do corpo. |
-| 423 | `SYNC_DISABLED` | Sincronização desligada para a empresa (`SYNC_ENABLED`, ap-14). Guarda e tenta mais tarde. |
-| 426 | `CLIENT_TOO_OLD` | Versão abaixo de `MIN_CLIENT_VERSION`: atualizar o app (a fila fica). |
+| 423 | `SYNC_DISABLED` | Sincronização desligada (global por `SYNC_ENABLED` ou da empresa, campo `escopo`; ap-14, seção 1). Guarda e tenta mais tarde. |
+| 426 | `CLIENT_TOO_OLD` | Versão abaixo de `MIN_CLIENT_VERSION` (`min_version` no corpo): atualizar o app (a fila fica). |
 | 429 / 5xx | | Espera exponencial, com teto de 5 minutos. |
 
 Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync/push`:
@@ -277,9 +332,52 @@ Primeira carga e recarga depois de cursor inválido. Paginado por entidade:
 - Entidades da fase 1: `produto`, `variante`, `categoria`, `cliente`, `vendedor`, `promocao`, `forma_pagamento`, `config_caixa`, `saldo`, `crediario_limite`.
 - **Cadastro e saldo separados** (ap-08a): saldo muda a cada venda e não pode arrastar o cadastro inteiro.
 - `remover` vale também para arquivado (`is_active = false`) e para o que saiu da visibilidade do grupo (`productVisibilityWhere`).
-- **Cursor seguro** (ap-08b): o servidor só entrega até a menor transação ainda aberta (`pg_snapshot_xmin`). Uma transação atrasada nunca é pulada.
+- **Cursor seguro** (ap-08b): o servidor só entrega até a menor transação ainda aberta (`pg_snapshot_xmin`). Uma transação atrasada nunca é pulada. Regra exata abaixo.
 - `410 CURSOR_EXPIRED`: o aparelho refaz o snapshot.
 - **Saldo no aparelho** = saldo do servidor + operações locais ainda não confirmadas. O aparelho reaplica a fila sobre o valor que desceu.
+
+#### Cursor seguro: a regra (ap-08b)
+
+`seq` sai do BIGSERIAL no INSERT, não no COMMIT: a transação A grava `seq` 10 e demora, B grava
+`seq` 11 e commita. Quem guardou "li até 11" perde o 10. Filtrar por `xid < xmin` e seguir em
+ordem de `seq` também perde: se B ganhou o `xid` antes de A, a linha de B passa no filtro com A
+ainda aberta. Por isso a ordem da descida é a da **transação**, não a do `seq`:
+
+1. **Horizonte** = `pg_snapshot_xmin(pg_current_snapshot())`. Só saem linhas com `xid < horizonte`
+   (transações já terminadas; esse conjunto não muda mais).
+2. **Ordem e cursor** = par `(xid, seq)`. O cursor guarda o par da última linha entregue; o
+   próximo pull pega `(xid, seq) > cursor`, em ordem `(xid, seq)`, até `limite`.
+3. Linha que ainda vai aparecer é de transação aberta ou futura, logo tem `xid >= horizonte >`
+   `xid` do cursor: cai depois do cursor e não é pulada; o que já passou não se repete.
+
+Consequências:
+
+- Dentro de uma transação as linhas saem em ordem de `seq`; entre transações, em ordem de `xid`.
+  O `seq` da resposta pode vir menor que um já recebido: o aparelho **não** usa `seq` como cursor,
+  só o `cursor` opaco.
+- Uma transação que gravou e ficou aberta segura a descida de todos até terminar: o pull volta
+  vazio (`tem_mais: false`), sem erro, e anda quando ela acabar. Leitura sem gravação não segura.
+- `tem_mais: true` = há mais linhas prontas agora (pedir de novo já). `false` não garante que
+  nada está a caminho.
+- Pull vazio devolve o mesmo posicionamento; o aparelho guarda sempre o `cursor` recebido.
+- Ler sempre no primário (réplica tem outro horizonte).
+
+**Formato do cursor** (opaco para o aparelho): `<payload base64url>.<HMAC-SHA256 base64url>`, com
+payload `{ "v": 1, "x": "<xid>", "s": "<seq>" }`. O HMAC usa `JWT_SECRET` e cobre a `company_id`
+da URL. Sem cursor = desde o começo. Cursor malformado, adulterado, de outra versão ou de outra
+empresa → **400** `{ "code": "CURSOR_INVALIDO", "motivo": "formato" | "assinatura" | "versao" }`:
+o aparelho refaz o snapshot. (A consulta sempre filtra `company_id`, então nem um cursor válido
+de outra empresa vazaria dados.) `410 CURSOR_EXPIRED` fica para quando houver limpeza da
+`sync_changes`.
+
+**O snapshot (ap-09)** pega o cursor inicial com `cursorDoInstante` na **mesma** transação
+REPEATABLE READ em que lê as tabelas: posição `(horizonte, 0)`. Tudo com `xid < horizonte` já está
+na carga; o resto vem no pull (repetir um upsert é inofensivo).
+
+Backend: `src/services/sync/cursor.js` (`lerMudancas(db, companyId, cursor, limite)` →
+`{ mudancas, proximo_cursor, tem_mais }`; `limite` 1 a 1000, padrão 500; tabela ausente → 503
+`MIGRATION_PENDENTE`). Índice `(company_id, xid, seq)` na migration 503. A rota `GET /sync/pull`
+(com `dados`, licença e `freioDaSync()`) é do ap-09.
 
 ## 5. Pendências (tela Para conferir)
 

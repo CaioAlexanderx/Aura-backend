@@ -57,6 +57,10 @@ router.use('/caixa', require('./caixa'));
 // 09/12/2026 (ap-07, migration 498): aparelhos do modo offline e licença
 // assinada. Sem requirePlan no prefixo: o plano vem do banco dentro do serviço.
 router.use('/sync/devices', require('./syncDevices'));
+// 12/12/2026 (ap-14, migration 499): freio de emergência da sync. GET para o
+// app saber se a sync está ligada e a versão mínima; PUT só da equipe Aura.
+// As rotas de sync usam middleware/freioDaSync.js (426 / 423).
+router.use('/sync/estado', require('./syncEstado'));
 // 12/12/2026 (ap-12a, migration 500): subida do modo offline (POST /sync/push).
 // Neste card só venda.criar é aplicada; o freio de versão/sync desligada é o ap-14.
 router.use('/sync/push', require('./syncPush'));

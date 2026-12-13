@@ -170,8 +170,11 @@ test('7. sem a migration 500: 503 SYNC_NAO_PRONTO', async () => {
   const r = await request(app).post(`/companies/${P}/sync/push`).send({ device_id: DEV, ops: [{ op_id: U, device_seq: 1 }] });
   expect(r.status).toBe(503);
   expect(r.body.code).toBe('SYNC_NAO_PRONTO');
-  expect(db.query).toHaveBeenCalledTimes(1);
+  // O freio do ap-14 (sync desligada por empresa) também consulta companies;
+  // aqui só conta a pergunta "a migration 500 existe?".
+  const perguntasDaMigration = () => db.query.mock.calls.filter(([sql]) => !/FROM companies/i.test(sql)).length;
+  expect(perguntasDaMigration()).toBe(1);
   // Cache de 60 s: o segundo push não pergunta de novo ao banco.
   await request(app).post(`/companies/${P}/sync/push`).send({ device_id: DEV, ops: [] });
-  expect(db.query).toHaveBeenCalledTimes(1);
+  expect(perguntasDaMigration()).toBe(1);
 });

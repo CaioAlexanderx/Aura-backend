@@ -7,8 +7,14 @@
 // DELETE /companies/:id/sync/devices/:deviceId        — bloqueia (dono ou admin)
 //
 // Contrato: docs/CONTRACT_SYNC_OFFLINE.md, seção 1. Regras em
-// services/sync/aparelhos.js. A trava geral (SYNC_ENABLED) e a versão
-// mínima do app (MIN_CLIENT_VERSION) entram no ap-14.
+// services/sync/aparelhos.js.
+//
+// ap-14 (freio de emergência, middleware/freioDaSync.js):
+//   - versão mínima (426 CLIENT_TOO_OLD) em todas as rotas daqui, só para o
+//     app para PC; o navegador não é afetado;
+//   - sync desligada (423 SYNC_DISABLED, global ou da empresa) só no
+//     cadastro e na renovação da licença. Listar e bloquear seguem
+//     funcionando: bloquear um aparelho tem de dar certo sempre.
 // ============================================================
 'use strict';
 
@@ -16,6 +22,7 @@ const router = require('express').Router({ mergeParams: true });
 const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const aparelhos = require('../services/sync/aparelhos');
+const { exigirVersaoMinima, exigirSyncLigada } = require('../middleware/freioDaSync');
 
 const DEVICE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -25,7 +32,9 @@ function deviceIdDaRota(req) {
   return id;
 }
 
-router.post('/', asyncHandler(async (req, res) => {
+router.use(exigirVersaoMinima());
+
+router.post('/', exigirSyncLigada(), asyncHandler(async (req, res) => {
   const r = await aparelhos.cadastrar(req.params.id, req.user.id, req.body || {});
   res.status(201).json(r);
 }));
@@ -34,7 +43,7 @@ router.get('/', asyncHandler(async (req, res) => {
   res.json({ aparelhos: await aparelhos.listar(req.params.id) });
 }));
 
-router.post('/:deviceId/renovar', asyncHandler(async (req, res) => {
+router.post('/:deviceId/renovar', exigirSyncLigada(), asyncHandler(async (req, res) => {
   const deviceId = deviceIdDaRota(req);
   const r = await aparelhos.renovar(req.params.id, deviceId, req.user.id, {
     app_version: req.body && req.body.app_version,

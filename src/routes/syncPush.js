@@ -18,11 +18,12 @@ const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const push = require('../services/sync/push');
 
+const { freioDaSync } = require('../middleware/freioDaSync');
+
 // ── FREIO (ap-14) ─────────────────────────────────────────────
-// Aqui entra o middleware do ap-14, ANTES de ler o lote: 426 CLIENT_TOO_OLD
-// (X-Aura-App abaixo de MIN_CLIENT_VERSION) e 423 SYNC_DISABLED (SYNC_ENABLED
-// desligado para a empresa). Este card não implementa o freio.
-// router.use(require('../middleware/freioDoSync'));
+// Antes de ler o lote: 426 CLIENT_TOO_OLD (X-Aura-App abaixo de
+// MIN_CLIENT_VERSION) e 423 SYNC_DISABLED (SYNC_ENABLED desligado, global
+// ou da empresa). Nada da fila sai do aparelho nesses casos.
 
 // "desktop/1.4.0" → "1.4.0"
 function versaoDoApp(req) {
@@ -31,7 +32,7 @@ function versaoDoApp(req) {
   return i >= 0 ? v.slice(i + 1).slice(0, 40) || null : null;
 }
 
-router.post('/', asyncHandler(async (req, res) => {
+router.post('/', freioDaSync(), asyncHandler(async (req, res) => {
   const r = await push.processarLote({
     companyId: req.params.id,
     user: req.user,
