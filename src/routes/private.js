@@ -61,6 +61,9 @@ router.use('/sync/devices', require('./syncDevices'));
 // app saber se a sync está ligada e a versão mínima; PUT só da equipe Aura.
 // As rotas de sync usam middleware/freioDaSync.js (426 / 423).
 router.use('/sync/estado', require('./syncEstado'));
+// 12/12/2026 (ap-12a, migration 500): subida do modo offline (POST /sync/push).
+// Neste card só venda.criar é aplicada; o freio de versão/sync desligada é o ap-14.
+router.use('/sync/push', require('./syncPush'));
 // 13/10/2026 — Placar do dia no WhatsApp do dono (migration 377): GET/PUT da
 // preferencia. Gate de dono/admin dentro do router.
 router.use('/placar-do-dia', require('./placarDoDia'));

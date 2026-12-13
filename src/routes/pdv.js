@@ -314,6 +314,13 @@ async function fetchCustomerPhone(customerId) {
 //   { discount_type: 'fixed' | 'percent', discount_value: number }
 // Regra em services/descontoManual.js (29/10/2026: a troca usa a mesma).
 async function handleSale(req, res, opts = {}) {
+  // ap-12a (12/12/2026): venda que chegou do aparelho offline pelo
+  // POST /sync/push (services/sync/vendaOffline.js). null = a venda de sempre:
+  // nenhum trecho abaixo muda sem ele. Com ele: id e hora vêm do aparelho,
+  // a sessão do caixa vem do sessao_local_id, não há 409 de caixa fechado nem
+  // de estoque (D5), sempre o laço de sempre (sem o caminho rápido) e nenhuma
+  // nota sai daqui (NFC-e da venda offline é o ap-38b; NFS-e também não).
+  const offline = opts.offline || null;
   const {
     items, customer_id, employee_id, payment_method,
     coupon_code, notes, seller_id, payments,
@@ -417,7 +424,7 @@ async function handleSale(req, res, opts = {}) {
   // p-141 a p-144: decidido uma vez por venda. `contexto` (pdv_settings +
   // sessao do caixa, lidos na abertura) so existe quando a abertura em um
   // envio aconteceu; sem ele cada trecho le o que precisa, como sempre.
-  const rapido = vendaRapida.caminhoRapido();
+  const rapido = !offline && vendaRapida.caminhoRapido();
   let contexto = null;
   try {
     // p-144/p-143: BEGIN + trava e busca da chave + pdv_settings + sessao do
@@ -452,7 +459,7 @@ async function handleSale(req, res, opts = {}) {
         return res.status(500).json({ error: 'Erro ao registrar venda' });
       }
     }
-    if (!sale_date) {
+    if (!sale_date && !offline) {
       const caixaCheck = await assertCaixaOpenOrAllowed(client, req.params.id);
       if (!caixaCheck.ok) {
         await client.query('ROLLBACK');
@@ -577,7 +584,7 @@ async function handleSale(req, res, opts = {}) {
               stockLabel = p[0].name + (v[0].sku_suffix ? ` (${v[0].sku_suffix})` : ' (variante)');
             }
           }
-          if (!sale_date && !semBaixaDeEstoque && stockAvailable < qty) {
+          if (!sale_date && !offline && !semBaixaDeEstoque && stockAvailable < qty) {
             if (semEstoqueLiberado === undefined) {
               // p-143: com o pdv_settings ja lido na abertura, nao rele.
               semEstoqueLiberado = contexto
@@ -730,8 +737,15 @@ async function handleSale(req, res, opts = {}) {
     // 390 e a garantia final). Sem chave, o SQL e o de sempre.
     const idemCol = idemKey ? ',idempotency_key' : '';
     const idemVal = idemKey ? `,$${sale_date ? 13 : 12}` : '';
+    // ap-12a: a venda offline nasce com o id do aparelho (sale_id, a chave de
+    // idempotência) e com created_at = feito_em, a hora real da venda. O
+    // sale_date que vem junto é só a data dela em São Paulo (receita, carnê,
+    // taxa da maquininha caem no mesmo dia que a venda — armadilha 6).
     const { rows: sales } = await client.query(
-      sale_date
+      offline
+        ? `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status,id,created_at,feito_em,sync_device_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12,$13::timestamptz,$14::timestamptz,$15) RETURNING *`
+        : sale_date
         ? `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status,created_at${idemCol})
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12::date + INTERVAL '3 hours'${idemVal}) RETURNING *`
         : `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status${idemCol})
@@ -742,8 +756,9 @@ async function handleSale(req, res, opts = {}) {
         totalAmount, discountAmt,
         payment_method||(payments?.[0]?.method)||'dinheiro',
         notes||null, couponId, couponCodeUsed,
-        ...(sale_date ? [sale_date] : []),
-        ...(idemKey ? [idemKey] : []),
+        ...(offline
+          ? [offline.saleId, offline.criadoEm, offline.feitoEm, offline.deviceId]
+          : [...(sale_date ? [sale_date] : []), ...(idemKey ? [idemKey] : [])]),
       ]
     );
     const sale = sales[0];
@@ -794,7 +809,10 @@ async function handleSale(req, res, opts = {}) {
     // p-141: no caminho novo a marcacao ja veio com a leitura dos produtos
     // (mesma conta, vendaNaPromocao.marcacaoDoItem).
     let marcacoes;
-    if (sale_date) marcacoes = null;
+    // ap-12a: na venda offline o "De" e a promoção são os que o aparelho viu
+    // na hora (null = base sem as colunas da 428).
+    if (offline) marcacoes = offline.marcacoes || null;
+    else if (sale_date) marcacoes = null;
     else if (leitura) marcacoes = comPromocao ? enrichedItems.map((_, idx) => leitura.porItem[idx]?.marcacao || vendaNaPromocao.NULO) : null;
     else marcacoes = await vendaNaPromocao.marcarItens((sql, params) => client.query(sql, params), enrichedItems, { visiveis: produtosVisiveis });
     // p-142: sale_items, baixa do estoque, stock_movements, contador da
@@ -937,7 +955,11 @@ async function handleSale(req, res, opts = {}) {
     timing.etapa('crediario');
 
     let activeSessaoId = null;
-    if (contexto) {
+    if (offline) {
+      // ap-12a: a sessão ligada ao sessao_local_id do aparelho, nunca a que
+      // está aberta na hora em que a venda chega (null = sem sessão).
+      activeSessaoId = offline.sessaoId || null;
+    } else if (contexto) {
       // p-143: a sessao aberta ja foi lida na abertura da transacao.
       activeSessaoId = contexto.sessaoId;
     } else {
@@ -1032,7 +1054,9 @@ async function handleSale(req, res, opts = {}) {
         const nonCredit = payments.find(p => !['crediario', creditoDaCliente.METODO].includes((p.method || '').toLowerCase()));
         if (nonCredit) payLabel = nonCredit.method;
       }
-      const txDesc = sale_date
+      const txDesc = offline
+        ? `Venda offline - ${itemsSummary} (${payLabel})`
+        : sale_date
         ? `Venda (retroativa) - ${itemsSummary} (${payLabel})`
         : `Venda PDV - ${itemsSummary} (${payLabel})`;
       const dueDateExpr = sale_date ? `$6::date` : SP_DATE_NOW;
@@ -1104,6 +1128,10 @@ async function handleSale(req, res, opts = {}) {
       : null;
     timing.etapa('ganchos');
 
+    // ap-12a: o registro da operação (sync_ops) entra na MESMA transação da
+    // venda: ou as duas existem, ou nenhuma.
+    if (offline && offline.antesDoCommit) await offline.antesDoCommit(client, sale);
+
     await client.query('COMMIT');
     timing.dado({ sale_id: sale.id });
     timing.etapa('commit');
@@ -1140,7 +1168,8 @@ async function handleSale(req, res, opts = {}) {
     // (services/nfseAutomatica). So agenda (setImmediate), nunca lanca:
     // com NFSE_AUTOMATICA_ENABLED desligada nao faz nem uma consulta.
     // nfse_tomador da venda (440) vai junto, em memoria.
-    nfseAutomatica.aoFinalizarVenda({ companyId: req.params.id, saleId: sale.id, tomador: nfseTomador.tomador });
+    // ap-12a: a venda offline não emite nota por aqui (D3; ap-38b).
+    if (!offline) nfseAutomatica.aoFinalizarVenda({ companyId: req.params.id, saleId: sale.id, tomador: nfseTomador.tomador });
 
     // p-143: os itens da resposta vieram do comando que os gravou (mesmas
     // colunas da releitura, na ordem do carrinho). Sem eles, rele como sempre.
@@ -1214,6 +1243,9 @@ async function handleSale(req, res, opts = {}) {
     timing.etapa('resposta');
   } catch (e) {
     await client.query('ROLLBACK');
+    // ap-12a: o /sync/push precisa do erro cru (23505 no sales_pkey = mesma
+    // venda chegando duas vezes) para responder por operação.
+    if (offline) offline.erro = e;
     // tq-15: outra requisicao com a mesma chave gravou primeiro (o indice
     // unico barrou esta): devolve a venda dela.
     if (idemKey && vendaIdempotente.ehColisaoDaChave(e)) {
@@ -1239,7 +1271,8 @@ async function handleSale(req, res, opts = {}) {
     if (e && e.statusCode && e.code) {
       return res.status(e.statusCode).json({ error: e.message, code: e.code, ...(e.extra || {}) });
     }
-    console.error('[PDV] Erro ao registrar venda:', e.message);
+    // ap-12a: a mesma venda offline chegando de novo (sales_pkey) não é erro.
+    if (!(offline && e && e.code === '23505')) console.error('[PDV] Erro ao registrar venda:', e.message);
     res.status(500).json({ error: 'Erro ao registrar venda' });
   } finally {
     conexao.release();
@@ -1821,5 +1854,7 @@ router.get('/sales-by-product-barcode', async (req, res) => {
 
 module.exports = router;
 module.exports.fetchCustomerPhone = fetchCustomerPhone;
+// ap-12a: a venda offline (services/sync/vendaOffline.js) passa pelo mesmo caminho.
+module.exports.handleSale = handleSale;
 module.exports.insertCardFeeExpense = insertCardFeeExpense;
 module.exports.CARD_FEE_KEY = CARD_FEE_KEY;

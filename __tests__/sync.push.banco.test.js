@@ -1,0 +1,312 @@
+// ============================================================
+// AURA. — Venda offline pelo POST /sync/push (ap-12a, migration 500) — Postgres real
+//
+//   1. venda nova: id do aparelho, hora real em created_at (e no pagamento,
+//      na baixa e na receita), preço do aparelho mantido, sessão do
+//      sessao_local_id (não a aberta na chegada), estoque negativo sem 409
+//   2. reenvio do mesmo lote: repetida, mesmo server_id, nada duplicado
+//   3. mesmo op_id com outro conteúdo: rejeitada OP_ID_REUSED
+//   4. lote com operação inválida no meio: resposta por operação; tipo de
+//      card futuro para a fila (adiar) e as seguintes aguardam
+//   5. buraco no device_seq: 409 SEQ_GAP com esperado_seq
+//   6. relógio adiantado: entra com pendência RELOGIO, na hora da chegada
+//   7. cupom: rejeitada CUPOM_OFFLINE
+//   8. mesma venda (sale_id) com outro op_id: repetida
+//   9. aparelho de outra empresa: 404; aparelho bloqueado: 403, nada gravado
+// Tudo dentro de UMA transação revertida no afterAll (BEGIN/COMMIT do
+// handleSale viram SAVEPOINT).
+// ============================================================
+'use strict';
+
+jest.mock('../src/config/database', () => ({ query: jest.fn(), connect: jest.fn() }));
+// Depois do COMMIT: aviso, trial e passo do cadastro saem sem await e não
+// fazem parte do que este teste confere.
+jest.mock('../src/services/lojaEvents', () => ({ emit: jest.fn() }));
+jest.mock('../src/services/trialRegra', () => ({ iniciarTrialPelaPrimeiraVenda: jest.fn() }));
+jest.mock('../src/services/onboardingProgress', () => ({ avancarSemEsperar: jest.fn() }));
+
+const crypto = require('crypto');
+const express = require('express');
+const request = require('supertest');
+const { Pool } = require('pg');
+const { v4: uuid } = require('uuid');
+const lic = require('../src/services/sync/licencaOffline');
+
+const CONN =
+  process.env.SUPABASE_DB_URL ||
+  'postgresql://aura_test:aura_test@localhost:5432/aura_test';
+
+jest.setTimeout(60000);
+
+let pool;
+let client;
+let app;
+const userId = uuid();
+const empresa = uuid();
+const outra = uuid();
+const produto = uuid();
+const produtoDeFora = uuid();
+const sessaoDoAparelho = uuid();
+const sessaoAberta = uuid();
+const aparelho = 'dev_01JAAAAAAAAAAAAAAAAAAAAAAA';
+const bloqueado = 'dev_01JBBBBBBBBBBBBBBBBBBBBBBB';
+const deOutra = 'dev_01JCCCCCCCCCCCCCCCCCCCCCCC';
+const q = (sql, params) => client.query(sql, params);
+
+beforeAll(async () => {
+  process.env.OFFLINE_LICENSE_PRIVATE_KEY = crypto.generateKeyPairSync('ed25519')
+    .privateKey.export({ format: 'pem', type: 'pkcs8' });
+  process.env.PDV_SALE_TIMING = 'off';
+  lic._limparCache();
+  pool = new Pool({ connectionString: CONN.replace('?family=4', '') });
+  client = await pool.connect();
+  await client.query('BEGIN');
+  const db = require('../src/config/database');
+  db.query.mockImplementation((sql, params) => client.query(sql, params));
+  let sp = 0;
+  db.connect.mockImplementation(async () => ({
+    query: (sql, params) => {
+      const s = typeof sql === 'string' ? sql.trim().toUpperCase() : '';
+      if (s === 'BEGIN') { sp += 1; return client.query(`SAVEPOINT rota_${sp}`); }
+      if (s === 'COMMIT') return client.query(`RELEASE SAVEPOINT rota_${sp}`);
+      if (s === 'ROLLBACK') return client.query(`ROLLBACK TO SAVEPOINT rota_${sp}`);
+      return client.query(sql, params);
+    },
+    release: () => {},
+  }));
+
+  await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Dona')`,
+    [userId, `fixture-${userId}@example.test`]);
+  // caixa_enabled: online, sem caixa aberto seria 409. Offline nunca.
+  await q(`INSERT INTO companies (id, owner_id, legal_name, plan, pdv_settings)
+           VALUES ($1, $3, 'Loja', 'negocio', '{"caixa_enabled": true}'::jsonb), ($2, $3, 'Outra', 'negocio', '{}'::jsonb)`,
+    [empresa, outra, userId]);
+  await q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty)
+           VALUES ($1, $3, 'Camiseta', 24.90, 10, 1), ($2, $4, 'De fora', 5, 1, 10)`,
+    [produto, produtoDeFora, empresa, outra]);
+  // A sessão em que o aparelho vendeu (aberta online, fechada depois por
+  // outro computador) e a que está aberta agora, na chegada da venda.
+  await q(`INSERT INTO caixa_sessoes (id, company_id, opened_by, status, opened_at, closed_at)
+           VALUES ($1, $3, $4, 'fechada', now() - interval '1 day', now() - interval '20 hours'),
+                  ($2, $3, $4, 'aberta', now(), NULL)`,
+    [sessaoDoAparelho, sessaoAberta, empresa, userId]);
+  await q(`INSERT INTO sync_devices (id, company_id, nome, plataforma, criado_em, revogado_em)
+           VALUES ($1, $4, 'Caixa 1', 'windows', now() - interval '30 days', NULL),
+                  ($2, $4, 'Caixa velho', 'windows', now() - interval '30 days', now()),
+                  ($3, $5, 'Da outra', 'windows', now() - interval '30 days', NULL)`,
+    [aparelho, bloqueado, deOutra, empresa, outra]);
+
+  app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => { req.user = { id: userId }; req.companyRole = 'owner'; next(); });
+  app.use('/companies/:id/sync/push', require('../src/routes/syncPush'));
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => res.status(err.statusCode || 500).json({ error: err.message }));
+});
+
+afterAll(async () => {
+  if (client) { await client.query('ROLLBACK'); client.release(); }
+  if (pool) await pool.end();
+});
+
+const url = `/companies/${empresa}/sync/push`;
+const FEITO_EM = '2026-12-05T14:32:10.512-03:00';
+
+function venda({ saleId = uuid(), itens, pagamentos, ...resto } = {}) {
+  return {
+    sale_id: saleId,
+    itens: itens || [{ product_id: produto, variant_id: null, quantidade: 2, preco_unit: 19.90, preco_lista: 24.90,
+      promocao: { id: 'promo-1', valida_ate: '2026-12-05T23:59:59-03:00' } }],
+    desconto_manual: null,
+    pagamentos: pagamentos || [{ method: 'dinheiro', value: 39.80, troco: 0.20 }],
+    customer_id: null, customer_local_id: null, seller_id: null, notes: null,
+    ...resto,
+  };
+}
+function op(seq, payload, extra = {}) {
+  return {
+    op_id: uuid(), device_seq: seq, tipo: 'venda.criar', feito_em: FEITO_EM,
+    fuso: 'America/Sao_Paulo', sessao_local_id: sessaoDoAparelho, user_id: userId, payload, ...extra,
+  };
+}
+const enviar = (ops, device = aparelho, u = url) =>
+  request(app).post(u).set('X-Aura-Device', device).set('X-Aura-App', 'desktop/1.4.0').send({ device_id: device, ops });
+
+let primeira;
+let primeiraOp;
+
+test('1. venda nova: hora real, preço do aparelho, sessão do aparelho, estoque negativo', async () => {
+  primeiraOp = op(1, venda());
+  primeira = primeiraOp.payload.sale_id;
+  const r = await enviar([primeiraOp]);
+  expect(r.status).toBe(200);
+  expect(r.body.resultados).toEqual([{ op_id: primeiraOp.op_id, status: 'aplicada', server_id: primeira, pendencias: [] }]);
+  expect(r.body.pull_sugerido).toBe(true);
+  expect(lic.conferirLicenca(r.body.licenca, lic.chavePublicaTexto()).device_id).toBe(aparelho);
+
+  const { rows: [s] } = await q('SELECT * FROM sales WHERE id = $1', [primeira]);
+  expect(s.company_id).toBe(empresa);
+  expect(s.sync_device_id).toBe(aparelho);
+  expect(new Date(s.created_at).toISOString()).toBe('2026-12-05T17:32:10.512Z');
+  expect(new Date(s.feito_em).toISOString()).toBe('2026-12-05T17:32:10.512Z');
+  expect(Number(s.total_amount)).toBe(39.8);
+  expect(s.seller_id).toBe(userId);
+
+  const { rows: itens } = await q('SELECT unit_price, quantity, preco_lista, em_promocao FROM sale_items WHERE sale_id = $1', [primeira]);
+  expect(itens.map((i) => [Number(i.unit_price), Number(i.quantity), Number(i.preco_lista), i.em_promocao])).toEqual([[19.9, 2, 24.9, true]]);
+
+  const { rows: pags } = await q('SELECT method, amount, sessao_id, created_at FROM sale_payments WHERE sale_id = $1', [primeira]);
+  expect(pags).toHaveLength(1);
+  expect(pags[0]).toMatchObject({ method: 'dinheiro', sessao_id: sessaoDoAparelho });
+  expect(Number(pags[0].amount)).toBe(39.8);
+  expect(new Date(pags[0].created_at).toISOString()).toBe('2026-12-05T17:32:10.512Z');
+
+  const { rows: [p] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produto]);
+  expect(Number(p.stock_qty)).toBe(-1);
+  const { rows: mov } = await q(`SELECT created_at, notes FROM stock_movements WHERE reference_id = $1`, [primeira]);
+  expect(mov.map((m) => [new Date(m.created_at).toISOString(), m.notes])).toEqual([['2026-12-05T17:32:10.512Z', 'Venda offline']]);
+
+  const { rows: [tx] } = await q(`SELECT to_char(due_date, 'YYYY-MM-DD') AS d, description, amount FROM transactions WHERE idempotency_key = $1`, ['pdv-sale-' + primeira]);
+  expect(tx.d).toBe('2026-12-05');
+  expect(tx.description).toMatch(/^Venda offline - Camiseta/);
+  expect(Number(tx.amount)).toBe(39.8);
+
+  const { rows: [o] } = await q('SELECT status, server_id, device_seq, enviado_por, op_crua FROM sync_ops WHERE company_id = $1 AND op_id = $2', [empresa, primeiraOp.op_id]);
+  expect(o).toMatchObject({ status: 'aplicada', server_id: primeira, enviado_por: userId, op_crua: null });
+  const { rows: [d] } = await q('SELECT ultimo_seq, visto_em > now() - interval \'1 minute\' AS visto FROM sync_devices WHERE id = $1', [aparelho]);
+  expect(Number(d.ultimo_seq)).toBe(1);
+});
+
+test('2. reenvio do mesmo lote: repetida, nada duplicado', async () => {
+  const r = await enviar([primeiraOp]);
+  expect(r.status).toBe(200);
+  expect(r.body.resultados).toEqual([{ op_id: primeiraOp.op_id, status: 'repetida', server_id: primeira, pendencias: [] }]);
+  const { rows: [c] } = await q(`SELECT
+      (SELECT count(*) FROM sales WHERE id = $1)::int AS vendas,
+      (SELECT count(*) FROM sale_payments WHERE sale_id = $1)::int AS pags,
+      (SELECT count(*) FROM transactions WHERE idempotency_key = 'pdv-sale-' || $1)::int AS receitas,
+      (SELECT stock_qty FROM products WHERE id = $2)::int AS estoque`, [primeira, produto]);
+  expect(c).toEqual({ vendas: 1, pags: 1, receitas: 1, estoque: -1 });
+});
+
+test('3. mesmo op_id com outro conteúdo: OP_ID_REUSED', async () => {
+  const outraVenda = { ...primeiraOp, payload: { ...primeiraOp.payload, notes: 'mudei' } };
+  const r = await enviar([outraVenda]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'rejeitada', erro: { code: 'OP_ID_REUSED' } });
+});
+
+test('4. lote com operação inválida no meio: resposta por operação', async () => {
+  const ops = [
+    op(2, venda({ pagamentos: [{ method: 'pix', value: 39.80 }] })),
+    op(3, venda({ itens: [{ product_id: produtoDeFora, quantidade: 1, preco_unit: 5 }], pagamentos: [{ method: 'pix', value: 5 }] })),
+    op(4, venda({ desconto_manual: { discount_type: 'fixed', discount_value: 4.8 }, pagamentos: [{ method: 'cartao', value: 35 }] })),
+    { op_id: uuid(), device_seq: 5, tipo: 'cliente.criar', feito_em: FEITO_EM, payload: { nome: 'Maria' } },
+    op(6, venda()),
+  ];
+  const r = await enviar(ops);
+  expect(r.status).toBe(200);
+  expect(r.body.resultados.map((x) => [x.op_id, x.status, x.erro && x.erro.code])).toEqual([
+    [ops[0].op_id, 'aplicada', undefined],
+    [ops[1].op_id, 'rejeitada', 'PRODUTO_INVALIDO'],
+    [ops[2].op_id, 'aplicada', undefined],
+    [ops[3].op_id, 'adiar', 'TIPO_AINDA_NAO_SUPORTADO'],
+    [ops[4].op_id, 'adiar', 'AGUARDA_ANTERIOR'],
+  ]);
+  const { rows: [v4] } = await q('SELECT total_amount, discount_amount FROM sales WHERE id = $1', [ops[2].payload.sale_id]);
+  expect([Number(v4.total_amount), Number(v4.discount_amount)]).toEqual([35, 4.8]);
+  const { rows: rej } = await q(`SELECT status, erro->>'code' AS code, op_crua->>'op_id' AS crua FROM sync_ops WHERE company_id = $1 AND op_id = $2`, [empresa, ops[1].op_id]);
+  expect(rej).toEqual([{ status: 'rejeitada', code: 'PRODUTO_INVALIDO', crua: ops[1].op_id }]);
+  const { rows: nada } = await q('SELECT 1 FROM sales WHERE id = ANY($1::uuid[])', [[ops[1].payload.sale_id, ops[4].payload.sale_id]]);
+  expect(nada).toHaveLength(0);
+  // A rejeitada sai da fila; o adiar não: ultimo_seq para no 4.
+  const { rows: [d] } = await q('SELECT ultimo_seq FROM sync_devices WHERE id = $1', [aparelho]);
+  expect(Number(d.ultimo_seq)).toBe(4);
+  // Reenviar a rejeitada devolve a mesma rejeição.
+  const again = await enviar([ops[1]]);
+  expect(again.body.resultados[0]).toMatchObject({ status: 'rejeitada', erro: { code: 'PRODUTO_INVALIDO' } });
+});
+
+test('5. buraco no device_seq: 409 SEQ_GAP', async () => {
+  const r = await enviar([op(9, venda())]);
+  expect(r.status).toBe(409);
+  expect(r.body).toMatchObject({ code: 'SEQ_GAP', esperado_seq: 5 });
+});
+
+test('6. relógio adiantado: pendente RELOGIO, created_at na chegada', async () => {
+  const o = op(5, venda(), { feito_em: '2031-01-01T10:00:00-03:00' });
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'pendente', server_id: o.payload.sale_id });
+  expect(r.body.resultados[0].pendencias[0].tipo).toBe('RELOGIO');
+  const { rows: [s] } = await q('SELECT created_at, feito_em FROM sales WHERE id = $1', [o.payload.sale_id]);
+  expect(new Date(s.feito_em).toISOString()).toBe('2031-01-01T13:00:00.000Z');
+  expect(Math.abs(new Date(s.created_at).getTime() - Date.now())).toBeLessThan(60000);
+});
+
+test('7. cupom na venda offline: CUPOM_OFFLINE', async () => {
+  const o = op(6, venda({ coupon_code: 'DEZ' }));
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'rejeitada', erro: { code: 'CUPOM_OFFLINE' } });
+});
+
+test('8. mesma venda com outro op_id: repetida, sem duplicar', async () => {
+  const o = { ...primeiraOp, op_id: uuid(), device_seq: 7 };
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'repetida', server_id: primeira });
+  const { rows } = await q('SELECT count(*)::int AS n FROM sale_payments WHERE sale_id = $1', [primeira]);
+  expect(rows[0].n).toBe(1);
+});
+
+test('9. aparelho de outra empresa → 404; bloqueado → 403, nada gravado', async () => {
+  const fora = await enviar([op(1, venda())], deOutra);
+  expect(fora.status).toBe(404);
+  expect(fora.body.code).toBe('DEVICE_NOT_FOUND');
+  const o = op(1, venda());
+  const b = await enviar([o], bloqueado);
+  expect(b.status).toBe(403);
+  expect(b.body.code).toBe('DEVICE_REVOKED');
+  const { rows } = await q('SELECT (SELECT count(*) FROM sales WHERE id = $1)::int + (SELECT count(*) FROM sync_ops WHERE op_id = $2)::int AS n', [o.payload.sale_id, o.op_id]);
+  expect(rows[0].n).toBe(0);
+});
+
+test('10. NUL num texto e tipo "constructor": rejeitadas sem travar o lote', async () => {
+  const comNul = op(8, venda({ notes: 'abc\u0000def' }));
+  const construtor = { op_id: uuid(), device_seq: 9, tipo: 'constructor', feito_em: FEITO_EM, payload: {} };
+  const r = await enviar([comNul, construtor]);
+  expect(r.status).toBe(200);
+  expect(r.body.resultados.map((x) => [x.status, x.erro && x.erro.code])).toEqual([
+    ['rejeitada', 'DADO_INVALIDO'],
+    ['rejeitada', 'TIPO_DESCONHECIDO'],
+  ]);
+  const { rows } = await q(`SELECT op_crua->'payload'->>'notes' AS notes FROM sync_ops WHERE company_id = $1 AND op_id = $2`, [empresa, comNul.op_id]);
+  expect(rows).toEqual([{ notes: 'abcdef' }]);
+});
+
+test('11. duplicidade fora do sale_id (numeração dessincronizada): fica na fila, não é rejeitada', async () => {
+  const { rows: [antes] } = await q('SELECT last_number FROM company_sale_counters WHERE company_id = $1', [empresa]);
+  await q('UPDATE company_sale_counters SET last_number = 0 WHERE company_id = $1', [empresa]);
+  const o = op(10, venda());
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'adiar', erro: { code: 'TEMPORARIO' } });
+  const { rows: [c] } = await q(`SELECT (SELECT count(*) FROM sales WHERE id = $1)::int AS vendas,
+      (SELECT count(*) FROM sync_ops WHERE company_id = $2 AND op_id = $3)::int AS ops`, [o.payload.sale_id, empresa, o.op_id]);
+  expect(c).toEqual({ vendas: 0, ops: 0 });
+  // Consertado o contador, o reenvio entra normalmente.
+  await q('UPDATE company_sale_counters SET last_number = $2 WHERE company_id = $1', [empresa, antes.last_number]);
+  const de = await enviar([o]);
+  expect(de.body.resultados[0]).toMatchObject({ status: 'aplicada', server_id: o.payload.sale_id });
+});
+
+test('12. entrada torta não trava a fila: chave com NUL, emoji cortado, sessão com NUL, operação renumerada', async () => {
+  const chave = { op_id: uuid(), device_seq: 11, tipo: 'nada', feito_em: FEITO_EM, payload: { 'a\u0000b': 'x\udc00y' } };
+  const emoji = { op_id: uuid(), device_seq: 12, tipo: `${'x'.repeat(59)}😀`, feito_em: FEITO_EM, payload: {} };
+  const sessao = op(13, venda(), { sessao_local_id: 'caixa\u00001' });
+  const r = await enviar([chave, emoji, sessao]);
+  expect(r.status).toBe(200);
+  expect(r.body.resultados.map((x) => x.status)).toEqual(['rejeitada', 'rejeitada', 'aplicada']);
+  // A mesma operação reenviada com outro número: repetida, e a fila anda.
+  const renumerada = await enviar([{ ...sessao, device_seq: 14 }]);
+  expect(renumerada.body.resultados[0].status).toBe('repetida');
+  const seguinte = await enviar([op(15, venda())]);
+  expect(seguinte.status).toBe(200);
+  expect(seguinte.body.resultados[0].status).toBe('aplicada');
+});

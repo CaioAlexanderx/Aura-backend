@@ -211,6 +211,18 @@ Mesmo `op_id` com conteúdo diferente: `rejeitada` com `OP_ID_REUSED` (mesma ide
 | 426 | `CLIENT_TOO_OLD` | Versão abaixo de `MIN_CLIENT_VERSION` (`min_version` no corpo): atualizar o app (a fila fica). |
 | 429 / 5xx | | Espera exponencial, com teto de 5 minutos. |
 
+Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync/push`:
+
+- Idempotência em `sync_ops` (PK `company_id, op_id`) com o hash do conteúdo (sem `device_seq`).
+  Reenvio de operação rejeitada devolve a mesma rejeição. A operação crua fica guardada só quando é rejeitada.
+- Depois de um `adiar`, as seguintes do lote voltam `adiar` com `AGUARDA_ANTERIOR`.
+- Tipos do contrato ainda sem card no ar (`cliente.criar`, `caixa.*`, `estoque.*`): `adiar` com
+  `TIPO_AINDA_NAO_SUPORTADO` e `retry_after: 3600`. Tipo fora do contrato: `rejeitada` `TIPO_DESCONHECIDO`.
+- `SEQ_GAP` também quando o lote pula um número no meio. Primeiro push do aparelho aceita qualquer começo.
+- Lote com mais de 100 operações ou 1 MB: 413 `LOTE_GRANDE`. Lote torto: 400 `LOTE_INVALIDO`.
+  Sem a migration 500 no banco: 503 `SYNC_NAO_PRONTO` (a fila fica).
+- `licenca` é `null` quando a renovação falha (plano sem Caixa, chave ausente); o que foi gravado fica.
+
 ## 3. Tipos de operação (fase 1)
 
 ### venda.criar (ap-12a)
@@ -243,6 +255,20 @@ Mesmo `op_id` com conteúdo diferente: `rejeitada` com `OP_ID_REUSED` (mesma ide
 - **Cupom (D6):** `coupon_code` presente → `rejeitada` com `CUPOM_OFFLINE`. O app nem mostra o campo offline (ap-32).
 - **NFC-e (D3):** a resposta não traz nota. Depois do COMMIT, o servidor enfileira a emissão (ap-38b) usando `sale_payments`. O cupom impresso offline traz o aviso da fase 1 (ap-38).
 - **Caixa:** a venda entra na sessão do servidor ligada ao `sessao_local_id`, não na sessão aberta na hora da chegada.
+
+Implementado no ap-12a: a venda passa pelo mesmo `handleSale` do `POST /pdv/sale`.
+
+- `created_at` = `feito_em`; a data em São Paulo vale para a receita, o carnê e a taxa da maquininha.
+  `sale_payments` e `stock_movements` também ficam com a hora da venda. `RELOGIO` (fora da folga): a venda
+  entra na hora da chegada, com o `feito_em` original em `sales.feito_em`, e volta `pendente`.
+- `sessao_local_id`: se for o id de uma `caixa_sessoes` da empresa (caixa aberto online antes de cair a
+  internet), é essa sessão; senão o mapa `sync_sessoes_caixa` (preenchido pelo ap-13b); senão sem sessão.
+- `pagamentos[].value` é o que fica no caixa; `troco` não é gravado. Formas aceitas: dinheiro, pix, cartao, debito.
+- Enquanto o ap-12c e o ap-13a não sobem: `crediario` → `adiar` `CREDIARIO_OFFLINE_AINDA_NAO`;
+  `customer_local_id` sem `customer_id` → `adiar` `CLIENTE_LOCAL_AINDA_NAO`.
+- Produto fora da empresa/grupo → `rejeitada` `PRODUTO_INVALIDO`; variante de outro produto → `VARIANTE_INVALIDA`.
+- `seller_id` (ou `user_id` da operação) só vale se o usuário existe; senão fica quem fez o push.
+- Pendências `ESTOQUE_NEGATIVO`, `PRECO_DIVERGENTE` e `PROMOCAO_VENCIDA` ainda não são calculadas (ap-12b).
 
 ### cliente.criar (ap-13a)
 
