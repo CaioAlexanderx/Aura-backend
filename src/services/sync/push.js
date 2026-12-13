@@ -130,9 +130,19 @@ async function opGuardada(companyId, opId) {
   return rows[0] || null;
 }
 
-/** Grava sync_ops e avança ultimo_seq do aparelho. `q` = client da transação ou db. */
+// O Postgres não aceita o caractere NUL (\u0000) em TEXT nem em JSONB. Uma
+// rejeição que não consegue ser gravada derrubaria o lote em todo reenvio e
+// travaria a fila do aparelho; por isso o que vai para sync_ops sai sem ele.
+const semNul = (v) => JSON.parse(JSON.stringify(v === undefined ? null : v, (_k, x) => (typeof x === 'string' ? x.replace(/\u0000/g, '') : x)));
+
+/**
+ * Grava sync_ops e avança ultimo_seq do aparelho. `q` = client da transação ou db.
+ * Devolve quantas linhas entraram (0 = op_id já registrado por outro envio).
+ */
 async function registrar(q, ctx, op, hash, r) {
-  await q.query(
+  op = semNul(op);
+  r = semNul(r);
+  const ins = await q.query(
     `INSERT INTO sync_ops
        (company_id, op_id, device_id, device_seq, tipo, status, server_id, conteudo_hash,
         feito_em, sessao_local_id, user_id, enviado_por, pendencias, erro, op_crua, recebido_em)
@@ -153,6 +163,7 @@ async function registrar(q, ctx, op, hash, r) {
     ]
   );
   await avancarSeq(q, ctx, op.device_seq);
+  return ins.rowCount;
 }
 
 async function avancarSeq(q, ctx, seq) {
@@ -175,6 +186,12 @@ async function resolverConflito(ctx, op, hash, saleId) {
     await avancarSeq(db, ctx, op.device_seq);
     return resultadoGuardado(rows[0], hash);
   }
+  // Só rejeita se a venda existe mesmo. Se não existe, o conflito veio de
+  // outro lugar: a venda fica na fila, porque rejeitar perderia a venda.
+  const existe = await db.query('SELECT 1 FROM sales WHERE id = $1', [saleId]);
+  if (!existe.rows.length) {
+    return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 30 } };
+  }
   const r = { status: 'rejeitada', erro: { code: 'SALE_ID_EM_USO', mensagem: 'Já existe outra venda com este sale_id.' } };
   await registrar(db, ctx, op, hash, r);
   return r;
@@ -194,12 +211,21 @@ async function processarOp(ctx, op) {
   let r;
   if (op.tipo === 'venda.criar') {
     r = await vendaOffline.aplicar(ctx, op, {
-      registrar: (client, resultado) => registrar(client, ctx, op, hash, resultado),
+      registrar: async (client, resultado) => {
+        // Dentro da transação da venda: se outro envio simultâneo já gravou
+        // este op_id, desfaz esta venda (o reenvio responde "repetida").
+        const n = await registrar(client, ctx, op, hash, resultado);
+        if (!n) {
+          const e = new Error('op_id já registrado por outro envio simultâneo');
+          e.code = 'OP_CONCORRENTE';
+          throw e;
+        }
+      },
     });
     if (r.conflito) return resolverConflito(ctx, op, hash, r.sale_id);
     // aplicada/pendente: sync_ops já foi gravada dentro da transação da venda.
     if (r.status === 'aplicada' || r.status === 'pendente') return r;
-  } else if (TIPOS_FUTUROS[op.tipo]) {
+  } else if (typeof op.tipo === 'string' && Object.prototype.hasOwnProperty.call(TIPOS_FUTUROS, op.tipo)) {
     r = {
       status: 'adiar',
       erro: { code: 'TIPO_AINDA_NAO_SUPORTADO', mensagem: `${op.tipo} chega no ${TIPOS_FUTUROS[op.tipo]}.`, retry_after: 3600 },

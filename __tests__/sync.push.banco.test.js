@@ -267,3 +267,31 @@ test('9. aparelho de outra empresa → 404; bloqueado → 403, nada gravado', as
   const { rows } = await q('SELECT (SELECT count(*) FROM sales WHERE id = $1)::int + (SELECT count(*) FROM sync_ops WHERE op_id = $2)::int AS n', [o.payload.sale_id, o.op_id]);
   expect(rows[0].n).toBe(0);
 });
+
+test('10. NUL num texto e tipo "constructor": rejeitadas sem travar o lote', async () => {
+  const comNul = op(8, venda({ notes: 'abc\u0000def' }));
+  const construtor = { op_id: uuid(), device_seq: 9, tipo: 'constructor', feito_em: FEITO_EM, payload: {} };
+  const r = await enviar([comNul, construtor]);
+  expect(r.status).toBe(200);
+  expect(r.body.resultados.map((x) => [x.status, x.erro && x.erro.code])).toEqual([
+    ['rejeitada', 'DADO_INVALIDO'],
+    ['rejeitada', 'TIPO_DESCONHECIDO'],
+  ]);
+  const { rows } = await q(`SELECT op_crua->'payload'->>'notes' AS notes FROM sync_ops WHERE company_id = $1 AND op_id = $2`, [empresa, comNul.op_id]);
+  expect(rows).toEqual([{ notes: 'abcdef' }]);
+});
+
+test('11. duplicidade fora do sale_id (numeração dessincronizada): fica na fila, não é rejeitada', async () => {
+  const { rows: [antes] } = await q('SELECT last_number FROM company_sale_counters WHERE company_id = $1', [empresa]);
+  await q('UPDATE company_sale_counters SET last_number = 0 WHERE company_id = $1', [empresa]);
+  const o = op(10, venda());
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'adiar', erro: { code: 'TEMPORARIO' } });
+  const { rows: [c] } = await q(`SELECT (SELECT count(*) FROM sales WHERE id = $1)::int AS vendas,
+      (SELECT count(*) FROM sync_ops WHERE company_id = $2 AND op_id = $3)::int AS ops`, [o.payload.sale_id, empresa, o.op_id]);
+  expect(c).toEqual({ vendas: 0, ops: 0 });
+  // Consertado o contador, o reenvio entra normalmente.
+  await q('UPDATE company_sale_counters SET last_number = $2 WHERE company_id = $1', [empresa, antes.last_number]);
+  const de = await enviar([o]);
+  expect(de.body.resultados[0]).toMatchObject({ status: 'aplicada', server_id: o.payload.sale_id });
+});

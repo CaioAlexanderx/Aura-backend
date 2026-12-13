@@ -327,7 +327,14 @@ async function aplicar(ctx, op, { registrar }) {
     return { status: pendencias.length ? 'pendente' : 'aplicada', server_id: res.corpo.sale.id, pendencias };
   }
   const e = offline.erro;
-  if (e && e.code === '23505') return { conflito: true, sale_id: venda.sale_id };
+  if (e && e.code === '23505') {
+    // Só a chave primária de sales quer dizer "este sale_id já existe".
+    // Outro índice único (numeração da venda, token, gatilhos) é falha do
+    // servidor, não da venda: fica na fila e tenta de novo, nunca rejeitada.
+    if (e.constraint === 'sales_pkey') return { conflito: true, sale_id: venda.sale_id };
+    console.error('[sync/push] venda.criar: duplicidade fora do sale_id:', e.constraint || e.message);
+    return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 30 } };
+  }
   if (res.statusCode >= 400 && res.statusCode < 500) {
     const c = res.corpo || {};
     return rejeitar(c.code || 'VENDA_RECUSADA', c.error || 'Venda recusada.');
