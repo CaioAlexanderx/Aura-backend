@@ -133,7 +133,16 @@ async function opGuardada(companyId, opId) {
 // O Postgres não aceita o caractere NUL (\u0000) em TEXT nem em JSONB. Uma
 // rejeição que não consegue ser gravada derrubaria o lote em todo reenvio e
 // travaria a fila do aparelho; por isso o que vai para sync_ops sai sem ele.
-const semNul = (v) => JSON.parse(JSON.stringify(v === undefined ? null : v, (_k, x) => (typeof x === 'string' ? x.replace(/\u0000/g, '') : x)));
+function semNul(v) {
+  // Também tira metade de emoji solta (surrogate), que o JSONB recusa, e
+  // limpa as chaves dos objetos, não só os valores.
+  if (typeof v === 'string') return v.replace(/\u0000/g, '').toWellFormed();
+  if (Array.isArray(v)) return v.map(semNul);
+  if (v && typeof v === 'object' && !(v instanceof Date)) {
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [semNul(k), semNul(x)]));
+  }
+  return v === undefined ? null : v;
+}
 
 /**
  * Grava sync_ops e avança ultimo_seq do aparelho. `q` = client da transação ou db.
@@ -149,9 +158,9 @@ async function registrar(q, ctx, op, hash, r) {
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14::jsonb, $15::jsonb, $16)
      ON CONFLICT (company_id, op_id) DO NOTHING`,
     [
-      ctx.companyId, op.op_id, ctx.aparelho.id, op.device_seq, String(op.tipo || '').slice(0, 60),
+      ctx.companyId, op.op_id, ctx.aparelho.id, op.device_seq, String(op.tipo || '').slice(0, 60).toWellFormed(),
       r.status, r.server_id || null, hash, r.feito_em || null,
-      typeof op.sessao_local_id === 'string' ? op.sessao_local_id.slice(0, 80) : null,
+      typeof op.sessao_local_id === 'string' ? op.sessao_local_id.slice(0, 80).toWellFormed() : null,
       UUID_RE.test(String(op.user_id || '')) ? op.user_id : null,
       ctx.user && ctx.user.id ? ctx.user.id : null,
       JSON.stringify(r.pendencias || []),
@@ -176,7 +185,7 @@ async function avancarSeq(q, ctx, seq) {
 /** O sale_id já existe: a mesma venda chegou por outro envio (ou outro op_id). */
 async function resolverConflito(ctx, op, hash, saleId) {
   const mesma = await opGuardada(ctx.companyId, op.op_id);
-  if (mesma) return resultadoGuardado(mesma, hash);
+  if (mesma) { await avancarSeq(db, ctx, op.device_seq); return resultadoGuardado(mesma, hash); }
   const { rows } = await db.query(
     `SELECT status, server_id, conteudo_hash, pendencias, erro FROM sync_ops
       WHERE company_id = $1 AND server_id = $2 AND tipo = 'venda.criar' LIMIT 1`,
@@ -206,7 +215,9 @@ async function processarOp(ctx, op) {
   op = { ...op, op_id: op.op_id.toLowerCase() };
   const hash = hashDaOp(op);
   const guardada = await opGuardada(ctx.companyId, op.op_id);
-  if (guardada) return resultadoGuardado(guardada, hash);
+  // Já guardada: responde o mesmo e garante que a fila do aparelho anda,
+  // mesmo que ele tenha renumerado a operação.
+  if (guardada) { await avancarSeq(db, ctx, op.device_seq); return resultadoGuardado(guardada, hash); }
 
   let r;
   if (op.tipo === 'venda.criar') {

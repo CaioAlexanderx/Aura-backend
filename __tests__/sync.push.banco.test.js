@@ -295,3 +295,18 @@ test('11. duplicidade fora do sale_id (numeração dessincronizada): fica na fil
   const de = await enviar([o]);
   expect(de.body.resultados[0]).toMatchObject({ status: 'aplicada', server_id: o.payload.sale_id });
 });
+
+test('12. entrada torta não trava a fila: chave com NUL, emoji cortado, sessão com NUL, operação renumerada', async () => {
+  const chave = { op_id: uuid(), device_seq: 11, tipo: 'nada', feito_em: FEITO_EM, payload: { 'a\u0000b': 'x\udc00y' } };
+  const emoji = { op_id: uuid(), device_seq: 12, tipo: `${'x'.repeat(59)}😀`, feito_em: FEITO_EM, payload: {} };
+  const sessao = op(13, venda(), { sessao_local_id: 'caixa\u00001' });
+  const r = await enviar([chave, emoji, sessao]);
+  expect(r.status).toBe(200);
+  expect(r.body.resultados.map((x) => x.status)).toEqual(['rejeitada', 'rejeitada', 'aplicada']);
+  // A mesma operação reenviada com outro número: repetida, e a fila anda.
+  const renumerada = await enviar([{ ...sessao, device_seq: 14 }]);
+  expect(renumerada.body.resultados[0].status).toBe('repetida');
+  const seguinte = await enviar([op(15, venda())]);
+  expect(seguinte.status).toBe(200);
+  expect(seguinte.body.resultados[0].status).toBe('aplicada');
+});

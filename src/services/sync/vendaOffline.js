@@ -236,6 +236,8 @@ async function vendedorDaVenda(candidatos, padrao) {
  */
 async function sessaoDoCaixa(companyId, sessaoLocalId) {
   if (!sessaoLocalId || typeof sessaoLocalId !== 'string') return null;
+  // Texto que o Postgres recusaria (NUL, metade de emoji) não é sessão nenhuma.
+  if (sessaoLocalId.includes('\u0000') || !sessaoLocalId.isWellFormed()) return null;
   if (ehUuid(sessaoLocalId)) {
     const { rows } = await db.query(
       'SELECT id FROM caixa_sessoes WHERE id = $1 AND company_id = $2', [sessaoLocalId, companyId]
