@@ -382,7 +382,7 @@ Atraso: 1% imposto/mes ate maximo 20%`;
     summary: `IRPF ${ano} (PF, ano-base ${anoBase}): receita ${fmtBRL(totalReceita)} | imposto estimado ${fmtBRL(impostoAnualEstimado)}`,
     instructions: [
       '1. Baixar programa IRPF ' + ano,
-      '2. Importar Livro Caixa do Aura (CSV mensal)',
+      '2. Importar Livro Caixa da Aura (CSV mensal)',
       '3. Lancar Carne-Leao DARFs pagos',
       '4. Lancar bens, deducoes, dependentes',
       '5. Transmitir ate 31/05/' + ano,

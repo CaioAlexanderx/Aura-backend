@@ -385,14 +385,14 @@ async function sendInviteEmail(to, inviteUrl, companyName, role, inviterName) {
   ].join('\n');
   const html = L.montarEmail({
     variante: 'aura-transacional',
-    assunto: `Voce foi convidado para ${company} no Aura.`,
+    assunto: `Voce foi convidado para ${company} na Aura.`,
     previa: `Convite para a equipe de ${company}`,
     corpo,
     whatsapp: { mensagem: `Oi! Recebi um convite para a equipe de ${company} na Aura e preciso de ajuda.` },
   });
   return sendMail({
     to,
-    subject: `Voce foi convidado para ${company} no Aura.`,
+    subject: `Voce foi convidado para ${company} na Aura.`,
     text: `Voce foi convidado para a equipe de ${company} como ${roleLabel}. Acesse: ${inviteUrl}`,
     html,
     tipo: 'convite_equipe',

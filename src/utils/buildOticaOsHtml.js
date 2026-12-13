@@ -301,7 +301,7 @@ function buildOticaOsHtml({
     }
 
     h += '<div class="assin"><div>Assinatura do cliente</div><div>Assinatura da loja</div></div>';
-    h += `<div class="rodape">Emitida pelo Aura · ${escapeHtml(formatDateBR(agora))} · a receita é dado de saúde: guarde esta via com cuidado.</div>`;
+    h += `<div class="rodape">Emitida pela Aura · ${escapeHtml(formatDateBR(agora))} · a receita é dado de saúde: guarde esta via com cuidado.</div>`;
     h += '</section>';
     return h;
   }
