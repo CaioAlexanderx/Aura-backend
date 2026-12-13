@@ -3,7 +3,8 @@
 //
 //   1. inserir, editar e apagar produto, variante, categoria, cliente e
 //      vendedor gera upsert/remover com a empresa certa
-//   2. UPDATE so de saldo, contador ou updated_at NAO gera linha (saldo e do ap-10)
+//   2. UPDATE so de saldo, contador ou updated_at NAO gera linha de cadastro
+//      (o saldo tem gatilho proprio, ap-10/502: syncSaldo.banco.test.js)
 //   3. arquivar (is_active=false) e 'remover'; desarquivar e 'upsert';
 //      nascer arquivado nao gera nada
 //   4. a cascata: apagar o produto remove o produto; a variante levada junto
@@ -33,7 +34,7 @@ const q = (sql, params) => client.query(sql, params);
 async function mudancas() {
   const { rows } = await q(
     `SELECT company_id, entidade, entidade_id, pai_id, acao, tipo
-       FROM sync_changes WHERE company_id = ANY($1::uuid[]) ORDER BY seq`,
+       FROM sync_changes WHERE company_id = ANY($1::uuid[]) AND tipo = 'cadastro' ORDER BY seq`,
     [[empresa, outra]]
   );
   return rows;

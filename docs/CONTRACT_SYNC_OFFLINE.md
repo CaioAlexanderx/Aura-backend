@@ -304,7 +304,7 @@ Primeira carga e recarga depois de cursor inválido. Paginado por entidade:
 ```
 
 - Entidades da fase 1: `produto`, `variante`, `categoria`, `cliente`, `vendedor`, `promocao`, `forma_pagamento`, `config_caixa`, `saldo`, `crediario_limite`.
-- **Cadastro e saldo separados** (ap-08a): saldo muda a cada venda e não pode arrastar o cadastro inteiro.
+- **Cadastro e saldo separados** (ap-08a, ap-10): saldo muda a cada venda e não pode arrastar o cadastro inteiro. Saldo tem gatilho próprio (abaixo).
 - `remover` vale também para arquivado (`is_active = false`) e para o que saiu da visibilidade do grupo (`productVisibilityWhere`).
 - **Cursor seguro** (ap-08b): o servidor só entrega até a menor transação ainda aberta (`pg_snapshot_xmin`). Uma transação atrasada nunca é pulada. Regra exata abaixo.
 - `410 CURSOR_EXPIRED`: o aparelho refaz o snapshot.
@@ -352,6 +352,41 @@ Backend: `src/services/sync/cursor.js` (`lerMudancas(db, companyId, cursor, limi
 `{ mudancas, proximo_cursor, tem_mais }`; `limite` 1 a 1000, padrão 500; tabela ausente → 503
 `MIGRATION_PENDENTE`). Índice `(company_id, xid, seq)` na migration 503. A rota `GET /sync/pull`
 (com `dados`, licença e `freioDaSync()`) é do ap-09.
+
+### Gatilho único de saldo (ap-10, migration 502)
+
+Toda mudança de saldo, venha de onde vier (PDV, venda offline, entrada de nota,
+conferência, transferência, cancelamento, edição manual, script), passa por **um**
+ponto no banco: a função `sync_registrar_saldo()`, ligada a um gatilho por tabela.
+
+| Tabela | Gatilho | Colunas |
+| --- | --- | --- |
+| `products` | `trg_sync_saldo_produto` (AFTER INSERT OR UPDATE OF) | `stock_qty`, `stock_fraction` |
+| `product_variants` | `trg_sync_saldo_variante` (AFTER INSERT OR UPDATE OF) | `stock_qty` |
+
+- Grava em `sync_changes` uma linha `tipo='saldo'`, `acao='upsert'`, `entidade` `produto` ou
+  `variante`, `entidade_id` = a linha que mudou, `pai_id` = produto da variante.
+- **Só quando muda de fato** (`IS DISTINCT FROM`). INSERT só grava se nasce com saldo ≠ 0
+  (sem linha de saldo = 0). DELETE e arquivar não são saldo: o `remover` de cadastro cobre.
+- Variante sem `company_id`: a empresa vem do produto (como no 496).
+- **A linha não carrega o valor.** Quem lê busca o saldo atual (estado, não delta). Por isso
+  linhas repetidas são inofensivas e o gatilho não coalesce: o leitor colapsa por
+  `(entidade, entidade_id)`. A venda rápida já agrupa os itens do mesmo produto num UPDATE só.
+- Saldo pode ser negativo (D5): sem piso, sem CHECK.
+- Barato: só comparação de colunas, 1 SELECT por PK (variante) e 1 INSERT. Sem `to_jsonb`.
+- No pull, a linha vira `{ "entidade": "saldo", "id": "product:<pai ou id>|variant:<id ou null>",
+  "dados": { "stock_qty": ... } }` (ap-09). Saldo de item que o aparelho não tem (arquivado,
+  fora da visibilidade) é ignorado pelo pull.
+
+**Marketplaces.** O projeto Marketplaces **não cria gatilho próprio** em `products` ou
+`product_variants`. Ele lê `sync_changes WHERE tipo = 'saldo'` com o próprio cursor
+(par `(xid, seq)`, a mesma regra do cursor seguro do ap-08b; pode usar `lerMudancas` filtrando `tipo = 'saldo'`), busca o saldo atual de cada item e
+chama `updateStock` do adaptador (Mercado Livre, Shopee) para os anúncios vinculados com
+`sync_stock` ligado. Nada de HTTP dentro da transação da venda. Precisa de mais um consumidor?
+Lê a mesma lista. Precisa mudar o que conta como saldo? Muda `sync_registrar_saldo()`, nunca
+um segundo gatilho. Atenção à limpeza de `sync_changes` (ap-08b): o leitor do Marketplaces
+precisa de um caminho de recarga (reler o saldo de todos os anúncios) se o cursor dele ficar
+mais velho que a janela guardada.
 
 ## 5. Pendências (tela Para conferir)
 
