@@ -151,6 +151,7 @@ const NA_VITRINE = `(
      WHERE dch.company_id = $1
        AND dch.hidden_product_ids @> ARRAY[products.id::text]
   )
+  AND NOT (${PERSONALIZAVEL} AND products.studio_storefront_visible IS FALSE)
 )`;
 
 /**

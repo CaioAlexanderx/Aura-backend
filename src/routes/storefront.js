@@ -54,7 +54,7 @@ const {
 // Empresa em modo Studio: este endereco serve a vitrine de
 // personalizados, nao a loja comum. Ver services/vitrineStudioShell.js.
 const {
-  ehLojaStudio, montarVitrineStudio, cspDaVitrineStudio, metatagsDaVitrineStudio,
+  ehLojaStudio, ehLojaUnica, montarVitrineStudio, cspDaVitrineStudio, metatagsDaVitrineStudio,
   // p-182: o personalizador no quadro da loja comum.
   cspDoQuadro, montarQuadroDoPersonalizador, paginaDoQuadroIndisponivel,
 } = require('../services/vitrineStudioShell');
@@ -349,7 +349,7 @@ async function cabecalhoDaVitrineStudio(cfg, idDaPeca, indexar) {
  * checkout, pedido...). A loja comum nao sabe desenha-las, entao ali elas
  * voltam para a home em vez de mostrar a loja comum com a URL errada.
  */
-async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, indexar = true } = {}) {
+async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, indexar = true, comToken = false, naLojaUnica = null } = {}) {
   try {
     const slug = req.params.slug.toLowerCase().trim();
     // A home (sem peca na URL e sem query) sai da memoria por 60 s — ver
@@ -391,7 +391,13 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     // Se o app nao responder, `montarVitrineStudio` devolve null e a
     // loja comum atende: loja com a vitrine antiga e melhor do que loja
     // fora do ar.
-    if (ehLojaStudio({ pdv_settings: rows[0].company_pdv_settings })) {
+    // Loja única (13/12/2026): a empresa de Personalizados que já trocou
+    // usa a loja comum; o app segue só nas páginas com token (pedido,
+    // acompanhar, aprovação), cujos links já foram enviados.
+    const empresa = { pdv_settings: rows[0].company_pdv_settings };
+    const studio = ehLojaStudio(empresa);
+    const unica = studio && ehLojaUnica(empresa);
+    if (studio && (!unica || comToken)) {
       // A peca da previa: a da rota /p/<id> ou, na home, a do link da
       // Aurinha (`?produto=`, docs/aurinha-checkout-contract.md) — que
       // tambem e colado em conversa e merece a foto da peca.
@@ -404,7 +410,7 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
       // recarregou uma vez. A casca e buscada de novo, com limite
       // global — ver services/vitrineStudioShell.js (incidente 28/09).
       const forcarCasca = typeof req.query._casca === 'string' && req.query._casca !== '';
-      const pagina = await montarVitrineStudio(slug, cabecalho, { forcarCasca });
+      const pagina = await montarVitrineStudio(slug, cabecalho, { forcarCasca, unica });
       if (pagina) {
         res.setHeader('Content-Security-Policy', cspDaVitrineStudio(STOREFRONT_API_BASE));
         res.removeHeader('X-Frame-Options');
@@ -420,12 +426,22 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     // Pagina que so a vitrine Studio tem, pedida numa loja comum (ou numa
     // Studio com o app fora do ar): a home da loja, e nao um 404 nem a
     // loja comum desenhada sob a URL da sacola.
-    if (somenteStudio) return res.redirect(302, caminhoDaHomeDaLoja(req, slug));
+    if (somenteStudio) {
+      const home = caminhoDaHomeDaLoja(req, slug);
+      // Na loja única, o link antigo vai ao equivalente dela.
+      const destino = unica && naLojaUnica ? await naLojaUnica(req, rows[0], home) : home;
+      return res.redirect(302, destino);
+    }
 
+    // O link da Aurinha (`?produto=`) abria a peça na vitrine de
+    // personalizados; na loja única ele abre a mesma peça na comum.
+    const idNaComum = produtoId
+      || (unica && typeof req.query.produto === 'string' && UUID_DA_PECA.test(req.query.produto)
+        ? req.query.produto : null);
     const data = await buildStorefront(rows[0]);
-    if (produtoId) {
+    if (idNaComum) {
       const peca = await produtoPublicoPorId({
-        cid: rows[0].company_id, id: produtoId,
+        cid: rows[0].company_id, id: idNaComum,
         exigeFoto: rows[0].require_product_image === true,
         mostrarPrecos: rows[0].show_prices !== false,
       }).catch((e) => { console.error('[storefront] peca da URL:', e.message); return null; });
@@ -533,17 +549,44 @@ router.get('/:slug/:repetido/personalizar/:id', (req, res, next) => {
  * `indexar: false` nas paginas de compra e nas com token: o link de um
  * pedido nao pode virar resultado de busca.
  */
+/** `/c/<categoria>` na loja única: a mesma categoria, pelo `#cat=` dela. */
+async function categoriaNaLojaUnica(req, loja, home) {
+  const chave = String(req.params.categoria || '').trim();
+  if (!chave) return home;
+  try {
+    const { rows } = await db.query(
+      `SELECT path FROM product_categories
+        WHERE company_id = $1 AND (slug = $2 OR id::text = $2)
+        ORDER BY depth, sort_order
+        LIMIT 1`, [loja.company_id, chave]);
+    const caminho = rows[0] && rows[0].path;
+    return caminho ? `${home}#cat=${encodeURI(caminho)}` : home;
+  } catch (err) {
+    console.error('[storefront] categoria do link antigo:', err.message);
+    return home;
+  }
+}
+
+/** `/orcamento` (lote) na loja única: o WhatsApp da loja (decisão de 17/11). */
+function loteNaLojaUnica(req, loja, home) {
+  const numero = String(loja.whatsapp || '').replace(/\D/g, '');
+  if (numero.length < 10) return home;
+  const com55 = numero.length <= 11 ? `55${numero}` : numero;
+  const texto = 'Olá! Quero um orçamento para várias peças.';
+  return `https://wa.me/${com55}?text=${encodeURIComponent(texto)}`;
+}
+
 const PAGINAS_DA_VITRINE_STUDIO = [
-  { caminho: '/:slug/c/:categoria',       indexar: true },
+  { caminho: '/:slug/c/:categoria',       indexar: true,  naLojaUnica: categoriaNaLojaUnica },
   { caminho: '/:slug/sacola',             indexar: false },
   { caminho: '/:slug/finalizar',          indexar: false },
-  { caminho: '/:slug/pedido/:token',      indexar: false },
-  { caminho: '/:slug/orcamento',          indexar: false },
-  { caminho: '/:slug/acompanhar/:token',  indexar: false },
-  { caminho: '/:slug/aprovacao/:token',   indexar: false },
+  { caminho: '/:slug/pedido/:token',      indexar: false, comToken: true },
+  { caminho: '/:slug/orcamento',          indexar: false, naLojaUnica: loteNaLojaUnica },
+  { caminho: '/:slug/acompanhar/:token',  indexar: false, comToken: true },
+  { caminho: '/:slug/aprovacao/:token',   indexar: false, comToken: true },
 ];
-for (const { caminho, indexar } of PAGINAS_DA_VITRINE_STUDIO) {
-  router.get(caminho, (req, res) => servirPaginaDaLoja(req, res, null, { somenteStudio: true, indexar }));
+for (const { caminho, ...opcoes } of PAGINAS_DA_VITRINE_STUDIO) {
+  router.get(caminho, (req, res) => servirPaginaDaLoja(req, res, null, { somenteStudio: true, ...opcoes }));
 }
 
 /**

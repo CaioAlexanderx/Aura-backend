@@ -38,6 +38,11 @@
 
 const CHAVE = 'personalizados_ativado_em';
 
+// 13/12/2026: quem liga a frente agora já nasce com a loja única (a comum) —
+// ver services/vitrineStudioShell.js ehLojaUnica. Gravada junto com a data
+// da primeira ativação; quem já estava ligado não muda por aqui.
+const CHAVE_LOJA_UNICA = 'loja_unica';
+
 // Texto ISO que o Date entende. Qualquer outra coisa (null, '', boolean,
 // "ontem") conta como "sem data", igual ao app (dataDeAtivacao).
 function dataValida(v) {
@@ -71,7 +76,7 @@ function marcaDaAtivacao({ antes, verticalAntes = null, ligadaDepois, agora = ne
 function sqlMarcaSeAusente(ref) {
   return `(CASE WHEN ${ref}::text IS NOT NULL
                  AND NULLIF(COALESCE(pdv_settings, '{}'::jsonb)->>'${CHAVE}', '') IS NULL
-            THEN jsonb_build_object('${CHAVE}', ${ref}::text)
+            THEN jsonb_build_object('${CHAVE}', ${ref}::text, '${CHAVE_LOJA_UNICA}', true)
             ELSE '{}'::jsonb END)`;
 }
 
@@ -80,6 +85,9 @@ function sqlMarcaSeAusente(ref) {
 // vença qualquer valor do lado de fora (nunca apagada, nunca trocada).
 const SQL_PRESERVA_DATA = `(CASE WHEN NULLIF(pdv_settings->>'${CHAVE}', '') IS NOT NULL
             THEN jsonb_build_object('${CHAVE}', pdv_settings->'${CHAVE}')
+            ELSE '{}'::jsonb END)
+      || (CASE WHEN pdv_settings->'${CHAVE_LOJA_UNICA}' IS NOT NULL
+            THEN jsonb_build_object('${CHAVE_LOJA_UNICA}', pdv_settings->'${CHAVE_LOJA_UNICA}')
             ELSE '{}'::jsonb END)`;
 
 // ── Migracao (fase 4): data original de quem ja usa o Studio ─────────────
@@ -155,6 +163,7 @@ async function gravarDataOriginalDoStudio(conn, companyId) {
 
 module.exports = {
   CHAVE,
+  CHAVE_LOJA_UNICA,
   dataValida,
   temValorGravado,
   frenteLigada,
