@@ -155,6 +155,7 @@ function lerVenda(payload) {
     desconto = { discount_type: d.discount_type, discount_value: d.discount_value };
   }
   if (p.notes != null && typeof p.notes !== 'string') return rejeitar('PAYLOAD_INVALIDO', 'notes deve ser texto.', { campo: 'notes' });
+  if (p.seller_name != null && typeof p.seller_name !== 'string') return rejeitar('PAYLOAD_INVALIDO', 'seller_name deve ser texto.', { campo: 'seller_name' });
 
   return {
     venda: {
@@ -164,6 +165,8 @@ function lerVenda(payload) {
       seller_id: p.seller_id || null,
       employee_id: p.employee_id || null,
       notes: p.notes ? p.notes.slice(0, 1000) : null,
+      // Nome digitado no Caixa (o mesmo seller_name da venda online).
+      seller_name: p.seller_name && p.seller_name.trim() ? p.seller_name.trim().slice(0, 120) : null,
     },
   };
 }
@@ -192,6 +195,7 @@ function corpoDaVenda(venda, { sellerId, saleDate }) {
     seller_id: sellerId,
     employee_id: venda.employee_id,
     notes: venda.notes,
+    ...(venda.seller_name ? { seller_name: venda.seller_name } : {}),
     sale_date: saleDate,
     ...(venda.desconto || {}),
   };

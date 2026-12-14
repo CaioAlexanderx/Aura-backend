@@ -244,11 +244,13 @@ Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync
   "customer_id": null,
   "customer_local_id": "0193a6e9-...",
   "seller_id": "...",
+  "seller_name": "Ana",
   "notes": null
 }
 ```
 
 - `sale_id` nasce no aparelho e vira o `sales.id`. É também a chave de idempotência.
+- `seller_name` (opcional, até 120 caracteres): o nome de quem vendeu digitado no Caixa, gravado como na venda online.
 - **Venda que pode ter entrado online (ap-30):** o app para PC usa como `sale_id` a chave do
   carrinho, a mesma que foi no `Idempotency-Key` da tentativa online. O servidor aplica a venda
   com essa chave: se a tentativa online chegou a gravar (só a resposta se perdeu), devolve

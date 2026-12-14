@@ -462,3 +462,13 @@ test('20. ap-30: a online tinha outro pagamento: repetida vira pendente com PAGA
   expect(de19.body.resultados[0]).toMatchObject({ server_id: outra });
   expect(de19.body.resultados[0].status).toBe('repetida');
 });
+
+test('21. ap-30: o nome de quem vendeu (seller_name) digitado no Caixa vai junto, como na venda online', async () => {
+  const chave = uuid();
+  const r = await enviar([op(29, venda({ saleId: chave, itens: itensDoOnline, pagamentos: [{ method: 'dinheiro', value: 39.80 }], seller_name: '  Ana  ' }))]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'aplicada', server_id: chave });
+  const { rows: [s] } = await q('SELECT seller_name FROM sales WHERE id = $1', [chave]);
+  expect(s.seller_name).toBe('Ana');
+  const torto = await enviar([op(30, venda({ seller_name: 42 }))]);
+  expect(torto.body.resultados[0]).toMatchObject({ status: 'rejeitada' });
+});
