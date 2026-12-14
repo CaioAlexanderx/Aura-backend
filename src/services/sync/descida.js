@@ -199,12 +199,9 @@ async function snapshot(db, { companyId, entidade, pagina, limite, env = process
 async function pull(db, { companyId, cursor, limite, env = process.env }) {
   const lida = await lerMudancas(db, companyId, cursor, limite, { env });
 
-  // Uma entrada por item (cadastro) e por saldo, na ordem da última vez que
-  // o item apareceu no lote.
+  // Uma entrada por item (cadastro) e por saldo; a ordem final vem do sort.
   const cadastro = new Map(); // "produto:<id>" → { singular, id }
   const saldos = new Map(); // "<produto>|<variante>" → { produto, variante }
-  const ordem = [];
-  const marcar = (chave) => { const i = ordem.indexOf(chave); if (i >= 0) ordem.splice(i, 1); ordem.push(chave); };
   for (const m of lida.mudancas) {
     if (!DA_LISTA[m.entidade]) continue;
     if (m.tipo === 'saldo') {
@@ -213,11 +210,9 @@ async function pull(db, { companyId, cursor, limite, env = process.env }) {
       if (!produto) continue;
       const chave = `saldo:${idDoSaldo(produto, variante)}`;
       saldos.set(chave, { produto: String(produto), variante: variante ? String(variante) : null });
-      marcar(chave);
     } else {
       const chave = `${m.entidade}:${m.id}`;
       cadastro.set(chave, { singular: m.entidade, id: String(m.id) });
-      marcar(chave);
     }
   }
 
@@ -252,21 +247,19 @@ async function pull(db, { companyId, cursor, limite, env = process.env }) {
     for (const r of rows) {
       const chave = `variante:${r.id}`;
       atuais.set(chave, paraItem('variante', r));
-      if (!cadastro.has(chave)) { cadastro.set(chave, { singular: 'variante', id: String(r.id) }); ordem.push(chave); }
+      if (!cadastro.has(chave)) { cadastro.set(chave, { singular: 'variante', id: String(r.id) }); }
     }
   }
 
   const mudancas = [];
-  for (const chave of ordem) {
-    if (chave.startsWith('saldo:')) {
-      const id = chave.slice('saldo:'.length);
-      const dados = saldoAtual.get(id);
-      // Saldo de item que não desce (apagado, arquivado, fora do grupo): o
-      // cadastro dele já desce como remover; o aparelho ignora o saldo.
-      if (dados) mudancas.push({ entidade: 'saldo', acao: 'upsert', id, dados });
-      continue;
-    }
-    const { singular, id } = cadastro.get(chave);
+  for (const chave of saldos.keys()) {
+    const id = chave.slice('saldo:'.length);
+    const dados = saldoAtual.get(id);
+    // Saldo de item que não desce (apagado, arquivado, de outra empresa): o
+    // cadastro dele já desce como remover; o aparelho ignora o saldo.
+    if (dados) mudancas.push({ entidade: 'saldo', acao: 'upsert', id, dados });
+  }
+  for (const [chave, { singular, id }] of cadastro) {
     const item = atuais.get(chave);
     if (item) mudancas.push({ entidade: singular, acao: 'upsert', id, dados: item.dados });
     else mudancas.push({ entidade: singular, acao: 'remover', id });

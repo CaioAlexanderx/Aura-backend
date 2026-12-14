@@ -358,10 +358,11 @@ vendedor = `employees` ativo).
 - Entidades da fase 1: `produto`, `variante`, `categoria`, `cliente`, `vendedor`, `promocao`, `forma_pagamento`, `config_caixa`, `saldo`, `crediario_limite`.
 - **Cadastro e saldo separados** (ap-08a, ap-10): saldo muda a cada venda e não pode arrastar o cadastro inteiro. Saldo tem gatilho próprio (abaixo).
 - `remover` vale também para arquivado (`is_active = false`) e para o que mudou de empresa.
-  **`remover` de produto remove as variantes dele no aparelho.** E todo `upsert` de produto desce
+  **`remover` de produto remove as variantes dele e os saldos delas no aparelho.** E todo `upsert` de produto desce
   junto as variantes ativas dele (reativar o produto não gera linha das variantes).
 - Ordem fixa no lote: upserts de categoria, produto, variante, saldo, cliente, vendedor; depois os
-  removers, variante antes de produto.
+  removers, variante antes de produto. Por causa das variantes que descem junto, um lote pode
+  passar de `limite`.
 - **Cursor seguro** (ap-08b): o servidor só entrega até a menor transação ainda aberta (`pg_snapshot_xmin`). Uma transação atrasada nunca é pulada. Regra exata abaixo.
 - `410 CURSOR_EXPIRED`: o aparelho refaz o snapshot.
 - **O servidor não confia na ação da lista** (ap-09): para cada item que apareceu, lê o estado

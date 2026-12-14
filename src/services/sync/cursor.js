@@ -149,7 +149,7 @@ async function cursorExpirou(db, companyId, pos) {
 }
 
 function erroMigration(e) {
-  if (e && e.code === '42P01') {
+  if (e && (e.code === '42P01' || e.code === '42703')) {
     return new AppError('A sincronização ainda não está pronta no servidor.', 503, { code: 'MIGRATION_PENDENTE' });
   }
   return e;
