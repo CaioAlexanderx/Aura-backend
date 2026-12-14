@@ -369,8 +369,15 @@ payload `{ "v": 1, "x": "<xid>", "s": "<seq>" }`. O HMAC usa `JWT_SECRET` e cobr
 da URL. Sem cursor = desde o começo. Cursor malformado, adulterado, de outra versão ou de outra
 empresa → **400** `{ "code": "CURSOR_INVALIDO", "motivo": "formato" | "assinatura" | "versao" }`:
 o aparelho refaz o snapshot. (A consulta sempre filtra `company_id`, então nem um cursor válido
-de outra empresa vazaria dados.) `410 CURSOR_EXPIRED` fica para quando houver limpeza da
-`sync_changes`.
+de outra empresa vazaria dados.)
+
+**Limpeza e `410 CURSOR_EXPIRED`:** um job diário (04h BRT, `src/jobs/syncChangesLimpezaJob.js`)
+apaga da `sync_changes` as linhas com mais de `SYNC_CHANGES_RETENCAO_DIAS` (padrão 30, nunca menos
+de 8, acima dos 7 dias offline da licença) e grava por empresa, em `sync_changes_poda` (migration
+504), a maior posição `(xid, seq)` apagada. Cursor antes dessa posição (inclusive "sem cursor")
+→ **410** `{ "code": "CURSOR_EXPIRED" }`: o aparelho, ou o leitor do Marketplaces, refaz o
+snapshot. Ao restaurar o banco a partir de dump lógico (o xid recomeça), apagar `sync_changes` e
+`sync_changes_poda` junto: uma marca com xid antigo daria 410 para todo cursor novo.
 
 **O snapshot (ap-09)** pega o cursor inicial com `cursorDoInstante` na **mesma** transação
 REPEATABLE READ em que lê as tabelas: posição `(horizonte, 0)`. Tudo com `xid < horizonte` já está
@@ -412,9 +419,10 @@ ponto no banco: a função `sync_registrar_saldo()`, ligada a um gatilho por tab
 chama `updateStock` do adaptador (Mercado Livre, Shopee) para os anúncios vinculados com
 `sync_stock` ligado. Nada de HTTP dentro da transação da venda. Precisa de mais um consumidor?
 Lê a mesma lista. Precisa mudar o que conta como saldo? Muda `sync_registrar_saldo()`, nunca
-um segundo gatilho. Atenção à limpeza de `sync_changes` (ap-08b): o leitor do Marketplaces
-precisa de um caminho de recarga (reler o saldo de todos os anúncios) se o cursor dele ficar
-mais velho que a janela guardada.
+um segundo gatilho. Atenção à limpeza de `sync_changes` (job diário, retenção de 30 dias): o
+leitor do Marketplaces precisa de um caminho de recarga (reler o saldo de todos os anúncios)
+quando receber `410 CURSOR_EXPIRED`, ou quando o cursor dele ficar antes da marca da empresa em
+`sync_changes_poda`.
 
 ## 5. Pendências (tela Para conferir)
 

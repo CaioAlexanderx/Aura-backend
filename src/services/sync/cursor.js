@@ -124,6 +124,30 @@ function lerLimite(limite) {
   return Math.min(LIMITE_MAXIMO, Math.max(1, Math.floor(n)));
 }
 
+/**
+ * O job de limpeza (jobs/syncChangesLimpezaJob.js) já apagou mudanças depois
+ * desta posição? Então quem está nela perdeu algo: 410 CURSOR_EXPIRED e o
+ * aparelho refaz o snapshot. Sem a migration 504, nada foi apagado ainda.
+ */
+// Sem a migration 504 a conferência é pulada; o resultado fica guardado por
+// 1 minuto para não repetir o erro a cada pull (armadilha 1 do CLAUDE.md).
+let podaAusenteAte = 0;
+
+async function cursorExpirou(db, companyId, pos) {
+  if (Date.now() < podaAusenteAte) return false;
+  try {
+    const { rows } = await db.query(
+      `SELECT ($2::xid8, $3::bigint) < (xid, seq) AS expirou
+         FROM sync_changes_poda WHERE company_id = $1`,
+      [companyId, pos.xid, pos.seq]
+    );
+    return !!(rows[0] && rows[0].expirou);
+  } catch (e) {
+    if (e && e.code === '42P01') { podaAusenteAte = Date.now() + 60000; return false; }
+    throw e;
+  }
+}
+
 function erroMigration(e) {
   if (e && e.code === '42P01') {
     return new AppError('A sincronização ainda não está pronta no servidor.', 503, { code: 'MIGRATION_PENDENTE' });
@@ -164,6 +188,14 @@ async function lerMudancas(db, companyId, cursor, limite, { env = process.env } 
     throw erroMigration(e);
   }
 
+  // A conferência da limpeza vem DEPOIS da leitura: o DELETE e a marca saem
+  // na mesma instrução, então qualquer linha que já faltava na leitura tem a
+  // marca visível aqui. Conferir antes deixaria um lote da limpeza passar
+  // entre as duas consultas sem 410 (e o cursor andaria por cima do buraco).
+  if (await cursorExpirou(db, companyId, pos)) {
+    throw new AppError('Faz tempo demais desde a última sincronização. Refaça a carga inicial.', 410, { code: 'CURSOR_EXPIRED' });
+  }
+
   const tem_mais = rows.length > n;
   const entregues = tem_mais ? rows.slice(0, n) : rows;
   const ultima = entregues[entregues.length - 1];
@@ -200,6 +232,8 @@ async function cursorDoInstante(db, companyId, { env = process.env } = {}) {
 }
 
 module.exports = {
+  cursorExpirou,
+  _resetarCacheParaTeste: () => { podaAusenteAte = 0; },
   codificarCursor,
   decodificarCursor,
   lerMudancas,
