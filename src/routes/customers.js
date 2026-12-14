@@ -70,6 +70,7 @@ const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const { getOwnerScopedCompanyIds } = require('../utils/ownerScope');
+const { lerCrediarioDoCliente, mensagemCrediario, MENSAGEM_HISTORICO } = require('../services/exclusaoDeCliente');
 const { toPhoneE164BR } = require('../utils/phone');
 const { normalizarTelefone, mesmoTelefone } = require('../utils/telefone');
 const { parseCpfCnpjInput } = require('../utils/cpfCnpj');
@@ -626,10 +627,22 @@ router.patch('/:cid', async (req, res) => {
 });
 
 // DELETE /:cid (owner-scoped tambem)
+// 14/12/2026: cliente com crediario (ou outro historico preso por FK) da 409
+// com o motivo em `error`, que o app mostra no aviso. Antes era 500 generico.
+// Regras em src/services/exclusaoDeCliente.js.
 router.delete('/:cid', async (req, res) => {
   const { id: companyId, cid } = req.params;
   try {
     const ownerCompanyIds = await getOwnerScopedCompanyIds(companyId);
+    const credito = await lerCrediarioDoCliente(db, cid, ownerCompanyIds);
+    if (!credito) return res.status(404).json({ error: 'Cliente nao encontrado' });
+    if (credito.parcelas > 0 || credito.saldo > 0.005) {
+      return res.status(409).json({
+        error: mensagemCrediario(credito.saldo),
+        code: 'CLIENTE_TEM_CREDIARIO',
+        saldo_em_aberto: credito.saldo,
+      });
+    }
     const result = await db.query(
       'DELETE FROM customers WHERE id = $1 AND company_id = ANY($2) RETURNING id, name',
       [cid, ownerCompanyIds]
@@ -637,6 +650,9 @@ router.delete('/:cid', async (req, res) => {
     if (!result.rows.length) return res.status(404).json({ error: 'Cliente nao encontrado' });
     res.json({ deleted: true, id: cid, name: result.rows[0].name });
   } catch (err) {
+    if (err.code === '23503') {
+      return res.status(409).json({ error: MENSAGEM_HISTORICO, code: 'CLIENTE_TEM_HISTORICO' });
+    }
     console.error('[customers] delete error:', err.message);
     res.status(500).json({ error: 'Erro ao deletar cliente' });
   }
