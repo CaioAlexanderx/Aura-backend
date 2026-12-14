@@ -603,7 +603,9 @@ async function handleSale(req, res, opts = {}) {
         }
       }
       productNames.push(productName);
-      enrichedItems.push({ ...item, product_name_snapshot: productName, cost_price: costPrice, item_discount: itemDiscount, line_total: lineTotal, stock_company_id: stockCompanyId, sem_baixa_de_estoque: semBaixaDeEstoque });
+      enrichedItems.push({ ...item, product_name_snapshot: productName, cost_price: costPrice, item_discount: itemDiscount, line_total: lineTotal, stock_company_id: stockCompanyId, // ap-12a: variante apagada no servidor enquanto o aparelho estava offline:
+        // o saldo dela sumiu junto, então o item não baixa o estoque do produto pai.
+        sem_baixa_de_estoque: semBaixaDeEstoque || !!(offline && item.sem_baixa_offline === true) });
     }
     timing.etapa('itens_validacao');
     // Cupom e desconto manual SOMAM. O PDV mostra `subtotal - manual - cupom`

@@ -117,7 +117,7 @@ function lerVenda(payload) {
       product_id: it.product_id.toLowerCase(),
       // Nome como o aparelho mostrou: vira o nome do item se o produto foi
       // apagado no servidor enquanto o aparelho estava offline.
-      nome: it.nome ? it.nome.slice(0, 200) : null,
+      nome: it.nome ? it.nome.replace(/\u0000/g, '').slice(0, 200).toWellFormed() || null : null,
       variant_id: it.variant_id ? it.variant_id.toLowerCase() : null,
       quantidade, preco_unit: precoUnit, preco_lista: precoLista,
       promocao: promo ? { id: promo.id || null, valida_ate: validaAte } : null,
@@ -185,6 +185,7 @@ function corpoDaVenda(venda, { sellerId, saleDate }) {
       variant_id: it.apagado ? null : it.variant_id,
       quantity: it.quantidade, unit_price: it.preco_unit,
       ...(it.apagado ? { product_name_snapshot: it.nome || 'Produto removido' } : {}),
+      ...(it.variante_apagada ? { sem_baixa_offline: true, ...(it.nome ? { product_name_snapshot: it.nome } : {}) } : {}),
     })),
     payments: venda.pagamentos,
     payment_method: venda.pagamentos[0].method,
@@ -203,14 +204,18 @@ function corpoDaVenda(venda, { sellerId, saleDate }) {
  * Confere os produtos da venda contra o servidor. D5: a venda offline nunca é
  * recusada por algo que mudou no servidor enquanto o aparelho estava sem
  * internet. Então:
- *   - produto que existe em OUTRA empresa (fora do grupo): rejeitada, isso é
- *     erro do aparelho ou tentativa de gravar em empresa alheia;
+ *   - produto de empresa de OUTRO dono: rejeitada, isso é erro do aparelho ou
+ *     tentativa de gravar em empresa alheia;
+ *   - produto de outra empresa do MESMO dono que deixou de ser visível (a irmã
+ *     desligou o compartilhamento, a loja saiu do grupo): mesmo tratamento do
+ *     apagado, com pendência PRODUTO_INDISPONIVEL;
  *   - produto que não existe mais (apagado no servidor): a venda entra, o item
  *     fica sem vínculo e com o nome que o aparelho mostrou, sem baixa de
  *     estoque, e com pendência PRODUTO_APAGADO;
  *   - variante de outro produto: rejeitada; variante que não existe mais: o
- *     item fica no produto, sem a variante, com pendência VARIANTE_APAGADA.
- * Marca `apagado` / `variante_apagada` nos itens e devolve as pendências, ou
+ *     item fica no produto, sem a variante e SEM baixa (o saldo dela sumiu
+ *     junto), com o nome do aparelho e pendência VARIANTE_APAGADA.
+ * Marca `apagado` / `variante_apagada` nos itens e devolve { pendencias }, ou
  * { recusa }.
  */
 async function conferirProdutos(companyId, itens) {
@@ -223,15 +228,23 @@ async function conferirProdutos(companyId, itens) {
   const visiveis = new Set(rows.map((r) => String(r.id)));
   const faltam = pids.filter((id) => !visiveis.has(id));
   if (faltam.length) {
-    const { rows: existem } = await db.query('SELECT id FROM products WHERE id = ANY($1::uuid[])', [faltam]);
-    if (existem.length) {
-      return { recusa: rejeitar('PRODUTO_INVALIDO', 'Produto não encontrado nesta empresa.', { product_id: String(existem[0].id) }) };
+    const { rows: existem } = await db.query(
+      `SELECT p.id, (c.owner_id IS NOT DISTINCT FROM (SELECT owner_id FROM companies WHERE id = $2)) AS mesmo_dono
+         FROM products p JOIN companies c ON c.id = p.company_id
+        WHERE p.id = ANY($1::uuid[])`,
+      [faltam, companyId]
+    );
+    const alheio = existem.find((r) => !r.mesmo_dono);
+    if (alheio) {
+      return { recusa: rejeitar('PRODUTO_INVALIDO', 'Produto não encontrado nesta empresa.', { product_id: String(alheio.id) }) };
     }
-    const apagados = new Set(faltam);
+    const indisponiveis = new Set(existem.map((r) => String(r.id)));
+    const fora = new Set(faltam);
     for (const it of itens) {
-      if (!apagados.has(it.product_id)) continue;
+      if (!fora.has(it.product_id)) continue;
       it.apagado = true;
-      pendencias.push({ tipo: 'PRODUTO_APAGADO', product_id: it.product_id, variant_id: it.variant_id, nome: it.nome, quantidade: it.quantidade });
+      const tipo = indisponiveis.has(it.product_id) ? 'PRODUTO_INDISPONIVEL' : 'PRODUTO_APAGADO';
+      pendencias.push({ tipo, product_id: it.product_id, variant_id: it.variant_id, nome: it.nome, quantidade: it.quantidade });
     }
   }
 
@@ -247,6 +260,7 @@ async function conferirProdutos(companyId, itens) {
       if (!it.variant_id || it.apagado || dono.has(it.variant_id)) continue;
       pendencias.push({ tipo: 'VARIANTE_APAGADA', product_id: it.product_id, variant_id: it.variant_id, nome: it.nome, quantidade: it.quantidade });
       it.variant_id = null;
+      it.variante_apagada = true;
     }
   }
   return { pendencias };
@@ -258,12 +272,28 @@ async function conferirProdutos(companyId, itens) {
  * funcionária que EXISTEM em outra empresa seguem para o handleSale, que
  * recusa como hoje (404 / 400): isso não é coisa que mudou, é id errado.
  */
-async function conferirPessoas(venda) {
+async function conferirPessoas(companyId, venda) {
   const pendencias = [];
   if (venda.customer_id) {
-    const { rows } = await db.query('SELECT 1 FROM customers WHERE id = $1', [venda.customer_id]);
+    // Cliente que não existe mais: apagado. Cliente que existe, não está na
+    // carteira desta loja, mas é do mesmo dono (loja irmã desativada, saiu do
+    // grupo): indisponível. Cliente de outro dono segue para o handleSale (404).
+    const { rows } = await db.query(
+      // visivel = a mesma regra do findOwnerScopedCustomer (utils/customerScope.js).
+      `SELECT (cu.company_id = $2 OR cu.company_id IN (
+                 SELECT o.id FROM companies o
+                  WHERE o.owner_id = (SELECT me.owner_id FROM companies me WHERE me.id = $2)
+                    AND o.is_active = true)) AS visivel,
+              (c.owner_id IS NOT DISTINCT FROM (SELECT owner_id FROM companies WHERE id = $2)) AS mesmo_dono
+         FROM customers cu LEFT JOIN companies c ON c.id = cu.company_id
+        WHERE cu.id = $1`,
+      [venda.customer_id, companyId]
+    );
     if (!rows.length) {
       pendencias.push({ tipo: 'CLIENTE_APAGADO', customer_id: venda.customer_id });
+      venda.customer_id = null;
+    } else if (!rows[0].visivel && rows[0].mesmo_dono) {
+      pendencias.push({ tipo: 'CLIENTE_INDISPONIVEL', customer_id: venda.customer_id });
       venda.customer_id = null;
     }
   }
@@ -359,7 +389,8 @@ async function aplicar(ctx, op, { registrar }) {
 
   const produtos = await conferirProdutos(ctx.companyId, venda.itens);
   if (produtos.recusa) return produtos.recusa;
-  const pessoas = await conferirPessoas(venda);
+  const idsOriginais = { customer_id: venda.customer_id, employee_id: venda.employee_id };
+  const pessoas = await conferirPessoas(ctx.companyId, venda);
 
   const { criadoEm, pendencias: doRelogio } = horaDaVenda(feitoEm, { agora: ctx.agora, aparelhoCriadoEm: ctx.aparelho.criado_em });
   const pendencias = [...doRelogio, ...produtos.pendencias, ...pessoas];
@@ -415,6 +446,14 @@ async function aplicar(ctx, op, { registrar }) {
     if (e.constraint === 'sales_pkey') return { conflito: true, sale_id: venda.sale_id };
     console.error('[sync/push] venda.criar: duplicidade fora do sale_id:', e.constraint || e.message);
     return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 30 } };
+  }
+  // Apagado no servidor entre a conferência e a gravação (FK, cliente 404,
+  // funcionária 400): não é id errado, é corrida. Fica na fila; no reenvio a
+  // conferência já vê o apagado e a venda entra com pendência.
+  if (e && e.code === '23503') return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 5 } };
+  if (res.statusCode === 404 || res.statusCode === 400) {
+    const sumiu = await conferirPessoas(ctx.companyId, { ...idsOriginais });
+    if (sumiu.length) return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 5 } };
   }
   if (res.statusCode >= 400 && res.statusCode < 500) {
     const c = res.corpo || {};
