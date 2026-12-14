@@ -42,6 +42,9 @@ let pool;
 let client;
 let app;
 const userId = uuid();
+const outroDono = uuid();
+const irma = uuid();
+const produtoDaIrma = uuid();
 const empresa = uuid();
 const outra = uuid();
 const produto = uuid();
@@ -75,15 +78,16 @@ beforeAll(async () => {
     release: () => {},
   }));
 
-  await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Dona')`,
-    [userId, `fixture-${userId}@example.test`]);
+  await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Dona'), ($3, $4, 'x', 'Outro dono')`,
+    [userId, `fixture-${userId}@example.test`, outroDono, `fixture-${outroDono}@example.test`]);
   // caixa_enabled: online, sem caixa aberto seria 409. Offline nunca.
   await q(`INSERT INTO companies (id, owner_id, legal_name, plan, pdv_settings)
-           VALUES ($1, $3, 'Loja', 'negocio', '{"caixa_enabled": true}'::jsonb), ($2, $3, 'Outra', 'negocio', '{}'::jsonb)`,
-    [empresa, outra, userId]);
+           VALUES ($1, $3, 'Loja', 'negocio', '{"caixa_enabled": true}'::jsonb), ($2, $4, 'Outra', 'negocio', '{}'::jsonb),
+                  ($5, $3, 'Irmã', 'negocio', '{}'::jsonb)`,
+    [empresa, outra, userId, outroDono, irma]);
   await q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty)
-           VALUES ($1, $3, 'Camiseta', 24.90, 10, 1), ($2, $4, 'De fora', 5, 1, 10)`,
-    [produto, produtoDeFora, empresa, outra]);
+           VALUES ($1, $3, 'Camiseta', 24.90, 10, 1), ($2, $4, 'De fora', 5, 1, 10), ($5, $6, 'Da irmã', 7, 1, 10)`,
+    [produto, produtoDeFora, empresa, outra, produtoDaIrma, irma]);
   // A sessão em que o aparelho vendeu (aberta online, fechada depois por
   // outro computador) e a que está aberta agora, na chegada da venda.
   await q(`INSERT INTO caixa_sessoes (id, company_id, opened_by, status, opened_at, closed_at)
@@ -309,4 +313,70 @@ test('12. entrada torta não trava a fila: chave com NUL, emoji cortado, sessão
   const seguinte = await enviar([op(15, venda())]);
   expect(seguinte.status).toBe(200);
   expect(seguinte.body.resultados[0].status).toBe('aplicada');
+});
+
+test('13. D5: produto, variante, cliente e funcionária apagados no servidor; pago diferente do total', async () => {
+  const apagado = uuid();
+  const varApagada = uuid();
+  const o = op(16, venda({
+    itens: [
+      { product_id: apagado, variant_id: null, quantidade: 1, preco_unit: 10, nome: 'Boné azul' },
+      { product_id: produto, variant_id: varApagada, quantidade: 1, preco_unit: 20, nome: 'Camiseta P' },
+    ],
+    pagamentos: [{ method: 'dinheiro', value: 50 }],
+    customer_id: uuid(),
+    employee_id: uuid(),
+  }));
+  const { rows: [antes] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produto]);
+  const r = await enviar([o]);
+  expect(r.status).toBe(200);
+  const res = r.body.resultados[0];
+  expect(res).toMatchObject({ status: 'pendente', server_id: o.payload.sale_id });
+  expect(res.pendencias.map((p) => p.tipo).sort()).toEqual(
+    ['CLIENTE_APAGADO', 'FUNCIONARIO_APAGADO', 'PAGAMENTO_DIVERGENTE', 'PRODUTO_APAGADO', 'VARIANTE_APAGADA']);
+  expect(res.pendencias.find((p) => p.tipo === 'PAGAMENTO_DIVERGENTE')).toMatchObject({ total: 30, pago: 50, diferenca: 20 });
+  const { rows: itens } = await q(
+    'SELECT product_id, variant_id, product_name_snapshot FROM sale_items WHERE sale_id = $1 ORDER BY total_price', [o.payload.sale_id]);
+  expect(itens).toEqual([
+    { product_id: null, variant_id: null, product_name_snapshot: 'Boné azul' },
+    { product_id: null, variant_id: null, product_name_snapshot: 'Camiseta P' },
+  ]);
+  const { rows: [s] } = await q('SELECT customer_id, total_amount FROM sales WHERE id = $1', [o.payload.sale_id]);
+  expect(s.customer_id).toBeNull();
+  expect(Number(s.total_amount)).toBe(30);
+  // Nenhuma baixa: o produto apagado não existe e o saldo da variante apagada sumiu com ela.
+  const { rows: [depois] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produto]);
+  expect(Number(depois.stock_qty)).toBe(Number(antes.stock_qty));
+  const { rows: [g] } = await q('SELECT status, jsonb_array_length(pendencias) AS n FROM sync_ops WHERE company_id = $1 AND op_id = $2', [empresa, o.op_id]);
+  expect(g).toEqual({ status: 'pendente', n: 5 });
+});
+
+test('14. produto de OUTRA empresa continua rejeitado; pago igual ao total não gera pendência', async () => {
+  const fora = op(17, venda({ itens: [{ product_id: produtoDeFora, quantidade: 1, preco_unit: 5 }], pagamentos: [{ method: 'pix', value: 5 }] }));
+  const certo = op(18, venda({ itens: [{ product_id: produto, quantidade: 1, preco_unit: 10 }], pagamentos: [{ method: 'pix', value: 10.004 }] }));
+  const r = await enviar([fora, certo]);
+  expect(r.body.resultados.map((x) => [x.status, x.erro && x.erro.code])).toEqual([
+    ['rejeitada', 'PRODUTO_INVALIDO'], ['aplicada', undefined]]);
+});
+
+test('15. produto da loja irmã (mesmo dono) que deixou de ser compartilhado: PRODUTO_INDISPONIVEL; NUL no nome', async () => {
+  const o = op(19, venda({ itens: [{ product_id: produtoDaIrma, quantidade: 1, preco_unit: 7, nome: 'Bon\u0000é' }], pagamentos: [{ method: 'pix', value: 7 }] }));
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'pendente' });
+  expect(r.body.resultados[0].pendencias.map((p) => p.tipo)).toEqual(['PRODUTO_INDISPONIVEL']);
+  const { rows } = await q('SELECT product_id, product_name_snapshot FROM sale_items WHERE sale_id = $1', [o.payload.sale_id]);
+  expect(rows).toEqual([{ product_id: null, product_name_snapshot: 'Boné' }]);
+  const { rows: [p] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produtoDaIrma]);
+  expect(Number(p.stock_qty)).toBe(10);
+});
+
+test('16. pendência de pessoa + erro permanente do PDV: rejeitada, nunca adiar eterno; funcionária da loja irmã', async () => {
+  const torto = op(20, venda({ customer_id: uuid(), desconto_manual: { discount_type: 'percent', discount_value: 500 } }));
+  const r = await enviar([torto]);
+  expect(r.body.resultados[0].status).toBe('rejeitada');
+  const { rows: [f] } = await q(`INSERT INTO employees (company_id, name) VALUES ($1, 'Ana') RETURNING id`, [irma]);
+  const comIrma = op(21, venda({ employee_id: f.id }));
+  const r2 = await enviar([comIrma]);
+  expect(r2.body.resultados[0]).toMatchObject({ status: 'pendente' });
+  expect(r2.body.resultados[0].pendencias.map((p) => p.tipo)).toEqual(['FUNCIONARIO_INDISPONIVEL']);
 });
