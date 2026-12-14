@@ -124,6 +124,25 @@ function lerLimite(limite) {
   return Math.min(LIMITE_MAXIMO, Math.max(1, Math.floor(n)));
 }
 
+/**
+ * O job de limpeza (jobs/syncChangesLimpezaJob.js) já apagou mudanças depois
+ * desta posição? Então quem está nela perdeu algo: 410 CURSOR_EXPIRED e o
+ * aparelho refaz o snapshot. Sem a migration 504, nada foi apagado ainda.
+ */
+async function cursorExpirou(db, companyId, pos) {
+  try {
+    const { rows } = await db.query(
+      `SELECT ($2::xid8, $3::bigint) < (xid, seq) AS expirou
+         FROM sync_changes_poda WHERE company_id = $1`,
+      [companyId, pos.xid, pos.seq]
+    );
+    return !!(rows[0] && rows[0].expirou);
+  } catch (e) {
+    if (e && e.code === '42P01') return false;
+    throw e;
+  }
+}
+
 function erroMigration(e) {
   if (e && e.code === '42P01') {
     return new AppError('A sincronização ainda não está pronta no servidor.', 503, { code: 'MIGRATION_PENDENTE' });
@@ -147,6 +166,9 @@ async function lerMudancas(db, companyId, cursor, limite, { env = process.env } 
   if (!RE_UUID.test(String(companyId || ''))) throw new Error('companyId inválido');
   const pos = decodificarCursor(companyId, cursor, { env });
   const n = lerLimite(limite);
+  if (await cursorExpirou(db, companyId, pos)) {
+    throw new AppError('Faz tempo demais desde a última sincronização. Refaça a carga inicial.', 410, { code: 'CURSOR_EXPIRED' });
+  }
 
   let rows;
   try {
@@ -200,6 +222,7 @@ async function cursorDoInstante(db, companyId, { env = process.env } = {}) {
 }
 
 module.exports = {
+  cursorExpirou,
   codificarCursor,
   decodificarCursor,
   lerMudancas,

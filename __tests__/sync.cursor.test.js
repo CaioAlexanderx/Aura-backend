@@ -16,6 +16,9 @@ const cur = require('../src/services/sync/cursor');
 const EMPRESA = '3a95021d-62e2-417c-8863-b9c4f0a5e155';
 const OUTRA = '7f0c1d2e-3b4a-4c5d-8e6f-000000000002';
 
+// Só a leitura da sync_changes (a conferência da limpeza, sync_changes_poda, fica de fora).
+const leituras = (db) => db.query.mock.calls.filter(([sql]) => /FROM sync_changes(?!_poda)/.test(sql));
+
 function esperaInvalido(fn, motivo) {
   try {
     fn();
@@ -109,7 +112,7 @@ describe('3. lerMudancas', () => {
     const db = { query: jest.fn().mockResolvedValue({ rows: [] }) };
     const c = cur.codificarCursor(EMPRESA, { xid: '700', seq: '15' });
     const r = await cur.lerMudancas(db, EMPRESA, c, 50);
-    const [sql, params] = db.query.mock.calls[0];
+    const [sql, params] = leituras(db)[0];
     expect(sql).toMatch(/\(xid, seq\) > \(\$2::xid8, \$3::bigint\)/);
     expect(sql).toMatch(/xid < pg_snapshot_xmin\(pg_current_snapshot\(\)\)/);
     expect(sql).toMatch(/ORDER BY xid, seq/);
@@ -123,7 +126,7 @@ describe('3. lerMudancas', () => {
   test('limite, tem_mais e próximo cursor na última entregue', async () => {
     const db = { query: jest.fn().mockResolvedValue({ rows: [linha(9, 3), linha(9, 4), linha(12, 2)] }) };
     const r = await cur.lerMudancas(db, EMPRESA, null, 2);
-    expect(db.query.mock.calls[0][1]).toEqual([EMPRESA, '0', '0', 3]);
+    expect(leituras(db)[0][1]).toEqual([EMPRESA, '0', '0', 3]);
     expect(r.tem_mais).toBe(true);
     expect(r.mudancas).toEqual([
       { seq: '3', entidade: 'produto', acao: 'upsert', id: 'id-3', pai_id: null, tipo: 'cadastro', criado_em: new Date(0) },
@@ -138,7 +141,22 @@ describe('3. lerMudancas', () => {
     await cur.lerMudancas(db, EMPRESA, null, 'abc');
     await cur.lerMudancas(db, EMPRESA, null, 999999);
     await cur.lerMudancas(db, EMPRESA, null, 0);
-    expect(db.query.mock.calls.map((c) => c[1][3])).toEqual([501, 501, 1001, 2]);
+    expect(leituras(db).map((c) => c[1][3])).toEqual([501, 501, 1001, 2]);
+  });
+
+  test('cursor antes do que a limpeza apagou: 410 CURSOR_EXPIRED, sem ler a lista', async () => {
+    const db = { query: jest.fn().mockResolvedValue({ rows: [{ expirou: true }] }) };
+    await expect(cur.lerMudancas(db, EMPRESA, null, 10)).rejects.toMatchObject({
+      statusCode: 410, details: { code: 'CURSOR_EXPIRED' },
+    });
+    expect(leituras(db)).toHaveLength(0);
+  });
+
+  test('sem a migration 504: não confere a limpeza e segue', async () => {
+    const db = { query: jest.fn((sql) => (/sync_changes_poda/.test(sql)
+      ? Promise.reject(Object.assign(new Error('x'), { code: '42P01' }))
+      : Promise.resolve({ rows: [] }))) };
+    await expect(cur.lerMudancas(db, EMPRESA, null, 10)).resolves.toHaveProperty('mudancas', []);
   });
 
   test('cursor de outra empresa não chega ao banco', async () => {

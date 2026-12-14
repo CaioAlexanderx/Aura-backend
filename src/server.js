@@ -118,6 +118,11 @@ function startServer() {
     const { initPlacarDoDiaJob } = require('./jobs/placarDoDiaJob');
     initPlacarDoDiaJob();
 
+    // 14/12/2026: limpeza da lista de mudanças da sincronização (sync_changes),
+    // 04h BRT, retenção de 30 dias. Kill switch SYNC_CHANGES_LIMPEZA_ENABLED=false.
+    const { initSyncChangesLimpezaJob } = require('./jobs/syncChangesLimpezaJob');
+    initSyncChangesLimpezaJob();
+
     // F3c: régua de cobrança do dojô (dojô→aluno) — diário ~9h10 BRT
     const { initDojoReminderScheduler } = require('./jobs/dojoReminderScheduler');
     initDojoReminderScheduler();
