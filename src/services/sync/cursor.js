@@ -149,7 +149,7 @@ async function cursorExpirou(db, companyId, pos) {
 }
 
 function erroMigration(e) {
-  if (e && e.code === '42P01') {
+  if (e && (e.code === '42P01' || e.code === '42703')) {
     return new AppError('A sincronização ainda não está pronta no servidor.', 503, { code: 'MIGRATION_PENDENTE' });
   }
   return e;
@@ -218,10 +218,10 @@ async function lerMudancas(db, companyId, cursor, limite, { env = process.env } 
 
 /**
  * Cursor "a partir de agora", para o snapshot (ap-09) entregar junto com a
- * carga inicial. Tem de ser lido NA MESMA transação (REPEATABLE READ) que lê
- * as tabelas do snapshot: tudo com xid < horizonte já está nessa carga; o
- * resto (xid >= horizonte) vem no pull. O que vier repetido é só upsert de
- * algo que o aparelho já tem.
+ * carga inicial. Tem de ser lido ANTES das páginas da carga (services/sync/
+ * descida.js): tudo com xid < horizonte já terminou, então toda página lida
+ * depois enxerga; o resto (xid >= horizonte) vem no pull. O que vier
+ * repetido é só upsert de algo que o aparelho já tem.
  */
 async function cursorDoInstante(db, companyId, { env = process.env } = {}) {
   const { rows } = await db.query(
