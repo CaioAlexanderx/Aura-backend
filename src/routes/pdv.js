@@ -743,8 +743,8 @@ async function handleSale(req, res, opts = {}) {
     // taxa da maquininha caem no mesmo dia que a venda — armadilha 6).
     const { rows: sales } = await client.query(
       offline
-        ? `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status,id,created_at,feito_em,sync_device_id)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12,$13::timestamptz,$14::timestamptz,$15) RETURNING *`
+        ? `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status,id,created_at,feito_em,sync_device_id${idemCol})
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12,$13::timestamptz,$14::timestamptz,$15${idemKey ? ',$16' : ''}) RETURNING *`
         : sale_date
         ? `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status,created_at${idemCol})
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12::date + INTERVAL '3 hours'${idemVal}) RETURNING *`
@@ -757,7 +757,10 @@ async function handleSale(req, res, opts = {}) {
         payment_method||(payments?.[0]?.method)||'dinheiro',
         notes||null, couponId, couponCodeUsed,
         ...(offline
-          ? [offline.saleId, offline.criadoEm, offline.feitoEm, offline.deviceId]
+          // ap-30: a venda da fila também guarda a chave (= sale_id). Uma
+          // tentativa online com a mesma chave que chegar DEPOIS acha esta
+          // venda e não grava outra.
+          ? [offline.saleId, offline.criadoEm, offline.feitoEm, offline.deviceId, ...(idemKey ? [idemKey] : [])]
           : [...(sale_date ? [sale_date] : []), ...(idemKey ? [idemKey] : [])]),
       ]
     );

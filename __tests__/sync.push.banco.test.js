@@ -380,3 +380,95 @@ test('16. pendência de pessoa + erro permanente do PDV: rejeitada, nunca adiar 
   expect(r2.body.resultados[0]).toMatchObject({ status: 'pendente' });
   expect(r2.body.resultados[0].pendencias.map((p) => p.tipo)).toEqual(['FUNCIONARIO_INDISPONIVEL']);
 });
+
+// ap-30 (14/12/2026): o app para PC usa a chave do carrinho (Idempotency-Key
+// da tentativa online) como sale_id da venda offline.
+const produtoComEstoque = uuid();
+const itensDoOnline = [{ product_id: produtoComEstoque, variant_id: null, quantidade: 2, preco_unit: 19.90 }];
+async function vendaOnline(chave, quantidade) {
+  await q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty) VALUES ($1, $2, 'Meia', 19.90, 5, 100)
+           ON CONFLICT (id) DO NOTHING`, [produtoComEstoque, empresa]);
+  const { handleSale } = require('../src/routes/pdv');
+  // O caminho rápido manda BEGIN junto de outros comandos num envio só; o
+  // banco de teste troca BEGIN por SAVEPOINT só no comando sozinho.
+  const antes = process.env.PDV_VENDA_CAMINHO;
+  process.env.PDV_VENDA_CAMINHO = 'fila';
+  const res = {
+    statusCode: 200, corpo: undefined, headersSent: false,
+    status(c) { this.statusCode = c; return this; },
+    json(b) { this.corpo = b; this.headersSent = true; return this; },
+    setHeader() { return this; }, set() { return this; },
+  };
+  await handleSale({
+    params: { id: empresa }, user: { id: userId }, headers: { 'idempotency-key': chave },
+    body: { items: [{ product_id: produtoComEstoque, quantity: quantidade, unit_price: 19.9 }], payments: [{ method: 'dinheiro', value: 19.9 * quantidade }], payment_method: 'dinheiro' },
+  }, res);
+  if (antes === undefined) delete process.env.PDV_VENDA_CAMINHO; else process.env.PDV_VENDA_CAMINHO = antes;
+  if (res.statusCode !== 201) throw new Error(JSON.stringify(res.corpo));
+  return res.corpo.sale.id;
+}
+
+test('17. ap-30: a tentativa online gravou (resposta perdida) e a mesma venda chega pela fila: repetida, sem duplicar', async () => {
+  const chave = uuid();
+  const online = await vendaOnline(chave, 2);
+  const o = op(22, venda({ saleId: chave, itens: itensDoOnline }));
+  const r = await enviar([o]);
+  if (!r.body.resultados) throw new Error(r.status + ' ' + JSON.stringify(r.body));
+  expect(r.body.resultados[0]).toMatchObject({ status: 'repetida', server_id: online });
+  const { rows } = await q('SELECT count(*)::int AS n FROM sales WHERE company_id = $1 AND (id = $2 OR idempotency_key = $3)', [empresa, chave, chave]);
+  expect(rows[0].n).toBe(1);
+  const { rows: [guardada] } = await q('SELECT status, server_id FROM sync_ops WHERE company_id = $1 AND op_id = $2', [empresa, o.op_id]);
+  expect(guardada).toEqual({ status: 'aplicada', server_id: online });
+  const { rows: [m] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produtoComEstoque]);
+  expect(Number(m.stock_qty)).toBe(98); // baixou uma vez só
+  // Reenvio da mesma operação: o mesmo resultado, guardado.
+  const r2 = await enviar([{ ...o, device_seq: 23 }]);
+  expect(r2.body.resultados[0]).toMatchObject({ status: 'repetida', server_id: online });
+});
+
+test('18. ap-30: a tentativa online gravou outros itens: a venda da fila entra como nova, com pendência', async () => {
+  const chave = uuid();
+  const online = await vendaOnline(chave, 1);
+  const o = op(24, venda({ saleId: chave, itens: itensDoOnline }));
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'pendente', server_id: chave });
+  expect(r.body.resultados[0].pendencias).toEqual([expect.objectContaining({ tipo: 'VENDA_ONLINE_PARECIDA', sale_id: online })]);
+  const { rows } = await q('SELECT id FROM sales WHERE id IN ($1, $2) ORDER BY id', [online, chave]);
+  expect(rows).toHaveLength(2);
+});
+
+test('19. ap-30: a venda chega pela fila ANTES da tentativa online atrasada: a online acha a da fila e não grava outra', async () => {
+  const chave = uuid();
+  const r = await enviar([op(25, venda({ saleId: chave, itens: itensDoOnline, pagamentos: [{ method: 'dinheiro', value: 39.80 }] }))]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'aplicada', server_id: chave });
+  const online = await vendaOnline(chave, 2);
+  expect(online).toBe(chave);
+  const { rows } = await q('SELECT count(*)::int AS n FROM sales WHERE company_id = $1 AND idempotency_key = $2', [empresa, chave]);
+  expect(rows[0].n).toBe(1);
+});
+
+test('20. ap-30: a online tinha outro pagamento: repetida vira pendente com PAGAMENTO_DIVERGENTE; reenvio da fila com outro op_id segue o caminho do sale_id', async () => {
+  const chave = uuid();
+  const online = await vendaOnline(chave, 2);
+  const o = op(26, venda({ saleId: chave, itens: itensDoOnline, pagamentos: [{ method: 'pix', value: 30 }] }));
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'pendente', server_id: online });
+  expect(r.body.resultados[0].pendencias.map((p) => p.tipo)).toEqual(['PAGAMENTO_DIVERGENTE']);
+  // A da fila do teste 19 reenviada com outro op_id: repetida pelo caminho de sempre.
+  const outra = uuid();
+  const r19 = await enviar([op(27, venda({ saleId: outra, itens: itensDoOnline, pagamentos: [{ method: 'dinheiro', value: 39.80 }] }))]);
+  expect(r19.body.resultados[0].status).toBe('aplicada');
+  const de19 = await enviar([op(28, venda({ saleId: outra, itens: itensDoOnline, pagamentos: [{ method: 'dinheiro', value: 39.80 }] }))]);
+  expect(de19.body.resultados[0]).toMatchObject({ server_id: outra });
+  expect(de19.body.resultados[0].status).toBe('repetida');
+});
+
+test('21. ap-30: o nome de quem vendeu (seller_name) digitado no Caixa vai junto, como na venda online', async () => {
+  const chave = uuid();
+  const r = await enviar([op(29, venda({ saleId: chave, itens: itensDoOnline, pagamentos: [{ method: 'dinheiro', value: 39.80 }], seller_name: '  Ana  ' }))]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'aplicada', server_id: chave });
+  const { rows: [s] } = await q('SELECT seller_name FROM sales WHERE id = $1', [chave]);
+  expect(s.seller_name).toBe('Ana');
+  const torto = await enviar([op(30, venda({ seller_name: 42 }))]);
+  expect(torto.body.resultados[0]).toMatchObject({ status: 'rejeitada' });
+});

@@ -155,6 +155,7 @@ function lerVenda(payload) {
     desconto = { discount_type: d.discount_type, discount_value: d.discount_value };
   }
   if (p.notes != null && typeof p.notes !== 'string') return rejeitar('PAYLOAD_INVALIDO', 'notes deve ser texto.', { campo: 'notes' });
+  if (p.seller_name != null && typeof p.seller_name !== 'string') return rejeitar('PAYLOAD_INVALIDO', 'seller_name deve ser texto.', { campo: 'seller_name' });
 
   return {
     venda: {
@@ -164,6 +165,8 @@ function lerVenda(payload) {
       seller_id: p.seller_id || null,
       employee_id: p.employee_id || null,
       notes: p.notes ? p.notes.slice(0, 1000) : null,
+      // Nome digitado no Caixa (o mesmo seller_name da venda online).
+      seller_name: p.seller_name && p.seller_name.trim() ? p.seller_name.trim().slice(0, 120) : null,
     },
   };
 }
@@ -192,6 +195,7 @@ function corpoDaVenda(venda, { sellerId, saleDate }) {
     seller_id: sellerId,
     employee_id: venda.employee_id,
     notes: venda.notes,
+    ...(venda.seller_name ? { seller_name: venda.seller_name } : {}),
     sale_date: saleDate,
     ...(venda.desconto || {}),
   };
@@ -384,6 +388,7 @@ function respostaCapturada() {
     status(c) { this.statusCode = c; return this; },
     json(b) { this.corpo = b; this.headersSent = true; return this; },
     setHeader() { return this; },
+    set() { return this; },
   };
 }
 
@@ -411,13 +416,19 @@ async function aplicar(ctx, op, { registrar }) {
   const sessaoId = await sessaoDoCaixa(ctx.companyId, op.sessao_local_id);
   const comMarcacao = await vendaNaPromocao.colunasPresentes((sql, params) => db.query(sql, params));
 
+  // ap-30 (14/12/2026): o app para PC usa a chave do carrinho (o
+  // Idempotency-Key da tentativa online) como sale_id da venda offline. Se
+  // a tentativa online chegou a gravar (a resposta é que se perdeu), o
+  // handleSale acha a venda pela chave e devolve ela: "repetida", sem
+  // gravar de novo. Com OUTROS itens (carrinho mudou depois da tentativa),
+  // a venda offline entra como venda nova, com pendência para conferir.
   const req = {
     params: { id: ctx.companyId },
     body: corpoDaVenda(venda, { sellerId, saleDate: dataEmSaoPaulo(criadoEm) }),
     user: ctx.user,
-    headers: {},
+    headers: { 'idempotency-key': venda.sale_id },
   };
-  const res = respostaCapturada();
+  let res = respostaCapturada();
   const offline = {
     saleId: venda.sale_id,
     feitoEm: feitoEm.toISOString(),
@@ -446,6 +457,27 @@ async function aplicar(ctx, op, { registrar }) {
   // lote não precisa dele.
   const { handleSale } = require('../../routes/pdv');
   await handleSale(req, res, { offline });
+
+  if (res.statusCode === 201 && res.corpo && res.corpo.idempotent_replay && res.corpo.sale) {
+    const sale = res.corpo.sale;
+    // A venda da chave veio da própria fila (reenvio com outro op_id): o
+    // caminho de sempre do sale_id repetido (confere o conteúdo e devolve
+    // as pendências guardadas).
+    if (sale.sync_device_id) return { conflito: true, sale_id: venda.sale_id };
+    // Veio da tentativa online. Pagamento diferente do que o aparelho
+    // registrou: avisa para conferir (a venda online é a que vale).
+    const divergente = conferirPagamento(venda.pagamentos, sale.total_amount);
+    return divergente
+      ? { status: 'pendente', server_id: sale.id, pendencias: [divergente], jaOnline: true }
+      : { status: 'repetida', server_id: sale.id, pendencias: [], jaOnline: true };
+  }
+  if (res.statusCode === 409 && res.corpo && res.corpo.code === 'IDEMPOTENCY_KEY_REUSED') {
+    pendencias.push({ tipo: 'VENDA_ONLINE_PARECIDA', sale_id: res.corpo.sale_id || null, sale_number: res.corpo.sale_number ?? null });
+    req.headers = {};
+    res = respostaCapturada();
+    offline.erro = undefined;
+    await handleSale(req, res, { offline });
+  }
 
   if (res.statusCode === 201 && res.corpo && res.corpo.sale) {
     return { status: pendencias.length ? 'pendente' : 'aplicada', server_id: res.corpo.sale.id, pendencias };

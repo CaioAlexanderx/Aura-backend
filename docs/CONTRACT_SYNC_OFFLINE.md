@@ -244,11 +244,19 @@ Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync
   "customer_id": null,
   "customer_local_id": "0193a6e9-...",
   "seller_id": "...",
+  "seller_name": "Ana",
   "notes": null
 }
 ```
 
 - `sale_id` nasce no aparelho e vira o `sales.id`. É também a chave de idempotência.
+- `seller_name` (opcional, até 120 caracteres): o nome de quem vendeu digitado no Caixa, gravado como na venda online.
+- **Venda que pode ter entrado online (ap-30):** o app para PC usa como `sale_id` a chave do
+  carrinho, a mesma que foi no `Idempotency-Key` da tentativa online. O servidor aplica a venda
+  com essa chave: se a tentativa online chegou a gravar (só a resposta se perdeu), devolve
+  `repetida` com o `server_id` da venda online e não grava de novo. Se a venda online tem
+  **outros** itens (o carrinho mudou depois), a da fila entra como venda nova, com pendência
+  `VENDA_ONLINE_PARECIDA` (`sale_id`, `sale_number` da online) para conferir.
 - **Preço fixado:** o servidor grava `preco_unit` como veio. Se o preço do cadastro mudou, grava assim mesmo e marca pendência `PRECO_DIVERGENTE`. A promoção vale se `feito_em` estava dentro de `valida_ate`.
 - **Estoque (D5):** baixa por delta sem piso. Saldo abaixo de zero depois da baixa: pendência `ESTOQUE_NEGATIVO`. Nunca 409.
 - **Apagado no servidor (D5):** produto, variante, cliente ou funcionária que não existem mais no servidor (apagados enquanto o aparelho estava offline) não recusam a venda. Ela entra sem o vínculo, com pendência `PRODUTO_APAGADO` (o item fica com o `nome` que o aparelho mandou, opcional, e sem baixa de estoque), `VARIANTE_APAGADA` (o item entra sem vínculo, como o produto apagado, porque o saldo da variante sumiu junto), `CLIENTE_APAGADO` ou `FUNCIONARIO_APAGADO`. Produto, cliente ou funcionária de outra loja do **mesmo dono** que deixou de ser visível (compartilhamento desligado, loja saiu do grupo ou foi desativada) tem o mesmo tratamento, com `PRODUTO_INDISPONIVEL` / `CLIENTE_INDISPONIVEL` / `FUNCIONARIO_INDISPONIVEL`. Id de empresa de **outro dono** continua `rejeitada` (`PRODUTO_INVALIDO`, `VARIANTE_INVALIDA`, cliente 404): isso é id errado, não mudança. Se o apagado acontecer entre a conferência e a gravação, a operação volta `adiar` (5 s) e entra no reenvio.
