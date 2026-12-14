@@ -185,7 +185,6 @@ function corpoDaVenda(venda, { sellerId, saleDate }) {
       variant_id: it.apagado ? null : it.variant_id,
       quantity: it.quantidade, unit_price: it.preco_unit,
       ...(it.apagado ? { product_name_snapshot: it.nome || 'Produto removido' } : {}),
-      ...(it.variante_apagada ? { sem_baixa_offline: true, ...(it.nome ? { product_name_snapshot: it.nome } : {}) } : {}),
     })),
     payments: venda.pagamentos,
     payment_method: venda.pagamentos[0].method,
@@ -213,9 +212,10 @@ function corpoDaVenda(venda, { sellerId, saleDate }) {
  *     fica sem vínculo e com o nome que o aparelho mostrou, sem baixa de
  *     estoque, e com pendência PRODUTO_APAGADO;
  *   - variante de outro produto: rejeitada; variante que não existe mais: o
- *     item fica no produto, sem a variante e SEM baixa (o saldo dela sumiu
- *     junto), com o nome do aparelho e pendência VARIANTE_APAGADA.
- * Marca `apagado` / `variante_apagada` nos itens e devolve { pendencias }, ou
+ *     item entra sem vínculo, como o produto apagado (o saldo dela sumiu junto:
+ *     não baixa o produto pai, e cancelar a venda não devolve nada a ele), com
+ *     o nome do aparelho e pendência VARIANTE_APAGADA.
+ * Marca `apagado` nos itens e devolve { pendencias }, ou
  * { recusa }.
  */
 async function conferirProdutos(companyId, itens) {
@@ -259,8 +259,7 @@ async function conferirProdutos(companyId, itens) {
     for (const it of itens) {
       if (!it.variant_id || it.apagado || dono.has(it.variant_id)) continue;
       pendencias.push({ tipo: 'VARIANTE_APAGADA', product_id: it.product_id, variant_id: it.variant_id, nome: it.nome, quantidade: it.quantidade });
-      it.variant_id = null;
-      it.variante_apagada = true;
+      it.apagado = true;
     }
   }
   return { pendencias };
@@ -268,9 +267,10 @@ async function conferirProdutos(companyId, itens) {
 
 /**
  * Cliente e funcionária apagados no servidor enquanto o aparelho estava
- * offline: a venda entra sem o vínculo, com pendência (D5). Cliente ou
- * funcionária que EXISTEM em outra empresa seguem para o handleSale, que
- * recusa como hoje (404 / 400): isso não é coisa que mudou, é id errado.
+ * offline, ou que passaram para outra loja do mesmo dono: a venda entra sem o
+ * vínculo, com pendência (D5). Cliente ou funcionária de empresa de OUTRO
+ * dono seguem para o handleSale, que recusa como hoje (404 / 400): isso não é
+ * coisa que mudou, é id errado.
  */
 async function conferirPessoas(companyId, venda) {
   const pendencias = [];
@@ -298,9 +298,19 @@ async function conferirPessoas(companyId, venda) {
     }
   }
   if (venda.employee_id) {
-    const { rows } = await db.query('SELECT 1 FROM employees WHERE id = $1', [venda.employee_id]);
+    const { rows } = await db.query(
+      `SELECT (e.company_id = $2) AS daqui,
+              (c.owner_id IS NOT DISTINCT FROM (SELECT owner_id FROM companies WHERE id = $2)) AS mesmo_dono
+         FROM employees e LEFT JOIN companies c ON c.id = e.company_id
+        WHERE e.id = $1`,
+      [venda.employee_id, companyId]
+    );
     if (!rows.length) {
       pendencias.push({ tipo: 'FUNCIONARIO_APAGADO', employee_id: venda.employee_id });
+      venda.employee_id = null;
+    } else if (!rows[0].daqui && rows[0].mesmo_dono) {
+      // Transferida para outra loja do mesmo dono enquanto o aparelho estava offline.
+      pendencias.push({ tipo: 'FUNCIONARIO_INDISPONIVEL', employee_id: venda.employee_id });
       venda.employee_id = null;
     }
   }
@@ -389,7 +399,6 @@ async function aplicar(ctx, op, { registrar }) {
 
   const produtos = await conferirProdutos(ctx.companyId, venda.itens);
   if (produtos.recusa) return produtos.recusa;
-  const idsOriginais = { customer_id: venda.customer_id, employee_id: venda.employee_id };
   const pessoas = await conferirPessoas(ctx.companyId, venda);
 
   const { criadoEm, pendencias: doRelogio } = horaDaVenda(feitoEm, { agora: ctx.agora, aparelhoCriadoEm: ctx.aparelho.criado_em });
@@ -452,7 +461,10 @@ async function aplicar(ctx, op, { registrar }) {
   // conferência já vê o apagado e a venda entra com pendência.
   if (e && e.code === '23503') return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 5 } };
   if (res.statusCode === 404 || res.statusCode === 400) {
-    const sumiu = await conferirPessoas(ctx.companyId, { ...idsOriginais });
+    // Só os ids que foram de fato para o handleSale (os já tratados como
+    // apagados saíram como null): pendência antiga não pode virar adiar
+    // eterno e travar a fila do aparelho.
+    const sumiu = await conferirPessoas(ctx.companyId, { customer_id: venda.customer_id, employee_id: venda.employee_id });
     if (sumiu.length) return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 5 } };
   }
   if (res.statusCode >= 400 && res.statusCode < 500) {

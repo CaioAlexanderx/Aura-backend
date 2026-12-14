@@ -339,7 +339,7 @@ test('13. D5: produto, variante, cliente e funcionária apagados no servidor; pa
     'SELECT product_id, variant_id, product_name_snapshot FROM sale_items WHERE sale_id = $1 ORDER BY total_price', [o.payload.sale_id]);
   expect(itens).toEqual([
     { product_id: null, variant_id: null, product_name_snapshot: 'Boné azul' },
-    { product_id: produto, variant_id: null, product_name_snapshot: 'Camiseta P' },
+    { product_id: null, variant_id: null, product_name_snapshot: 'Camiseta P' },
   ]);
   const { rows: [s] } = await q('SELECT customer_id, total_amount FROM sales WHERE id = $1', [o.payload.sale_id]);
   expect(s.customer_id).toBeNull();
@@ -368,4 +368,15 @@ test('15. produto da loja irmã (mesmo dono) que deixou de ser compartilhado: PR
   expect(rows).toEqual([{ product_id: null, product_name_snapshot: 'Boné' }]);
   const { rows: [p] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produtoDaIrma]);
   expect(Number(p.stock_qty)).toBe(10);
+});
+
+test('16. pendência de pessoa + erro permanente do PDV: rejeitada, nunca adiar eterno; funcionária da loja irmã', async () => {
+  const torto = op(20, venda({ customer_id: uuid(), desconto_manual: { discount_type: 'percent', discount_value: 500 } }));
+  const r = await enviar([torto]);
+  expect(r.body.resultados[0].status).toBe('rejeitada');
+  const { rows: [f] } = await q(`INSERT INTO employees (company_id, name) VALUES ($1, 'Ana') RETURNING id`, [irma]);
+  const comIrma = op(21, venda({ employee_id: f.id }));
+  const r2 = await enviar([comIrma]);
+  expect(r2.body.resultados[0]).toMatchObject({ status: 'pendente' });
+  expect(r2.body.resultados[0].pendencias.map((p) => p.tipo)).toEqual(['FUNCIONARIO_INDISPONIVEL']);
 });
