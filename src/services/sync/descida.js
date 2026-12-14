@@ -23,16 +23,22 @@
 //   Produto e variante descem já com o saldo atual (stock_qty): um upsert de
 //   cadastro nunca deixa o aparelho com saldo velho.
 //
-// LIMITE CONHECIDO (grupo de empresas)
-//   A lista é por company_id da linha. Produto compartilhado do grupo
-//   (is_group_shared) de OUTRA empresa entra na carga inicial, mas a mudança
-//   dele é gravada na lista da empresa dona e não desce no pull desta. O
-//   piloto é com loja única; o pull do grupo fica para card próprio.
+// PRODUTO DA PRÓPRIA EMPRESA (grupo fica para card próprio)
+//   A lista é por company_id da linha: a mudança de um produto compartilhado
+//   do grupo (is_group_shared) de OUTRA empresa é gravada na lista da dona e
+//   não desceria no pull desta. Para o aparelho nunca ficar com dado velho,
+//   por enquanto só desce produto (e variante) com company_id = a empresa.
+//   Produto compartilhado de outra loja do grupo não vende offline.
+//
+// PRODUTO ARQUIVADO E REATIVADO
+//   Arquivar, reativar ou mudar a empresa do produto não grava linha das
+//   variantes dele. Por isso: `remover` de produto remove as variantes no
+//   aparelho (contrato), e todo `upsert` de produto no pull desce junto as
+//   variantes ativas dele.
 // ============================================================
 'use strict';
 
 const AppError = require('../../errors/AppError');
-const { productVisibilityWhere } = require('../../utils/companyGroup');
 const { lerMudancas, cursorDoInstante } = require('./cursor');
 
 const RE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -66,20 +72,25 @@ const ENTIDADES = {
   produtos: {
     singular: 'produto',
     pagina: `SELECT ${COLUNAS_PRODUTO} FROM products p
-              WHERE ${productVisibilityWhere('$1', 'p.')} AND p.is_active = true AND p.id > $2
+              WHERE p.company_id = $1 AND p.is_active = true AND p.id > $2
               ORDER BY p.id LIMIT $3`,
     porIds: `SELECT ${COLUNAS_PRODUTO} FROM products p
-              WHERE ${productVisibilityWhere('$1', 'p.')} AND p.is_active = true AND p.id = ANY($2::uuid[])`,
+              WHERE p.company_id = $1 AND p.is_active = true AND p.id = ANY($2::uuid[])`,
   },
   variantes: {
     singular: 'variante',
     pagina: `SELECT ${COLUNAS_VARIANTE} FROM product_variants v JOIN products p ON p.id = v.product_id
-              WHERE ${productVisibilityWhere('$1', 'p.')} AND p.is_active = true AND v.is_active = true
+              WHERE p.company_id = $1 AND p.is_active = true AND v.is_active = true
                 AND v.id > $2
               ORDER BY v.id LIMIT $3`,
     porIds: `SELECT ${COLUNAS_VARIANTE} FROM product_variants v JOIN products p ON p.id = v.product_id
-              WHERE ${productVisibilityWhere('$1', 'p.')} AND p.is_active = true AND v.is_active = true
+              WHERE p.company_id = $1 AND p.is_active = true AND v.is_active = true
                 AND v.id = ANY($2::uuid[])`,
+    // Todas as variantes que descem de produtos que voltaram a descer (B1:
+    // reativar o produto ou ele mudar de empresa não gera linha da variante).
+    doProduto: `SELECT ${COLUNAS_VARIANTE} FROM product_variants v JOIN products p ON p.id = v.product_id
+              WHERE p.company_id = $1 AND p.is_active = true AND v.is_active = true
+                AND v.product_id = ANY($2::uuid[])`,
   },
   categorias: {
     singular: 'categoria',
@@ -164,7 +175,7 @@ const tokenDaPagina = (ultimoId) => Buffer.from(JSON.stringify({ u: ultimoId }))
  * o `cursor` do primeiro pull, lido ANTES da leitura da página.
  */
 async function snapshot(db, { companyId, entidade, pagina, limite, env = process.env }) {
-  const e = ENTIDADES[entidade];
+  const e = Object.prototype.hasOwnProperty.call(ENTIDADES, entidade) ? ENTIDADES[entidade] : null;
   if (!e) throw erroEntidade();
   const depoisDe = lerPagina(pagina);
   const n = lerTamanho(limite);
@@ -232,6 +243,19 @@ async function pull(db, { companyId, cursor, limite, env = process.env }) {
     for (const r of rows) saldoAtual.set(idDoSaldo(r.product_id, r.id), { stock_qty: num(r.stock_qty) });
   }
 
+  // B1: variantes ativas de cada produto que desce como upsert.
+  const produtosQueDescem = [...cadastro.values()]
+    .filter(({ singular, id }) => singular === 'produto' && atuais.has(`produto:${id}`))
+    .map(({ id }) => id);
+  if (produtosQueDescem.length) {
+    const { rows } = await db.query(ENTIDADES.variantes.doProduto, [companyId, produtosQueDescem]);
+    for (const r of rows) {
+      const chave = `variante:${r.id}`;
+      atuais.set(chave, paraItem('variante', r));
+      if (!cadastro.has(chave)) { cadastro.set(chave, { singular: 'variante', id: String(r.id) }); ordem.push(chave); }
+    }
+  }
+
   const mudancas = [];
   for (const chave of ordem) {
     if (chave.startsWith('saldo:')) {
@@ -247,6 +271,13 @@ async function pull(db, { companyId, cursor, limite, env = process.env }) {
     if (item) mudancas.push({ entidade: singular, acao: 'upsert', id, dados: item.dados });
     else mudancas.push({ entidade: singular, acao: 'remover', id });
   }
+
+  // Ordem fixa (I1): pai antes do filho nos upserts, filho antes do pai nos
+  // removers. Cada entrada é o estado atual, a ordem do lote não importa.
+  const RANK_UPSERT = { categoria: 0, produto: 1, variante: 2, saldo: 3, cliente: 4, vendedor: 5 };
+  const RANK_REMOVER = { variante: 10, produto: 11, categoria: 12, cliente: 13, vendedor: 14 };
+  const rank = (m) => (m.acao === 'remover' ? RANK_REMOVER[m.entidade] : RANK_UPSERT[m.entidade]);
+  mudancas.sort((a, b) => rank(a) - rank(b));
 
   return { mudancas, cursor: lida.proximo_cursor, tem_mais: lida.tem_mais };
 }

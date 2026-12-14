@@ -37,6 +37,8 @@ const dono = uuid();
 const empresa = uuid();
 const outra = uuid();
 const [p1, p2, p3] = [uuid(), uuid(), uuid()];
+const p4 = uuid();
+const v4 = uuid();
 const v1 = uuid();
 const cat = uuid();
 const cli = uuid();
@@ -58,7 +60,8 @@ beforeAll(async () => {
   await q(`INSERT INTO products (id, company_id, name, price, stock_qty, is_active, barcode)
            VALUES ($1, $4, 'Camiseta', 50, 3, true, '789001'), ($2, $4, 'Arquivado', 10, 1, false, NULL),
                   ($3, $4, 'Boné', 30, 5, true, '789002')`, [p1, p2, p3, empresa]);
-  await q(`INSERT INTO product_variants (id, product_id, sku_suffix, stock_qty, is_active) VALUES ($1, $2, 'P', 2, true)`, [v1, p1]);
+  await q(`INSERT INTO products (id, company_id, name, price, stock_qty, is_active) VALUES ($1, $2, 'Tênis', 200, 0, true)`, [p4, empresa]);
+  await q(`INSERT INTO product_variants (id, product_id, sku_suffix, stock_qty, is_active) VALUES ($1, $2, 'P', 2, true), ($3, $4, '38', 4, true)`, [v1, p1, v4, p4]);
   await q(`INSERT INTO product_categories (id, company_id, name) VALUES ($1, $2, 'Roupas')`, [cat, empresa]);
   await q(`INSERT INTO customers (id, company_id, name, phone) VALUES ($1, $2, 'Maria', '11999990000')`, [cli, empresa]);
   await q(`INSERT INTO employees (id, company_id, name) VALUES ($1, $2, 'Ana')`, [func, empresa]);
@@ -96,22 +99,23 @@ const get = (url, device = aparelho) => {
 let cursor;
 
 test('1. carga inicial paginada, só ativo, cursor na 1ª página, saldo junto', async () => {
-  const a = await get(`/companies/${empresa}/sync/snapshot?entidade=produtos&limite=1`);
+  const a = await get(`/companies/${empresa}/sync/snapshot?entidade=produtos&limite=2`);
   expect(a.status).toBe(200);
   expect(a.body.cursor).toEqual(expect.any(String));
-  expect(a.body.itens).toHaveLength(1);
+  expect(a.body.itens).toHaveLength(2);
   expect(a.body.proxima_pagina).toEqual(expect.any(String));
   cursor = a.body.cursor;
-  const b = await get(`/companies/${empresa}/sync/snapshot?entidade=produtos&limite=1&pagina=${a.body.proxima_pagina}`);
+  const b = await get(`/companies/${empresa}/sync/snapshot?entidade=produtos&limite=2&pagina=${a.body.proxima_pagina}`);
   expect(b.body.cursor).toBeUndefined();
   expect(b.body.proxima_pagina).toBeNull();
   const todos = [...a.body.itens, ...b.body.itens];
-  expect(todos.map((i) => i.id).sort()).toEqual([p1, p3].sort());
+  expect(todos.map((i) => i.id).sort()).toEqual([p1, p3, p4].sort());
   const camiseta = todos.find((i) => i.id === p1);
   expect(camiseta.dados).toMatchObject({ name: 'Camiseta', price: 50, stock_qty: 3, barcode: '789001' });
 
   const v = await get(`/companies/${empresa}/sync/snapshot?entidade=variantes`);
-  expect(v.body.itens).toEqual([expect.objectContaining({ id: v1, dados: expect.objectContaining({ product_id: p1, stock_qty: 2 }) })]);
+  expect(v.body.itens.map((i) => i.id).sort()).toEqual([v1, v4].sort());
+  expect(v.body.itens.find((i) => i.id === v1).dados).toMatchObject({ product_id: p1, stock_qty: 2 });
   for (const [ent, id] of [['categorias', cat], ['clientes', cli], ['vendedores', func]]) {
     const r = await get(`/companies/${empresa}/sync/snapshot?entidade=${ent}`);
     expect(r.body.itens.map((i) => i.id)).toEqual([id]);
@@ -162,4 +166,40 @@ test('4. unidade: página torta → 400 PAGINA_INVALIDA; id do saldo', () => {
   expect(() => descida.lerPagina('xx')).toThrow(expect.objectContaining({ statusCode: 400 }));
   expect(descida.lerPagina(descida.tokenDaPagina(p1))).toBe(p1);
   expect(descida.idDoSaldo(p1, null)).toBe(`product:${p1}|variant:null`);
+});
+
+async function puxarAte(cur, cond) {
+  let r;
+  const ate = Date.now() + 20000;
+  for (;;) {
+    r = await get(`/companies/${empresa}/sync/pull?cursor=${encodeURIComponent(cur)}`);
+    if (cond(r.body.mudancas) || Date.now() > ate) return r;
+    await dormir(500);
+  }
+}
+
+test('5. produto arquivado e reativado: variante volta; ordem pai antes do filho; produto de outra empresa', async () => {
+  const inicio = (await get(`/companies/${empresa}/sync/snapshot?entidade=produtos&limite=1`)).body.cursor;
+  await q('UPDATE products SET is_active = false WHERE id = $1', [p4]);
+  const arq = await puxarAte(inicio, (m) => m.some((x) => x.entidade === 'produto' && x.id === p4));
+  expect(arq.body.mudancas.filter((x) => x.id === p4)).toEqual([{ entidade: 'produto', acao: 'remover', id: p4 }]);
+
+  await q('UPDATE products SET is_active = true WHERE id = $1', [p4]);
+  const volta = await puxarAte(arq.body.cursor, (m) => m.some((x) => x.entidade === 'variante' && x.id === v4));
+  const m = volta.body.mudancas;
+  const iProd = m.findIndex((x) => x.entidade === 'produto' && x.id === p4);
+  const iVar = m.findIndex((x) => x.entidade === 'variante' && x.id === v4);
+  expect(iProd).toBeGreaterThanOrEqual(0);
+  expect(iVar).toBeGreaterThan(iProd);
+  expect(m[iVar]).toMatchObject({ acao: 'upsert', dados: expect.objectContaining({ product_id: p4, stock_qty: 4 }) });
+
+  // Produto que foi para outra empresa: remover nesta.
+  await q('UPDATE products SET company_id = $2 WHERE id = $1', [p4, outra]);
+  const foi = await puxarAte(volta.body.cursor, (m2) => m2.some((x) => x.id === p4));
+  expect(foi.body.mudancas.filter((x) => x.id === p4)).toEqual([{ entidade: 'produto', acao: 'remover', id: p4 }]);
+});
+
+test('6. entidade herdada do objeto (constructor) → 400', async () => {
+  const r = await get(`/companies/${empresa}/sync/snapshot?entidade=constructor`);
+  expect([r.status, r.body.code]).toEqual([400, 'ENTIDADE_INVALIDA']);
 });

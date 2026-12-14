@@ -319,8 +319,9 @@ Primeira carga e recarga depois de cursor inválido (400 `CURSOR_INVALIDO` ou 41
 com `X-Aura-Device` e `X-Aura-App`.
 
 Entidades: `produtos`, `variantes`, `categorias`, `clientes`, `vendedores`. Só desce o que está
-ativo e visível para a empresa (produto: `productVisibilityWhere`, inclui o compartilhado do grupo;
-cliente: da empresa, ativo e não juntado a outro; vendedor = `employees` ativo).
+ativo e é da própria empresa (produto e variante: `company_id` da empresa, por enquanto sem o
+compartilhado de outra loja do grupo, que não vende offline; cliente: ativo e não juntado a outro;
+vendedor = `employees` ativo).
 
 ```json
 { "entidade": "produtos",
@@ -335,6 +336,9 @@ cliente: da empresa, ativo e não juntado a outro; vendedor = `employees` ativo)
   entidade de saldo separada na carga.
 - Página torta → 400 `PAGINA_INVALIDA` (recomeçar a entidade). Entidade desconhecida → 400
   `ENTIDADE_INVALIDA`.
+- **Recarga** (depois de 400 `CURSOR_INVALIDO` ou 410 `CURSOR_EXPIRED`): a carga só traz o que
+  existe, nunca `remover`. O aparelho apaga a cópia do cadastro (produtos, variantes, categorias,
+  clientes, vendedores, saldos) antes de aplicar a carga nova. A fila de saída nunca é apagada.
 
 ### GET /sync/pull?cursor=<opaco>&limite=500 (ap-08b, ap-09)
 
@@ -353,17 +357,19 @@ cliente: da empresa, ativo e não juntado a outro; vendedor = `employees` ativo)
 
 - Entidades da fase 1: `produto`, `variante`, `categoria`, `cliente`, `vendedor`, `promocao`, `forma_pagamento`, `config_caixa`, `saldo`, `crediario_limite`.
 - **Cadastro e saldo separados** (ap-08a, ap-10): saldo muda a cada venda e não pode arrastar o cadastro inteiro. Saldo tem gatilho próprio (abaixo).
-- `remover` vale também para arquivado (`is_active = false`) e para o que saiu da visibilidade do grupo (`productVisibilityWhere`).
+- `remover` vale também para arquivado (`is_active = false`) e para o que mudou de empresa.
+  **`remover` de produto remove as variantes dele no aparelho.** E todo `upsert` de produto desce
+  junto as variantes ativas dele (reativar o produto não gera linha das variantes).
+- Ordem fixa no lote: upserts de categoria, produto, variante, saldo, cliente, vendedor; depois os
+  removers, variante antes de produto.
 - **Cursor seguro** (ap-08b): o servidor só entrega até a menor transação ainda aberta (`pg_snapshot_xmin`). Uma transação atrasada nunca é pulada. Regra exata abaixo.
 - `410 CURSOR_EXPIRED`: o aparelho refaz o snapshot.
 - **O servidor não confia na ação da lista** (ap-09): para cada item que apareceu, lê o estado
   atual. Existe, ativo e visível → `upsert` com `dados` (os mesmos campos da carga, produto e
   variante com o saldo); senão → `remover`. Várias linhas do mesmo item no lote viram uma.
   `saldo` traz só `stock_qty` (e `stock_fraction` no produto) de item que ainda desce.
-- `licenca` (renovada) vem quando `tem_mais` é `false`; nas páginas do meio vem `null`.
-- **Limite conhecido:** produto compartilhado do grupo que é de OUTRA empresa entra na carga, mas
-  a mudança dele não desce no pull desta (a lista é por `company_id` da linha). O piloto é com loja
-  única; o pull do grupo fica para card próprio.
+- `licenca` (renovada) vem quando `tem_mais` é `false` e a última tem mais de 1 hora; senão
+  `null` (o aparelho fica com a que tem).
 - **Saldo no aparelho** = saldo do servidor + operações locais ainda não confirmadas. O aparelho reaplica a fila sobre o valor que desceu.
 
 #### Cursor seguro: a regra (ap-08b)
@@ -407,9 +413,10 @@ de 8, acima dos 7 dias offline da licença) e grava por empresa, em `sync_change
 snapshot. Ao restaurar o banco a partir de dump lógico (o xid recomeça), apagar `sync_changes` e
 `sync_changes_poda` junto: uma marca com xid antigo daria 410 para todo cursor novo.
 
-**O snapshot (ap-09)** pega o cursor inicial com `cursorDoInstante` na **mesma** transação
-REPEATABLE READ em que lê as tabelas: posição `(horizonte, 0)`. Tudo com `xid < horizonte` já está
-na carga; o resto vem no pull (repetir um upsert é inofensivo).
+**O snapshot (ap-09)** pega o cursor inicial com `cursorDoInstante` **antes** de ler a primeira
+página: posição `(horizonte, 0)`. Toda transação com `xid < horizonte` já terminou, então qualquer
+página lida depois (de qualquer entidade) enxerga o efeito dela; o resto vem no pull (repetir um
+upsert é inofensivo).
 
 Backend: `src/services/sync/cursor.js` (`lerMudancas(db, companyId, cursor, limite)` →
 `{ mudancas, proximo_cursor, tem_mais }`; `limite` 1 a 1000, padrão 500; tabela ausente → 503
