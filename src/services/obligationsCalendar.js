@@ -11,9 +11,11 @@
 // ============================================================
 
 const db = require('../config/database');
+const { consultaSoClt } = require('../utils/vinculoDoFuncionario');
 
 async function getCompanyProfile(companyId) {
-  const { rows } = await db.query(
+  // has_employee liga FGTS/eSocial/DCTFWeb: freelancer nao conta (migration 505).
+  const { rows } = await consultaSoClt(soClt =>
     `SELECT
        c.id, c.legal_name AS name, c.tax_regime, c.cnae_code, c.annual_revenue,
        c.vertical_active,
@@ -23,11 +25,12 @@ async function getCompanyProfile(companyId) {
        c.vigilancia_alvara_expires_at,
        EXISTS (
          SELECT 1 FROM employees e
-         WHERE e.company_id = c.id AND e.is_active = true
+         WHERE e.company_id = c.id AND e.is_active = true${soClt}
        ) AS has_employee
      FROM companies c
      WHERE c.id = $1`,
-    [companyId]
+    [companyId],
+    'e.'
   );
   return rows[0] || null;
 }
