@@ -65,3 +65,12 @@ COMMENT ON COLUMN employees.employment_type IS
   'clt | freelancer. Freelancer nao entra em INSS/IRRF/FGTS, holerite CLT nem eSocial. Default clt (cadastros antigos).';
 COMMENT ON COLUMN employees.commission_period IS
   'semanal | quinzenal | mensal | bimestral — periodo de fechamento sugerido na tela de Comissoes.';
+
+-- ─── Encargos do crediário fora da comissão (decisão do Caio, 14/12/2026) ───
+-- Multa e juros de atraso que a cliente paga entram em sale_payments junto
+-- com o principal (é dinheiro no caixa). A comissão conta só o principal:
+-- o pagamento de encargos passa a vir marcado. Linhas antigas ficam false —
+-- em produção, até 14/12/2026, nenhuma parcela tinha encargo pago.
+ALTER TABLE sale_payments ADD COLUMN IF NOT EXISTS is_charge boolean NOT NULL DEFAULT false;
+COMMENT ON COLUMN sale_payments.is_charge IS
+  'true = multa/juros de atraso do crediário (credit/ledger.js). Entra no caixa, fica fora da base de comissão.';

@@ -143,6 +143,25 @@ async function hasExchangeEmployeeCol() {
   return _exchColsOk;
 }
 
+// 14/12/2026 (decisão do Caio): multa e juros do crediário não entram na
+// comissão. O ledger marca esse dinheiro com sale_payments.is_charge
+// (migration 505); sem a coluna, nada é filtrado (não há o que filtrar).
+let _chargeColOk = null;
+let _chargeCheckedAt = 0;
+async function hasChargeCol() {
+  if (_chargeColOk === true) return true;
+  if (_chargeColOk === false && Date.now() - _chargeCheckedAt < 60000) return false;
+  try {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'sale_payments' AND column_name = 'is_charge'`
+    );
+    _chargeColOk = rows.length > 0;
+  } catch (_) { _chargeColOk = false; }
+  _chargeCheckedAt = Date.now();
+  return _chargeColOk;
+}
+
 // ── Bases por funcionário ──────────────────────────────────
 
 /**
@@ -153,6 +172,7 @@ async function hasExchangeEmployeeCol() {
  */
 async function computeCommissionBases(companyId, from, to, employeeId = null) {
   const exch = await hasExchangeEmployeeCol();
+  const semEncargos = (await hasChargeCol()) ? 'AND NOT sp.is_charge' : '';
   const quemAtendeuATroca = exch
     ? 'COALESCE(t.exchange_employee_id, t.employee_id, o.employee_id)'
     : 'COALESCE(t.employee_id, o.employee_id)';
@@ -202,6 +222,7 @@ async function computeCommissionBases(companyId, from, to, employeeId = null) {
          JOIN sale_payments sp
            ON sp.sale_id = v.id
           AND sp.method <> ALL($5::text[])
+          ${semEncargos}
         CROSS JOIN b
         WHERE v.no_crediario
         GROUP BY v.id, v.employee_id, v.total_amount

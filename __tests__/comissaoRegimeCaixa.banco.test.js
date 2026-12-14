@@ -22,6 +22,7 @@
 //     V9  à vista 70 em 30/11 às 23h30 de SP (02:30 UTC de 01/12) -> 70
 //     V10 à vista 40 em 31/10 às 22h de SP (01:00 UTC de 01/11)   -> 0
 //     Base novembro = 720 -> comissão 72,00
+//     Dezembro: multa/juros pagos (sale_payments.is_charge) não contam.
 //
 //   Bia (freelancer, 5%): à vista 1000 (03/11) -> 50,00
 // ============================================================
@@ -188,4 +189,19 @@ test('folha CLT (FGTS/eSocial/guias) deixa o freelancer de fora', async () => {
   const { consultaSoClt } = require('../src/utils/vinculoDoFuncionario');
   const { rows } = await consultaSoClt(f => `SELECT name FROM employees WHERE company_id = $1${f} ORDER BY name`, [A]);
   expect(rows.map(r => r.name)).toEqual(['Ana']);
+});
+
+test('multa e juros do crediário ficam fora da comissão (decisão do Caio, 14/12)', async () => {
+  // V11: crediário de 500 vendido em 01/12. Em 05/12 a cliente paga uma
+  // parcela atrasada: 100 de principal + 30 de multa/juros (is_charge).
+  const V11 = await venda({ total: 500, pagamento: 'crediario', quando: '2026-12-01T15:00:00Z' });
+  await fiado(V11, 500, '2026-12-01T15:00:00Z');
+  await pago(V11, 100, '2026-12-05T15:00:00Z');
+  await q(`INSERT INTO sale_payments (sale_id, company_id, method, amount, created_at, is_charge)
+           VALUES ($1, $2, 'pix', 30, '2026-12-05T15:00:00Z', true)`, [V11, A]);
+  const ana = await svc.calculateEmployeeCommission(A, ANA, { from: '2026-12-01', to: '2026-12-31' });
+  // 50 da V3 (02/12) + 100 de principal da V11; os 30 de encargos não contam.
+  expect(ana.breakdown.crediario_recebido).toBe(150);
+  expect(ana.commission_base).toBe(150);
+  expect(ana.commission_amount).toBe(15);
 });
