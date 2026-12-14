@@ -380,3 +380,53 @@ test('16. pendência de pessoa + erro permanente do PDV: rejeitada, nunca adiar 
   expect(r2.body.resultados[0]).toMatchObject({ status: 'pendente' });
   expect(r2.body.resultados[0].pendencias.map((p) => p.tipo)).toEqual(['FUNCIONARIO_INDISPONIVEL']);
 });
+
+// ap-30 (14/12/2026): o app para PC usa a chave do carrinho (Idempotency-Key
+// da tentativa online) como sale_id da venda offline.
+const produtoComEstoque = uuid();
+const itensDoOnline = [{ product_id: produtoComEstoque, variant_id: null, quantidade: 2, preco_unit: 19.90 }];
+async function vendaOnline(chave, quantidade) {
+  await q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty) VALUES ($1, $2, 'Meia', 19.90, 5, 100)
+           ON CONFLICT (id) DO NOTHING`, [produtoComEstoque, empresa]);
+  const { handleSale } = require('../src/routes/pdv');
+  // O caminho rápido manda BEGIN junto de outros comandos num envio só; o
+  // banco de teste troca BEGIN por SAVEPOINT só no comando sozinho.
+  process.env.PDV_VENDA_CAMINHO = 'fila';
+  const res = {
+    statusCode: 200, corpo: undefined, headersSent: false,
+    status(c) { this.statusCode = c; return this; },
+    json(b) { this.corpo = b; this.headersSent = true; return this; },
+    setHeader() { return this; }, set() { return this; },
+  };
+  await handleSale({
+    params: { id: empresa }, user: { id: userId }, headers: { 'idempotency-key': chave },
+    body: { items: [{ product_id: produtoComEstoque, quantity: quantidade, unit_price: 19.9 }], payments: [{ method: 'dinheiro', value: 19.9 * quantidade }], payment_method: 'dinheiro' },
+  }, res);
+  if (res.statusCode !== 201) throw new Error(JSON.stringify(res.corpo));
+  return res.corpo.sale.id;
+}
+
+test('17. ap-30: a tentativa online gravou (resposta perdida) e a mesma venda chega pela fila: repetida, sem duplicar', async () => {
+  const chave = uuid();
+  const online = await vendaOnline(chave, 2);
+  const o = op(22, venda({ saleId: chave, itens: itensDoOnline }));
+  const r = await enviar([o]);
+  if (!r.body.resultados) throw new Error(r.status + ' ' + JSON.stringify(r.body));
+  expect(r.body.resultados[0]).toMatchObject({ status: 'repetida', server_id: online });
+  const { rows } = await q('SELECT count(*)::int AS n FROM sales WHERE company_id = $1 AND (id = $2 OR idempotency_key = $3)', [empresa, chave, chave]);
+  expect(rows[0].n).toBe(1);
+  // Reenvio da mesma operação: o mesmo resultado, guardado.
+  const r2 = await enviar([{ ...o, device_seq: 23 }]);
+  expect(r2.body.resultados[0]).toMatchObject({ status: 'repetida', server_id: online });
+});
+
+test('18. ap-30: a tentativa online gravou outros itens: a venda da fila entra como nova, com pendência', async () => {
+  const chave = uuid();
+  const online = await vendaOnline(chave, 1);
+  const o = op(24, venda({ saleId: chave, itens: itensDoOnline }));
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'pendente', server_id: chave });
+  expect(r.body.resultados[0].pendencias).toEqual([expect.objectContaining({ tipo: 'VENDA_ONLINE_PARECIDA', sale_id: online })]);
+  const { rows } = await q('SELECT id FROM sales WHERE id IN ($1, $2) ORDER BY id', [online, chave]);
+  expect(rows).toHaveLength(2);
+});

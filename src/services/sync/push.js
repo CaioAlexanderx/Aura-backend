@@ -234,6 +234,15 @@ async function processarOp(ctx, op) {
       },
     });
     if (r.conflito) return resolverConflito(ctx, op, hash, r.sale_id);
+    // A venda já tinha entrado pela tentativa online (mesma chave): guarda a
+    // operação como "repetida" para o reenvio responder igual.
+    // (sync_ops só guarda aplicada/pendente/rejeitada: fica "aplicada", e o
+    // reenvio lê como "repetida", igual a qualquer operação já gravada.)
+    if (r.jaOnline) {
+      const { jaOnline: _j, ...resultado } = r;
+      await registrar(db, ctx, op, hash, { ...resultado, status: 'aplicada' });
+      return resultado;
+    }
     // aplicada/pendente: sync_ops já foi gravada dentro da transação da venda.
     if (r.status === 'aplicada' || r.status === 'pendente') return r;
   } else if (typeof op.tipo === 'string' && Object.prototype.hasOwnProperty.call(TIPOS_FUTUROS, op.tipo)) {
