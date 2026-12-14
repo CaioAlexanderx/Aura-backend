@@ -391,6 +391,7 @@ async function vendaOnline(chave, quantidade) {
   const { handleSale } = require('../src/routes/pdv');
   // O caminho rápido manda BEGIN junto de outros comandos num envio só; o
   // banco de teste troca BEGIN por SAVEPOINT só no comando sozinho.
+  const antes = process.env.PDV_VENDA_CAMINHO;
   process.env.PDV_VENDA_CAMINHO = 'fila';
   const res = {
     statusCode: 200, corpo: undefined, headersSent: false,
@@ -402,6 +403,7 @@ async function vendaOnline(chave, quantidade) {
     params: { id: empresa }, user: { id: userId }, headers: { 'idempotency-key': chave },
     body: { items: [{ product_id: produtoComEstoque, quantity: quantidade, unit_price: 19.9 }], payments: [{ method: 'dinheiro', value: 19.9 * quantidade }], payment_method: 'dinheiro' },
   }, res);
+  if (antes === undefined) delete process.env.PDV_VENDA_CAMINHO; else process.env.PDV_VENDA_CAMINHO = antes;
   if (res.statusCode !== 201) throw new Error(JSON.stringify(res.corpo));
   return res.corpo.sale.id;
 }
@@ -415,6 +417,10 @@ test('17. ap-30: a tentativa online gravou (resposta perdida) e a mesma venda ch
   expect(r.body.resultados[0]).toMatchObject({ status: 'repetida', server_id: online });
   const { rows } = await q('SELECT count(*)::int AS n FROM sales WHERE company_id = $1 AND (id = $2 OR idempotency_key = $3)', [empresa, chave, chave]);
   expect(rows[0].n).toBe(1);
+  const { rows: [guardada] } = await q('SELECT status, server_id FROM sync_ops WHERE company_id = $1 AND op_id = $2', [empresa, o.op_id]);
+  expect(guardada).toEqual({ status: 'aplicada', server_id: online });
+  const { rows: [m] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produtoComEstoque]);
+  expect(Number(m.stock_qty)).toBe(98); // baixou uma vez só
   // Reenvio da mesma operação: o mesmo resultado, guardado.
   const r2 = await enviar([{ ...o, device_seq: 23 }]);
   expect(r2.body.resultados[0]).toMatchObject({ status: 'repetida', server_id: online });
@@ -429,4 +435,30 @@ test('18. ap-30: a tentativa online gravou outros itens: a venda da fila entra c
   expect(r.body.resultados[0].pendencias).toEqual([expect.objectContaining({ tipo: 'VENDA_ONLINE_PARECIDA', sale_id: online })]);
   const { rows } = await q('SELECT id FROM sales WHERE id IN ($1, $2) ORDER BY id', [online, chave]);
   expect(rows).toHaveLength(2);
+});
+
+test('19. ap-30: a venda chega pela fila ANTES da tentativa online atrasada: a online acha a da fila e não grava outra', async () => {
+  const chave = uuid();
+  const r = await enviar([op(25, venda({ saleId: chave, itens: itensDoOnline, pagamentos: [{ method: 'dinheiro', value: 39.80 }] }))]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'aplicada', server_id: chave });
+  const online = await vendaOnline(chave, 2);
+  expect(online).toBe(chave);
+  const { rows } = await q('SELECT count(*)::int AS n FROM sales WHERE company_id = $1 AND idempotency_key = $2', [empresa, chave]);
+  expect(rows[0].n).toBe(1);
+});
+
+test('20. ap-30: a online tinha outro pagamento: repetida vira pendente com PAGAMENTO_DIVERGENTE; reenvio da fila com outro op_id segue o caminho do sale_id', async () => {
+  const chave = uuid();
+  const online = await vendaOnline(chave, 2);
+  const o = op(26, venda({ saleId: chave, itens: itensDoOnline, pagamentos: [{ method: 'pix', value: 30 }] }));
+  const r = await enviar([o]);
+  expect(r.body.resultados[0]).toMatchObject({ status: 'pendente', server_id: online });
+  expect(r.body.resultados[0].pendencias.map((p) => p.tipo)).toEqual(['PAGAMENTO_DIVERGENTE']);
+  // A da fila do teste 19 reenviada com outro op_id: repetida pelo caminho de sempre.
+  const outra = uuid();
+  const r19 = await enviar([op(27, venda({ saleId: outra, itens: itensDoOnline, pagamentos: [{ method: 'dinheiro', value: 39.80 }] }))]);
+  expect(r19.body.resultados[0].status).toBe('aplicada');
+  const de19 = await enviar([op(28, venda({ saleId: outra, itens: itensDoOnline, pagamentos: [{ method: 'dinheiro', value: 39.80 }] }))]);
+  expect(de19.body.resultados[0]).toMatchObject({ server_id: outra });
+  expect(de19.body.resultados[0].status).toBe('repetida');
 });

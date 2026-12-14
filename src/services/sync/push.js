@@ -240,7 +240,7 @@ async function processarOp(ctx, op) {
     // reenvio lê como "repetida", igual a qualquer operação já gravada.)
     if (r.jaOnline) {
       const { jaOnline: _j, ...resultado } = r;
-      await registrar(db, ctx, op, hash, { ...resultado, status: 'aplicada' });
+      await registrar(db, ctx, op, hash, { ...resultado, status: resultado.status === 'repetida' ? 'aplicada' : resultado.status });
       return resultado;
     }
     // aplicada/pendente: sync_ops já foi gravada dentro da transação da venda.

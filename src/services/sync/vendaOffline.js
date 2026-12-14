@@ -455,7 +455,17 @@ async function aplicar(ctx, op, { registrar }) {
   await handleSale(req, res, { offline });
 
   if (res.statusCode === 201 && res.corpo && res.corpo.idempotent_replay && res.corpo.sale) {
-    return { status: 'repetida', server_id: res.corpo.sale.id, pendencias: [], jaOnline: true };
+    const sale = res.corpo.sale;
+    // A venda da chave veio da própria fila (reenvio com outro op_id): o
+    // caminho de sempre do sale_id repetido (confere o conteúdo e devolve
+    // as pendências guardadas).
+    if (sale.sync_device_id) return { conflito: true, sale_id: venda.sale_id };
+    // Veio da tentativa online. Pagamento diferente do que o aparelho
+    // registrou: avisa para conferir (a venda online é a que vale).
+    const divergente = conferirPagamento(venda.pagamentos, sale.total_amount);
+    return divergente
+      ? { status: 'pendente', server_id: sale.id, pendencias: [divergente], jaOnline: true }
+      : { status: 'repetida', server_id: sale.id, pendencias: [], jaOnline: true };
   }
   if (res.statusCode === 409 && res.corpo && res.corpo.code === 'IDEMPOTENCY_KEY_REUSED') {
     pendencias.push({ tipo: 'VENDA_ONLINE_PARECIDA', sale_id: res.corpo.sale_id || null, sale_number: res.corpo.sale_number ?? null });
