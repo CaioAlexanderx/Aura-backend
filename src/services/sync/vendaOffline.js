@@ -222,10 +222,11 @@ async function conferirProdutos(companyId, itens) {
   const pendencias = [];
   const pids = [...new Set(itens.map((i) => i.product_id))];
   const { rows } = await db.query(
-    `SELECT p.id FROM products p WHERE p.id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2', 'p.')}`,
+    `SELECT p.id, p.name FROM products p WHERE p.id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2', 'p.')}`,
     [pids, companyId]
   );
   const visiveis = new Set(rows.map((r) => String(r.id)));
+  const nomeNoServidor = new Map(rows.map((r) => [String(r.id), r.name]));
   const faltam = pids.filter((id) => !visiveis.has(id));
   if (faltam.length) {
     const { rows: existem } = await db.query(
@@ -260,6 +261,8 @@ async function conferirProdutos(companyId, itens) {
       if (!it.variant_id || it.apagado || dono.has(it.variant_id)) continue;
       pendencias.push({ tipo: 'VARIANTE_APAGADA', product_id: it.product_id, variant_id: it.variant_id, nome: it.nome, quantidade: it.quantidade });
       it.apagado = true;
+      // Sem o nome do aparelho, o item leva o nome do produto (não "Produto removido").
+      if (!it.nome) it.nome = nomeNoServidor.get(it.product_id) || null;
     }
   }
   return { pendencias };
