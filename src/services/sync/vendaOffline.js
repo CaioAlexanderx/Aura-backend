@@ -14,7 +14,9 @@
 //   - preço do momento: unit_price = preco_unit como veio. Nada é recalculado
 //     com o preço de hoje (PRECO_DIVERGENTE é do ap-12b);
 //   - sessão do caixa = a ligada ao sessao_local_id, nunca a aberta na chegada;
-//   - estoque sem piso e sem 409 (D5). Pendências gravadas são do ap-12b;
+//   - estoque sem piso e sem 409 (D5). Produto, variante, cliente ou
+//     funcionária apagados no servidor: a venda entra sem o vínculo, com
+//     pendência; valor pago diferente do total: pendência (nunca recusa);
 //   - nenhuma nota fiscal sai daqui (D3: a NFC-e da venda offline é o ap-38b).
 //
 // Fora deste card (a operação fica na fila do aparelho com `adiar`, nada se
@@ -110,8 +112,12 @@ function lerVenda(payload) {
     const promo = it.promocao && typeof it.promocao === 'object' ? it.promocao : null;
     const validaAte = promo && promo.valida_ate != null ? lerFeitoEm(promo.valida_ate) : null;
     if (promo && promo.valida_ate != null && !validaAte) return rejeitar('PAYLOAD_INVALIDO', 'promocao.valida_ate inválida.', { campo: `${campo}.promocao` });
+    if (it.nome != null && typeof it.nome !== 'string') return rejeitar('PAYLOAD_INVALIDO', 'nome deve ser texto.', { campo: `${campo}.nome` });
     itens.push({
       product_id: it.product_id.toLowerCase(),
+      // Nome como o aparelho mostrou: vira o nome do item se o produto foi
+      // apagado no servidor enquanto o aparelho estava offline.
+      nome: it.nome ? it.nome.slice(0, 200) : null,
       variant_id: it.variant_id ? it.variant_id.toLowerCase() : null,
       quantidade, preco_unit: precoUnit, preco_lista: precoLista,
       promocao: promo ? { id: promo.id || null, valida_ate: validaAte } : null,
@@ -175,8 +181,10 @@ function marcacoesDoAparelho(itens, feitoEm) {
 function corpoDaVenda(venda, { sellerId, saleDate }) {
   return {
     items: venda.itens.map((it) => ({
-      product_id: it.product_id, variant_id: it.variant_id,
+      product_id: it.apagado ? null : it.product_id,
+      variant_id: it.apagado ? null : it.variant_id,
       quantity: it.quantidade, unit_price: it.preco_unit,
+      ...(it.apagado ? { product_name_snapshot: it.nome || 'Produto removido' } : {}),
     })),
     payments: venda.pagamentos,
     payment_method: venda.pagamentos[0].method,
@@ -191,27 +199,94 @@ function corpoDaVenda(venda, { sellerId, saleDate }) {
 
 // ── leituras (fora da transação da venda, só conferência) ─────
 
-/** Produto de fora da empresa (ou do grupo) e variante de outro produto: rejeitada. */
+/**
+ * Confere os produtos da venda contra o servidor. D5: a venda offline nunca é
+ * recusada por algo que mudou no servidor enquanto o aparelho estava sem
+ * internet. Então:
+ *   - produto que existe em OUTRA empresa (fora do grupo): rejeitada, isso é
+ *     erro do aparelho ou tentativa de gravar em empresa alheia;
+ *   - produto que não existe mais (apagado no servidor): a venda entra, o item
+ *     fica sem vínculo e com o nome que o aparelho mostrou, sem baixa de
+ *     estoque, e com pendência PRODUTO_APAGADO;
+ *   - variante de outro produto: rejeitada; variante que não existe mais: o
+ *     item fica no produto, sem a variante, com pendência VARIANTE_APAGADA.
+ * Marca `apagado` / `variante_apagada` nos itens e devolve as pendências, ou
+ * { recusa }.
+ */
 async function conferirProdutos(companyId, itens) {
+  const pendencias = [];
   const pids = [...new Set(itens.map((i) => i.product_id))];
   const { rows } = await db.query(
     `SELECT p.id FROM products p WHERE p.id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2', 'p.')}`,
     [pids, companyId]
   );
   const visiveis = new Set(rows.map((r) => String(r.id)));
-  const fora = pids.find((id) => !visiveis.has(id));
-  if (fora) return rejeitar('PRODUTO_INVALIDO', 'Produto não encontrado nesta empresa.', { product_id: fora });
+  const faltam = pids.filter((id) => !visiveis.has(id));
+  if (faltam.length) {
+    const { rows: existem } = await db.query('SELECT id FROM products WHERE id = ANY($1::uuid[])', [faltam]);
+    if (existem.length) {
+      return { recusa: rejeitar('PRODUTO_INVALIDO', 'Produto não encontrado nesta empresa.', { product_id: String(existem[0].id) }) };
+    }
+    const apagados = new Set(faltam);
+    for (const it of itens) {
+      if (!apagados.has(it.product_id)) continue;
+      it.apagado = true;
+      pendencias.push({ tipo: 'PRODUTO_APAGADO', product_id: it.product_id, variant_id: it.variant_id, nome: it.nome, quantidade: it.quantidade });
+    }
+  }
 
-  const vids = [...new Set(itens.filter((i) => i.variant_id).map((i) => i.variant_id))];
+  const vids = [...new Set(itens.filter((i) => i.variant_id && !i.apagado).map((i) => i.variant_id))];
   if (vids.length) {
     const { rows: vs } = await db.query(
       'SELECT id, product_id FROM product_variants WHERE id = ANY($1::uuid[])', [vids]
     );
     const dono = new Map(vs.map((v) => [String(v.id), String(v.product_id)]));
-    const errada = itens.find((i) => i.variant_id && dono.get(i.variant_id) !== i.product_id);
-    if (errada) return rejeitar('VARIANTE_INVALIDA', 'Variante não pertence ao produto.', { product_id: errada.product_id, variant_id: errada.variant_id });
+    const errada = itens.find((i) => i.variant_id && !i.apagado && dono.has(i.variant_id) && dono.get(i.variant_id) !== i.product_id);
+    if (errada) return { recusa: rejeitar('VARIANTE_INVALIDA', 'Variante não pertence ao produto.', { product_id: errada.product_id, variant_id: errada.variant_id }) };
+    for (const it of itens) {
+      if (!it.variant_id || it.apagado || dono.has(it.variant_id)) continue;
+      pendencias.push({ tipo: 'VARIANTE_APAGADA', product_id: it.product_id, variant_id: it.variant_id, nome: it.nome, quantidade: it.quantidade });
+      it.variant_id = null;
+    }
   }
-  return null;
+  return { pendencias };
+}
+
+/**
+ * Cliente e funcionária apagados no servidor enquanto o aparelho estava
+ * offline: a venda entra sem o vínculo, com pendência (D5). Cliente ou
+ * funcionária que EXISTEM em outra empresa seguem para o handleSale, que
+ * recusa como hoje (404 / 400): isso não é coisa que mudou, é id errado.
+ */
+async function conferirPessoas(venda) {
+  const pendencias = [];
+  if (venda.customer_id) {
+    const { rows } = await db.query('SELECT 1 FROM customers WHERE id = $1', [venda.customer_id]);
+    if (!rows.length) {
+      pendencias.push({ tipo: 'CLIENTE_APAGADO', customer_id: venda.customer_id });
+      venda.customer_id = null;
+    }
+  }
+  if (venda.employee_id) {
+    const { rows } = await db.query('SELECT 1 FROM employees WHERE id = $1', [venda.employee_id]);
+    if (!rows.length) {
+      pendencias.push({ tipo: 'FUNCIONARIO_APAGADO', employee_id: venda.employee_id });
+      venda.employee_id = null;
+    }
+  }
+  return pendencias;
+}
+
+/**
+ * O que o aparelho diz que entrou no caixa contra o total que o servidor
+ * calculou. Diferença acima de 1 centavo: a venda entra igual (D5), com
+ * pendência PAGAMENTO_DIVERGENTE para alguém conferir caixa x Financeiro.
+ */
+function conferirPagamento(pagamentos, totalVenda) {
+  const pago = Math.round(pagamentos.reduce((s, p) => s + p.value, 0) * 100);
+  const total = Math.round(Number(totalVenda) * 100);
+  if (!Number.isFinite(total) || Math.abs(pago - total) <= 1) return null;
+  return { tipo: 'PAGAMENTO_DIVERGENTE', total: total / 100, pago: pago / 100, diferenca: (pago - total) / 100 };
 }
 
 /**
@@ -282,10 +357,12 @@ async function aplicar(ctx, op, { registrar }) {
   if (!lida.venda) return lida;
   const venda = lida.venda;
 
-  const recusa = await conferirProdutos(ctx.companyId, venda.itens);
-  if (recusa) return recusa;
+  const produtos = await conferirProdutos(ctx.companyId, venda.itens);
+  if (produtos.recusa) return produtos.recusa;
+  const pessoas = await conferirPessoas(venda);
 
-  const { criadoEm, pendencias } = horaDaVenda(feitoEm, { agora: ctx.agora, aparelhoCriadoEm: ctx.aparelho.criado_em });
+  const { criadoEm, pendencias: doRelogio } = horaDaVenda(feitoEm, { agora: ctx.agora, aparelhoCriadoEm: ctx.aparelho.criado_em });
+  const pendencias = [...doRelogio, ...produtos.pendencias, ...pessoas];
   const padrao = ctx.user && ctx.user.id ? ctx.user.id : null;
   const sellerId = await vendedorDaVenda([venda.seller_id, op.user_id], padrao);
   const sessaoId = await sessaoDoCaixa(ctx.companyId, op.sessao_local_id);
@@ -314,6 +391,8 @@ async function aplicar(ctx, op, { registrar }) {
           WHERE reference_id = $1 AND reference_type = 'sale'`,
         [sale.id, offline.criadoEm]
       );
+      const divergente = conferirPagamento(venda.pagamentos, sale.total_amount);
+      if (divergente) pendencias.push(divergente);
       await registrar(client, {
         status: pendencias.length ? 'pendente' : 'aplicada', server_id: sale.id, pendencias,
         feito_em: offline.feitoEm,
@@ -351,6 +430,6 @@ async function aplicar(ctx, op, { registrar }) {
 }
 
 module.exports = {
-  aplicar, lerVenda, lerFeitoEm, horaDaVenda, dataEmSaoPaulo, marcacoesDoAparelho,
+  aplicar, lerVenda, conferirPagamento, lerFeitoEm, horaDaVenda, dataEmSaoPaulo, marcacoesDoAparelho,
   corpoDaVenda, sessaoDoCaixa, METODOS,
 };

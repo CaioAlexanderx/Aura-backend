@@ -310,3 +310,47 @@ test('12. entrada torta não trava a fila: chave com NUL, emoji cortado, sessão
   expect(seguinte.status).toBe(200);
   expect(seguinte.body.resultados[0].status).toBe('aplicada');
 });
+
+test('13. D5: produto, variante, cliente e funcionária apagados no servidor; pago diferente do total', async () => {
+  const apagado = uuid();
+  const varApagada = uuid();
+  const o = op(16, venda({
+    itens: [
+      { product_id: apagado, variant_id: null, quantidade: 1, preco_unit: 10, nome: 'Boné azul' },
+      { product_id: produto, variant_id: varApagada, quantidade: 1, preco_unit: 20, nome: 'Camiseta P' },
+    ],
+    pagamentos: [{ method: 'dinheiro', value: 50 }],
+    customer_id: uuid(),
+    employee_id: uuid(),
+  }));
+  const { rows: [antes] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produto]);
+  const r = await enviar([o]);
+  expect(r.status).toBe(200);
+  const res = r.body.resultados[0];
+  expect(res).toMatchObject({ status: 'pendente', server_id: o.payload.sale_id });
+  expect(res.pendencias.map((p) => p.tipo).sort()).toEqual(
+    ['CLIENTE_APAGADO', 'FUNCIONARIO_APAGADO', 'PAGAMENTO_DIVERGENTE', 'PRODUTO_APAGADO', 'VARIANTE_APAGADA']);
+  expect(res.pendencias.find((p) => p.tipo === 'PAGAMENTO_DIVERGENTE')).toMatchObject({ total: 30, pago: 50, diferenca: 20 });
+  const { rows: itens } = await q(
+    'SELECT product_id, variant_id, product_name_snapshot FROM sale_items WHERE sale_id = $1 ORDER BY total_price', [o.payload.sale_id]);
+  expect(itens).toEqual([
+    { product_id: null, variant_id: null, product_name_snapshot: 'Boné azul' },
+    { product_id: produto, variant_id: null, product_name_snapshot: 'Camiseta' },
+  ]);
+  const { rows: [s] } = await q('SELECT customer_id, total_amount FROM sales WHERE id = $1', [o.payload.sale_id]);
+  expect(s.customer_id).toBeNull();
+  expect(Number(s.total_amount)).toBe(30);
+  // Baixa só no produto que existe.
+  const { rows: [depois] } = await q('SELECT stock_qty FROM products WHERE id = $1', [produto]);
+  expect(Number(depois.stock_qty)).toBe(Number(antes.stock_qty) - 1);
+  const { rows: [g] } = await q('SELECT status, jsonb_array_length(pendencias) AS n FROM sync_ops WHERE company_id = $1 AND op_id = $2', [empresa, o.op_id]);
+  expect(g).toEqual({ status: 'pendente', n: 5 });
+});
+
+test('14. produto de OUTRA empresa continua rejeitado; pago igual ao total não gera pendência', async () => {
+  const fora = op(17, venda({ itens: [{ product_id: produtoDeFora, quantidade: 1, preco_unit: 5 }], pagamentos: [{ method: 'pix', value: 5 }] }));
+  const certo = op(18, venda({ itens: [{ product_id: produto, quantidade: 1, preco_unit: 10 }], pagamentos: [{ method: 'pix', value: 10.004 }] }));
+  const r = await enviar([fora, certo]);
+  expect(r.body.resultados.map((x) => [x.status, x.erro && x.erro.code])).toEqual([
+    ['rejeitada', 'PRODUTO_INVALIDO'], ['aplicada', undefined]]);
+});

@@ -232,7 +232,7 @@ Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync
   "sale_id": "0193a6f0-...",
   "itens": [
     { "product_id": "...", "variant_id": null, "quantidade": 2,
-      "preco_unit": 19.90, "preco_lista": 24.90,
+      "preco_unit": 19.90, "preco_lista": 24.90, "nome": "Camiseta P",
       "promocao": { "id": "...", "valida_ate": "2026-12-05T23:59:59-03:00" } }
   ],
   "desconto_manual": { "discount_type": "fixed", "discount_value": 5 },
@@ -251,6 +251,8 @@ Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync
 - `sale_id` nasce no aparelho e vira o `sales.id`. É também a chave de idempotência.
 - **Preço fixado:** o servidor grava `preco_unit` como veio. Se o preço do cadastro mudou, grava assim mesmo e marca pendência `PRECO_DIVERGENTE`. A promoção vale se `feito_em` estava dentro de `valida_ate`.
 - **Estoque (D5):** baixa por delta sem piso. Saldo abaixo de zero depois da baixa: pendência `ESTOQUE_NEGATIVO`. Nunca 409.
+- **Apagado no servidor (D5):** produto, variante, cliente ou funcionária que não existem mais no servidor (apagados enquanto o aparelho estava offline) não recusam a venda. Ela entra sem o vínculo, com pendência `PRODUTO_APAGADO` (o item fica com o `nome` que o aparelho mandou, opcional, e sem baixa de estoque), `VARIANTE_APAGADA` (o item fica no produto, sem a variante), `CLIENTE_APAGADO` ou `FUNCIONARIO_APAGADO`. Id que existe em **outra** empresa continua `rejeitada` (`PRODUTO_INVALIDO`, `VARIANTE_INVALIDA`, cliente 404): isso é id errado, não mudança.
+- **Pagamento x total:** a soma de `pagamentos[].value` é comparada com o total que o servidor calculou. Diferença acima de 1 centavo: a venda entra igual, com pendência `PAGAMENTO_DIVERGENTE` (`total`, `pago`, `diferenca`), para conferir caixa x Financeiro.
 - **Crediário (D6, ap-12c):** exige cliente (`customer_id` ou `customer_local_id`). O limite é conferido no aparelho com o dado local; no servidor, estourar o limite vira pendência `LIMITE_CREDIARIO`, não recusa.
 - **Cupom (D6):** `coupon_code` presente → `rejeitada` com `CUPOM_OFFLINE`. O app nem mostra o campo offline (ap-32).
 - **NFC-e (D3):** a resposta não traz nota. Depois do COMMIT, o servidor enfileira a emissão (ap-38b) usando `sale_payments`. O cupom impresso offline traz o aviso da fase 1 (ap-38).
