@@ -129,7 +129,12 @@ function lerLimite(limite) {
  * desta posição? Então quem está nela perdeu algo: 410 CURSOR_EXPIRED e o
  * aparelho refaz o snapshot. Sem a migration 504, nada foi apagado ainda.
  */
+// Sem a migration 504 a conferência é pulada; o resultado fica guardado por
+// 1 minuto para não repetir o erro a cada pull (armadilha 1 do CLAUDE.md).
+let podaAusenteAte = 0;
+
 async function cursorExpirou(db, companyId, pos) {
+  if (Date.now() < podaAusenteAte) return false;
   try {
     const { rows } = await db.query(
       `SELECT ($2::xid8, $3::bigint) < (xid, seq) AS expirou
@@ -138,7 +143,7 @@ async function cursorExpirou(db, companyId, pos) {
     );
     return !!(rows[0] && rows[0].expirou);
   } catch (e) {
-    if (e && e.code === '42P01') return false;
+    if (e && e.code === '42P01') { podaAusenteAte = Date.now() + 60000; return false; }
     throw e;
   }
 }
@@ -166,9 +171,6 @@ async function lerMudancas(db, companyId, cursor, limite, { env = process.env } 
   if (!RE_UUID.test(String(companyId || ''))) throw new Error('companyId inválido');
   const pos = decodificarCursor(companyId, cursor, { env });
   const n = lerLimite(limite);
-  if (await cursorExpirou(db, companyId, pos)) {
-    throw new AppError('Faz tempo demais desde a última sincronização. Refaça a carga inicial.', 410, { code: 'CURSOR_EXPIRED' });
-  }
 
   let rows;
   try {
@@ -184,6 +186,14 @@ async function lerMudancas(db, companyId, cursor, limite, { env = process.env } 
     ));
   } catch (e) {
     throw erroMigration(e);
+  }
+
+  // A conferência da limpeza vem DEPOIS da leitura: o DELETE e a marca saem
+  // na mesma instrução, então qualquer linha que já faltava na leitura tem a
+  // marca visível aqui. Conferir antes deixaria um lote da limpeza passar
+  // entre as duas consultas sem 410 (e o cursor andaria por cima do buraco).
+  if (await cursorExpirou(db, companyId, pos)) {
+    throw new AppError('Faz tempo demais desde a última sincronização. Refaça a carga inicial.', 410, { code: 'CURSOR_EXPIRED' });
   }
 
   const tem_mais = rows.length > n;
@@ -223,6 +233,7 @@ async function cursorDoInstante(db, companyId, { env = process.env } = {}) {
 
 module.exports = {
   cursorExpirou,
+  _resetarCacheParaTeste: () => { podaAusenteAte = 0; },
   codificarCursor,
   decodificarCursor,
   lerMudancas,

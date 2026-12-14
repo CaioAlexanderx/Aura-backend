@@ -14,7 +14,9 @@
 // longo, até 200 lotes por noite (o resto fica para a noite seguinte).
 //
 // Padrão dos outros jobs: tick por minuto, marca em memória antes de rodar.
-// Trava consultiva no banco para dois processos não rodarem juntos.
+// Cada lote roda numa transação com trava consultiva de TRANSAÇÃO
+// (pg_try_advisory_xact_lock): funciona atrás do pooler em modo transaction
+// e nunca fica presa; dois processos não apagam ao mesmo tempo.
 // Kill switch: SYNC_CHANGES_LIMPEZA_ENABLED=false.
 // ============================================================
 'use strict';
@@ -26,7 +28,7 @@ const RETENCAO_PADRAO_DIAS = 30;
 const RETENCAO_MINIMA_DIAS = 8;
 const LOTE = 5000;
 const MAX_LOTES = 200;
-// Número fixo da trava consultiva deste job (pg_try_advisory_lock).
+// Número fixo da trava consultiva deste job (pg_try_advisory_xact_lock).
 const TRAVA = 496502504;
 
 function nowBRT() {
@@ -55,7 +57,7 @@ async function apagarLote(q, limite, tamanho = LOTE) {
         WHERE seq IN (
           SELECT seq FROM sync_changes
            WHERE criado_em < $1
-           ORDER BY seq
+           ORDER BY criado_em
            LIMIT $2)
        RETURNING company_id, xid, seq
      ), maiores AS (
@@ -83,25 +85,33 @@ async function apagarLote(q, limite, tamanho = LOTE) {
 async function limpar({ pool = db, agora = new Date(), env = process.env, tamanho = LOTE, maxLotes = MAX_LOTES } = {}) {
   const limite = new Date(agora.getTime() - retencaoDias(env) * 86400000);
   const client = await pool.connect();
-  let travou = false;
+  let apagadas = 0;
+  let lotes = 0;
   try {
-    const { rows } = await client.query('SELECT pg_try_advisory_lock($1) AS ok', [TRAVA]);
-    travou = rows[0].ok;
-    if (!travou) return null;
-    let apagadas = 0;
-    let lotes = 0;
     while (lotes < maxLotes) {
-      const n = await apagarLote(client, limite, tamanho);
+      await client.query('BEGIN');
+      let n;
+      try {
+        const { rows } = await client.query('SELECT pg_try_advisory_xact_lock($1) AS ok', [TRAVA]);
+        if (!rows[0].ok) {
+          await client.query('ROLLBACK');
+          return { apagadas, lotes, motivo: 'trava_ocupada' };
+        }
+        n = await apagarLote(client, limite, tamanho);
+        await client.query('COMMIT');
+      } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw e;
+      }
       lotes += 1;
       apagadas += n;
-      if (n < tamanho) break;
+      if (n < tamanho) return { apagadas, lotes };
     }
-    return { apagadas, lotes };
+    return { apagadas, lotes, motivo: 'teto_de_lotes' };
   } catch (e) {
-    if (schemaAusente(e)) return null;
+    if (schemaAusente(e)) return { apagadas, lotes, motivo: 'migration_504_pendente' };
     throw e;
   } finally {
-    if (travou) await client.query('SELECT pg_advisory_unlock($1)', [TRAVA]).catch(() => {});
     client.release();
   }
 }
@@ -115,11 +125,15 @@ async function tick() {
   const dia = brt.toISOString().slice(0, 10);
   if (_feitas.has(dia)) return null;
   _feitas.add(dia);
+  for (const d of _feitas) if (d < dia) _feitas.delete(d);
   try {
     const r = await limpar();
-    if (r) console.log(`[syncChangesLimpeza] ${r.apagadas} linhas apagadas em ${r.lotes} lote(s)`);
+    const extra = r.motivo ? ` (${r.motivo})` : '';
+    console.log(`[syncChangesLimpeza] ${r.apagadas} linhas apagadas em ${r.lotes} lote(s)${extra}`);
     return r;
   } catch (e) {
+    // Tenta de novo no próximo minuto da mesma hora.
+    _feitas.delete(dia);
     console.error('[syncChangesLimpeza] falhou:', e.message);
     return null;
   }

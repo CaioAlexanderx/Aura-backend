@@ -6,6 +6,7 @@
 //      cursor na marca ou depois → segue normal
 //   3. marca nunca anda para trás; lotes pequenos apagam tudo
 //   4. retenção: nunca menos de 8 dias
+//   5. limpeza entre a leitura e a conferência: ainda assim 410
 // Tudo numa transação revertida no afterAll.
 // ============================================================
 'use strict';
@@ -28,7 +29,18 @@ let client;
 const env = { JWT_SECRET: 'segredo-de-teste', SYNC_CHANGES_RETENCAO_DIAS: '30' };
 const empresa = uuid();
 const outra = uuid();
-const shim = () => ({ connect: async () => ({ query: (s, p) => client.query(s, p), release: () => {} }) });
+let sp = 0;
+// BEGIN/COMMIT/ROLLBACK do job viram SAVEPOINT dentro da transação do teste.
+const shim = () => ({ connect: async () => ({
+  query: (sql, p) => {
+    const t = typeof sql === 'string' ? sql.trim().toUpperCase() : '';
+    if (t === 'BEGIN') { sp += 1; return client.query(`SAVEPOINT lote_${sp}`); }
+    if (t === 'COMMIT') return client.query(`RELEASE SAVEPOINT lote_${sp}`);
+    if (t === 'ROLLBACK') return client.query(`ROLLBACK TO SAVEPOINT lote_${sp}`);
+    return client.query(sql, p);
+  },
+  release: () => {},
+}) });
 
 async function gravar(companyId, diasAtras) {
   const { rows: [r] } = await client.query(
@@ -97,4 +109,19 @@ test('4. retenção: padrão 30, mínimo 8', () => {
   expect(limpeza.retencaoDias({ SYNC_CHANGES_RETENCAO_DIAS: '3' })).toBe(8);
   expect(limpeza.retencaoDias({ SYNC_CHANGES_RETENCAO_DIAS: '90' })).toBe(90);
   expect(limpeza.retencaoDias({ SYNC_CHANGES_RETENCAO_DIAS: 'x' })).toBe(30);
+});
+
+test('5. limpeza no meio do pull (depois da leitura): ainda assim 410', async () => {
+  const outraVez = uuid();
+  const v = await gravar(outraVez, 40);
+  await gravar(outraVez, 1);
+  const cursor = codificarCursor(outraVez, { xid: '1', seq: String(BigInt(v.seq) - 1n) }, { env });
+  let limpou = false;
+  const db = { query: async (sql, p) => {
+    const r = await client.query(sql, p);
+    if (!limpou && /FROM sync_changes(?!_poda)/.test(sql)) { limpou = true; await limpeza.limpar({ pool: shim(), env }); }
+    return r;
+  } };
+  await expect(lerMudancas(db, outraVez, cursor, 10, { env })).rejects.toMatchObject({ statusCode: 410 });
+  expect(limpou).toBe(true);
 });

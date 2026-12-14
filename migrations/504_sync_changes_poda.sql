@@ -20,5 +20,5 @@ CREATE TABLE IF NOT EXISTS sync_changes_poda (
   podado_em   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Só o backend lê e grava (mesmo tratamento da sync_changes).
+-- Só o backend lê e grava (o papel do backend ignora RLS); fora da API pública.
 ALTER TABLE sync_changes_poda ENABLE ROW LEVEL SECURITY;

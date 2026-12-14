@@ -374,7 +374,8 @@ apaga da `sync_changes` as linhas com mais de `SYNC_CHANGES_RETENCAO_DIAS` (padr
 de 8, acima dos 7 dias offline da licença) e grava por empresa, em `sync_changes_poda` (migration
 504), a maior posição `(xid, seq)` apagada. Cursor antes dessa posição (inclusive "sem cursor")
 → **410** `{ "code": "CURSOR_EXPIRED" }`: o aparelho, ou o leitor do Marketplaces, refaz o
-snapshot.
+snapshot. Ao restaurar o banco a partir de dump lógico (o xid recomeça), apagar `sync_changes` e
+`sync_changes_poda` junto: uma marca com xid antigo daria 410 para todo cursor novo.
 
 **O snapshot (ap-09)** pega o cursor inicial com `cursorDoInstante` na **mesma** transação
 REPEATABLE READ em que lê as tabelas: posição `(horizonte, 0)`. Tudo com `xid < horizonte` já está

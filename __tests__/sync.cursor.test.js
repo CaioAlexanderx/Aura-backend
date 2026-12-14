@@ -144,15 +144,18 @@ describe('3. lerMudancas', () => {
     expect(leituras(db).map((c) => c[1][3])).toEqual([501, 501, 1001, 2]);
   });
 
-  test('cursor antes do que a limpeza apagou: 410 CURSOR_EXPIRED, sem ler a lista', async () => {
+  test('cursor antes do que a limpeza apagou: 410 CURSOR_EXPIRED (conferido depois da leitura)', async () => {
+    cur._resetarCacheParaTeste();
     const db = { query: jest.fn().mockResolvedValue({ rows: [{ expirou: true }] }) };
     await expect(cur.lerMudancas(db, EMPRESA, null, 10)).rejects.toMatchObject({
       statusCode: 410, details: { code: 'CURSOR_EXPIRED' },
     });
-    expect(leituras(db)).toHaveLength(0);
+    const ordem = db.query.mock.calls.map(([sql]) => (/sync_changes_poda/.test(sql) ? 'poda' : 'lista'));
+    expect(ordem).toEqual(['lista', 'poda']);
   });
 
   test('sem a migration 504: não confere a limpeza e segue', async () => {
+    cur._resetarCacheParaTeste();
     const db = { query: jest.fn((sql) => (/sync_changes_poda/.test(sql)
       ? Promise.reject(Object.assign(new Error('x'), { code: '42P01' }))
       : Promise.resolve({ rows: [] }))) };
