@@ -64,6 +64,9 @@ router.use('/sync/estado', require('./syncEstado'));
 // 12/12/2026 (ap-12a, migration 500): subida do modo offline (POST /sync/push).
 // Neste card só venda.criar é aplicada; o freio de versão/sync desligada é o ap-14.
 router.use('/sync/push', require('./syncPush'));
+// 14/12/2026 (ap-09): descida do modo offline: GET /sync/snapshot (carga
+// inicial por entidade) e GET /sync/pull (novidades pelo cursor seguro).
+router.use('/sync', require('./syncDescida'));
 // 13/10/2026 — Placar do dia no WhatsApp do dono (migration 377): GET/PUT da
 // preferencia. Gate de dono/admin dentro do router.
 router.use('/placar-do-dia', require('./placarDoDia'));

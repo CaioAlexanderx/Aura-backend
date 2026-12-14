@@ -313,8 +313,28 @@ seja cliente. O app mostra essas funções desligadas enquanto offline (ap-03 e 
 
 ### GET /sync/snapshot (ap-09)
 
-Primeira carga e recarga depois de cursor inválido. Paginado por entidade:
-`?entidade=produtos&pagina=<token>`. Devolve também o `cursor` a usar no primeiro pull.
+Primeira carga e recarga depois de cursor inválido (400 `CURSOR_INVALIDO` ou 410
+`CURSOR_EXPIRED`). Paginado por entidade e por id:
+`GET /companies/:id/sync/snapshot?entidade=produtos&pagina=<token>&limite=500` (limite 1 a 1000),
+com `X-Aura-Device` e `X-Aura-App`.
+
+Entidades: `produtos`, `variantes`, `categorias`, `clientes`, `vendedores`. Só desce o que está
+ativo e visível para a empresa (produto: `productVisibilityWhere`, inclui o compartilhado do grupo;
+cliente: da empresa, ativo e não juntado a outro; vendedor = `employees` ativo).
+
+```json
+{ "entidade": "produtos",
+  "itens": [ { "id": "...", "dados": { "name": "Camiseta", "price": 50, "barcode": "789...", "stock_qty": 3, "...": "..." }, "atualizado_em": "..." } ],
+  "proxima_pagina": "<token ou null>",
+  "cursor": "<opaco, só na 1ª página>" }
+```
+
+- **O cursor do primeiro pull é o da primeira página da primeira entidade.** Ele é lido antes
+  da página; tudo que mudar depois vem no pull (um upsert repetido é inofensivo).
+- Produto e variante já descem com o saldo (`stock_qty`, e `stock_fraction` no produto): não há
+  entidade de saldo separada na carga.
+- Página torta → 400 `PAGINA_INVALIDA` (recomeçar a entidade). Entidade desconhecida → 400
+  `ENTIDADE_INVALIDA`.
 
 ### GET /sync/pull?cursor=<opaco>&limite=500 (ap-08b, ap-09)
 
@@ -336,6 +356,14 @@ Primeira carga e recarga depois de cursor inválido. Paginado por entidade:
 - `remover` vale também para arquivado (`is_active = false`) e para o que saiu da visibilidade do grupo (`productVisibilityWhere`).
 - **Cursor seguro** (ap-08b): o servidor só entrega até a menor transação ainda aberta (`pg_snapshot_xmin`). Uma transação atrasada nunca é pulada. Regra exata abaixo.
 - `410 CURSOR_EXPIRED`: o aparelho refaz o snapshot.
+- **O servidor não confia na ação da lista** (ap-09): para cada item que apareceu, lê o estado
+  atual. Existe, ativo e visível → `upsert` com `dados` (os mesmos campos da carga, produto e
+  variante com o saldo); senão → `remover`. Várias linhas do mesmo item no lote viram uma.
+  `saldo` traz só `stock_qty` (e `stock_fraction` no produto) de item que ainda desce.
+- `licenca` (renovada) vem quando `tem_mais` é `false`; nas páginas do meio vem `null`.
+- **Limite conhecido:** produto compartilhado do grupo que é de OUTRA empresa entra na carga, mas
+  a mudança dele não desce no pull desta (a lista é por `company_id` da linha). O piloto é com loja
+  única; o pull do grupo fica para card próprio.
 - **Saldo no aparelho** = saldo do servidor + operações locais ainda não confirmadas. O aparelho reaplica a fila sobre o valor que desceu.
 
 #### Cursor seguro: a regra (ap-08b)
