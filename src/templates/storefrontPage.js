@@ -36,7 +36,7 @@ const quadroDaLoja = require('./storefront/parts/quadro');
 // p-183: o personalizado no checkout (so com tem_personalizavel).
 const pedidoPzDaLoja = require('./storefront/parts/pedido_personalizado');
 // tq-61: o numero do wa.me com o 55 — uma regra so (services/whatsappDaLoja.js).
-const { numeroDoWhatsapp } = require('../services/whatsappDaLoja');
+const { numeroDoWhatsapp, linkDoWhatsapp } = require('../services/whatsappDaLoja');
 
 // Lido a cada pagina, e nao uma vez no load do modulo: trocar a variavel
 // no ambiente passa a valer no proximo boot sem depender da ordem em que
@@ -75,6 +75,15 @@ function buildStorefrontPage(data, slug) {
     ? rotSec * 1000
     : 7000;
 
+  // "#vista=lote" é o destino de banner da antiga vitrine de Personalizados.
+  // A loja comum não tem a tela de lote: o botão abre o WhatsApp da loja,
+  // como o link /orcamento na loja única (D12). Sem número, sem botão.
+  const conversa = linkDoWhatsapp(data.contact?.whatsapp);
+  const linkDoLote = conversa
+    ? `${conversa}?text=${encodeURIComponent('Olá! Quero um orçamento para várias peças.')}`
+    : '';
+  const destinoDoBanner = (url) => (url === '#vista=lote' ? linkDoLote : url);
+
   // banners e service_cards — escape de XSS reforçado
   const banners = (site.banners || []).map((b) => ({
     kicker: escHtml(b.kicker || ''),
@@ -84,7 +93,7 @@ function buildStorefrontPage(data, slug) {
     // Validado (http/https apenas) no parseBanners. O re-map copia campo
     // a campo — sem esta linha o destino do CTA morreria aqui, como ja
     // aconteceu com catalog_total.
-    cta_url: b.cta_url ? escHtml(b.cta_url) : '',
+    cta_url: b.cta_url ? escHtml(destinoDoBanner(b.cta_url)) : '',
     tone: b.tone || 'split',
     tint: b.tint || 'brand',
     image_url: b.image_url ? escHtml(b.image_url) : null,

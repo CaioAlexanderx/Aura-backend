@@ -184,11 +184,11 @@ test('a excecao so muda a resposta dos personalizaveis com configurador', async 
 
 test('tem_personalizavel: so com personalizavel ativo e visivel; na mesma consulta da contagem', async () => {
   const { contarProdutosDaLoja } = require('../src/services/storefrontBuilder');
-  // A contagem nunca olhou NA_VITRINE (o oculto conta, como antes); o
-  // tem_personalizavel olha.
-  expect(await contarProdutosDaLoja(mista, false)).toEqual({ total: 6, temPersonalizavel: true });
+  // O oculto não conta: o "Ver todas as peças N" tem de bater com a grade
+  // (14/12/2026).
+  expect(await contarProdutosDaLoja(mista, false)).toEqual({ total: 5, temPersonalizavel: true });
   expect(await contarProdutosDaLoja(comum, false)).toEqual({ total: 1, temPersonalizavel: false });
-  expect(await contarProdutosDaLoja(soOculto, false)).toEqual({ total: 2, temPersonalizavel: false });
+  expect(await contarProdutosDaLoja(soOculto, false)).toEqual({ total: 1, temPersonalizavel: false });
   // Loja que exige foto: o personalizavel sem foto nao liga nada.
   expect(await contarProdutosDaLoja(mista, true)).toEqual({ total: 0, temPersonalizavel: false });
 });
