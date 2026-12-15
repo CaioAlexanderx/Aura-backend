@@ -21,6 +21,7 @@ const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const db = require('../config/database');
 const { problemaDoPin, gerarHash } = require('../services/sync/pinOperador');
+const { _esquecerTabelaDePin } = require('../services/sync/descida');
 
 const RE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ehDono = (req) => ['owner', 'admin'].includes(req.companyRole);
@@ -102,6 +103,9 @@ router.put('/:employeeId', asyncHandler(async (req, res) => {
     if (semTabela(e)) throw migrationPendente();
     throw e;
   }
+  // A tabela existe: a descida volta a mandar o PIN já (sem esperar a
+  // folga de 10 min de quando a migration 505 ainda não estava aplicada).
+  _esquecerTabelaDePin();
   res.json({ employee_id: vendedora.id, tem_pin: true });
 }));
 
