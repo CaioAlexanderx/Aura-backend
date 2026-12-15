@@ -109,7 +109,7 @@ async function calculateFGTS(companyId, month) {
 
 async function _calcFGTS(companyId, y, m) {
   const FGTS_RATE = 0.08;
-  // Freelancer nao tem FGTS (migration 505).
+  // Freelancer nao tem FGTS (migration 506).
   const { rows } = await consultaSoClt(f =>
     `SELECT id, name, role_title, salary FROM employees WHERE company_id=$1 AND status='active'${f} ORDER BY name`,
     [companyId]

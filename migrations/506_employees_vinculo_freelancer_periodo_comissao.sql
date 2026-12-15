@@ -1,5 +1,5 @@
 -- ============================================================
--- 505 — Equipe: tipo de vínculo (CLT x freelancer) + período de comissão
+-- 506 — Equipe: tipo de vínculo (CLT x freelancer) + período de comissão
 --
 -- Pedido do Caio (dez/2026, tela Folha):
 --   1. Cadastro de funcionários passa a aceitar FREELANCER (sem vínculo,

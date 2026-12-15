@@ -1,5 +1,5 @@
 // ============================================================
-// AURA. — Vínculo do funcionário (CLT x freelancer) — migration 505
+// AURA. — Vínculo do funcionário (CLT x freelancer) — migration 506
 //
 // Sonda única, com cache de módulo (armadilha #1 do CLAUDE.md: o backend
 // sobe antes da migration). "Presente" fica em cache para sempre; "ausente"
@@ -50,7 +50,7 @@ async function filtroSoClt(alias = '') {
 /**
  * Roda uma consulta "só CLT" sem sonda prévia (uma ida ao banco no caminho
  * normal): tenta com o filtro de vínculo e, se a coluna ainda não existe
- * (42703, migration 505 pendente), repete sem ele. A ausência fica em cache
+ * (42703, migration 506 pendente), repete sem ele. A ausência fica em cache
  * por 60 s para não pagar o erro em toda requisição.
  *   montar(filtro) -> SQL, onde filtro é '' ou " AND COALESCE(<alias>employment_type,'clt') = 'clt'"
  */

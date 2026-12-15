@@ -14,7 +14,7 @@ const db = require('../config/database');
 const { consultaSoClt } = require('../utils/vinculoDoFuncionario');
 
 async function getCompanyProfile(companyId) {
-  // has_employee liga FGTS/eSocial/DCTFWeb: freelancer nao conta (migration 505).
+  // has_employee liga FGTS/eSocial/DCTFWeb: freelancer nao conta (migration 506).
   const { rows } = await consultaSoClt(soClt =>
     `SELECT
        c.id, c.legal_name AS name, c.tax_regime, c.cnae_code, c.annual_revenue,

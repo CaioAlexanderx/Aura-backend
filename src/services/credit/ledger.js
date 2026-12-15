@@ -45,7 +45,7 @@ const BACKDATE_TS = (p) =>
 // transacao do pagamento/venda, entao um 42703 por coluna ausente abortaria a
 // venda inteira. Sondamos uma vez, fora da transacao, e cacheamos.
 let _refColsCache = null;
-// 14/12/2026: sale_payments.is_charge (migration 505) marca o pagamento de
+// 14/12/2026: sale_payments.is_charge (migration 506) marca o pagamento de
 // multa/juros, que fica fora da comissão. Sem a coluna, grava como antes.
 let _chargeColCache = null;
 let _chargeColCheckedAt = 0;

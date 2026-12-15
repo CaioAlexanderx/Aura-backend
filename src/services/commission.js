@@ -145,7 +145,7 @@ async function hasExchangeEmployeeCol() {
 
 // 14/12/2026 (decisão do Caio): multa e juros do crediário não entram na
 // comissão. O ledger marca esse dinheiro com sale_payments.is_charge
-// (migration 505); sem a coluna, nada é filtrado (não há o que filtrar).
+// (migration 506); sem a coluna, nada é filtrado (não há o que filtrar).
 let _chargeColOk = null;
 let _chargeCheckedAt = 0;
 async function hasChargeCol() {

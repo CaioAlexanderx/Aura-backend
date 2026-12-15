@@ -33,7 +33,7 @@ const {
   temColunasDeVinculo, EMPLOYMENT_TYPES, FREELANCER_PAY_UNITS, COMMISSION_PERIODS,
 } = require('../utils/vinculoDoFuncionario');
 
-// 14/12/2026 -- VINCULO (migration 505): employment_type 'clt' | 'freelancer'.
+// 14/12/2026 -- VINCULO (migration 506): employment_type 'clt' | 'freelancer'.
 // Freelancer: sem vinculo, salario fixo opcional, recebe por comissao/diaria/
 // servico/hora. Nao entra em INSS/IRRF/FGTS, holerite CLT nem eSocial.
 // Quem nao manda o campo continua CLT (default do banco) -- nada muda pra
@@ -294,7 +294,7 @@ router.post('/', async (req, res) => {
             status || 'active',          // $12
             old.id,                      // $13
             cid,                         // $14
-            ...extraVals,                // $15.. (vinculo, migration 505)
+            ...extraVals,                // $15.. (vinculo, migration 506)
           ]
         );
         return res.status(200).json({ ...reactivated[0], reactivated: true, previous_name: old.name });
@@ -324,7 +324,7 @@ router.post('/', async (req, res) => {
         email || null,              // $12
         parseInt(work_hours) || 220,// $13
         status || 'active',         // $14
-        ...extraVals,               // $15.. (vinculo, migration 505)
+        ...extraVals,               // $15.. (vinculo, migration 506)
       ]
     );
     res.status(201).json(rows[0]);
@@ -383,7 +383,7 @@ router.patch('/:eid', async (req, res) => {
   addField('commission_enabled', 'commission_enabled');
   addField('commission_rate', 'commission_rate', v => parseFloat(v));
 
-  // Vinculo (migration 505). Sem a migration, os campos sao ignorados.
+  // Vinculo (migration 506). Sem a migration, os campos sao ignorados.
   const vinc = camposDeVinculo(req.body, { criando: false });
   if (vinc.error) return res.status(400).json({ error: vinc.error });
   const pediuVinculo = Object.keys(vinc.campos).length > 0;
