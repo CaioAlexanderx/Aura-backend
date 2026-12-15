@@ -4,13 +4,25 @@ const express = require('express');
 const router = express.Router({ mergeParams: true });
 const pool = require('../config/database');
 const { requireAuth, requireRole } = require('../middleware/auth');
-const { calculateEmployeeCommission, getCommissionSummary } = require('../services/commission');
+const { calculateEmployeeCommission, getCommissionSummary, resolveCommissionRange } = require('../services/commission');
+const { temColunasDeVinculo, COMMISSION_PERIODS } = require('../utils/vinculoDoFuncionario');
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// 14/12/2026: o período da comissão aceita qualquer intervalo.
+//   ?from=AAAA-MM-DD&to=AAAA-MM-DD   (datas de São Paulo, inclusivas)
+//   ?month=AAAA-MM                   (compatível com a tela antiga)
+//   nada                             (mês corrente em SP)
+function periodoDaQuery(q) {
+  return resolveCommissionRange({ month: q.month, from: q.from, to: q.to });
+}
 
 // ── Helpers ────────────────────────────────────────────────
 
+// Mês corrente em São Paulo (antes: fuso do servidor, UTC — virava o mês
+// às 21h do último dia).
 function currentMonth() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 7);
 }
 
 function parseMonth(str) {
@@ -27,10 +39,13 @@ function parseMonth(str) {
 // Habilita/desabilita comissão e define o percentual
 router.patch('/:eid/commission', requireAuth, requireRole('client', 'analyst', 'admin'), async (req, res) => {
   const { id: company_id, eid: employee_id } = req.params;
-  const { commission_enabled, commission_rate } = req.body;
+  const { commission_enabled, commission_rate, commission_period } = req.body;
 
-  if (commission_enabled === undefined && commission_rate === undefined) {
-    return res.status(400).json({ error: 'Informe commission_enabled e/ou commission_rate' });
+  if (commission_enabled === undefined && commission_rate === undefined && commission_period === undefined) {
+    return res.status(400).json({ error: 'Informe commission_enabled, commission_rate e/ou commission_period' });
+  }
+  if (commission_period !== undefined && !COMMISSION_PERIODS.includes(commission_period)) {
+    return res.status(400).json({ error: `commission_period deve ser: ${COMMISSION_PERIODS.join(', ')}` });
   }
 
   if (commission_rate !== undefined) {
@@ -53,13 +68,21 @@ router.patch('/:eid/commission', requireAuth, requireRole('client', 'analyst', '
       fields.push(`commission_rate = $${idx++}`);
       values.push(parseFloat(commission_rate));
     }
+    const vinculoOk = commission_period !== undefined && await temColunasDeVinculo();
+    if (vinculoOk) {
+      fields.push(`commission_period = $${idx++}`);
+      values.push(commission_period);
+    } else if (commission_period !== undefined && fields.length === 0) {
+      // Migration 505 ainda não aplicada: nada para gravar.
+      return res.status(409).json({ error: 'Período de comissão ainda não disponível. Tente novamente em instantes.', code: 'MIGRATION_PENDENTE' });
+    }
     fields.push(`updated_at = NOW()`);
     values.push(company_id, employee_id);
 
     const result = await pool.query(
       `UPDATE employees SET ${fields.join(', ')}
        WHERE company_id = $${idx++} AND id = $${idx++} AND is_active = true
-       RETURNING id, name, commission_enabled, commission_rate`,
+       RETURNING id, name, commission_enabled, commission_rate${vinculoOk ? ', commission_period' : ''}`,
       values
     );
 
@@ -74,14 +97,16 @@ router.patch('/:eid/commission', requireAuth, requireRole('client', 'analyst', '
   }
 });
 
-// GET /companies/:id/employees/:eid/commission?month=YYYY-MM
-// Comissão de um funcionário em um mês
+// GET /companies/:id/employees/:eid/commission?from=&to= (ou ?month=YYYY-MM)
+// Comissão de um funcionário no período
 router.get('/:eid/commission', requireAuth, async (req, res) => {
   const { id: company_id, eid: employee_id } = req.params;
-  const month = parseMonth(req.query.month) || currentMonth();
+  if (!UUID_RE.test(employee_id)) return res.status(404).json({ error: 'Funcionário não encontrado' });
+  const range = periodoDaQuery(req.query);
+  if (range.error) return res.status(400).json({ error: range.error });
 
   try {
-    const data = await calculateEmployeeCommission(company_id, employee_id, month);
+    const data = await calculateEmployeeCommission(company_id, employee_id, range);
     if (!data) return res.status(404).json({ error: 'Funcionário não encontrado' });
     res.json(data);
   } catch (err) {
@@ -90,21 +115,29 @@ router.get('/:eid/commission', requireAuth, async (req, res) => {
   }
 });
 
-// GET /companies/:id/employees/commission/summary?month=YYYY-MM
-// Resumo de todos os funcionários no mês
+// GET /companies/:id/employees/commission/summary?from=&to= (ou ?month=YYYY-MM)
+// Resumo de todos os funcionários no período
 router.get('/commission/summary', requireAuth, async (req, res) => {
   const { id: company_id } = req.params;
-  const month = parseMonth(req.query.month) || currentMonth();
+  const range = periodoDaQuery(req.query);
+  if (range.error) return res.status(400).json({ error: range.error });
 
   try {
-    const data = await getCommissionSummary(company_id, month);
+    const data = await getCommissionSummary(company_id, range);
     const total_commission = data.reduce((sum, e) => sum + e.commission_amount, 0);
+    const total_base = data.reduce((sum, e) => sum + e.commission_base, 0);
+    const credito_recebido = data.reduce((sum, e) => sum + e.breakdown.crediario_recebido, 0);
+    const credito_vendido = data.reduce((sum, e) => sum + e.breakdown.crediario_vendido, 0);
 
     res.json({
-      reference_month: month,
+      reference_month: range.reference_month,
+      period: { from: range.from, to: range.to },
       employees: data,
       totals: {
         commission_total: Math.round(total_commission * 100) / 100,
+        commission_base_total: Math.round(total_base * 100) / 100,
+        crediario_vendido_total: Math.round(credito_vendido * 100) / 100,
+        crediario_recebido_total: Math.round(credito_recebido * 100) / 100,
         employees_with_commission: data.filter(e => e.commission_enabled).length,
         employees_total: data.length,
       },
@@ -150,7 +183,9 @@ router.get('/:eid/goals', requireAuth, async (req, res) => {
     const salesResult = await pool.query(
       `SELECT COALESCE(SUM(total_amount), 0) AS total
        FROM sales
-       WHERE company_id = $1 AND employee_id = $2 AND created_at >= $3 AND created_at < $4`,
+       WHERE company_id = $1 AND employee_id = $2 AND created_at >= $3 AND created_at < $4
+         AND COALESCE(status, 'completed') <> 'cancelled'
+         AND COALESCE(type, 'sale') = 'sale'`,
       [company_id, employee_id, startDate, endDate]
     );
     const achieved = parseFloat(salesResult.rows[0].total);
@@ -265,6 +300,8 @@ router.get('/goals/summary', requireAuth, async (req, res) => {
         AND s.employee_id = e.id
         AND s.created_at >= $2
         AND s.created_at <  $3
+        AND COALESCE(s.status, 'completed') <> 'cancelled'
+        AND COALESCE(s.type, 'sale') = 'sale'
        WHERE e.company_id = $1 AND e.is_active = true
        GROUP BY e.id, e.name, g.goal_amount
        ORDER BY achieved DESC`,

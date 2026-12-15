@@ -29,6 +29,58 @@
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const { getOwnerScopedCompanyIds } = require('../utils/ownerScope');
+const {
+  temColunasDeVinculo, EMPLOYMENT_TYPES, FREELANCER_PAY_UNITS, COMMISSION_PERIODS,
+} = require('../utils/vinculoDoFuncionario');
+
+// 14/12/2026 -- VINCULO (migration 506): employment_type 'clt' | 'freelancer'.
+// Freelancer: sem vinculo, salario fixo opcional, recebe por comissao/diaria/
+// servico/hora. Nao entra em INSS/IRRF/FGTS, holerite CLT nem eSocial.
+// Quem nao manda o campo continua CLT (default do banco) -- nada muda pra
+// quem ja estava cadastrado. Sem a migration aplicada os campos novos sao
+// ignorados (armadilha #1).
+//
+// Valida os campos de vinculo do body. Retorna { error } ou { campos } com
+// so o que veio (chaves = colunas).
+function camposDeVinculo(body, { criando } = {}) {
+  const out = {};
+  if (body.employment_type !== undefined) {
+    if (!EMPLOYMENT_TYPES.includes(body.employment_type)) {
+      return { error: `employment_type deve ser: ${EMPLOYMENT_TYPES.join(', ')}` };
+    }
+    out.employment_type = body.employment_type;
+  } else if (criando) {
+    out.employment_type = 'clt';
+  }
+  if (body.freelancer_pay_unit !== undefined) {
+    const v = body.freelancer_pay_unit === '' ? null : body.freelancer_pay_unit;
+    if (v !== null && !FREELANCER_PAY_UNITS.includes(v)) {
+      return { error: `freelancer_pay_unit deve ser: ${FREELANCER_PAY_UNITS.join(', ')}` };
+    }
+    out.freelancer_pay_unit = v;
+  }
+  if (body.freelancer_rate !== undefined) {
+    if (body.freelancer_rate === null || body.freelancer_rate === '') {
+      out.freelancer_rate = null;
+    } else {
+      const n = parseFloat(String(body.freelancer_rate).replace(',', '.'));
+      if (isNaN(n) || n < 0) return { error: 'freelancer_rate deve ser um valor maior ou igual a zero' };
+      out.freelancer_rate = Math.round(n * 100) / 100;
+    }
+  }
+  if (body.commission_period !== undefined) {
+    if (!COMMISSION_PERIODS.includes(body.commission_period)) {
+      return { error: `commission_period deve ser: ${COMMISSION_PERIODS.join(', ')}` };
+    }
+    out.commission_period = body.commission_period;
+  }
+  // Virou CLT: os campos de freelancer deixam de valer.
+  if (out.employment_type === 'clt' && !criando) {
+    if (out.freelancer_pay_unit === undefined) out.freelancer_pay_unit = null;
+    if (out.freelancer_rate === undefined) out.freelancer_rate = null;
+  }
+  return { campos: out };
+}
 
 function getPlanLimit(plan) {
   switch ((plan || '').toLowerCase()) {
@@ -88,11 +140,13 @@ router.get('/', async (req, res) => {
     const where = includeInactive
       ? 'WHERE company_id = $1'
       : 'WHERE company_id = $1 AND is_active = true';
+    const vinculo = await temColunasDeVinculo();
     const { rows } = await db.query(
       `SELECT id, name, role, role_title, salary, base_salary, admission_date,
               cpf, pis, pis_pasep, status, phone, email, work_hours,
               commission_enabled, commission_rate, user_id, is_active,
               total_sales, total_revenue, created_at, updated_at
+              ${vinculo ? ', employment_type, freelancer_pay_unit, freelancer_rate, commission_period' : ''}
        FROM employees ${where}
        ORDER BY name ASC`,
       [cid]
@@ -117,6 +171,10 @@ router.get('/', async (req, res) => {
       user_id: r.user_id,
       is_active: r.is_active !== false,
       created_at: r.created_at,
+      employment_type: r.employment_type || 'clt',
+      freelancer_pay_unit: r.freelancer_pay_unit || null,
+      freelancer_rate: r.freelancer_rate != null ? parseFloat(r.freelancer_rate) : null,
+      commission_period: r.commission_period || 'mensal',
     }));
     res.json({ total: employees.length, employees, plan_limit: planLimit });
   } catch (err) {
@@ -143,6 +201,13 @@ router.post('/', async (req, res) => {
   const { name, role, salary, admission_date, cpf, pis, phone, email, work_hours, status } = req.body;
 
   if (!name || !String(name).trim()) return res.status(400).json({ error: 'Nome e obrigatorio' });
+
+  const vinc = camposDeVinculo(req.body, { criando: true });
+  if (vinc.error) return res.status(400).json({ error: vinc.error });
+  const vinculoOk = await temColunasDeVinculo();
+  const extras = vinculoOk ? vinc.campos : {};
+  const extraCols = Object.keys(extras);
+  const extraVals = extraCols.map(k => extras[k]);
 
   // Plan limit: conta ativos do owner inteiro.
   try {
@@ -211,6 +276,7 @@ router.post('/', async (req, res) => {
              status         = $12,
              is_active      = true,
              updated_at     = NOW()
+             ${extraCols.map((c, i) => `, ${c} = $${15 + i}`).join('')}
            WHERE id = $13 AND company_id = $14
            RETURNING *`,
           [
@@ -228,6 +294,7 @@ router.post('/', async (req, res) => {
             status || 'active',          // $12
             old.id,                      // $13
             cid,                         // $14
+            ...extraVals,                // $15.. (vinculo, migration 506)
           ]
         );
         return res.status(200).json({ ...reactivated[0], reactivated: true, previous_name: old.name });
@@ -237,8 +304,10 @@ router.post('/', async (req, res) => {
     const { rows } = await db.query(
       `INSERT INTO employees
          (company_id, name, role, role_title, salary, base_salary, admission_date,
-          cpf, pis, pis_pasep, phone, email, work_hours, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+          cpf, pis, pis_pasep, phone, email, work_hours, status
+          ${extraCols.map(c => ', ' + c).join('')})
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+          ${extraCols.map((_, i) => `, $${15 + i}`).join('')})
        RETURNING *`,
       [
         cid,                        // $1
@@ -255,6 +324,7 @@ router.post('/', async (req, res) => {
         email || null,              // $12
         parseInt(work_hours) || 220,// $13
         status || 'active',         // $14
+        ...extraVals,               // $15.. (vinculo, migration 506)
       ]
     );
     res.status(201).json(rows[0]);
@@ -312,6 +382,20 @@ router.patch('/:eid', async (req, res) => {
   addField('is_active', 'is_active');
   addField('commission_enabled', 'commission_enabled');
   addField('commission_rate', 'commission_rate', v => parseFloat(v));
+
+  // Vinculo (migration 506). Sem a migration, os campos sao ignorados.
+  const vinc = camposDeVinculo(req.body, { criando: false });
+  if (vinc.error) return res.status(400).json({ error: vinc.error });
+  const pediuVinculo = Object.keys(vinc.campos).length > 0;
+  if (pediuVinculo && await temColunasDeVinculo()) {
+    for (const [col, val] of Object.entries(vinc.campos)) {
+      updates.push(`${col} = $${idx}`);
+      values.push(val);
+      idx++;
+    }
+  } else if (pediuVinculo && updates.length === 0) {
+    return res.status(409).json({ error: 'Tipo de vinculo ainda nao disponivel. Tente novamente em instantes.', code: 'MIGRATION_PENDENTE' });
+  }
 
   if (updates.length === 0) return res.status(400).json({ error: 'Nenhum campo para atualizar' });
   updates.push('updated_at = NOW()');
@@ -390,3 +474,4 @@ router.delete('/:eid', async (req, res) => {
 
 module.exports = router;
 module.exports.podeMexerNaEquipe = podeMexerNaEquipe;
+module.exports.camposDeVinculo = camposDeVinculo;

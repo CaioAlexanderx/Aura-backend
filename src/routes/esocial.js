@@ -25,6 +25,7 @@
 const express = require('express');
 const router  = express.Router({ mergeParams: true });
 const db      = require('../config/database');
+const { consultaSoClt } = require('../utils/vinculoDoFuncionario');
 const { requireAuth } = require('../middleware/auth');
 const esocial = require('../services/esocial');
 
@@ -94,10 +95,11 @@ router.get('/status', requireAuth, async (req, res) => {
     const completions = await getGuideCompletions(companyId, period);
 
     // Verifica funcionários sem admissão registrada no eSocial
-    const funcSemEsocialRes = await db.query(
+    // Freelancer nao tem S-2200 (migration 505).
+    const funcSemEsocialRes = await consultaSoClt(f =>
       `SELECT id, name, cpf, admission_date FROM employees
        WHERE company_id = $1 AND status = 'active'
-         AND esocial_admissao_sent = false`,
+         AND esocial_admissao_sent = false${f}`,
       [companyId]
     );
     const funcSemEsocial = funcSemEsocialRes.rows;

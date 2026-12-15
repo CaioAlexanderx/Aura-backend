@@ -1,4 +1,11 @@
 const router=require('express').Router({mergeParams:true});const db=require('../config/database');const{requireAuth}=require('../middleware/auth');
+// 14/12/2026: a comissão desta tela (Metas) e do commission_ledger vem do MESMO
+// cálculo da aba Comissões (services/commission.js — sem venda cancelada,
+// crediário pelo que foi recebido, mês em horário de SP). Antes cada tela
+// fazia a sua conta: aqui somava venda cancelada e crediário inteiro; o
+// calculate-commissions casava transactions por NOME do funcionário.
+const{getCommissionSummary}=require('../services/commission');
+async function comissaoPorFuncionario(cid,ref){const m=String(ref).slice(0,7);const lista=await getCommissionSummary(cid,m);const map=new Map();for(const e of lista)map.set(e.employee_id,e);return map;}
 
 router.get('/',requireAuth,async(req,res)=>{
   const cid=req.params.id;const{month}=req.query;
@@ -13,7 +20,8 @@ router.get('/tracking',requireAuth,async(req,res)=>{
   const mEnd=new Date(new Date(ref).setMonth(new Date(ref).getMonth()+1)).toISOString().slice(0,10);
   try{
     const{rows:goals}=await db.query(`SELECT g.*,e.name AS employee_name,e.commission_rate,e.commission_enabled FROM employee_goals g JOIN employees e ON e.id=g.employee_id WHERE g.company_id=$1 AND g.reference_month=$2`,[cid,ref]);
-    const{rows:actual}=await db.query(`SELECT name,SUM(total_sales)::int AS vendas,SUM(total_revenue) AS faturamento FROM(SELECT COALESCE(e.name,'Sem vendedor') AS name,COUNT(s.id) AS total_sales,COALESCE(SUM(s.total_amount),0) AS total_revenue FROM sales s LEFT JOIN employees e ON e.id=s.employee_id WHERE s.company_id=$1 AND s.created_at>=$2 AND s.created_at<$3 GROUP BY e.name UNION ALL SELECT COALESCE(t.employee_name,'Sem vendedor'),COUNT(t.id),COALESCE(SUM(t.amount),0) FROM transactions t WHERE t.company_id=$1 AND t.type='income' AND t.employee_name IS NOT NULL AND t.created_at>=$2 AND t.created_at<$3 GROUP BY t.employee_name) combined GROUP BY name`,[cid,ref,mEnd]);
+    const{rows:actual}=await db.query(`SELECT name,SUM(total_sales)::int AS vendas,SUM(total_revenue) AS faturamento FROM(SELECT COALESCE(e.name,'Sem vendedor') AS name,COUNT(s.id) AS total_sales,COALESCE(SUM(s.total_amount),0) AS total_revenue FROM sales s LEFT JOIN employees e ON e.id=s.employee_id WHERE s.company_id=$1 AND s.created_at>=$2 AND s.created_at<$3 AND COALESCE(s.status,'completed')<>'cancelled' AND COALESCE(s.type,'sale')='sale' GROUP BY e.name UNION ALL SELECT COALESCE(t.employee_name,'Sem vendedor'),COUNT(t.id),COALESCE(SUM(t.amount),0) FROM transactions t WHERE t.company_id=$1 AND t.type='income' AND t.employee_name IS NOT NULL AND t.created_at>=$2 AND t.created_at<$3 GROUP BY t.employee_name) combined GROUP BY name`,[cid,ref,mEnd]);
+    const comm=await comissaoPorFuncionario(cid,ref);
     const now=new Date();const md=new Date(ref);const dim=new Date(md.getFullYear(),md.getMonth()+1,0).getDate();
     const isCur=now.getMonth()===md.getMonth()&&now.getFullYear()===md.getFullYear();const dom=isCur?now.getDate():dim;
     const tracking=goals.map(g=>{
@@ -22,8 +30,8 @@ router.get('/tracking',requireAuth,async(req,res)=>{
       const ga=parseFloat(g.goal_amount)||0;const gu=parseInt(g.goal_units)||0;
       const dRate=dom>0?fat/dom:0;const proj=Math.round(dRate*dim);
       const cRate=parseFloat(g.commission_rate)||0;
-      const comm=g.commission_enabled?Math.round(fat*cRate/100*100)/100:0;
-      return{goal_id:g.id,employee_id:g.employee_id,employee_name:g.employee_name,goal_amount:ga,goal_units:gu,actual_revenue:fat,actual_units:vnd,pct_revenue:ga>0?Math.round(fat/ga*100):0,pct_units:gu>0?Math.round(vnd/gu*100):0,projected_revenue:proj,on_track:proj>=ga,remaining:Math.max(ga-fat,0),commission_rate:cRate,commission_amount:comm,days_remaining:dim-dom,ticket_medio:vnd>0?Math.round(fat/vnd*100)/100:0};
+      const cm=comm.get(g.employee_id);const commAmt=cm?cm.commission_amount:0;
+      return{goal_id:g.id,employee_id:g.employee_id,employee_name:g.employee_name,goal_amount:ga,goal_units:gu,actual_revenue:fat,actual_units:vnd,pct_revenue:ga>0?Math.round(fat/ga*100):0,pct_units:gu>0?Math.round(vnd/gu*100):0,projected_revenue:proj,on_track:proj>=ga,remaining:Math.max(ga-fat,0),commission_rate:cRate,commission_amount:commAmt,commission_base:cm?cm.commission_base:0,days_remaining:dim-dom,ticket_medio:vnd>0?Math.round(fat/vnd*100)/100:0};
     });
     const tRev=tracking.reduce((s,t)=>s+t.actual_revenue,0);const tGoal=tracking.reduce((s,t)=>s+t.goal_amount,0);
     res.json({month:ref,days_in_month:dim,day_of_month:dom,is_current_month:isCur,employees:tracking,team:{total_revenue:tRev,total_goal:tGoal,pct:tGoal>0?Math.round(tRev/tGoal*100):0,total_commission:tracking.reduce((s,t)=>s+t.commission_amount,0)}});
@@ -60,11 +68,11 @@ router.post('/calculate-commissions',requireAuth,async(req,res)=>{
   const ref=reference_month.length===7?`${reference_month}-01`:reference_month;
   const mEnd=new Date(new Date(ref).setMonth(new Date(ref).getMonth()+1)).toISOString().slice(0,10);
   try{
-    const{rows:emps}=await db.query(`SELECT id,name,commission_rate FROM employees WHERE company_id=$1 AND commission_enabled=TRUE AND is_active=TRUE`,[cid]);
+    const comm=await comissaoPorFuncionario(cid,ref);
+    const emps=[...comm.values()].filter(e=>e.commission_enabled).map(e=>({id:e.employee_id,name:e.employee_name,commission_rate:e.commission_rate}));
     const results=[];
     for(const e of emps){
-      const{rows:s}=await db.query(`SELECT COUNT(*)::int AS v,COALESCE(SUM(amount),0) AS f FROM transactions WHERE company_id=$1 AND type='income' AND employee_name=$2 AND created_at>=$3 AND created_at<$4`,[cid,e.name,ref,mEnd]);
-      const v=parseInt(s[0]?.v)||0;const f=parseFloat(s[0]?.f)||0;const r=parseFloat(e.commission_rate)||0;const c=Math.round(f*r/100*100)/100;
+      const cm=comm.get(e.id);const v=cm.total_sales;const f=cm.commission_base;const r=parseFloat(e.commission_rate)||0;const c=cm.commission_amount;
       const{rows:gr}=await db.query(`SELECT goal_amount FROM employee_goals WHERE company_id=$1 AND employee_id=$2 AND reference_month=$3`,[cid,e.id,ref]);
       const ga=parseFloat(gr[0]?.goal_amount)||0;
       const{rows:led}=await db.query(`INSERT INTO commission_ledger(company_id,employee_id,reference_month,total_sales,total_revenue,commission_rate,commission_amount,goal_amount,goal_achieved,status) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending') ON CONFLICT(company_id,employee_id,reference_month) DO UPDATE SET total_sales=EXCLUDED.total_sales,total_revenue=EXCLUDED.total_revenue,commission_amount=EXCLUDED.commission_amount,goal_achieved=EXCLUDED.goal_achieved,updated_at=NOW() RETURNING *`,[cid,e.id,ref,v,f,r,c,ga,ga>0&&f>=ga]);

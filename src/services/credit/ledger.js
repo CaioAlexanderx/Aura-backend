@@ -45,6 +45,28 @@ const BACKDATE_TS = (p) =>
 // transacao do pagamento/venda, entao um 42703 por coluna ausente abortaria a
 // venda inteira. Sondamos uma vez, fora da transacao, e cacheamos.
 let _refColsCache = null;
+// 14/12/2026: sale_payments.is_charge (migration 506) marca o pagamento de
+// multa/juros, que fica fora da comissão. Sem a coluna, grava como antes.
+let _chargeColCache = null;
+let _chargeColCheckedAt = 0;
+async function _hasChargeCol() {
+  // Sem a coluna, reconfere a cada 60 s: aplicar a migration não exige reiniciar.
+  if (_chargeColCache === true) return true;
+  if (_chargeColCache === false && Date.now() - _chargeColCheckedAt < 60000) return false;
+  try {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'sale_payments' AND column_name = 'is_charge' LIMIT 1`
+    );
+    _chargeColCache = rows.length > 0;
+  } catch (e) {
+    console.warn('[credit/ledger] probe de sale_payments.is_charge falhou (segue sem marcar):', e && e.message);
+    _chargeColCache = false;
+  }
+  _chargeColCheckedAt = Date.now();
+  return _chargeColCache;
+}
+
 async function _hasReferenceCols() {
   if (_refColsCache !== null) return _refColsCache;
   try {
@@ -695,10 +717,15 @@ async function applyPayment(client, {
         }
 
         // Reflete o dinheiro de encargos no caixa.
+        // is_charge: entra no caixa, mas fica fora da comissão (services/commission.js).
         if (inst.sale_id) {
+          const marcar = await _hasChargeCol();
           await client.query(
-            `INSERT INTO sale_payments (sale_id, company_id, method, amount, sessao_id, created_at)
-             VALUES ($1, $2, $3, $4, $5, ${BACKDATE_TS('$6')}) ON CONFLICT DO NOTHING`,
+            marcar
+              ? `INSERT INTO sale_payments (sale_id, company_id, method, amount, sessao_id, created_at, is_charge)
+                 VALUES ($1, $2, $3, $4, $5, ${BACKDATE_TS('$6')}, true) ON CONFLICT DO NOTHING`
+              : `INSERT INTO sale_payments (sale_id, company_id, method, amount, sessao_id, created_at)
+                 VALUES ($1, $2, $3, $4, $5, ${BACKDATE_TS('$6')}) ON CONFLICT DO NOTHING`,
             [inst.sale_id, companyId, fifoMethodForCharges, portion, sessaoId, paidAt]
           );
         }
@@ -1400,6 +1427,7 @@ async function applyUnify(client, {
 
 module.exports = {
   _hasReferenceCols,
+  _hasChargeCol,
   _getOrCreateProfile,
   _getOrCreatePlanConfig,
   _updateCreditUsed,
