@@ -202,6 +202,7 @@ describe('DELETE /companies/:id/customers/:cid', () => {
   test('200 -- deleta cliente existente', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] });             // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });                   // getOwnerScopedCompanyIds
+    db.query.mockResolvedValueOnce({ rows: [{ existe: true, parcelas: 0, saldo: '0' }] }); // crediario (14/12)
     db.query.mockResolvedValueOnce({ rows: [{ id: 'c1', name: 'Maria' }] });   // DELETE
 
     const res = await request(app)
@@ -215,7 +216,7 @@ describe('DELETE /companies/:id/customers/:cid', () => {
   test('404 -- cliente nao encontrado', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // requireCompanyAccess
     db.query.mockResolvedValueOnce({ rows: [{ id: cid }] });        // getOwnerScopedCompanyIds
-    db.query.mockResolvedValueOnce({ rows: [] });                    // DELETE (nenhum resultado)
+    db.query.mockResolvedValueOnce({ rows: [{ existe: false, parcelas: 0, saldo: '0' }] }); // crediario: cliente nao existe
 
     const res = await request(app)
       .delete(`/api/v1/companies/${cid}/customers/nao-existe`)
