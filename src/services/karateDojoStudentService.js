@@ -872,14 +872,27 @@ async function getDashboard(dojoId) {
   );
 
   // 2) ANIVERSARIANTES do mês (ativos).
+  //    Foto: karate_photo_url (migration 262) com fallback para photo_url.
+  //    Lida via to_jsonb(s) para não quebrar com 42703 num ambiente sem a 262.
+  //    is_today: aniversário HOJE no fuso de SP. Quem nasceu em 29/02 comemora
+  //    em 28/02 nos anos não bissextos (senão o dia nunca chegaria).
   const bdays = await db.query(
-    `SELECT id, full_name, belt_label,
-            to_char(birth_date, 'YYYY-MM-DD') AS birth_date,
-            extract(day from birth_date)::int AS day
-       FROM karate_dojo_students
-      WHERE dojo_id = $1 AND status = 'active' AND birth_date IS NOT NULL
-        AND extract(month from birth_date) = extract(month from ${SP_TODAY})
-      ORDER BY extract(day from birth_date) ASC, full_name ASC`,
+    `SELECT s.id, s.full_name, s.belt_label,
+            NULLIF(COALESCE(to_jsonb(s)->>'karate_photo_url', s.photo_url), '') AS photo_url,
+            to_char(s.birth_date, 'YYYY-MM-DD') AS birth_date,
+            extract(day from s.birth_date)::int AS day,
+            (
+              to_char(s.birth_date, 'MM-DD') = to_char(${SP_TODAY}, 'MM-DD')
+              OR (
+                to_char(s.birth_date, 'MM-DD') = '02-29'
+                AND to_char(${SP_TODAY}, 'MM-DD') = '02-28'
+                AND extract(day from (date_trunc('year', ${SP_TODAY}) + INTERVAL '2 months' - INTERVAL '1 day'))::int = 28
+              )
+            ) AS is_today
+       FROM karate_dojo_students s
+      WHERE s.dojo_id = $1 AND s.status = 'active' AND s.birth_date IS NOT NULL
+        AND extract(month from s.birth_date) = extract(month from ${SP_TODAY})
+      ORDER BY extract(day from s.birth_date) ASC, s.full_name ASC`,
     [dojoId]
   );
 
@@ -920,6 +933,8 @@ async function getDashboard(dojoId) {
       students: bdays.rows.map((r) => ({
         id: r.id, full_name: r.full_name, belt_label: r.belt_label || null,
         birth_date: r.birth_date, day: Number(r.day) || null,
+        photo_url: r.photo_url || null,
+        is_today: r.is_today === true,
       })),
     },
     attendance_ranking: {
