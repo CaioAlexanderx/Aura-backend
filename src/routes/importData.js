@@ -37,6 +37,13 @@ const { companyGroupWhere } = require('../utils/companyGroup');
 // 20/11/2026 (B2, "Em qual loja o produto entra"): lojas/estoque_em e D12.
 const nasLojas = require('../services/produtoNasLojas');
 
+// Cor de produto simples (sem grade): hex #RRGGBB da paleta ou null.
+function corDoProdutoSimples(bruta) {
+  if (!bruta) return null;
+  const hex = coerceColorHex(bruta);
+  return hex && /^#[0-9A-Fa-f]{6}$/.test(hex) ? hex.toUpperCase() : null;
+}
+
 // ─── Mapeamento de colunas — fuzzy match ────────────────────
 
 const CUSTOMER_FIELDS = {
@@ -509,6 +516,28 @@ router.post('/products/import', requireAuth, async (req, res) => {
   const grades = montarGrades(valid, linhaDe, { coerceColorHex, skuSuffixFromAttrs });
   const naGrade = grades.naGrade;
   const avisosGrade = grades.avisos;
+
+  // 15/12/2026: produto SEM grade com cor na planilha. products.color é
+  // varchar(7) (hex): o nome cru ("Azul delicado") estourava a coluna e
+  // derrubava o lote inteiro com 500. A cor passa pela mesma paleta da
+  // grade; nome sem amostra entra sem cor, com aviso na prévia.
+  const semAmostra = new Map(); // nome -> linhas
+  valid.forEach((p, k) => {
+    if (naGrade.has(k)) return;
+    const bruta = String(p.color || '').trim();
+    const hex = corDoProdutoSimples(bruta);
+    if (bruta && !hex) {
+      if (!semAmostra.has(bruta)) semAmostra.set(bruta, []);
+      semAmostra.get(bruta).push(linhaDe[k]);
+    }
+    p.color = hex;
+  });
+  for (const [nome, linhas] of semAmostra) {
+    avisosGrade.push({
+      tipo: 'cor_sem_amostra_simples', linhas,
+      mensagem: `Cor "${nome}" não reconhecida: ${linhas.length === 1 ? 'o produto entra' : 'os produtos entram'} sem cor.`,
+    });
+  }
   if (grades.erros.length) {
     for (const e of grades.erros) errors.push({ ...e, row: rows[e.index] });
     errors.sort((a, b) => a.index - b.index);
@@ -1480,6 +1509,7 @@ router.get('/import-templates/:type', requireAuth, (req, res) => {
 });
 
 module.exports = router;
+module.exports.corDoProdutoSimples = corDoProdutoSimples;
 // Expostos para teste (22/09/2026): o mapeamento de colunas e puro.
 module.exports.suggestMapping = suggestMapping;
 module.exports.applyMap = applyMap;
