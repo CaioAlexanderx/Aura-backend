@@ -64,6 +64,10 @@ router.use('/sync/estado', require('./syncEstado'));
 // 12/12/2026 (ap-12a, migration 500): subida do modo offline (POST /sync/push).
 // Neste card só venda.criar é aplicada; o freio de versão/sync desligada é o ap-14.
 router.use('/sync/push', require('./syncPush'));
+// 14/12/2026 (ap-33, migration 505): PIN de 4 dígitos do operador do Caixa
+// no app para PC. A própria vendedora ou o dono define; o PIN desce no
+// vendedor da descida, com verificador por aparelho.
+router.use('/sync/pins', require('./syncPins'));
 // 14/12/2026 (ap-09): descida do modo offline: GET /sync/snapshot (carga
 // inicial por entidade) e GET /sync/pull (novidades pelo cursor seguro).
 router.use('/sync', require('./syncDescida'));

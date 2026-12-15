@@ -14,7 +14,8 @@ const SENSITIVE_KEYS = [
 // 23/11/2026 (ótica, p-204): chaves curtas demais para busca por pedaço
 // ('rg' casaria com 'charge', 'target'...) entram por nome exato; a receita
 // (od_*/oe_*: grau, eixo, DNP, altura) é dado de saúde e sai inteira.
-const SENSITIVE_EXACT_KEYS = ['rg'];
+// ap-33: PIN do Caixa ('pin' por nome exato: 'shipping' não é sensível).
+const SENSITIVE_EXACT_KEYS = ['rg', 'pin'];
 const SENSITIVE_PREFIXES = ['od_', 'oe_'];
 
 function maskSensitive(obj) {
