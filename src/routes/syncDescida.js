@@ -52,9 +52,10 @@ async function aparelhoDaEmpresa(req) {
 }
 
 router.get('/snapshot', freioDaSync(), asyncHandler(async (req, res) => {
-  await aparelhoDaEmpresa(req);
+  const aparelho = await aparelhoDaEmpresa(req);
   const r = await descida.snapshot(db, {
     companyId: req.params.id,
+    deviceId: aparelho.id, // ap-33: o PIN do vendedor desce com o verificador deste aparelho
     entidade: String(req.query.entidade || ''),
     pagina: req.query.pagina,
     limite: req.query.limite,
@@ -66,6 +67,7 @@ router.get('/pull', freioDaSync(), asyncHandler(async (req, res) => {
   const aparelho = await aparelhoDaEmpresa(req);
   const r = await descida.pull(db, {
     companyId: req.params.id,
+    deviceId: aparelho.id,
     cursor: req.query.cursor,
     limite: req.query.limite,
   });
