@@ -326,7 +326,7 @@ Primeira carga e recarga depois de cursor inválido (400 `CURSOR_INVALIDO` ou 41
 `GET /companies/:id/sync/snapshot?entidade=produtos&pagina=<token>&limite=500` (limite 1 a 1000),
 com `X-Aura-Device` e `X-Aura-App`.
 
-Entidades: `produtos`, `variantes`, `categorias`, `clientes`, `vendedores`. Só desce o que está
+Entidades: `produtos`, `variantes`, `categorias`, `clientes`, `vendedores` (com `pin`, ap-33). Só desce o que está
 ativo e é da própria empresa (produto e variante: `company_id` da empresa, por enquanto sem o
 compartilhado de outra loja do grupo, que não vende offline; cliente: ativo e não juntado a outro;
 vendedor = `employees` ativo).
@@ -467,6 +467,52 @@ um segundo gatilho. Atenção à limpeza de `sync_changes` (job diário, retenç
 leitor do Marketplaces precisa de um caminho de recarga (reler o saldo de todos os anúncios)
 quando receber `410 CURSOR_EXPIRED`, ou quando o cursor dele ficar antes da marca da empresa em
 `sync_changes_poda`.
+
+### PIN do operador (ap-33, migration 505)
+
+No app para PC a loja já está logada (sessão de 30 dias, banco local cifrado). Quem opera o
+Caixa é uma vendedora (`employees`; a venda leva `employee_id`). Trocar de operador é tocar no
+nome dela e digitar um **PIN de 4 dígitos**, inclusive sem internet.
+
+**Modelo de ameaça.** O PIN é um interruptor de operador, não uma fechadura: impede uma
+vendedora de vender no nome da outra no balcão. Não protege contra quem tem o computador e o
+banco local (10.000 combinações; achar o PIN a partir do verificador leva minutos, seja qual for
+o hash). O PIN **nunca** vale como login: nenhuma rota aceita PIN no lugar da senha.
+
+**Guardado no servidor** (`employee_pins`, uma linha por vendedora): só
+`PBKDF2-SHA256(pin, sal de 16 bytes, 600.000 iterações)`, 32 bytes. Nunca o PIN, e o hash não
+desce. PBKDF2 porque o aparelho confere no WebCrypto do Electron, que não tem scrypt.
+
+**Rotas** (`/companies/:id/sync/pins`, sem `X-Aura-Device`: o painel web também usa):
+
+| Rota | Quem | Resposta |
+| --- | --- | --- |
+| `GET /` | qualquer membro | `{ pronto, pode_gerir, vendedoras: [{ employee_id, nome, eu, pode_mexer, tem_pin, pin_definido_em }] }` |
+| `PUT /:employeeId` `{ "pin": "2580" }` | a própria (`employees.user_id`) ou dono/admin | `{ employee_id, tem_pin: true }` |
+| `DELETE /:employeeId` | a própria ou dono/admin | `{ employee_id, tem_pin: false }` |
+
+Erros: 400 `PIN_INVALIDO` (não são 4 números), 400 `PIN_FRACO` (todos iguais ou em sequência:
+`1111`, `1234`, `9876`), 403 `SOMENTE_PROPRIA_OU_DONO`, 404 `VENDEDORA_NAO_ENCONTRADA` (de outra
+empresa ou inativa), 503 `MIGRATION_PENDENTE` (sem a tabela; o GET responde `pronto: false`).
+
+**Na descida** o `vendedor` (snapshot `vendedores` e pull) ganha `dados.pin`:
+
+```json
+{ "v": 1, "algoritmo": "pbkdf2-sha256", "iteracoes": 600000, "sal": "<base64url>",
+  "verificador": "<base64url>" }
+```
+
+ou `null` sem PIN. `verificador = HMAC-SHA256(chave = hash, "aura-pin-v1|<device_id>|<employee_id>")`:
+é **deste aparelho** (o `X-Aura-Device` do pedido). O aparelho confere refazendo o PBKDF2 com o
+PIN digitado, o HMAC com o próprio `device_id` e o `employee_id`, e comparando. Um banco local
+copiado não confere em outro aparelho nem revela o hash do servidor.
+
+- Definir, trocar ou apagar o PIN grava `vendedor`/`upsert` na `sync_changes` (gatilho
+  `trg_sync_pin`): o vendedor desce de novo no próximo pull, com o `pin` atual.
+- Sem a tabela (migration 505 pendente), o vendedor desce com `pin: null` (o servidor tenta de
+  novo a cada 10 minutos).
+- No aparelho, errar o PIN 5 vezes seguidas trava a vendedora por 30 s (só para o balcão; não é
+  barreira contra quem tem o banco).
 
 ## 5. Pendências (tela Para conferir)
 

@@ -35,11 +35,18 @@
 //   variantes dele. Por isso: `remover` de produto remove as variantes no
 //   aparelho (contrato), e todo `upsert` de produto no pull desce junto as
 //   variantes ativas dele.
+//
+// PIN DO OPERADOR (ap-33, migration 505)
+//   O vendedor desce com `pin`: null (sem PIN) ou { v, algoritmo, iteracoes,
+//   sal, verificador }. O verificador é DESTE aparelho (pinOperador.js): o
+//   hash do servidor nunca desce. Sem a tabela employee_pins (migration
+//   pendente), o vendedor desce com `pin: null`.
 // ============================================================
 'use strict';
 
 const AppError = require('../../errors/AppError');
 const { lerMudancas, cursorDoInstante } = require('./cursor');
+const { pinParaOAparelho } = require('./pinOperador');
 
 const RE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PAGINA_PADRAO = 500;
@@ -63,6 +70,9 @@ const COLUNAS_CLIENTE = `c.id, c.company_id, c.name, c.cpf_cnpj, c.phone, c.emai
   c.is_active, c.updated_at`;
 
 const COLUNAS_VENDEDOR = 'e.id, e.company_id, e.user_id, e.name, e.social_name, e.role_title, e.is_active, e.updated_at';
+// ap-33: o PIN vem junto, por LEFT JOIN (sem PIN = colunas nulas).
+const COLUNAS_PIN = 'ep.algoritmo AS pin_algoritmo, ep.iteracoes AS pin_iteracoes, ep.sal AS pin_sal, ep.hash AS pin_hash';
+const JOIN_PIN = 'LEFT JOIN employee_pins ep ON ep.employee_id = e.id AND ep.company_id = e.company_id';
 
 /**
  * Cada entidade: como paginar a carga e como ler o estado atual por ids.
@@ -116,8 +126,32 @@ const ENTIDADES = {
               ORDER BY e.id LIMIT $3`,
     porIds: `SELECT ${COLUNAS_VENDEDOR} FROM employees e
               WHERE e.company_id = $1 AND COALESCE(e.is_active, true) = true AND e.id = ANY($2::uuid[])`,
+    // ap-33: as mesmas, com o PIN. Usadas enquanto a tabela existir.
+    paginaComPin: `SELECT ${COLUNAS_VENDEDOR}, ${COLUNAS_PIN} FROM employees e ${JOIN_PIN}
+              WHERE e.company_id = $1 AND COALESCE(e.is_active, true) = true AND e.id > $2
+              ORDER BY e.id LIMIT $3`,
+    porIdsComPin: `SELECT ${COLUNAS_VENDEDOR}, ${COLUNAS_PIN} FROM employees e ${JOIN_PIN}
+              WHERE e.company_id = $1 AND COALESCE(e.is_active, true) = true AND e.id = ANY($2::uuid[])`,
   },
 };
+
+// ap-33: tabela employee_pins ausente (migration 505 pendente) → lembra no
+// processo e segue sem PIN por 10 minutos, sem repetir o erro a cada pull.
+const TENTAR_PIN_DE_NOVO_MS = 10 * 60 * 1000;
+let semTabelaDePinAte = 0;
+
+async function consultar(db, e, qual, params) {
+  const comPin = e[qual + 'ComPin'];
+  if (comPin && Date.now() >= semTabelaDePinAte) {
+    try {
+      return await db.query(comPin, params);
+    } catch (err) {
+      if (!(err && (err.code === '42P01' || err.code === '42703'))) throw err;
+      semTabelaDePinAte = Date.now() + TENTAR_PIN_DE_NOVO_MS;
+    }
+  }
+  return db.query(e[qual], params);
+}
 
 const DA_LISTA = Object.fromEntries(Object.entries(ENTIDADES).map(([plural, e]) => [e.singular, plural]));
 
@@ -128,9 +162,17 @@ function idDoSaldo(productId, variantId) {
   return `product:${productId}|variant:${variantId || 'null'}`;
 }
 
-/** Linha do banco → item da descida. Produto e variante levam o saldo junto. */
-function paraItem(singular, r) {
+/**
+ * Linha do banco → item da descida. Produto e variante levam o saldo junto;
+ * vendedor leva o PIN deste aparelho (`deviceId`).
+ */
+function paraItem(singular, r, deviceId = null) {
   const { updated_at: atualizadoEm, ...dados } = r;
+  if (singular === 'vendedor') {
+    const pin = pinParaOAparelho(r, deviceId);
+    delete dados.pin_algoritmo; delete dados.pin_iteracoes; delete dados.pin_sal; delete dados.pin_hash;
+    dados.pin = pin;
+  }
   if (singular === 'produto') {
     dados.price = num(dados.price);
     dados.card_price = num(dados.card_price);
@@ -174,16 +216,16 @@ const tokenDaPagina = (ultimoId) => Buffer.from(JSON.stringify({ u: ultimoId }))
  * Uma página da carga inicial. Sem `pagina` (primeira página) devolve também
  * o `cursor` do primeiro pull, lido ANTES da leitura da página.
  */
-async function snapshot(db, { companyId, entidade, pagina, limite, env = process.env }) {
+async function snapshot(db, { companyId, deviceId = null, entidade, pagina, limite, env = process.env }) {
   const e = Object.prototype.hasOwnProperty.call(ENTIDADES, entidade) ? ENTIDADES[entidade] : null;
   if (!e) throw erroEntidade();
   const depoisDe = lerPagina(pagina);
   const n = lerTamanho(limite);
   const primeira = !pagina;
   const cursor = primeira ? await cursorDoInstante(db, companyId, { env }) : null;
-  const { rows } = await db.query(e.pagina, [companyId, depoisDe, n + 1]);
+  const { rows } = await consultar(db, e, 'pagina', [companyId, depoisDe, n + 1]);
   const tem = rows.length > n;
-  const itens = (tem ? rows.slice(0, n) : rows).map((r) => paraItem(e.singular, r));
+  const itens = (tem ? rows.slice(0, n) : rows).map((r) => paraItem(e.singular, r, deviceId));
   return {
     entidade,
     itens,
@@ -196,7 +238,7 @@ async function snapshot(db, { companyId, entidade, pagina, limite, env = process
  * Novidades desde o cursor, com o estado atual de cada item. Devolve
  * { mudancas, cursor, tem_mais } no formato do contrato.
  */
-async function pull(db, { companyId, cursor, limite, env = process.env }) {
+async function pull(db, { companyId, deviceId = null, cursor, limite, env = process.env }) {
   const lida = await lerMudancas(db, companyId, cursor, limite, { env });
 
   // Uma entrada por item (cadastro) e por saldo; a ordem final vem do sort.
@@ -221,8 +263,8 @@ async function pull(db, { companyId, cursor, limite, env = process.env }) {
   const porEntidade = {};
   for (const { singular, id } of cadastro.values()) (porEntidade[singular] = porEntidade[singular] || []).push(id);
   for (const [singular, ids] of Object.entries(porEntidade)) {
-    const { rows } = await db.query(ENTIDADES[DA_LISTA[singular]].porIds, [companyId, ids]);
-    for (const r of rows) atuais.set(`${singular}:${r.id}`, paraItem(singular, r));
+    const { rows } = await consultar(db, ENTIDADES[DA_LISTA[singular]], 'porIds', [companyId, ids]);
+    for (const r of rows) atuais.set(`${singular}:${r.id}`, paraItem(singular, r, deviceId));
   }
 
   // Saldo atual de quem só mudou de saldo (só de item visível e ativo).
@@ -275,4 +317,6 @@ async function pull(db, { companyId, cursor, limite, env = process.env }) {
   return { mudancas, cursor: lida.proximo_cursor, tem_mais: lida.tem_mais };
 }
 
-module.exports = { ENTIDADES, snapshot, pull, idDoSaldo, paraItem, lerPagina, tokenDaPagina };
+function _esquecerTabelaDePin() { semTabelaDePinAte = 0; }
+
+module.exports = { ENTIDADES, snapshot, pull, idDoSaldo, paraItem, lerPagina, tokenDaPagina, _esquecerTabelaDePin };
