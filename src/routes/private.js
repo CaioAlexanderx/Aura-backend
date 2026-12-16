@@ -70,6 +70,9 @@ router.use('/sync/push', require('./syncPush'));
 router.use('/sync/pins', require('./syncPins'));
 // 14/12/2026 (ap-09): descida do modo offline: GET /sync/snapshot (carga
 // inicial por entidade) e GET /sync/pull (novidades pelo cursor seguro).
+// 16/12/2026 (ap-34, migration 510): tela Para conferir — pendências da venda
+// offline (sync_ops) e o "Conferido" (dono, admin ou permissão Estoque).
+router.use('/sync/pendencias', require('./syncPendencias'));
 router.use('/sync', require('./syncDescida'));
 // 13/10/2026 — Placar do dia no WhatsApp do dono (migration 377): GET/PUT da
 // preferencia. Gate de dono/admin dentro do router.
