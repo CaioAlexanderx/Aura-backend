@@ -325,3 +325,137 @@ describe('insumo do Studio no pedido da loja online (trigger 459)', () => {
   });
 });
 
+
+describe('pecas com clientes no pedido (C17, R3)', () => {
+  // Produto e variante proprios (estoque 2): nenhum outro teste reserva deles.
+  let condId;
+  let prod;
+  let vari;
+  beforeEach(async () => {
+    condId = uuid(); prod = uuid(); vari = uuid();
+    await q(`INSERT INTO products (id, company_id, name, price, stock_qty) VALUES ($1, $2, 'Saia Iris', 80, 2)`, [prod, ID.loja]);
+    await q(`INSERT INTO product_variants (id, product_id, sku_suffix, stock_qty) VALUES ($1, $2, 'M', 2)`, [vari, prod]);
+    await q(`INSERT INTO condicionais (id, company_id, numero, customer_name, customer_phone, due_date, status)
+             VALUES ($1, $2, 990001, 'Cliente', '11988887777', CURRENT_DATE + 3, 'aberta')`, [condId, ID.loja]);
+    await q(`INSERT INTO condicional_itens (condicional_id, product_id, variant_id, product_name, unit_price, situacao)
+             VALUES ($1, $2, $3, 'Peca', 10, 'com_cliente')`, [condId, prod, vari]);
+  });
+  afterEach(async () => {
+    await q(`DELETE FROM digital_order_items WHERE product_id = $1`, [prod]);
+    await q(`DELETE FROM condicional_itens WHERE condicional_id = $1`, [condId]);
+    await q(`DELETE FROM condicionais WHERE id = $1`, [condId]);
+    await q(`DELETE FROM product_variants WHERE id = $1`, [vari]);
+    await q(`DELETE FROM products WHERE id = $1`, [prod]);
+  });
+
+  const pedir = (quantity) => ({ items: [{ product_id: prod, variant_id: vari, quantity, unit_price: 80 }] });
+
+  test('com a trava: 2 no estoque, 1 com cliente -> 2 pecas dao 409 com a causa; 1 passa', async () => {
+    const r = await guardar(pedir(2));
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('PEDIDO_SEM_SALDO');
+    expect(r.body.error).toContain('só 1 livre (1 com clientes)');
+    expect((await guardar(pedir(1))).status).toBe(201);
+  });
+
+  test('sem a trava: resposta de hoje (a peca com cliente nao pesa)', async () => {
+    process.env.PEDIDO_LIBERADO = 'true';
+    usuario = { id: ID.dono, role: 'client' };
+    expect((await guardar(pedir(2))).status).toBe(201);
+  });
+});
+
+describe('trava por peca: duas clientes no ultimo tamanho', () => {
+  test('dois pedidos ao mesmo tempo para a ultima peca: um separa, o outro recebe 409 PEDIDO_SEM_SALDO', async () => {
+    const ultima = uuid();
+    await q(`INSERT INTO product_variants (id, product_id, sku_suffix, stock_qty) VALUES ($1, $2, 'ULTIMO-M', 1)`, [ultima, ID.camiseta]);
+    const corpo = { items: [{ product_id: ID.camiseta, variant_id: ultima, quantity: 1, unit_price: 59.9 }] };
+    const [a, b] = await Promise.all([guardar(corpo), guardar(corpo)]);
+    const status = [a.status, b.status].sort();
+    expect(status).toEqual([201, 409]);
+    const recusado = a.status === 409 ? a : b;
+    expect(recusado.body.code).toBe('PEDIDO_SEM_SALDO');
+    const { rows } = await q(
+      `SELECT COUNT(*)::int AS n FROM digital_order_items i JOIN digital_orders o ON o.id = i.order_id
+        WHERE i.variant_id = $1 AND o.origem = 'balcao'`, [ultima]);
+    expect(rows[0].n).toBe(1);
+    const { rows: [est] } = await q(`SELECT stock_qty::numeric AS s FROM product_variants WHERE id = $1`, [ultima]);
+    expect(Number(est.s)).toBe(1); // reservar nunca baixa o estoque
+  });
+});
+
+describe('reserva do WhatsApp: o que conta como pedido pago (estado real do banco)', () => {
+  const { acharPedidoDaChave } = require('../src/services/hubProdutoGrade');
+  const itens = (variante) => [{ product_id: ID.camiseta, variant_id: variante, quantity: 1 }];
+  const novaVariante = async () => {
+    const v = uuid();
+    await q(`INSERT INTO product_variants (id, product_id, sku_suffix, stock_qty) VALUES ($1, $2, 'WA', 5)`, [v, ID.camiseta]);
+    return v;
+  };
+
+  test('pedido sem sinal segue reaproveitavel; com sinal gravado pelo caminho real conta como pago', async () => {
+    const v = await novaVariante();
+    const corpo = { items: [{ product_id: ID.camiseta, variant_id: v, quantity: 1, unit_price: 100 }] };
+    const kSem = chave(); const kCom = chave();
+    expect((await guardar(corpo, kSem)).status).toBe(201);
+    const comSinal = await guardar({ ...corpo, sinal: { amount: 40, method: 'pix' } }, kCom);
+    expect(comSinal.status).toBe(201);
+
+    const sem = await acharPedidoDaChave(ID.loja, kSem, itens(v), { pagoEncerra: true });
+    expect(sem.pago).toBe(false);
+    expect(sem.existente).toBeTruthy();
+    const com = await acharPedidoDaChave(ID.loja, kCom, itens(v), { pagoEncerra: true });
+    expect(com.pago).toBe(true);
+    // Sem message_id (G): o pedido com sinal nao e reaproveitado, vai para a chave -2.
+    const g = await acharPedidoDaChave(ID.loja, kCom, itens(v), { pagoEncerra: false });
+    expect(g).toMatchObject({ existente: null, chave: `${kCom}-2` });
+  });
+
+  test('status fora de pendente/confirmado (entregue) tambem conta como pago', async () => {
+    const v = await novaVariante();
+    const k = chave();
+    const r = await guardar({ items: [{ product_id: ID.camiseta, variant_id: v, quantity: 1, unit_price: 100 }] }, k);
+    expect(r.status).toBe(201);
+    await q(`UPDATE digital_orders SET status = 'delivered' WHERE id = $1`, [r.body.order.id]);
+    const x = await acharPedidoDaChave(ID.loja, k, itens(v), { pagoEncerra: true });
+    expect(x.pago).toBe(true);
+  });
+
+  async function pedidoNovo(k) {
+    const v = await novaVariante();
+    const r = await guardar({ items: [{ product_id: ID.camiseta, variant_id: v, quantity: 1, unit_price: 100 }] }, k);
+    expect(r.status).toBe(201);
+    return { v, id: r.body.order.id };
+  }
+
+  test('sem mensagem: so retoma pedido pendente criado nos ultimos 15 min; o mais velho abre a chave -2', async () => {
+    const k = chave();
+    const { v, id } = await pedidoNovo(k);
+    const recente = await acharPedidoDaChave(ID.loja, k, itens(v), { pagoEncerra: false });
+    expect(recente.existente && recente.existente.id).toBe(id);
+    await q(`UPDATE digital_orders SET created_at = now() - interval '1 hour' WHERE id = $1`, [id]);
+    const velho = await acharPedidoDaChave(ID.loja, k, itens(v), { pagoEncerra: false });
+    expect(velho).toMatchObject({ existente: null, chave: `${k}-2` });
+  });
+
+  test('"andou" (preparing/ready) nao e pago: com mensagem reaproveita e reenvia, sem mensagem abre a proxima chave', async () => {
+    const k = chave();
+    const { v, id } = await pedidoNovo(k);
+    await q(`UPDATE digital_orders SET status = 'preparing' WHERE id = $1`, [id]);
+    const comMensagem = await acharPedidoDaChave(ID.loja, k, itens(v), { pagoEncerra: true });
+    expect(comMensagem.pago).toBe(false);
+    expect(comMensagem.existente.id).toBe(id);
+    await q(`UPDATE digital_orders SET status = 'ready' WHERE id = $1`, [id]);
+    expect((await acharPedidoDaChave(ID.loja, k, itens(v), { pagoEncerra: true })).pago).toBe(false);
+    const semMensagem = await acharPedidoDaChave(ID.loja, k, itens(v), { pagoEncerra: false });
+    expect(semMensagem).toMatchObject({ existente: null, chave: `${k}-2` });
+  });
+
+  test('pedido aberto da mesma mensagem com outra quantidade: 409, sem abrir segundo pedido', async () => {
+    const v = await novaVariante();
+    const k = chave();
+    expect((await guardar({ items: [{ product_id: ID.camiseta, variant_id: v, quantity: 1, unit_price: 100 }] }, k)).status).toBe(201);
+    await expect(acharPedidoDaChave(ID.loja, k, [{ product_id: ID.camiseta, variant_id: v, quantity: 2 }], { pagoEncerra: true }))
+      .rejects.toMatchObject({ code: 'RESERVA_COM_OUTRA_QUANTIDADE', status: 409 });
+  });
+});

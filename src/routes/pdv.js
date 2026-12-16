@@ -66,6 +66,7 @@
 // ============================================================
 const router      = require('express').Router({ mergeParams: true });
 const db          = require('../config/database');
+const { urlPublicaDoApp } = require('../utils/urlPublicaDoApp');
 const trocaV2     = require('../services/trocaV2');
 const { resolveManualDiscount } = require('../services/descontoManual');
 const { buscarPedidosParaTroca, juntarComPedidos } = require('../services/trocaPedidoOnline');
@@ -80,9 +81,17 @@ const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/c
 const matconSaleHooks = require('../services/matconSaleHooks');
 // 09/10/2026 (migration 368): venda com `comanda_id` fecha a comanda do Caixa.
 const comandaSaleHooks = require('../services/comandaSaleHooks');
+// C11 (26/11/2026): cobrar peças de uma condicional na venda (services/condicionalVenda.js).
+const condicionalVenda = require('../services/condicionalVenda');
+const { condicionalLiberada } = require('../services/condicional');
+// 17/11/2026 (B5a / p-62c): venda com `order_id` conclui o pedido do balcao.
+// Sem order_id nada do gancho roda (venda de hoje, byte a byte).
+const pedidoSaleHooks = require('../services/pedidoSaleHooks');
 // 06/10/2026: chave "vender sem estoque" — ver cabecalho do util.
 const { vendaSemEstoqueLiberada, lerVendaSemEstoque } = require('../utils/vendaSemEstoque');
 const { productVisibilityWhere } = require('../utils/companyGroup');
+// INC-2026-11-18-02: servico (unit 'srv') nunca e barrado nem baixado por saldo.
+const { ehUnidadeServico } = require('../services/notaDoItem');
 const { iniciarTrialPelaPrimeiraVenda } = require('../services/trialRegra');
 const { avancarSemEsperar } = require('../services/onboardingProgress');
 // 17/10/2026 (migration 390): Idempotency-Key — ver cabecalho do servico.
@@ -103,6 +112,8 @@ const nfseAutomaticaRepo = require('../services/nfseAutomaticaRepo');
 const { prazoDoValeEmDias } = require('../utils/valeTrocaPrazo');
 // 17/11/2026 (b-troca-prazo-nfce): previa do caminho fiscal da troca por venda.
 const { previaFiscalDaTroca, SQL_NFCE_DA_TROCA } = require('../services/nfcePrazoCancelamento');
+// 19/11/2026 (INC-2026-11-19-01): valor pago por item na busca da troca.
+const { comValorPago } = require('../services/valorPagoNaTroca');
 // 17/11/2026 (p-140): uma linha de log por venda com o tempo de cada etapa.
 const vendaTiming = require('../services/vendaTiming');
 // 17/11/2026 (p-141 a p-144): a venda com menos idas ao banco. O caminho de
@@ -110,6 +121,8 @@ const vendaTiming = require('../services/vendaTiming');
 const vendaRapida = require('../services/vendaRapida');
 // 17/11/2026 (INC-2026-11-17-03): credito da cliente usado na venda.
 const creditoDaCliente = require('../services/creditoDaCliente');
+// 25/11/2026 (RA-10): Pix pelo Recebe na Aura da venda (cancelamento).
+const recebeVendaPix = require('../services/recebeVendaPix');
 
 const fmt = (v) => parseFloat(v || 0).toFixed(2);
 const SP_DATE_NOW = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
@@ -171,6 +184,8 @@ async function hasExchangeCols(client) {
 // 'crediario' fica de fora de proposito -- sinal pago no crediario seria
 // so mais saldo devedor, nao sinal.
 const SIGNAL_METHODS = ['dinheiro', 'pix', 'cartao', 'debito'];
+// p-205: teto das parcelas do saldo da venda com sinal (ver /sale-com-sinal).
+const SALDO_INSTALLMENTS_MAX = 24;
 
 const isValidISODate = (s) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s || '')) return false;
@@ -299,12 +314,27 @@ async function fetchCustomerPhone(customerId) {
 //   { discount_type: 'fixed' | 'percent', discount_value: number }
 // Regra em services/descontoManual.js (29/10/2026: a troca usa a mesma).
 async function handleSale(req, res, opts = {}) {
+  // ap-12a (12/12/2026): venda que chegou do aparelho offline pelo
+  // POST /sync/push (services/sync/vendaOffline.js). null = a venda de sempre:
+  // nenhum trecho abaixo muda sem ele. Com ele: id e hora vêm do aparelho,
+  // a sessão do caixa vem do sessao_local_id, não há 409 de caixa fechado nem
+  // de estoque (D5), sempre o laço de sempre (sem o caminho rápido) e nenhuma
+  // nota sai daqui (NFC-e da venda offline é o ap-38b; NFS-e também não).
+  const offline = opts.offline || null;
   const {
     items, customer_id, employee_id, payment_method,
     coupon_code, notes, seller_id, payments,
     sale_date, seller_name,
   } = req.body;
   if (!items?.length) return res.status(400).json({ error: 'items obrigatorio' });
+
+  // C11: condicional_id + condicional_item_ids. Ausente = a venda de sempre.
+  // Trava CONDICIONAL_LIBERADA: desligada, o lojista nao sabe que existe.
+  const condPedido = condicionalVenda.lerPedido(req.body);
+  if (condPedido) {
+    if (!condicionalLiberada(req)) return res.status(404).json({ error: 'Não encontrado' });
+    if (condPedido.erro) return res.status(condPedido.erro.status).json({ error: condPedido.erro.message, code: condPedido.erro.code });
+  }
 
   // F2: cliente pode ser resolvido/criado dentro da transacao -- por isso
   // customerId e mutavel, e nao o `customer_id` cru do body.
@@ -313,6 +343,9 @@ async function handleSale(req, res, opts = {}) {
   const signalAmount  = opts.signalSale ? parseFloat(req.body?.sinal?.amount ?? 0) : 0;
   const signalMethod  = opts.signalSale ? String(req.body?.sinal?.method || 'dinheiro').toLowerCase() : null;
   const signalDueDate = opts.signalSale ? (req.body?.saldo_due_date || null) : null;
+  // p-205 (23/11/2026): o saldo do sinal pode virar N parcelas. 1 (o padrao)
+  // e exatamente a venda com sinal de sempre; o /sale-com-sinal ja validou.
+  const signalInstallments = opts.signalSale ? (parseInt(req.body?.saldo_installments, 10) || 1) : 1;
 
   // F1 (29/05/2026): 422 quando crediario sem customer_id
   // Nao pode virar venda a vista silenciosa (bug #4 do plano).
@@ -321,7 +354,11 @@ async function handleSale(req, res, opts = {}) {
   const hasCreditInPayments = Array.isArray(payments) &&
     payments.some(p => (p.method || '').toLowerCase() === 'crediario');
   const isCrediario = (payment_method || '').toLowerCase() === 'crediario' || hasCreditInPayments;
-  if (!opts.signalSale && isCrediario && !customerId) {
+  // ap-12c: venda a prazo offline cuja cliente sumiu no servidor (ou que
+  // chegou sem cliente) não é recusada: entra sem o lançamento do crediário,
+  // com pendência CREDIARIO_SEM_CLIENTE (services/sync/vendaOffline.js).
+  const crediarioSuspenso = !!(offline && offline.crediarioSemCliente);
+  if (!opts.signalSale && isCrediario && !customerId && !crediarioSuspenso) {
     return res.status(422).json({
       error: 'Cliente obrigatorio para venda no crediario.',
       code: 'CREDIARIO_REQUIRES_CUSTOMER',
@@ -335,6 +372,32 @@ async function handleSale(req, res, opts = {}) {
   const nfseTomador = nfseAutomatica.tomadorDaVendaDoCorpo(req.body?.nfse_tomador);
   if (nfseTomador.aviso) {
     console.warn('[pdv] nfse_tomador ignorado na venda:', nfseTomador.aviso, { companyId: req.params.id });
+  }
+
+  // 17/11/2026 (B5a): order_id = a venda conclui um pedido do balcao. null =
+  // venda comum (o caminho de sempre, sem nenhuma consulta a mais). Com
+  // comanda, orcamento ou sinal junto: 422; trava desligada: 404.
+  let orderIdDaVenda = null;
+  try {
+    orderIdDaVenda = pedidoSaleHooks.pedidoDoCorpo(req, { signalSale: !!opts.signalSale });
+  } catch (e) {
+    return res.status(e.statusCode).json({ error: e.message, code: e.code });
+  }
+
+  // A conclusao e de hoje: data anterior pularia o caixa aberto e o estoque e
+  // poderia deixar a venda antes do sinal.
+  if (orderIdDaVenda && sale_date) {
+    return res.status(422).json({
+      error: 'O pedido é concluído com a data de hoje. Tire a data da venda e conclua de novo.',
+      code: 'PEDIDO_COM_OUTRO_VINCULO',
+    });
+  }
+  // A condicional tambem fecha outra coisa: nao cabe na venda de um pedido.
+  if (orderIdDaVenda && condPedido) {
+    return res.status(422).json({
+      error: 'A venda que conclui um pedido não pode cobrar uma condicional ao mesmo tempo. Conclua o pedido sozinho.',
+      code: 'PEDIDO_COM_OUTRO_VINCULO',
+    });
   }
 
   // 17/10/2026 (tq-15): null = venda sem chave, exatamente como antes.
@@ -365,7 +428,7 @@ async function handleSale(req, res, opts = {}) {
   // p-141 a p-144: decidido uma vez por venda. `contexto` (pdv_settings +
   // sessao do caixa, lidos na abertura) so existe quando a abertura em um
   // envio aconteceu; sem ele cada trecho le o que precisa, como sempre.
-  const rapido = vendaRapida.caminhoRapido();
+  const rapido = !offline && vendaRapida.caminhoRapido();
   let contexto = null;
   try {
     // p-144/p-143: BEGIN + trava e busca da chave + pdv_settings + sessao do
@@ -400,13 +463,32 @@ async function handleSale(req, res, opts = {}) {
         return res.status(500).json({ error: 'Erro ao registrar venda' });
       }
     }
-    if (!sale_date) {
+    if (!sale_date && !offline) {
       const caixaCheck = await assertCaixaOpenOrAllowed(client, req.params.id);
       if (!caixaCheck.ok) {
         await client.query('ROLLBACK');
         return res.status(caixaCheck.status).json(caixaCheck.body);
       }
     }
+    }
+    // C11: trava a condicional e os itens (nesta ordem) na transacao da venda;
+    // 409 se alguma peca ja foi cobrada. Venda comum: nao toca o banco.
+    let condCtx = null;
+    if (condPedido) {
+      condCtx = await condicionalVenda.travar(client, { companyId: req.params.id, pedido: condPedido, items });
+    }
+    // B5a: trava o pedido (FOR UPDATE: mesma loja, aberto) e le o sinal pago,
+    // do servidor. Venda sem order_id nao passa aqui.
+    let pedidoDaVenda = null;
+    let clienteDoPedido = false;
+    if (orderIdDaVenda) {
+      pedidoDaVenda = await pedidoSaleHooks.travarPedido(client, { companyId: req.params.id, orderId: orderIdDaVenda });
+      // A venda e da cliente do pedido quando o Caixa nao mandou outra (a
+      // mesma conferencia de dono do customer_id do corpo).
+      if (!customerId && !req.body?.customer && !req.body?.customer_name && pedidoDaVenda.customer_id) {
+        const doPedido = await findOwnerScopedCustomer(client, req.params.id, pedidoDaVenda.customer_id);
+        if (doPedido) { customerId = doPedido.id; clienteDoPedido = true; }
+      }
     }
     // F2: resolvido DENTRO da transacao -- se a venda falhar adiante, o
     // cadastro criado aqui volta atras junto. Antes do cupom, que precisa
@@ -419,7 +501,7 @@ async function handleSale(req, res, opts = {}) {
     // 16/09/2026: o customer_id sozinho tambem passa aqui. Antes ele ia
     // direto pro INSERT sem conferencia nenhuma -- um id de cliente de outro
     // dono virava venda (e divida no crediario) desta loja.
-    if (opts.signalSale || customerId || req.body?.customer || req.body?.customer_name) {
+    if (!clienteDoPedido && (opts.signalSale || customerId || req.body?.customer || req.body?.customer_name)) {
       customerId = await resolveInlineCustomer(client, req.params.id, req.body, {
         required: !!opts.signalSale,
       });
@@ -471,6 +553,10 @@ async function handleSale(req, res, opts = {}) {
       let productName = item.product_name_snapshot || '';
       let costPrice = 0;
       let stockCompanyId = req.params.id;
+      // INC-2026-11-18-02: servico (unit 'srv') nao tem saldo. Nunca e barrado
+      // por estoque nem gera baixa/stock_movements. So o TIPO decide: item que
+      // sai em NFS-e com unit de mercadoria segue controlando estoque.
+      let semBaixaDeEstoque = false;
       if (item.product_id) {
         // 02/11/2026: mesma regra de visibilidade do Estoque (bidirecional no
         // grupo, utils/companyGroup.js). Antes só matriz → filial: a matriz
@@ -479,7 +565,7 @@ async function handleSale(req, res, opts = {}) {
         // Produto compartilhado é UMA linha para o grupo: a baixa vai na
         // linha da dona (stock_company_id), nos dois sentidos.
         const { rows: p } = lido ? { rows: lido.p } : await client.query(
-          `SELECT p.name, p.cost_price, p.stock_qty, p.company_id AS stock_company_id
+          `SELECT p.name, p.cost_price, p.stock_qty, p.company_id AS stock_company_id, p.unit
            FROM products p JOIN companies c ON c.id=$2
            WHERE p.id=$1 AND ${productVisibilityWhere('$2', 'p.')}`,
           [item.product_id, req.params.id]
@@ -489,6 +575,7 @@ async function handleSale(req, res, opts = {}) {
           productName = productName || p[0].name;
           costPrice = parseFloat(p[0].cost_price || 0);
           stockCompanyId = p[0].stock_company_id;
+          semBaixaDeEstoque = ehUnidadeServico(p[0].unit);
           let stockAvailable = parseFloat(p[0].stock_qty);
           let stockLabel = p[0].name;
           if (item.variant_id) {
@@ -501,7 +588,7 @@ async function handleSale(req, res, opts = {}) {
               stockLabel = p[0].name + (v[0].sku_suffix ? ` (${v[0].sku_suffix})` : ' (variante)');
             }
           }
-          if (!sale_date && stockAvailable < qty) {
+          if (!sale_date && !offline && !semBaixaDeEstoque && stockAvailable < qty) {
             if (semEstoqueLiberado === undefined) {
               // p-143: com o pdv_settings ja lido na abertura, nao rele.
               semEstoqueLiberado = contexto
@@ -515,12 +602,12 @@ async function handleSale(req, res, opts = {}) {
                 product_id: item.product_id, variant_id: item.variant_id || null,
               });
             }
-            // Liberado: a baixa la embaixo usa GREATEST(0, ...), o saldo para em zero.
+            // Liberado: a baixa la embaixo nao tem piso, o saldo pode ficar negativo (D5).
           }
         }
       }
       productNames.push(productName);
-      enrichedItems.push({ ...item, product_name_snapshot: productName, cost_price: costPrice, item_discount: itemDiscount, line_total: lineTotal, stock_company_id: stockCompanyId });
+      enrichedItems.push({ ...item, product_name_snapshot: productName, cost_price: costPrice, item_discount: itemDiscount, line_total: lineTotal, stock_company_id: stockCompanyId, sem_baixa_de_estoque: semBaixaDeEstoque });
     }
     timing.etapa('itens_validacao');
     // Cupom e desconto manual SOMAM. O PDV mostra `subtotal - manual - cupom`
@@ -580,7 +667,14 @@ async function handleSale(req, res, opts = {}) {
     // nunca de um valor mandado pelo cliente -- assim `sinal + saldo = total`
     // por construcao. Sem piso de sinal (decisao de produto): so 0 < sinal < total.
     let creditAmount;
-    if (opts.signalSale) {
+    // B5a: os valores da conclusao do pedido (o sinal vem do servidor).
+    let valoresDoPedido = null;
+    if (pedidoDaVenda) {
+      valoresDoPedido = pedidoSaleHooks.valoresDaConclusao({
+        pedido: pedidoDaVenda, totalAmount, payment_method, payments, customerId,
+      });
+      creditAmount = valoresDoPedido.creditAmount;
+    } else if (opts.signalSale) {
       if (!(signalAmount > 0) || signalAmount >= totalAmount) {
         await client.query('ROLLBACK');
         return res.status(422).json({
@@ -591,22 +685,36 @@ async function handleSale(req, res, opts = {}) {
         });
       }
       creditAmount = parseFloat((totalAmount - signalAmount).toFixed(2));
+      // p-205: parcela de zero centavo nunca quitaria (o FIFO pula parcela sem
+      // valor) e ficaria "em aberto" para sempre no carne.
+      if (signalInstallments > 1 && Math.floor((creditAmount / signalInstallments) * 100) < 1) {
+        await client.query('ROLLBACK');
+        return res.status(422).json({
+          error: `O saldo (R$ ${fmt(creditAmount)}) nao da ${signalInstallments} parcelas. Use menos parcelas.`,
+          code: 'SALDO_INSTALLMENTS_INVALIDO',
+        });
+      }
     } else {
       const rawCreditAmount = calcCreditAmount({ payment_method, payments, totalAmount });
-      creditAmount = (rawCreditAmount > 0 && customerId) ? rawCreditAmount : 0;
+      // ap-12c: no crediário suspenso (offline sem cliente) o valor a prazo
+      // continua fora do caixa e da receita; só não vira lançamento.
+      creditAmount = (rawCreditAmount > 0 && (customerId || crediarioSuspenso)) ? rawCreditAmount : 0;
     }
     // INC-2026-11-17-03: o credito a favor da cliente (troca, devolucao, sobra
     // de pagamento) abate a venda como forma de pagamento 'credito_cliente'.
     // A venda continua pelo valor cheio; o que entra hoje (sale_payments e a
     // receita pdv-sale) e so o resto. Sem a forma no corpo, creditoUsado e 0
     // e nada aqui consulta o banco: a venda e a de sempre.
-    const creditoPedido = creditoDaCliente.valorPedido({ payment_method, payments, totalAmount });
+    // B5a: na conclusao do pedido o credito (e o dinheiro) pagam o SALDO: o
+    // sinal ja entrou. Venda comum: aPagarHoje e o totalAmount de sempre.
+    const aPagarHoje = valoresDoPedido ? valoresDoPedido.saldo : totalAmount;
+    const creditoPedido = creditoDaCliente.valorPedido({ payment_method, payments, totalAmount: aPagarHoje });
     let creditoUsado = 0;
     let creditoSaldoAntes = 0;
     let creditoConferido = null;
     if (creditoPedido > 0) {
       creditoConferido = await creditoDaCliente.conferir(client, {
-        companyId: req.params.id, customerId, amount: creditoPedido, totalAmount,
+        companyId: req.params.id, customerId, amount: creditoPedido, totalAmount: aPagarHoje,
         crediarioAmount: creditAmount, payments, signalSale: !!opts.signalSale,
       });
       creditoUsado = creditoConferido.amount;
@@ -615,13 +723,24 @@ async function handleSale(req, res, opts = {}) {
     // J (17/11, aprovado pelo Caio): crediario de quem tem credito de troca ou
     // devolucao sobrando e recusado ate o credito ser usado. So consulta quando
     // a venda vai no crediario (e nao e venda com sinal).
-    if (creditAmount > 0 && !opts.signalSale) {
-      await creditoDaCliente.exigirCreditoAntesDoCrediario(client, {
-        companyId: req.params.id, customerId, crediarioAmount: creditAmount,
-        restante: creditoConferido ? parseFloat((creditoConferido.saldoAntes - creditoUsado).toFixed(2)) : undefined,
-      });
+    if (creditAmount > 0 && !opts.signalSale && !crediarioSuspenso) {
+      try {
+        await creditoDaCliente.exigirCreditoAntesDoCrediario(client, {
+          companyId: req.params.id, customerId, crediarioAmount: creditAmount,
+          restante: creditoConferido ? parseFloat((creditoConferido.saldoAntes - creditoUsado).toFixed(2)) : undefined,
+        });
+      } catch (e) {
+        // ap-12c (D6): a venda offline já aconteceu; crédito a favor que o
+        // aparelho não usou vira pendência, não recusa.
+        if (!(offline && e && e.code === 'CREDITO_ANTES_DO_CREDIARIO')) throw e;
+        offline.pendencias = offline.pendencias || [];
+        offline.pendencias.push({
+          tipo: 'CREDITO_A_FAVOR_NAO_USADO', customer_id: String(customerId),
+          saldo_a_favor: e.extra ? e.extra.saldo_a_favor : null, valor_crediario: creditAmount,
+        });
+      }
     }
-    const cashAmount = parseFloat((totalAmount - creditAmount - creditoUsado).toFixed(2));
+    const cashAmount = parseFloat((aPagarHoje - creditAmount - creditoUsado).toFixed(2));
     // Revisao da Celia (17/11): o credito de TROCA ja saiu como despesa
     // ("Troca - Devolucao") quando nasceu, entao a parte da venda paga com ele
     // entra na receita pdv-sale. O de devolucao do crediario nao saiu (so
@@ -635,8 +754,15 @@ async function handleSale(req, res, opts = {}) {
     // 390 e a garantia final). Sem chave, o SQL e o de sempre.
     const idemCol = idemKey ? ',idempotency_key' : '';
     const idemVal = idemKey ? `,$${sale_date ? 13 : 12}` : '';
+    // ap-12a: a venda offline nasce com o id do aparelho (sale_id, a chave de
+    // idempotência) e com created_at = feito_em, a hora real da venda. O
+    // sale_date que vem junto é só a data dela em São Paulo (receita, carnê,
+    // taxa da maquininha caem no mesmo dia que a venda — armadilha 6).
     const { rows: sales } = await client.query(
-      sale_date
+      offline
+        ? `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status,id,created_at,feito_em,sync_device_id${idemCol})
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12,$13::timestamptz,$14::timestamptz,$15${idemKey ? ',$16' : ''}) RETURNING *`
+        : sale_date
         ? `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status,created_at${idemCol})
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed',$12::date + INTERVAL '3 hours'${idemVal}) RETURNING *`
         : `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status${idemCol})
@@ -647,8 +773,12 @@ async function handleSale(req, res, opts = {}) {
         totalAmount, discountAmt,
         payment_method||(payments?.[0]?.method)||'dinheiro',
         notes||null, couponId, couponCodeUsed,
-        ...(sale_date ? [sale_date] : []),
-        ...(idemKey ? [idemKey] : []),
+        ...(offline
+          // ap-30: a venda da fila também guarda a chave (= sale_id). Uma
+          // tentativa online com a mesma chave que chegar DEPOIS acha esta
+          // venda e não grava outra.
+          ? [offline.saleId, offline.criadoEm, offline.feitoEm, offline.deviceId, ...(idemKey ? [idemKey] : [])]
+          : [...(sale_date ? [sale_date] : []), ...(idemKey ? [idemKey] : [])]),
       ]
     );
     const sale = sales[0];
@@ -699,7 +829,10 @@ async function handleSale(req, res, opts = {}) {
     // p-141: no caminho novo a marcacao ja veio com a leitura dos produtos
     // (mesma conta, vendaNaPromocao.marcacaoDoItem).
     let marcacoes;
-    if (sale_date) marcacoes = null;
+    // ap-12a: na venda offline o "De" e a promoção são os que o aparelho viu
+    // na hora (null = base sem as colunas da 428).
+    if (offline) marcacoes = offline.marcacoes || null;
+    else if (sale_date) marcacoes = null;
     else if (leitura) marcacoes = comPromocao ? enrichedItems.map((_, idx) => leitura.porItem[idx]?.marcacao || vendaNaPromocao.NULO) : null;
     else marcacoes = await vendaNaPromocao.marcarItens((sql, params) => client.query(sql, params), enrichedItems, { visiveis: produtosVisiveis });
     // p-142: sale_items, baixa do estoque, stock_movements, contador da
@@ -725,18 +858,31 @@ async function handleSale(req, res, opts = {}) {
          item.item_discount||0, item.line_total, item.product_name_snapshot,
          ...(marca ? [marca.preco_lista, marca.em_promocao] : [])]
       );
-      if (item.product_id) {
+      if (item.product_id && !item.sem_baixa_de_estoque) {
+        // ap-12b: na venda offline a baixa devolve o saldo que ficou, para a
+        // pendência ESTOQUE_NEGATIVO (services/sync/vendaOffline.js). Sem
+        // `offline` o SQL é exatamente o de sempre.
+        const depois = offline ? ' RETURNING stock_qty' : '';
+        let baixa;
         if (item.variant_id) {
           // A variante só baixa se o produto dela é o validado acima, na
           // empresa dona (mesma trava do produto sem variante): variante de
           // produto fora do grupo não mexe em estoque.
-          await client.query(
-            `UPDATE product_variants SET stock_qty=GREATEST(0,stock_qty-$1),updated_at=NOW()
-             WHERE id=$2 AND product_id IN (SELECT id FROM products WHERE id=$3 AND company_id=$4)`,
+          baixa = await client.query(
+            `UPDATE product_variants SET stock_qty=stock_qty-$1,updated_at=NOW()
+             WHERE id=$2 AND product_id IN (SELECT id FROM products WHERE id=$3 AND company_id=$4)${depois}`,
             [item.quantity, item.variant_id, item.product_id, item.stock_company_id]
           );
         } else {
-          await client.query(`UPDATE products SET stock_qty=GREATEST(0,stock_qty-$1),updated_at=NOW() WHERE id=$2 AND company_id=$3`, [item.quantity, item.product_id, item.stock_company_id]);
+          baixa = await client.query(`UPDATE products SET stock_qty=stock_qty-$1,updated_at=NOW() WHERE id=$2 AND company_id=$3${depois}`, [item.quantity, item.product_id, item.stock_company_id]);
+        }
+        if (offline && baixa && baixa.rows && baixa.rows.length) {
+          offline.baixas = offline.baixas || [];
+          offline.baixas.push({
+            product_id: String(item.product_id), variant_id: item.variant_id ? String(item.variant_id) : null,
+            nome: item.product_name_snapshot || null,
+            quantidade: Number(item.quantity), saldo_depois: Number(baixa.rows[0].stock_qty),
+          });
         }
         await client.query(
           `INSERT INTO stock_movements (product_id,company_id,type,quantity,reference_id,reference_type,notes)
@@ -782,7 +928,7 @@ async function handleSale(req, res, opts = {}) {
     //     pelo card do pedido (applyPayment com saleId), nao e fiado de ficha.
     let creditSaleResult = null;
     let creditAccount = null; // { id, name, created }
-    if (creditAmount > 0 && !opts.signalSale) {
+    if (creditAmount > 0 && !opts.signalSale && !crediarioSuspenso) {
       const chosenAccountId = req.body?.credit_account_id || null;
       if (chosenAccountId) {
         const acc = await carneAuto.findCustomerCarne(client, {
@@ -805,7 +951,7 @@ async function handleSale(req, res, opts = {}) {
         if (novo) creditAccount = { id: novo.id, name: novo.name, created: true };
       }
     }
-    if (creditAmount > 0) {
+    if (creditAmount > 0 && !crediarioSuspenso) {
       creditSaleResult = await createCreditSale(client, {
         companyId:    req.params.id,
         customerId,
@@ -815,12 +961,22 @@ async function handleSale(req, res, opts = {}) {
         // F2: o saldo do sinal e sempre 1x na data combinada, com juros ZERO
         // explicito -- e reserva, nao financiamento. Sem o 0 explicito o saldo
         // herdaria o juros do crediario da empresa (ver ledger.js).
-        installments: opts.signalSale ? 1 : parseInt(req.body?.installments || 1),
+        // p-205: com saldo_installments > 1 o saldo vira N parcelas, a 1a na
+        // data combinada e as outras de 30 em 30 dias (dias corridos, nao o
+        // periodo do crediario da loja), sempre com juros zero. Com 1, os
+        // parametros sao os de sempre (periodo null: nada muda na gravacao).
+        installments: opts.signalSale ? signalInstallments : parseInt(req.body?.installments || 1),
         firstDueDate: opts.signalSale ? signalDueDate : (req.body?.first_due_date || null),
-        interestRate: opts.signalSale ? 0 : undefined,
+        // ap-12c: venda offline com juros_pct leva a taxa que o aparelho
+        // mostrou à cliente (null = a da loja, como online).
+        interestRate: opts.signalSale ? 0 : (offline && offline.jurosCrediario != null ? offline.jurosCrediario : undefined),
+        ...(opts.signalSale && signalInstallments > 1 ? { periodUnit: 'day', periodCount: 30 } : {}),
         // Venda com sinal nao e fiado: bloqueio de credito do cliente nao
         // pode derrubar uma venda em que a lojista ja recebeu o sinal.
-        enforceCreditBlock: !opts.signalSale,
+        // ap-12c (D6): na venda offline nem o bloqueio nem o teto de
+        // parcelas da loja recusam; viram pendência (vendaOffline.js).
+        enforceCreditBlock: !opts.signalSale && !offline,
+        respeitarMaximoDaLoja: !offline,
         productNames,
         createdBy:    req.user?.id || null,
       });
@@ -834,10 +990,15 @@ async function handleSale(req, res, opts = {}) {
         createdBy: req.user?.id || null,
       });
     }
+    if (offline) offline.crediario = creditSaleResult;
     timing.etapa('crediario');
 
     let activeSessaoId = null;
-    if (contexto) {
+    if (offline) {
+      // ap-12a: a sessão ligada ao sessao_local_id do aparelho, nunca a que
+      // está aberta na hora em que a venda chega (null = sem sessão).
+      activeSessaoId = offline.sessaoId || null;
+    } else if (contexto) {
       // p-143: a sessao aberta ja foi lida na abertura da transacao.
       activeSessaoId = contexto.sessaoId;
     } else {
@@ -932,7 +1093,9 @@ async function handleSale(req, res, opts = {}) {
         const nonCredit = payments.find(p => !['crediario', creditoDaCliente.METODO].includes((p.method || '').toLowerCase()));
         if (nonCredit) payLabel = nonCredit.method;
       }
-      const txDesc = sale_date
+      const txDesc = offline
+        ? `Venda offline - ${itemsSummary} (${payLabel})`
+        : sale_date
         ? `Venda (retroativa) - ${itemsSummary} (${payLabel})`
         : `Venda PDV - ${itemsSummary} (${payLabel})`;
       const dueDateExpr = sale_date ? `$6::date` : SP_DATE_NOW;
@@ -988,7 +1151,25 @@ async function handleSale(req, res, opts = {}) {
       // 392 (tc-04): cobranca parcial — a comanda continua aberta com o resto.
       if (comandaResult.comanda_open) sale.comanda_open = true;
     }
+    // C11: pecas da condicional viram cobradas e a condicional encerra se nao sobrou peca fora.
+    let condResumo = null;
+    if (condCtx) {
+      condResumo = await condicionalVenda.gravar(client, { companyId: req.params.id, userId: req.user?.id || null, sale, ctx: condCtx });
+    }
+
+    // B5a: o pedido vira 'delivered' com a venda, a venda leva o order_id e a
+    // conta a receber vai a 'cancelled' (quitada pela venda). Sem pedido,
+    // nada.
+    const pedidoResult = pedidoDaVenda
+      ? await pedidoSaleHooks.afterSaleInsert(client, {
+        companyId: req.params.id, sale, pedido: pedidoDaVenda, valores: valoresDoPedido,
+      })
+      : null;
     timing.etapa('ganchos');
+
+    // ap-12a: o registro da operação (sync_ops) entra na MESMA transação da
+    // venda: ou as duas existem, ou nenhuma.
+    if (offline && offline.antesDoCommit) await offline.antesDoCommit(client, sale);
 
     await client.query('COMMIT');
     timing.dado({ sale_id: sale.id });
@@ -1026,7 +1207,8 @@ async function handleSale(req, res, opts = {}) {
     // (services/nfseAutomatica). So agenda (setImmediate), nunca lanca:
     // com NFSE_AUTOMATICA_ENABLED desligada nao faz nem uma consulta.
     // nfse_tomador da venda (440) vai junto, em memoria.
-    nfseAutomatica.aoFinalizarVenda({ companyId: req.params.id, saleId: sale.id, tomador: nfseTomador.tomador });
+    // ap-12a: a venda offline não emite nota por aqui (D3; ap-38b).
+    if (!offline) nfseAutomatica.aoFinalizarVenda({ companyId: req.params.id, saleId: sale.id, tomador: nfseTomador.tomador });
 
     // p-143: os itens da resposta vieram do comando que os gravou (mesmas
     // colunas da releitura, na ordem do carrinho). Sem eles, rele como sempre.
@@ -1035,7 +1217,7 @@ async function handleSale(req, res, opts = {}) {
        LEFT JOIN products p ON p.id=si.product_id WHERE si.sale_id=$1`, [sale.id]
     ))).rows;
     let creditInfo = null;
-    if (creditAmount > 0) {
+    if (creditAmount > 0 && !crediarioSuspenso) {
       const { rows: bal } = await timing.foraDaTransacao(db.query(
         `SELECT balance FROM customer_credit_balances WHERE customer_id=$1 AND company_id=$2`,
         [customerId, req.params.id]
@@ -1068,6 +1250,8 @@ async function handleSale(req, res, opts = {}) {
         balance_due_date: signalDueDate,
         customer_id:      customerId,
         installment:      creditSaleResult?.schedule?.[0] || null,
+        // p-205: a agenda inteira (1 item quando o saldo e 1x).
+        installments:     creditSaleResult?.schedule || [],
       } : undefined,
       receipt_url: `/companies/${req.params.id}/print/receipt/${sale.id}`,
       // K3 (18/08/2026): URL de acompanhamento, pronta pro app colar na
@@ -1075,10 +1259,12 @@ async function handleSale(req, res, opts = {}) {
       // gerado por DEFAULT no banco (migration 286), entao ja chega aqui
       // sem consulta extra. null enquanto a migration nao rodou.
       track_url: sale.tracker_token
-        ? `${process.env.APP_PUBLIC_URL || ''}/acompanhar/${sale.tracker_token}`
+        ? `${urlPublicaDoApp()}/acompanhar/${sale.tracker_token}`
         : null,
       // Matcon M1: so aparece quando a venda veio de um orcamento.
       ...(matconResult ? { matcon: matconResult } : {}),
+      // C11: so aparece quando a venda cobrou pecas de uma condicional.
+      ...(condResumo ? { condicional: condResumo } : {}),
       // INC-2026-11-17-03: so aparece quando a venda usou credito da cliente.
       ...(creditoUsado > 0 ? {
         credito_cliente: {
@@ -1087,6 +1273,8 @@ async function handleSale(req, res, opts = {}) {
           saldo_depois: parseFloat((creditoSaldoAntes - creditoUsado).toFixed(2)),
         },
       } : {}),
+      // B5a: so aparece quando a venda concluiu um pedido do balcao.
+      ...(pedidoResult ? { pedido: pedidoResult } : {}),
     };
     // tq-15: a repeticao da mesma chave devolve este mesmo corpo.
     if (idemKey) vendaIdempotente.guardarResposta({ companyId: req.params.id, saleId: sale.id, corpo });
@@ -1094,6 +1282,9 @@ async function handleSale(req, res, opts = {}) {
     timing.etapa('resposta');
   } catch (e) {
     await client.query('ROLLBACK');
+    // ap-12a: o /sync/push precisa do erro cru (23505 no sales_pkey = mesma
+    // venda chegando duas vezes) para responder por operação.
+    if (offline) offline.erro = e;
     // tq-15: outra requisicao com a mesma chave gravou primeiro (o indice
     // unico barrou esta): devolve a venda dela.
     if (idemKey && vendaIdempotente.ehColisaoDaChave(e)) {
@@ -1119,7 +1310,8 @@ async function handleSale(req, res, opts = {}) {
     if (e && e.statusCode && e.code) {
       return res.status(e.statusCode).json({ error: e.message, code: e.code, ...(e.extra || {}) });
     }
-    console.error('[PDV] Erro ao registrar venda:', e.message);
+    // ap-12a: a mesma venda offline chegando de novo (sales_pkey) não é erro.
+    if (!(offline && e && e.code === '23505')) console.error('[PDV] Erro ao registrar venda:', e.message);
     res.status(500).json({ error: 'Erro ao registrar venda' });
   } finally {
     conexao.release();
@@ -1139,6 +1331,9 @@ router.post('/sale', (req, res) => handleSale(req, res));
 //   items[]         -- igual ao POST /sale
 //   sinal           -- { method: dinheiro|pix|cartao|debito, amount }
 //   saldo_due_date  -- 'YYYY-MM-DD', vencimento do saldo
+//   saldo_installments -- opcional (p-205), 1 a 24; padrao 1. Com N, o saldo
+//                      vira N parcelas: a 1a em saldo_due_date, as outras de
+//                      30 em 30 dias, juros zero.
 //   customer_id     -- opcional; sem ele, find-or-create por
 //   customer        -- { name, phone, cpf_cnpj }
 //   ...demais campos do POST /sale (discount, coupon, seller, notes, sale_date)
@@ -1146,8 +1341,8 @@ router.post('/sale', (req, res) => handleSale(req, res));
 // Numa transacao so (a do handleSale):
 //   1. sales pelo valor CHEIO -- a NFC-e sai aqui, na conclusao
 //   2. sale_payments do sinal na forma escolhida -> entra no caixa hoje
-//   3. createCreditSale do saldo: 1x, na data combinada, juros 0
-//      -> debit + A Receber pending + parcela 1/1 (regua de cobranca e Pix)
+//   3. createCreditSale do saldo: 1x (ou N, p-205), na data combinada, juros 0
+//      -> debit + A Receber pending + parcela(s) 1/N (regua de cobranca e Pix)
 //
 // O estorno do sinal sai pelo cancelamento na aba Vendas, que ja apaga a
 // transacao pdv-sale-<id>, os sale_payments e reverte o crediario.
@@ -1179,6 +1374,22 @@ router.post('/sale-com-sinal', async (req, res) => {
     });
   }
 
+  // p-205 (23/11/2026, OS de otica): `saldo_installments` divide o saldo em N
+  // parcelas no crediario (1a na data combinada, as outras de 30 em 30 dias).
+  // Ausente = 1, a venda com sinal de sempre. Inteiro de 1 a 24: acima disso
+  // nao e "saldo do oculos", e financiamento, e vai pelo crediario normal.
+  let saldoInstallments = 1;
+  if (b.saldo_installments !== undefined && b.saldo_installments !== null && b.saldo_installments !== '') {
+    const n = Number(b.saldo_installments);
+    if (!Number.isInteger(n) || n < 1 || n > SALDO_INSTALLMENTS_MAX) {
+      return res.status(422).json({
+        error: `Parcelas do saldo: informe um numero inteiro de 1 a ${SALDO_INSTALLMENTS_MAX}.`,
+        code: 'SALDO_INSTALLMENTS_INVALIDO',
+      });
+    }
+    saldoInstallments = n;
+  }
+
   // Mesmo idioma do POST /troca -> trocaV2.handle: normaliza o body pro
   // formato que o handleSale ja entende e delega. O sinal vira o UNICO
   // sale_payments; o saldo o handleSale deriva de total - sinal.
@@ -1186,6 +1397,7 @@ router.post('/sale-com-sinal', async (req, res) => {
     ...b,
     sinal: { method, amount },
     saldo_due_date: dueDate,
+    saldo_installments: saldoInstallments,
     payments: [{ method, value: amount }],
     payment_method: b.payment_method || 'sinal',
   };
@@ -1344,16 +1556,24 @@ router.get('/employee-ranking', async (req, res) => {
 // ===== DELETE /sale/:saleId =====
 router.delete('/sale/:saleId', async (req, res) => {
   const client = await db.connect();
+  let resposta = null;
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `SELECT id, customer_id, employee_id, total_amount, coupon_id, status
+      `SELECT id, customer_id, employee_id, total_amount, coupon_id, status,
+              to_jsonb(sales)->>'order_id' AS order_id
        FROM sales WHERE id=$1 AND company_id=$2`,
       [req.params.saleId, req.params.id]
     );
     if (!rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Venda nao encontrada' }); }
     const sale = rows[0];
     if (sale.status === 'cancelled') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Esta venda ja foi cancelada' }); }
+    // B5a (revisao da Celia): a venda que concluiu um pedido nao se cancela
+    // por aqui (o pedido ficaria entregue e o sinal sem destino). B5b reabre.
+    const recusaDoPedido = pedidoSaleHooks.recusaDoCancelamento(sale.order_id);
+    if (recusaDoPedido) { await client.query('ROLLBACK'); return res.status(409).json(recusaDoPedido); }
+    // C11: condicional -> itens ANTES do estoque (a ordem da venda; evita deadlock).
+    const condCtx = await condicionalVenda.travarAoCancelar(client, { companyId: req.params.id, saleId: req.params.saleId });
     const { rows: items } = await client.query(
       `SELECT si.product_id, si.variant_id, si.quantity, si.product_name_snapshot,
               COALESCE(p.company_id,$2) AS stock_company_id
@@ -1417,12 +1637,20 @@ router.delete('/sale/:saleId', async (req, res) => {
     await matconSaleHooks.afterSaleCancel(client, { companyId: req.params.id, saleId: req.params.saleId });
     // Comandas (368): a comanda que esta venda fechou volta a ficar aberta.
     await comandaSaleHooks.afterSaleCancel(client, { companyId: req.params.id, saleId: req.params.saleId });
+    // C11: as pecas da condicional voltam a 'ficou' sem venda; a condicional reabre.
+    await condicionalVenda.voltarAoCancelar(client, { companyId: req.params.id, saleId: req.params.saleId, userId: req.user?.id || null, ctx: condCtx });
     await client.query('COMMIT');
-    res.json({ ok: true, cancelled: req.params.saleId, items_restored: items.filter(i => i.product_id).length, amount_reversed: parseFloat(sale.total_amount) });
+    resposta = { ok: true, cancelled: req.params.saleId, items_restored: items.filter(i => i.product_id).length, amount_reversed: parseFloat(sale.total_amount) };
   } catch (e) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: 'Erro ao cancelar venda' });
+    return res.status(500).json({ error: 'Erro ao cancelar venda' });
   } finally { client.release(); }
+  // 25/11/2026 (RA-10): Pix pelo Recebe da venda, DEPOIS de devolver a
+  // conexão (a chamada à Asaas não segura o pool). Aguardando → cancelado na
+  // Asaas; já pago → marcado para a lojista (nunca estorna). Flag desligada:
+  // null sem tocar o banco, e a resposta fica a de sempre. Nunca lança.
+  const recebePix = await recebeVendaPix.depoisDeCancelarVendaSemFalhar(req.params.id, req.params.saleId, req.user?.id);
+  res.json({ ...resposta, ...(recebePix ? { recebe_pix: recebePix } : {}) });
 });
 
 // ===== POST /troca =====
@@ -1504,9 +1732,15 @@ router.post('/troca/:trocaSaleId/reemitir-fiscal', async (req, res) => {
 // (nfce_troca_estrategia 'cancel_reissue' | 'devolucao_55' | 'none',
 // nfce_cancelavel_ate, nfce_prazo_minutos, nfce_uf, nfce_authorized_at) com o
 // MESMO prazo por UF que o POST /troca usa. Campos novos; nada renomeado.
+// 19/11/2026 (INC-2026-11-19-01): cada item traz `valor_pago_unit` e
+// `valor_pago_total` -- o que a cliente pagou (total da linha com o lapis,
+// menos o rateio do desconto da venda, a mesma regra que o POST /troca grava,
+// services/valorPagoNaTroca.js). A venda traz `discount_amount`. Campos
+// novos; nada renomeado.
 function comPreviaFiscal(r) {
   Object.assign(r, previaFiscalDaTroca(r.has_nfce ? r.nfce_da_troca : null));
   delete r.nfce_da_troca;
+  comValorPago(r, r.discount_amount);
   return r;
 }
 
@@ -1545,7 +1779,7 @@ router.get('/sales-for-troca', async (req, res) => {
   }
   try {
     const { rows } = await db.query(
-      `SELECT s.id, s.total_amount, s.payment_method, s.status, s.created_at,
+      `SELECT s.id, s.total_amount, s.discount_amount, s.payment_method, s.status, s.created_at,
               s.company_id, COALESCE(comp.trade_name,comp.legal_name) AS company_name,
               s.customer_id, cust.name AS customer_name, cust.cpf_cnpj,
               s.seller_id, s.seller_name,
@@ -1562,7 +1796,7 @@ router.get('/sales-for-troca', async (req, res) => {
                 'quantity',si.quantity,'unit_price',si.unit_price,
                 'original_sale_item_id',si.id,
                 'total_price',si.total_price
-              )) FILTER (WHERE si.id IS NOT NULL),'[]'::json) AS items
+              ) ORDER BY si.id) FILTER (WHERE si.id IS NOT NULL),'[]'::json) AS items
          FROM sales s ${nfceJoin}
          LEFT JOIN companies comp ON comp.id=s.company_id
          LEFT JOIN customers cust ON cust.id=s.customer_id
@@ -1622,7 +1856,7 @@ router.get('/sales-by-product-barcode', async (req, res) => {
                AND COALESCE(NULLIF(c2.billing_owner_company_id,c2.id),c2.id)
                  =COALESCE(NULLIF((SELECT billing_owner_company_id FROM companies WHERE id=$1),$1),$1)))
        )
-       SELECT s.id, s.total_amount, s.payment_method, s.status, s.created_at,
+       SELECT s.id, s.total_amount, s.discount_amount, s.payment_method, s.status, s.created_at,
               s.company_id, COALESCE(comp.trade_name,comp.legal_name) AS company_name,
               s.customer_id, cust.name AS customer_name, cust.cpf_cnpj,
               s.seller_id, s.seller_name, (s.company_id!=$1) AS is_cross_filial,
@@ -1637,7 +1871,7 @@ router.get('/sales-by-product-barcode', async (req, res) => {
                 'quantity',si.quantity,'unit_price',si.unit_price,
                 'original_sale_item_id',si.id,
                 'total_price',si.total_price
-              )) FILTER (WHERE si.id IS NOT NULL),'[]'::json) AS items
+              ) ORDER BY si.id) FILTER (WHERE si.id IS NOT NULL),'[]'::json) AS items
          FROM sales s JOIN eligible_sales es ON es.id=s.id
          LEFT JOIN companies comp ON comp.id=s.company_id
          LEFT JOIN customers cust ON cust.id=s.customer_id
@@ -1659,5 +1893,7 @@ router.get('/sales-by-product-barcode', async (req, res) => {
 
 module.exports = router;
 module.exports.fetchCustomerPhone = fetchCustomerPhone;
+// ap-12a: a venda offline (services/sync/vendaOffline.js) passa pelo mesmo caminho.
+module.exports.handleSale = handleSale;
 module.exports.insertCardFeeExpense = insertCardFeeExpense;
 module.exports.CARD_FEE_KEY = CARD_FEE_KEY;

@@ -84,7 +84,7 @@ function despachar(over = {}) {
     if (/FROM sale_items si LEFT JOIN products/i.test(s)) {
       return Promise.resolve({ rows: [{ product_id: PROD, variant_id: null, quantity: 1, stock_company_id: CID }] });
     }
-    if (/SELECT customer_id FROM sales/i.test(s)) return Promise.resolve({ rows: [{ customer_id: CUST }] });
+    if (/SELECT customer_id[\s\S]*FROM sales/i.test(s)) return Promise.resolve({ rows: [{ customer_id: CUST }] });
     return Promise.resolve({ rows: [] });
   });
 }

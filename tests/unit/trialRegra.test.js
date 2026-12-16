@@ -1,11 +1,11 @@
 // ============================================================
-// Regra do trial contado da primeira venda (services/trialRegra, migration 379)
+// Regra do trial: 15 dias corridos do cadastro (services/trialRegra, b-mk-48)
 //
-// As contas de data são função pura (fimPelaPrimeiraVenda / montarTrial). O
-// UPDATE da primeira venda é um SQL só, atômico — aqui se confere que ele
-// carrega cada guarda da regra e que o gancho nunca lança. A semântica do SQL
-// (7 dias, teto, segunda venda, venda vencida) foi conferida num Postgres de
-// verdade; a tabela está na descrição do PR.
+// A primeira venda NÃO muda mais o fim do teste: só grava
+// trial_started_by_sale_at. As contas de data são função pura (montarTrial).
+// O UPDATE da primeira venda é um SQL só, atômico — aqui se confere que ele
+// carrega cada guarda da regra, que não escreve trial_ends_at e que o gancho
+// nunca lança.
 // ============================================================
 jest.unmock('../../src/services/trialRegra');
 
@@ -26,72 +26,63 @@ beforeEach(() => {
 afterEach(() => jest.restoreAllMocks());
 
 describe('constantes', () => {
-  test('7 dias a partir da primeira venda, teto de 15 dias do cadastro', () => {
-    expect(regra.DIAS_APOS_PRIMEIRA_VENDA).toBe(7);
+  test('teste de 15 dias corridos do cadastro; nada de 7 dias após a venda', () => {
     expect(regra.TETO_DIAS).toBe(15);
     expect(regra.MODO_FIXO).toBe('fixo');
     expect(regra.MODO_PRIMEIRA_VENDA).toBe('primeira_venda');
-  });
-});
-
-describe('fimPelaPrimeiraVenda', () => {
-  const cadastro = dia('2026-10-13'); // teto em 28/10
-
-  test('primeira venda dentro do teto: 7 dias a partir dela', () => {
-    // cadastro 13/10, vende 15/10 → 22/10
-    expect(regra.fimPelaPrimeiraVenda(cadastro, dia('2026-10-15'))).toEqual(dia('2026-10-22'));
-  });
-
-  test('primeira venda no dia do cadastro: 7 dias, como era antes', () => {
-    expect(regra.fimPelaPrimeiraVenda(cadastro, cadastro)).toEqual(dia('2026-10-20'));
-  });
-
-  test('primeira venda perto do teto: vale o teto (min)', () => {
-    // vende 25/10 → 01/11 passaria do teto; fica 28/10
-    expect(regra.fimPelaPrimeiraVenda(cadastro, dia('2026-10-25'))).toEqual(dia('2026-10-28'));
-  });
-
-  test('exatamente no limite: dia 8 do cadastro ainda dá 7 dias cheios', () => {
-    expect(regra.fimPelaPrimeiraVenda(cadastro, dia('2026-10-21'))).toEqual(dia('2026-10-28'));
+    expect(regra.DIAS_APOS_PRIMEIRA_VENDA).toBeUndefined();
+    expect(regra.fimPelaPrimeiraVenda).toBeUndefined();
   });
 });
 
 describe('montarTrial (bloco trial do /auth/me)', () => {
   const criada = dia('2026-10-13');
+  const fim = mais(criada, 15); // 28/10
 
-  test('antes da primeira venda: o relógio não anda, o app mostra o teto', () => {
+  test('antes da primeira venda: data fixa, sem "aguardando" nem teto', () => {
     const t = regra.montarTrial(
-      { trial_mode: 'primeira_venda', trial_ends_at: mais(criada, 15), trial_started_by_sale_at: null, created_at: criada },
+      { trial_mode: 'primeira_venda', trial_ends_at: fim, trial_started_by_sale_at: null, created_at: criada },
       dia('2026-10-16')
     );
     expect(t).toEqual({
-      mode: 'primeira_venda',
+      mode: 'fixo',
       ends_at: '2026-10-28T12:00:00.000Z',
       started_by_sale_at: null,
       dias_restantes: 12,
-      teto_em: '2026-10-28T12:00:00.000Z',
-      aguardando_primeira_venda: true,
-      dias_apos_primeira_venda: 7,
+      teto_em: null,
+      aguardando_primeira_venda: false,
     });
   });
 
-  test('depois da primeira venda: conta os 7 dias', () => {
+  test('depois da primeira venda: mesma data, só started_by_sale_at aparece', () => {
+    const antes = regra.montarTrial(
+      { trial_mode: 'primeira_venda', trial_ends_at: fim, trial_started_by_sale_at: null, created_at: criada },
+      dia('2026-10-16')
+    );
+    const depois = regra.montarTrial(
+      { trial_mode: 'primeira_venda', trial_ends_at: fim, trial_started_by_sale_at: dia('2026-10-15'), created_at: criada },
+      dia('2026-10-16')
+    );
+    expect(depois.ends_at).toBe(antes.ends_at);
+    expect(depois.dias_restantes).toBe(antes.dias_restantes);
+    expect(depois).toMatchObject({ mode: 'fixo', started_by_sale_at: '2026-10-15T12:00:00.000Z', aguardando_primeira_venda: false, teto_em: null });
+    expect(depois).not.toHaveProperty('dias_apos_primeira_venda');
+  });
+
+  test('conta antiga cujo fim foi encurtado por venda antes de 01/12: fica com a data que tem', () => {
     const t = regra.montarTrial(
       { trial_mode: 'primeira_venda', trial_ends_at: dia('2026-10-22'), trial_started_by_sale_at: dia('2026-10-15'), created_at: criada },
       dia('2026-10-16')
     );
-    expect(t).toMatchObject({
-      mode: 'primeira_venda', ends_at: '2026-10-22T12:00:00.000Z',
-      started_by_sale_at: '2026-10-15T12:00:00.000Z', dias_restantes: 6, aguardando_primeira_venda: false,
-    });
+    expect(t).toMatchObject({ mode: 'fixo', ends_at: '2026-10-22T12:00:00.000Z', dias_restantes: 6 });
   });
 
-  test('teto vencido sem venda: zero dias e não está mais "aguardando"', () => {
+  test('vencido sem venda: zero dias', () => {
     const t = regra.montarTrial(
       { trial_mode: 'primeira_venda', trial_ends_at: mais(criada, 15), trial_started_by_sale_at: null, created_at: criada },
       dia('2026-10-30')
     );
-    expect(t).toMatchObject({ dias_restantes: 0, aguardando_primeira_venda: false, started_by_sale_at: null });
+    expect(t).toMatchObject({ mode: 'fixo', dias_restantes: 0, aguardando_primeira_venda: false, started_by_sale_at: null });
   });
 
   test('conta fixa (ou sem as colunas da 379): mode fixo, sem teto', () => {
@@ -129,22 +120,37 @@ describe('codigoEntraNaPrimeiraVenda (cadastro do site com código)', () => {
 });
 
 describe('iniciarTrialPelaPrimeiraVenda (gancho do POST /pdv/sale)', () => {
-  test('o UPDATE carrega cada guarda da regra e as duas constantes', async () => {
-    db.query.mockResolvedValueOnce({ rows: [{ trial_ends_at: dia('2026-10-22'), trial_started_by_sale_at: dia('2026-10-15') }] });
+  test('o UPDATE só grava started_by_sale_at e carrega cada guarda', async () => {
+    db.query.mockResolvedValueOnce({ rows: [{ trial_ends_at: dia('2026-10-28'), trial_started_by_sale_at: dia('2026-10-15') }] });
 
     const r = await regra.iniciarTrialPelaPrimeiraVenda('c1');
 
-    expect(r).toMatchObject({ iniciou: true, trial_ends_at: dia('2026-10-22') });
+    expect(r).toMatchObject({ iniciou: true, trial_ends_at: dia('2026-10-28') });
     expect(db.query).toHaveBeenCalledTimes(1);
     const s = sql(db.query.mock.calls[0]);
-    expect(db.query.mock.calls[0][1]).toEqual(['c1', 7, 15]);
-    expect(s).toContain("LEAST(NOW() + $2::int * INTERVAL '1 day', created_at + $3::int * INTERVAL '1 day')"); // min(venda+7, cadastro+15)
+    expect(db.query.mock.calls[0][1]).toEqual(['c1']);
     expect(s).toContain('trial_started_by_sale_at = NOW()');
+    expect(s).not.toMatch(/SET[^W]*trial_ends_at\s*=/);         // a venda não mexe no fim do teste
+    expect(s).not.toContain('LEAST');
+    expect(s).toContain('RETURNING trial_ends_at, trial_started_by_sale_at');
     expect(s).toContain("trial_mode = 'primeira_venda'");        // conta fixa não entra
     expect(s).toContain('trial_started_by_sale_at IS NULL');     // segunda venda não mexe
     expect(s).toContain('trial_ends_at > NOW()');                // venda após o vencimento não reinicia
     expect(s).toContain('asaas_subscription_id IS NULL');        // quem assinou não tem trial a iniciar
     expect(s).toContain("billing_status IS DISTINCT FROM 'active'");
+  });
+
+  test('venda no dia 1 e no dia 14: o mesmo UPDATE, sem data nova, e started_by_sale_at gravado uma vez só', async () => {
+    // O SQL não depende do dia da venda: nada a recalcular. A segunda venda
+    // do mesmo processo nem chega ao banco.
+    db.query.mockResolvedValue({ rows: [{ trial_ends_at: dia('2026-10-28'), trial_started_by_sale_at: dia('2026-10-14') }] });
+    await regra.iniciarTrialPelaPrimeiraVenda('c1', { agora: 1 });
+    await regra.iniciarTrialPelaPrimeiraVenda('c1', { agora: 14 * DIA });
+    expect(db.query).toHaveBeenCalledTimes(1);
+    expect(db.query.mock.calls[0][1]).toEqual(['c1']);
+    regra._resetForTests(); // outro processo: a guarda IS NULL do SQL é quem impede o segundo registro
+    await regra.iniciarTrialPelaPrimeiraVenda('c1');
+    expect(sql(db.query.mock.calls[1])).toContain('trial_started_by_sale_at IS NULL');
   });
 
   test('segunda venda no mesmo processo nem vai ao banco', async () => {
@@ -159,6 +165,14 @@ describe('iniciarTrialPelaPrimeiraVenda (gancho do POST /pdv/sale)', () => {
     db.query.mockResolvedValueOnce({ rows: [] });
     expect(await regra.iniciarTrialPelaPrimeiraVenda('c2')).toEqual({ iniciou: false });
     await regra.iniciarTrialPelaPrimeiraVenda('c2');
+    expect(db.query).toHaveBeenCalledTimes(1);
+  });
+
+  test('venda depois do vencimento não reinicia nada: o UPDATE não casa e nada é gravado', async () => {
+    // a guarda trial_ends_at > NOW() é do SQL; sem linha devolvida, nenhuma data nova existe
+    db.query.mockResolvedValueOnce({ rows: [] });
+    expect(await regra.iniciarTrialPelaPrimeiraVenda('c-vencida')).toEqual({ iniciou: false });
+    expect(sql(db.query.mock.calls[0])).toContain('trial_ends_at > NOW()');
     expect(db.query).toHaveBeenCalledTimes(1);
   });
 

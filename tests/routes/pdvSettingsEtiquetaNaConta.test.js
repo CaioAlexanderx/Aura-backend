@@ -169,6 +169,42 @@ describe('pdv_settings -- label_custom_specs', () => {
   });
 });
 
+describe('pdv_settings -- label_custom_specs.precoYMm (so o preco desce ou sobe)', () => {
+  const MEDIDA = {
+    id: 'mtag35x60v1', nome: 'Tag 35x60 (3 col)', colunas: 3, alturaMm: 60, larguraMm: 35,
+    ajusteXMm: 0, ajusteYMm: 0, espacoLadoMm: 0, espacoLinhaMm: 0, dobraMm: 40,
+  };
+
+  test.each([[undefined], [null], [0], [''], ['0']])('PUT: precoYMm %p = sem a chave', async (valor) => {
+    mockSql({});
+    const res = await put({ label_custom_specs: [{ ...MEDIDA, precoYMm: valor }] });
+    expect(res.status).toBe(200);
+    const salvo = gravado().label_custom_specs[0];
+    expect(salvo).toEqual(MEDIDA);
+    expect(Object.prototype.hasOwnProperty.call(salvo, 'precoYMm')).toBe(false);
+  });
+
+  test('PUT: grava meio milimetro para baixo, com virgula, e para cima', async () => {
+    mockSql({});
+    let res = await put({ label_custom_specs: [{ ...MEDIDA, precoYMm: '0,5' }] });
+    expect(res.status).toBe(200);
+    expect(gravado().label_custom_specs).toEqual([{ ...MEDIDA, precoYMm: 0.5 }]);
+    jest.resetAllMocks();
+    mockSql({});
+    res = await put({ label_custom_specs: [{ ...MEDIDA, precoYMm: -1.2 }] });
+    expect(res.status).toBe(200);
+    expect(gravado().label_custom_specs[0].precoYMm).toBe(-1.2);
+  });
+
+  test.each([[6], [-6], ['muito']])('PUT: precoYMm %p => 400 e nada gravado', async (valor) => {
+    mockSql({ label_custom_specs: [MEDIDA] });
+    const res = await put({ label_custom_specs: [{ ...MEDIDA, precoYMm: valor }] });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body)).toMatch(/precoYMm/);
+    expect(updates()).toHaveLength(0);
+  });
+});
+
 describe('pdv_settings -- label_custom_specs.dobraMm (linha de dobra da tag)', () => {
   // Medida real da Doce Encanto (tag couche 35x60, 3 colunas), como esta gravada.
   const TAG = {
@@ -404,5 +440,67 @@ describe('pdv_settings -- label_custom_specs.barrasTermicas', () => {
     const res = await put({ label_custom_specs: [{ ...MEDIDA, barrasTermicas: valor }] });
     expect(res.status).toBe(200);
     expect(gravado().label_custom_specs[0]).toEqual(MEDIDA);
+  });
+});
+
+describe('pdv_settings -- label_custom_specs.folhaA4 (folha A4)', () => {
+  const FOLHA = {
+    id: 'mfolha1', larguraMm: 38.2, alturaMm: 21.2, colunas: 5, espacoLadoMm: 0, espacoLinhaMm: 0,
+    ajusteXMm: 0, ajusteYMm: 0, folhaA4: true, linhas: 13, margemEsquerdaMm: 9.5, margemTopoMm: 10.7,
+  };
+
+  test('PUT: folha de 65 (5 x 13) e gravada e devolvida', async () => {
+    mockSql({});
+    const res = await put({ label_custom_specs: [FOLHA] });
+    expect(res.status).toBe(200);
+    expect(gravado().label_custom_specs).toEqual([FOLHA]);
+    mockSql({ label_custom_specs: [FOLHA] });
+    const get = await request(app).get(url).set(auth);
+    expect(get.body.settings.label_custom_specs[0]).toEqual(FOLHA);
+  });
+
+  test('PUT: colunas ate 8 so com folhaA4; sem ela continua 1-3', async () => {
+    mockSql({});
+    const ok = await put({ label_custom_specs: [{ ...FOLHA, larguraMm: 20, colunas: 8, margemEsquerdaMm: 5 }] });
+    expect(ok.status).toBe(200);
+    jest.resetAllMocks(); mockSql({});
+    const ruim = await put({ label_custom_specs: [{ ...MEDIDA, colunas: 4 }] });
+    expect(ruim.status).toBe(400);
+    expect(updates()).toHaveLength(0);
+  });
+
+  test('PUT: sem folhaA4, linhas e margens sao ignoradas (medida igual a de hoje)', async () => {
+    mockSql({});
+    const res = await put({ label_custom_specs: [{ ...MEDIDA, linhas: 5, margemTopoMm: 3, margemEsquerdaMm: 3, folhaA4: false }] });
+    expect(res.status).toBe(200);
+    expect(gravado().label_custom_specs[0]).toEqual({ ...MEDIDA });
+  });
+
+  test.each([
+    ['linhas 41', { linhas: 41, alturaMm: 5 }],
+    ['margem 41', { margemTopoMm: 41 }],
+    ['linhas decimal', { linhas: 2.5 }],
+  ])('PUT: %s => 400 e nada gravado', async (_n, extra) => {
+    mockSql({});
+    const res = await put({ label_custom_specs: [{ ...FOLHA, ...extra }] });
+    expect(res.status).toBe(400);
+    expect(updates()).toHaveLength(0);
+  });
+
+  test('PUT: folha que nao cabe na largura ou na altura da A4 => 400 em portugues', async () => {
+    mockSql({});
+    const larg = await put({ label_custom_specs: [{ ...FOLHA, margemEsquerdaMm: 20 }] });
+    expect(larg.status).toBe(400);
+    expect(JSON.stringify(larg.body)).toMatch(/nao cabe na largura da A4/);
+    const alt = await put({ label_custom_specs: [{ ...FOLHA, margemTopoMm: 30 }] });
+    expect(alt.status).toBe(400);
+    expect(JSON.stringify(alt.body)).toMatch(/nao cabe na altura da A4/);
+    expect(updates()).toHaveLength(0);
+  });
+
+  test('PUT: folha no limite exato da A4 e aceita', async () => {
+    mockSql({});
+    const res = await put({ label_custom_specs: [{ ...FOLHA, larguraMm: 40, colunas: 5, margemEsquerdaMm: 10, margemTopoMm: 0.6, alturaMm: 22.8, linhas: 13, espacoLinhaMm: 0 }] });
+    expect(res.status).toBe(200);
   });
 });

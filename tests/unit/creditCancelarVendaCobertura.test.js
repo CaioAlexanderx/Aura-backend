@@ -179,7 +179,7 @@ describe('cancelCreditSale sem cobertura liberada', () => {
     const client = {
       query: jest.fn(async (sql) => {
         calls.push(String(sql));
-        if (/SELECT customer_id FROM sales/.test(sql)) return { rows: [{ customer_id: CUST }] };
+        if (/SELECT customer_id[\s\S]*FROM sales/.test(sql)) return { rows: [{ customer_id: CUST }] };
         if (/UPDATE credit_installments/.test(sql)) {
           return { rows: [{ installment_id: 'i1', covered: '0.00' }, { installment_id: 'i2', covered: '0.00' }] };
         }

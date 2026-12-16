@@ -32,6 +32,14 @@ const express = require('express');
 const request = require('supertest');
 
 const db = require('../src/config/database');
+
+// E1a: a loja destes testes tem o envio pago liberado e a conexao livre (as recusas tem teste proprio em waHubFundacao.banco.test.js).
+{
+  const waSaldoE1a = require('../src/services/waSaldo');
+  jest.spyOn(waSaldoE1a, 'pagoLiberado').mockResolvedValue(true);
+  jest.spyOn(waSaldoE1a, 'bloqueioDeEnvioPago').mockResolvedValue(null);
+  jest.spyOn(waSaldoE1a, 'foraDaRegraDoNumero').mockResolvedValue(true);
+}
 const wa = require('../src/services/whatsapp');
 const outbox = require('../src/services/waOutbox');
 

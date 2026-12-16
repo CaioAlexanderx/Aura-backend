@@ -2,14 +2,15 @@
 // AURA. — E-mails de cobrança da assinatura Aura (24/10/2026)
 //
 // tq-76 (recibo 2.7, estorno, contestação), tq-77 (2.1 dois dias antes,
-// 2.2 no dia), tq-78 (2.3, 2.4 e 2.5: 1, 3 e 7 dias de atraso), tq-84 (2.8
-// e 2.8b: cartão recusado) e tq-93 (2.9 e 2.10: Caixa pausa em 3 dias e
+// 2.2 no dia), tq-78 (2.3 atraso de 1 dia e 2.5 telas pausadas), tq-84 (2.8
+// e 2.8b: cartão recusado) e tq-93 (2.9 e 2.10: Caixa pausa em n dias e
 // Caixa pausado).
 //
 // Textos: Cassie (cs-emails-textos-21-10.md, com a atualização da tarde de
-// 21/10). As frases de pausa vêm das decisões do Caio: telas no dia 7 de
-// atraso, Caixa no dia 14 (services/cobrancaAssinatura). Proibido: "nada se
-// perde" e "tudo volta na hora".
+// 21/10). As frases de pausa vêm das decisões do Caio (05/12/2026): telas no
+// dia 2 de atraso, Caixa no dia 7 (services/cobrancaAssinatura). Proibido:
+// "nada se perde" e "tudo volta na hora"; usar "seus dados continuam
+// guardados" e "assim que o pagamento for confirmado, o acesso volta".
 //
 // TEXTO A APROVAR PELO CAIO: estorno e contestação (não havia texto da
 // Cassie); a variante de 2.1/2.2/2.3... "sem Pix" (quando a Asaas não devolve
@@ -193,17 +194,23 @@ function venceHoje(d) {
   });
 }
 
-// ── 2.3 Atraso de 1 dia ─────────────────────────────────────────
+// ── 2.3 Atraso de 1 dia (avisa a pausa das telas, que é amanhã) ─
+// Só sai no dia 1 (sem recuperação): no dia 2 o "amanhã" deixaria de ser
+// verdade. Leva as duas datas: telas em d.pausaTelas, Caixa em d.pausaCaixa.
 function atrasoUmDia(d) {
   const valor = valorTexto(d);
   const pix = temPix(d);
   const venc = L.dataCurta(d.vencimento);
+  const pausa = d.pausaTelas && d.pausaCaixa
+    ? `Seus dados continuam guardados. Se a mensalidade continuar em aberto, amanhã, ${L.dataCurta(d.pausaTelas)}, o acesso às outras telas fica pausado, e o Caixa segue funcionando para você vender até ${L.dataCurta(d.pausaCaixa)}. Assim que o pagamento for confirmado, o acesso volta.`
+    : null;
   return carta({
     assunto: `A mensalidade da Aura de ${venc} ainda está em aberto`,
     previa: pix ? 'Pode ter passado batido. O Pix continua valendo' : 'Pode ter passado batido. O link da fatura continua valendo',
     blocos: [
       `Oi, ${d.nome}, tudo bem?`,
       `Não vi o pagamento da mensalidade de ${venc} da ${d.loja}${valor ? `, ${valor}` : ''}. Pode ter passado batido, acontece.`,
+      ...(pausa ? [pausa] : []),
       pix
         ? 'O Pix continua valendo, aqui embaixo. E se aconteceu alguma coisa por aí, é só me contar.'
         : 'O link da fatura continua valendo, aqui embaixo. E se aconteceu alguma coisa por aí, é só me contar.',
@@ -216,44 +223,22 @@ function atrasoUmDia(d) {
   });
 }
 
-// ── 2.4 Atraso de 3 dias ────────────────────────────────────────
-function atrasoTresDias(d) {
+// ── 2.5 Telas pausadas (dia 2, recuperação no dia 3) ────────────
+function telasPausadas(d) {
   const valor = valorTexto(d);
   const pix = temPix(d);
   const venc = L.dataCurta(d.vencimento);
+  const caixa = L.dataCurta(d.pausaCaixa);
   return carta({
-    assunto: 'Sobre a mensalidade da Aura: posso ajudar?',
-    previa: 'Se a data ficou ruim, a gente combina outra',
+    assunto: 'Sobre a mensalidade da Aura: as outras telas estão pausadas',
+    previa: `O Caixa segue funcionando até ${caixa}. Quero resolver junto com você`,
     blocos: [
       `Oi, ${d.nome}.`,
-      `A mensalidade de ${venc} da ${d.loja}${valor ? `, ${valor},` : ''} segue em aberto. Se ficou difícil pagar nessa data, me responde que a gente combina uma data nova.`,
-      `Seus dados continuam guardados. Se a mensalidade continuar em aberto, a partir de ${L.dataCurta(d.pausaTelas)} o acesso às outras telas fica pausado; o Caixa continua funcionando para você vender.`,
-      pix ? 'O Pix continua aqui embaixo.' : 'O link da fatura continua aqui embaixo.',
-      { pix: true },
-    ],
-    pix: d.pix,
-    botao: { rotulo: 'Pagar agora', url: d.linkFatura },
-    whatsapp: msgWhats(d),
-    assinatura: 'nome',
-    rodape: RODAPE_JA_PAGOU,
-  });
-}
-
-// ── 2.5 Atraso de 7 dias ────────────────────────────────────────
-function atrasoSeteDias(d) {
-  const valor = valorTexto(d);
-  const pix = temPix(d);
-  const venc = L.dataCurta(d.vencimento);
-  return carta({
-    assunto: 'Preciso falar com você sobre a mensalidade da Aura',
-    previa: 'Faz uma semana. Quero resolver junto com você',
-    blocos: [
-      `Oi, ${d.nome}.`,
-      `Faz uma semana que a mensalidade de ${venc} da ${d.loja}${valor ? `, ${valor},` : ''} está em aberto e eu ainda não consegui falar com você. Antes de qualquer coisa: se aconteceu algo, eu prefiro saber e resolver junto.`,
+      `A mensalidade de ${venc} da ${d.loja}${valor ? `, ${valor},` : ''} segue em aberto, e por isso o acesso às outras telas da Aura está pausado. Antes de qualquer coisa: se aconteceu algo, eu prefiro saber e resolver junto.`,
       pix
         ? 'Se quiser pagar, o Pix está aqui embaixo. Se precisar de outra data, é só responder este e-mail com o dia que fica bom.'
         : 'Se quiser pagar, o link da fatura está aqui embaixo. Se precisar de outra data, é só responder este e-mail com o dia que fica bom.',
-      `Seus dados continuam guardados. Por enquanto o acesso às outras telas está pausado e o Caixa segue funcionando para você vender até ${L.dataCurta(d.pausaCaixa)}. Assim que o pagamento for confirmado, o acesso volta.`,
+      `Seus dados continuam guardados, e o Caixa segue funcionando para você vender até ${caixa}. Assim que o pagamento for confirmado, o acesso volta.`,
       { pix: true },
     ],
     pix: d.pix,
@@ -264,7 +249,7 @@ function atrasoSeteDias(d) {
   });
 }
 
-// ── 2.9 Seu Caixa pausa em {n} dias (dia 11) ────────────────────
+// ── 2.9 Seu Caixa pausa em {n} dias (dias 4 e 5) ────────────────
 function caixaPausaEmDias(d) {
   const valor = valorTexto(d);
   const venc = L.dataCurta(d.vencimento);
@@ -287,7 +272,7 @@ function caixaPausaEmDias(d) {
   });
 }
 
-// ── 2.10 Caixa pausado (dia 14) ─────────────────────────────────
+// ── 2.10 Caixa pausado (dia 7) ──────────────────────────────────
 function caixaPausado(d) {
   const valor = valorTexto(d);
   const venc = L.dataCurta(d.vencimento);
@@ -461,8 +446,7 @@ module.exports = {
   lembreteDoisDias,
   venceHoje,
   atrasoUmDia,
-  atrasoTresDias,
-  atrasoSeteDias,
+  telasPausadas,
   caixaPausaEmDias,
   caixaPausado,
   pagamentoConfirmado,

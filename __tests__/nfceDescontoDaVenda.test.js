@@ -238,7 +238,9 @@ function writes() {
 }
 const emitir = (body) => supertest(ctx.app).post(`/c/${CID}/nfce/emit`).set(auth).send(body);
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const semRelogio = (w) => JSON.parse(JSON.stringify(w), (k, v) => (typeof v === 'string' && ISO.test(v) ? '<agora>' : v));
+// A chave provisoria (antes da Sefaz) leva o AAMM de hoje: o mes nao faz parte do retrato.
+const CHAVE_PROVISORIA = /^(\d{2})\d{4}(0{14}\d{24})$/;
+const semRelogio = (w) => JSON.parse(JSON.stringify(w), (k, v) => (typeof v !== 'string' ? v : ISO.test(v) ? '<agora>' : v.replace(CHAVE_PROVISORIA, '$1<aamm>$2')));
 const sum2 = (arr) => Math.round(arr.reduce((s, v) => s + v, 0) * 100) / 100;
 const vDescs = (xml) => [...xml.matchAll(/<det nItem="\d+">.*?<\/det>/g)]
   .map((m) => { const d = m[0].match(/<prod>.*?<vDesc>([\d.]+)<\/vDesc>/); return d ? d[1] : null; });
@@ -303,7 +305,7 @@ describe('regra de ouro: venda sem desconto sai identica (SP, AP, MG, RJ)', () =
         expect(got.text).toBe(exp.text);
         expect(got.xml).toEqual(exp.xml);
         expect(got.payloads).toEqual(exp.payloads);
-        expect(got.writes).toEqual(exp.writes);
+        expect(got.writes).toEqual(semRelogio(exp.writes));
       });
     }
   }

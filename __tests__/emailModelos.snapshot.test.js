@@ -189,7 +189,7 @@ describe('cobrança (aura-carta, com a letra)', () => {
   const BASE = {
     nome: 'Maria', loja: 'Modas da Maria', valor: 169, vencimento: '2026-11-20',
     pix: PIX, linkFatura: 'https://www.asaas.com/i/abc',
-    pausaTelas: '2026-11-27', pausaCaixa: '2026-12-04', diasParaPausaDoCaixa: 3,
+    pausaTelas: '2026-11-22', pausaCaixa: '2026-11-27', diasParaPausaDoCaixa: 3,
   };
   let C;
   beforeEach(() => {
@@ -202,8 +202,7 @@ describe('cobrança (aura-carta, com a letra)', () => {
     ['2.1 lembrete 2 dias antes', () => C.lembreteDoisDias(BASE), 'Sua mensalidade da Aura vence sexta-feira'],
     ['2.2 vence hoje', () => C.venceHoje(BASE), 'Hoje vence a mensalidade da Aura'],
     ['2.3 atraso de 1 dia', () => C.atrasoUmDia(BASE), 'A mensalidade da Aura de 20/11 ainda está em aberto'],
-    ['2.4 atraso de 3 dias', () => C.atrasoTresDias(BASE), 'Sobre a mensalidade da Aura: posso ajudar?'],
-    ['2.5 atraso de 7 dias', () => C.atrasoSeteDias(BASE), 'Preciso falar com você sobre a mensalidade da Aura'],
+    ['2.5 telas pausadas', () => C.telasPausadas(BASE), 'Sobre a mensalidade da Aura: as outras telas estão pausadas'],
     ['2.9 Caixa pausa em 3 dias', () => C.caixaPausaEmDias(BASE), 'Seu Caixa da Aura pausa em 3 dias'],
     ['2.10 Caixa pausado', () => C.caixaPausado(BASE), 'O Caixa da Aura está pausado'],
     ['2.7 recibo', () => C.pagamentoConfirmado({ ...BASE, billingType: 'PIX', dataPagamento: '2026-11-20', proximoVencimento: '2026-12-20', linkComprovante: 'https://www.asaas.com/comprovantes/1' }), 'Recebi seu pagamento, obrigado!'],
@@ -228,13 +227,32 @@ describe('cobrança (aura-carta, com a letra)', () => {
   });
 
   test('valores em reais e datas dd/mm', () => {
-    const e = C.atrasoTresDias({ ...BASE, valor: 1234.5 });
+    const e = C.atrasoUmDia({ ...BASE, valor: 1234.5 });
     expect(e.text).toContain('R$ 1.234,50');
-    expect(e.text).toContain('a partir de 27/11 o acesso às outras telas fica pausado');
+    expect(e.text).toContain('amanhã, 22/11, o acesso às outras telas fica pausado');
   });
 
-  test('2.5 diz a pausa das telas e a data do Caixa (+14)', () => {
-    expect(C.atrasoSeteDias(BASE).text).toContain('o Caixa segue funcionando para você vender até 04/12');
+  test('2.3 (dia 1) avisa as duas datas: telas amanhã (+2) e Caixa até o dia 7', () => {
+    const t = C.atrasoUmDia(BASE).text;
+    expect(t).toContain('amanhã, 22/11, o acesso às outras telas fica pausado');
+    expect(t).toContain('o Caixa segue funcionando para você vender até 27/11');
+    expect(t).toContain('Seus dados continuam guardados');
+    expect(t).toContain('Assim que o pagamento for confirmado, o acesso volta.');
+    // sem as datas (chamada sem pausa), o parágrafo da pausa não sai pela metade
+    const sem = C.atrasoUmDia({ ...BASE, pausaTelas: null, pausaCaixa: null }).text;
+    expect(sem).not.toContain('outras telas');
+  });
+
+  test('2.5 diz que as telas estão pausadas e a data do Caixa (+7), sem "faz uma semana"', () => {
+    const t = C.telasPausadas(BASE).text;
+    expect(t).toContain('o acesso às outras telas da Aura está pausado');
+    expect(t).toContain('o Caixa segue funcionando para você vender até 27/11');
+    expect(t).not.toMatch(/semana/i);
+  });
+
+  test('e-mails antigos da régua saíram (2.4 e o 2.5 de 7 dias)', () => {
+    expect(C.atrasoTresDias).toBeUndefined();
+    expect(C.atrasoSeteDias).toBeUndefined();
   });
 
   test('sem Pix: sai com o link da fatura, sem bloco de Pix', () => {

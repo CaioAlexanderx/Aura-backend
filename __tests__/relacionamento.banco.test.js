@@ -271,7 +271,7 @@ describe('boas-vindas no banco: dono uma vez, convidado não', () => {
     expect(await R.aoConfirmarEmail(d.dono, { db: conn(), enviar, env: {}, now: AGORA })).toBe('sent');
     expect(await R.aoConfirmarEmail(d.dono, { db: conn(), enviar, env: {}, now: AGORA })).toBe('duplicate');
     expect(enviar).toHaveBeenCalledTimes(1);
-    expect(enviar.mock.calls[0][0].text).toContain('termina no máximo em 08/11');
+    expect(enviar.mock.calls[0][0].text).toContain('O seu teste grátis vai até 08/11.');
 
     const convidado = uuid();
     await client.query(`INSERT INTO users (id, email, password_hash, full_name, email_verified) VALUES ($1, $2, 'x', 'João', true)`,

@@ -144,6 +144,7 @@ const notify  = require('../services/digitalOrderNotifications');
 const lojaEvents = require('../services/lojaEvents');
 const { asaas } = require('../services/asaasClient');
 const marketingQuota = require('../services/marketing/marketingQuota');
+const waSaldoPacotes = require('../services/waSaldoPacotes');
 const { proximoVencimento } = require('../services/asaasAssinaturas');
 const pixAutomatico = require('../services/pixAutomatico');
 const pixAutomaticoWebhook = require('../services/pixAutomaticoWebhook');
@@ -151,6 +152,7 @@ const appNotifications = require('../services/appNotifications');
 const cobrancaAssinatura = require('../services/cobrancaAssinatura');
 const assinaturasAsaas = require('../services/assinaturasAsaas');
 const acessosPendentes = require('../services/acessosPendentes');
+const planoPendente = require('../services/planoPendente');
 
 const ASAAS_WEBHOOK_TOKEN = process.env.ASAAS_WEBHOOK_SECRET;
 
@@ -277,11 +279,15 @@ var NEUTRAL_ONLY_WITH_COMPANY = {
 // espelho, fora a cobrança informada. null sem linha ou sem a tabela.
 async function vencidaMaisAntigaEmAberto(companyId, paymentId) {
   try {
+    // E3: cobranca da assinatura antiga trocada e de pendencia morta nao e atraso da loja.
+    var ign = await planoPendente.ignoradasDaEmpresa(companyId);
     var r = await db.query(
       `SELECT to_char(MIN(due_date), 'YYYY-MM-DD') AS venc
          FROM assinatura_cobrancas
-        WHERE company_id = $1 AND status = 'OVERDUE' AND asaas_payment_id <> $2`,
-      [companyId, String(paymentId || '')]
+        WHERE company_id = $1 AND status = 'OVERDUE' AND asaas_payment_id <> $2
+          AND (asaas_subscription_id IS NULL OR asaas_subscription_id <> ALL($3::text[]))
+          AND asaas_payment_id <> ALL($4::text[])`,
+      [companyId, String(paymentId || ''), ign.subs, ign.pays]
     );
     var v = r && r.rows && r.rows[0] && r.rows[0].venc;
     return (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v)) ? v : null;
@@ -324,13 +330,17 @@ async function outrasVencidasDaEmpresa(company, payment) {
       ? '/subscriptions/' + encodeURIComponent(assinatura) + '/payments?status=OVERDUE&limit=100'
       : null;
   var asaasFalhou = false;
+  // E3: cobranca da assinatura antiga trocada e de pendencia morta nao e atraso.
+  var ign = await planoPendente.ignoradasDaEmpresa(company.id);
+  var ignSubs = ign.subs; var ignPays = ign.pays;
   if (caminho) {
     try {
       var lista = await asaas('GET', caminho);
       if (!lista || !Array.isArray(lista.data)) throw new Error('resposta sem lista de cobrancas');
       var daAsaas = lista.data
         .filter(function(p) {
-          return p && !p.deleted && p.status === 'OVERDUE' && p.id && p.id !== pago && ehCobrancaDoPlano(p);
+          return p && !p.deleted && p.status === 'OVERDUE' && p.id && p.id !== pago && ehCobrancaDoPlano(p) &&
+            ignPays.indexOf(p.id) < 0 && !(p.subscription && ignSubs.indexOf(p.subscription) >= 0);
         })
         .map(function(p) {
           var v = p.dueDate ? String(p.dueDate).slice(0, 10) : null;
@@ -350,8 +360,10 @@ async function outrasVencidasDaEmpresa(company, payment) {
       `SELECT asaas_payment_id AS id, to_char(due_date, 'YYYY-MM-DD') AS vencimento
          FROM assinatura_cobrancas
         WHERE company_id = $1 AND status = 'OVERDUE' AND asaas_payment_id <> $2
+          AND (asaas_subscription_id IS NULL OR asaas_subscription_id <> ALL($3::text[]))
+          AND asaas_payment_id <> ALL($4::text[])
         ORDER BY due_date`,
-      [company.id, pago]
+      [company.id, pago, ignSubs, ignPays]
     );
     var linhas = (r && Array.isArray(r.rows)) ? r.rows : [];
     return {
@@ -616,6 +628,43 @@ router.post('/', async function(req, res) {
     // numa loja.
     if (DEDUPE_EVENTS[event] && await alreadyLogged(event, payment.id, true)) return duplicado();
 
+    // ── E3 (29/11/2026): cobranca de uma troca de plano PENDENTE ───────
+    // O Pix (ou cartao em analise) gerado no /subscribe nao mudou a loja; so o
+    // pagamento confirmado grava plano/ciclo/assinatura (planoPendente.promover)
+    // e o fluxo abaixo segue como sempre (billing_status, datas, filiais). Pix
+    // vencido sem pagar encerra a pendencia: nao e atraso de ninguem, nao toca
+    // companies nem o espelho de cobrancas. Pagamento da assinatura ANTIGA nao
+    // casa com a pendencia e segue o caminho normal sem promover nada.
+    var trocaDePlano = null;
+    if (!isNeutral && (isPaid || newStatus === 'overdue')) {
+      var cobrancaDaTroca = await planoPendente.acharDaCobranca(company.id, payment);
+      if (cobrancaDaTroca && isPaid) {
+        trocaDePlano = await planoPendente.promover({ company: company, payment: payment, linha: cobrancaDaTroca });
+        // A troca nao foi gravada: nada de 'active' com plano velho e nada de
+        // log de deduplicacao. 200 (erro em fila interrompe a integracao na
+        // Asaas); a linha fica marcada e o job promove e libera a loja.
+        if (trocaDePlano && trocaDePlano.erro) {
+          await planoPendente.marcarPromocaoPendente(cobrancaDaTroca, payment.id);
+          return res.status(200).json({ received: true, handled: false, plan_change_pending: true });
+        }
+      } else if (cobrancaDaTroca) {
+        await planoPendente.encerrarSeVencida(cobrancaDaTroca, 'nao_pago', undefined, { pagamento: payment });
+        await logWebhookEvent(company.id, event, payment);
+        console.log('[WEBHOOK] Company ' + company.id + ' — Pix da troca de plano vencido sem pagamento (' + payment.id +
+          '): pendencia encerrada, plano e billing_status preservados em ' + prevStatus);
+        return res.status(200).json({
+          received: true, handled: true, status_changed: false, status: prevStatus, pending_change_closed: true,
+        });
+      } else if (await planoPendente.ehDaAntigaTrocada(company.id, payment)) {
+        // Vencimento da assinatura ANTIGA que a troca ja substituiu (o cancelamento
+        // dela ainda pode estar na fila do job): nao atrasa a loja.
+        await logWebhookEvent(company.id, event, payment);
+        return res.status(200).json({
+          received: true, handled: true, status_changed: false, status: prevStatus, old_subscription_ignored: true,
+        });
+      }
+    }
+
     // ── Evento neutro: audita e sai SEM tocar em companies ────
     // PAYMENT_DELETED cai aqui. Apagar uma cobranca no Asaas nao diz nada
     // sobre a saude da assinatura do cliente.
@@ -777,6 +826,7 @@ router.post('/', async function(req, res) {
       next_billing_date: nextDue,
       propagated_to_children: propagated,
     };
+    if (trocaDePlano && !trocaDePlano.sobreposto) corpo.plan_change_applied = trocaDePlano.aplicada.plano;
     if (acessosLiberados && acessosLiberados.aplicado) {
       corpo.extra_seats_applied = acessosLiberados.extra_seats_granted;
     }
@@ -785,6 +835,20 @@ router.post('/', async function(req, res) {
       corpo.overdue_source = vencidasRestantes.fonte;
     }
     res.status(200).json(corpo);
+    // E1a (29/11/2026): pagamento confirmado -> acorda o WhatsApp (teste vencido que pagou) e concede os
+    // 15 dias do Essencial. DEPOIS da resposta, sem await, e sem poder derrubar o webhook; o job de 1 h cobre o resto.
+    if (isPaid) {
+      var companyIdPago = company.id;
+      setImmediate(function() {
+        try {
+          require('../services/waEssencial').aoConfirmarPagamento(db, companyIdPago).catch(function(e) {
+            console.error('[WEBHOOK] acordar WhatsApp falhou:', String((e && e.message) || e).slice(0, 120));
+          });
+        } catch (e) {
+          console.error('[WEBHOOK] acordar WhatsApp falhou:', String((e && e.message) || e).slice(0, 120));
+        }
+      });
+    }
   } catch (err) {
     console.error('[WEBHOOK] Error processing billing:', err.message);
     res.status(200).json({ received: true, error: true });
@@ -815,6 +879,9 @@ async function handleMarketingPackPayment(req, res, event, payment, extRef, isPa
       console.warn('[WEBHOOK] wa-pack nao encontrado (ou cancelado/migration 332 pendente):', packId);
       return res.status(200).json({ received: true, pack_found: false });
     }
+    // Saldo novo (472): pagamento recebido credita o pacote no saldo que
+    // ele comprou. Idempotente por pacote; nunca derruba o webhook.
+    await waSaldoPacotes.creditarPacote(pack.id);
     await logWebhookEvent(pack.company_id, event, payment);
     console.log('[WEBHOOK] wa-pack ' + pack.id + ' ativado para a company ' + pack.company_id +
       ' (+' + pack.qty + ' mensagens de marketing)');

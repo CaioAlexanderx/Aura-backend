@@ -57,12 +57,13 @@ const engineBreaker                = require('../services/sefazSp/engineBreaker'
 const rejectionCatalog             = require('../services/sefazSp/rejectionCatalog');
 const taxEngine                    = require('../services/sefazSp/taxEngine');
 const { buildDanfeNfceHtml }       = require('../utils/buildDanfeNfceHtml');
+const { buildDanfeNfceA4Html }     = require('../utils/buildDanfeNfceA4Html');
 // 20/10/2026: conta sem CNPJ (cadastro com CPF) — mensagem unica de "precisa de CNPJ".
 const { cnpjRequiredBody }         = require('../services/documentoEmpresa');
 // 06/08/2026 — Nuvem Fiscal não existe mais: precisamos validar, na hora de
 // SALVAR a config (não só na hora de emitir), se a UF da empresa já tem
-// suporte na engine própria — hoje SP, AP (SVRS), MG (08/11/2026) e RJ (SVRS,
-// 11/11/2026). Ver services/sefazSp/endpoints.js.
+// suporte na engine própria — hoje SP, AP (SVRS), MG (08/11/2026), RJ (SVRS,
+// 11/11/2026) e BA (SVRS, 23/11/2026). Ver services/sefazSp/endpoints.js.
 const {
   ENDPOINTS: SEFAZ_SP_ENDPOINTS_65, ufSuportada, mensagemUfNaoSuportada,
 } = require('../services/sefazSp/endpoints');
@@ -92,9 +93,12 @@ const INSTRUCOES_NOTA = {
 // MG = Portal SPED MG "Web Services" (produção) e ACBr [NFCe_MG_P];
 // RJ = ACBr [NFCe_RJ_P] URL-ConsultaNFCe_2.00. Os hosts antigos não eram
 // o portal de consulta (nfce.fazenda.mg.gov.br é o dos webservices).
+// 23/11/2026: BA = urlChave de produção da ENCAT (www.sefaz.ba.gov.br/nfce/consulta),
+// a mesma do XML (services/sefazSp/endpoints.js).
 const CONSULTA_NFCE_URL = {
   SP: 'https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica',
   RJ: 'https://www.fazenda.rj.gov.br/nfce/consulta',
+  BA: 'https://www.sefaz.ba.gov.br/nfce/consulta',
   MG: 'https://portalsped.fazenda.mg.gov.br/portalnfce',
   RS: 'https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx',
   PR: 'http://www.fazenda.pr.gov.br/nfce',
@@ -443,7 +447,7 @@ router.post('/config', requireAuth, requireRole('client','analyst','admin'), asy
     // (engine própria) pra uma UF sem endpoints configurados vai estourar só
     // na hora de emitir (erro genérico no meio do fluxo do PDV). Bloqueia
     // aqui, na config, com uma mensagem clara — antes era só SP; hoje
-    // inclui AP (via SVRS) e MG (ver services/sefazSp/endpoints.js).
+    // inclui AP, RJ e BA (via SVRS) e MG (ver services/sefazSp/endpoints.js).
     // 08/11/2026: sem uf no corpo, vale a UF já gravada (o update é parcial).
     if (provider === 'sefaz_sp') {
       let ufEfetiva = uf;
@@ -1147,10 +1151,18 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
   }
 });
 
+// 07/12/2026: a lista virou listarEmissoes (abaixo) para o app da Aura no
+// ChatGPT conferir as MESMAS notas (services/mcp/ferramentas.js). Resposta igual.
 router.get('/', requireAuth, async (req, res) => {
-  const { status, start, end, tipo } = req.query;
   try {
-    const params = [req.params.id];
+    res.json(await listarEmissoes(req.params.id, req.query));
+  } catch (err) { res.status(500).json({ error: 'Erro ao listar emissoes' }); }
+});
+
+async function listarEmissoes(companyId, filtros) {
+  const { status, start, end, tipo } = filtros || {};
+  {
+    const params = [companyId];
     let where = 'WHERE company_id=$1';
     if (status) { params.push(status); where += ` AND status=$${params.length}`; }
     if (tipo)   { params.push(tipo);   where += ` AND tipo=$${params.length}`; }
@@ -1194,11 +1206,11 @@ router.get('/', requireAuth, async (req, res) => {
               COUNT(*) FILTER (WHERE tipo='nfce')::int         AS total_nfce,
               COALESCE(SUM(total_nfce) FILTER (WHERE status='autorizada'),0)::numeric AS total_value
          FROM nfce_emissions WHERE company_id=$1`,
-      [req.params.id]
+      [companyId]
     );
-    res.json({ emissions: rows, stats: stats[0] });
-  } catch (err) { res.status(500).json({ error: 'Erro ao listar emissoes' }); }
-});
+    return { emissions: rows, stats: stats[0] };
+  }
+}
 
 router.get('/diagnostico/:nuvemfiscalId', requireAuth, async (req, res) => {
   try {
@@ -1230,7 +1242,9 @@ router.get('/:nfceId/danfe-termica', requireAuth, async (req, res) => {
          FROM companies WHERE id=$1`, [cid]
     );
     if (!companies.length) return res.status(404).type('text/plain').send('Empresa nao encontrada');
-    const html = buildDanfeNfceHtml({ emission, company: companies[0] });
+    // ?formato=a4 = a mesma DANFE em folha A4; sem o parametro, 80mm como sempre.
+    const build = req.query.formato === 'a4' ? buildDanfeNfceA4Html : buildDanfeNfceHtml;
+    const html = build({ emission, company: companies[0] });
     res.type('html').send(html);
   } catch (err) {
     console.error('[nfce] danfe-termica error:', err);
@@ -1431,3 +1445,4 @@ router.get('/telemetry/resumo', requireAuth, async (req, res) => {
 });
 
 module.exports = router;
+module.exports.listarEmissoes = listarEmissoes;

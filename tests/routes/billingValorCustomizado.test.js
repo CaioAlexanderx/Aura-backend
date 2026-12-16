@@ -67,6 +67,9 @@ function arrangeDb({ company = companyRow(), codes = {} } = {}) {
     }
     if (s.includes('FROM coupon_redemptions WHERE company_id')) return { rows: [] };
     if (s.includes('UPDATE access_codes SET uses = uses + 1')) return { rows: [{ uses: 1 }] };
+    if (s.includes('INSERT INTO plano_pendencias')) {
+      return { rows: [{ id: 'pend-1', status: 'pendente', plano: params[1], ciclo: params[2], billing_type: params[3] }], rowCount: 1 };
+    }
     return { rows: [], rowCount: 0 };
   });
   return calls;

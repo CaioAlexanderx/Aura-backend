@@ -11,6 +11,11 @@ const { validateWebhookSignature } = require('../utils/webhook');
 const waOutbox = require('../services/waOutbox');
 const customerConsent = require('../services/customerConsent');
 const hubWhatsapp = require('../services/hubWhatsapp');
+const waEssencial = require('../services/waEssencial');
+const queroPix = require('../services/credit/queroPix');
+const produtoGrade = require('../services/hubProdutoGrade');
+const filaDoDia = require('../services/waFilaDoDia');
+const respostasAura = require('../services/waRespostasAura');
 
 // Sem fallback hardcoded: o verify token PRECISA vir do ambiente; sem ele, a
 // verificação da Meta falha (403).
@@ -18,6 +23,11 @@ const hubWhatsapp = require('../services/hubWhatsapp');
 // o POST é recusado (401). Lidos a cada requisição (INC-2026-10-21-03, tq-101).
 const verifyToken = () => process.env.WA_VERIFY_TOKEN || null;
 const appSecret   = () => process.env.WA_APP_SECRET || null;
+// Tela de Conversas das LOJAS: mensagem recebida (e o eco do celular) também
+// vira conversa no hub, sem Aurinha. Desligado por padrão — só com
+// WA_HUB_LOJAS_LIGADO=1 no ambiente (a tela segue atrás da trava
+// WHATSAPP_OFICIAL_LIBERADO do app; ligar aqui é decisão do Caio).
+const hubLojasLigado = () => process.env.WA_HUB_LOJAS_LIGADO === '1';
 
 // GET /webhooks/whatsapp — Meta webhook verification
 // Meta envia: ?hub.mode=subscribe&hub.verify_token=TOKEN&hub.challenge=XXXX
@@ -95,13 +105,20 @@ router.post('/', async (req, res) => {
         const phoneNumberId = value.metadata?.phone_number_id;
 
         // Find company by phone_number_id
+        // companies.wa_phone_number_id vem da src/migrations/039, fora do
+        // diretório oficial: num banco sem ela (CI) o 42703 abortava o
+        // webhook inteiro antes do hub da Aura, que não depende dessa coluna.
         let companyId = null;
         if (phoneNumberId) {
-          const { rows } = await db.query(
-            'SELECT id FROM companies WHERE wa_phone_number_id=$1 LIMIT 1',
-            [phoneNumberId]
-          );
-          if (rows.length) companyId = rows[0].id;
+          try {
+            const { rows } = await db.query(
+              'SELECT id FROM companies WHERE wa_phone_number_id=$1 LIMIT 1',
+              [phoneNumberId]
+            );
+            if (rows.length) companyId = rows[0].id;
+          } catch (e) {
+            if (e.code !== '42703' && e.code !== '42P01') throw e;
+          }
         }
 
         // ── Aurinha de plantão (375): o número da própria Aura cai no hub.
@@ -116,6 +133,11 @@ router.post('/', async (req, res) => {
           console.error('[WA-WEBHOOK] hub tenant error:', e.message);
         }
         if (hubTenant) companyId = hubTenant.companyId;
+
+        // Loja ADORMECIDA (fim dos 15 dias do Essencial, services/waEssencial):
+        // a Aura nao guarda mensagem nova nem eco. O numero segue no celular
+        // da lojista; status de envio e de modelo continuam sendo tratados.
+        const adormecida = !!companyId && !hubTenant && await waEssencial.estaAdormecida(companyId);
 
         // ── ONDA 5b: aprovação/rejeição de template (o campo
         // message_template_status_update já está assinado na Meta).
@@ -135,6 +157,7 @@ router.post('/', async (req, res) => {
               language: value.message_template_language,
               status: value.event,                 // APPROVED | REJECTED | PAUSED...
               metaTemplateId: value.message_template_id != null ? String(value.message_template_id) : null,
+              reason: value.reason || null,
             }).catch((e) => console.error('[WA-WEBHOOK] template status error:', e.message));
           }
           continue;
@@ -217,26 +240,42 @@ router.post('/', async (req, res) => {
         //    a conversa completa — NÃO abre a janela de 24h de atendimento
         //    (isso só acontece quando o CLIENTE manda mensagem) e por isso
         //    usa touchOutboundHuman, nunca touchInbound.
-        //  - history: sincronização do histórico de mensagens do app.
-        //  - smb_app_state_sync: estado do app (contatos, etc).
-        // Os dois últimos ainda não gravam nada — só log da contagem —
-        // porque a tela ainda não tem onde mostrar isso.
+        //  - history: sincronização do histórico de mensagens do app (até 6
+        //    meses). No número da Aura (hub) vira conversa e mensagens do
+        //    hub, sem Aurinha nem resposta; nas lojas, só log da contagem.
+        //  - smb_app_state_sync: estado do app (contatos, etc). Só log.
         if (change.field === 'smb_message_echoes') {
           try {
             const echoes = value.message_echoes || [];
             for (const echo of echoes) {
-              if (!companyId) continue;
+              if (!companyId || adormecida) continue;
+              // Fila do dia: a lojista mandou pelo celular o que tocou na fila. Antes de gravar o eco na conversa
+              // (a gravacao poe o wamid em hub_messages) e sem depender de WA_HUB_LOJAS_LIGADO. Nunca lanca.
+              await filaDoDia.marcarPorEco(companyId, echo.to, filaDoDia.dataDoEco(echo.timestamp), echo.id);
               // Hub (375): o Caio respondeu pelo celular — mensagem humana.
               if (hubTenant) {
                 await hubWhatsapp.registrarEcho(hubTenant, echo)
                   .catch((e) => console.error('[WA-WEBHOOK] hub echo error:', e.message));
+              } else if (hubLojasLigado()) {
+                await hubWhatsapp.registrarEcho({ companyId }, echo)
+                  .catch((e) => console.error('[WA-WEBHOOK] hub echo (loja) error:', e.message));
               }
               const toPhone = waOutbox.normalizePhone(echo.to) || echo.to;
               const content = echo.text?.body || echo.caption || `[${echo.type || 'mensagem'}]`;
               try {
+                // Envio da própria fila (waOutbox) volta como eco e já tem a
+                // sua linha em wa_messages: não grava de novo nem conta como humano.
+                const { rows: own } = await db.query(
+                  `SELECT 1 FROM wa_outbox WHERE company_id = $1 AND wa_message_id = $2 LIMIT 1`,
+                  [companyId, echo.id]
+                );
+                if (own.length) continue;
+                // Eco reentregue: o índice único (477) + WHERE NOT EXISTS evitam a linha repetida.
                 await db.query(
                   `INSERT INTO wa_messages (company_id, direction, wa_message_id, to_phone, content, status, metadata)
-                   VALUES ($1,'outbound',$2,$3,$4,'sent',$5)`,
+                   SELECT $1::uuid,'outbound',$2::varchar,$3::varchar,$4::text,'sent',$5::jsonb
+                   WHERE NOT EXISTS (SELECT 1 FROM wa_messages WHERE company_id = $1::uuid AND wa_message_id = $2::varchar)
+                   ON CONFLICT DO NOTHING`,
                   [companyId, echo.id, toPhone, content, JSON.stringify({ source: 'smb_app' })]
                 );
               } catch (e) {
@@ -256,6 +295,14 @@ router.post('/', async (req, res) => {
         if (change.field === 'history') {
           const count = Array.isArray(value.history) ? value.history.length : 0;
           console.log(`[wa webhook] history sync: ${count} itens`);
+          // Hub: grava a conversa antiga como estava (cliente × humano), sem
+          // disparar nada. Já respondemos 200; o teto por chamada está lá.
+          if (hubTenant) {
+            await hubWhatsapp.registrarHistorico(hubTenant, value)
+              .then((r) => console.log('[wa webhook] history hub: %d conversas, %d gravadas, %d repetidas, %d ignoradas, %d fora do teto, %d erros da Meta',
+                r.conversas, r.gravadas, r.duplicadas, r.ignoradas, r.cortadas, r.erros))
+              .catch((e) => console.error('[WA-WEBHOOK] hub history error:', e.message));
+          }
           continue;
         }
 
@@ -303,6 +350,17 @@ router.post('/', async (req, res) => {
         const messages = value.messages || [];
         for (const msg of messages) {
           if (!companyId) continue;
+          // Loja adormecida: so o opt-out ("parar"/"sair") ainda vale; o resto e descartado.
+          if (adormecida) {
+            const tocado = await waOutbox.registrarOptOutSomente(companyId, msg.from, msg.text?.body)
+              .catch((e) => { console.error('[WA-WEBHOOK] opt-out (adormecida) error:', e.message); return null; });
+            // A revogacao tambem entra no historico de consentimento (como na loja desperta).
+            if (tocado) {
+              await customerConsent.handleInboundReply({ companyId, phone: msg.from, text: msg.text?.body, touched: tocado })
+                .catch((e) => console.error('[WA-WEBHOOK] consent (adormecida) error:', e.message));
+            }
+            continue;
+          }
           // Hub (375): mensagem para o número da Aura vira conversa do hub.
           // Fica FORA de wa_contacts/consentimento de propósito: "cancelar"
           // e "parar" em atendimento são assunto de suporte, não opt-out.
@@ -316,13 +374,20 @@ router.post('/', async (req, res) => {
           const content = msg.text?.body || msg.caption || `[${msg.type}]`;
           await db.query(
             `INSERT INTO wa_messages (company_id, direction, wa_message_id, from_phone, content, status, metadata)
-             VALUES ($1,'inbound',$2,$3,$4,'received',$5)`,
+             VALUES ($1::uuid,'inbound',$2::varchar,$3::varchar,$4::text,'received',$5::jsonb)
+             ON CONFLICT DO NOTHING`,
             [companyId, msg.id, msg.from, content, JSON.stringify(msg)]
           ).catch((e) => console.error('[WA-WEBHOOK] wa_messages write error:', e.message));
           // ONDA 5b: abre a janela de 24h e processa SAIR/PARAR (opt-out)
           // e VOLTAR (opt-in) — opt-out sempre vence na fila.
           const touched = await waOutbox.touchInbound(companyId, msg.from, msg.text?.body)
             .catch((e) => { console.error('[WA-WEBHOOK] contact touch error:', e.message); return null; });
+          // Botão "Quero o Pix" dos avisos de parcela (26/11/2026): a conversa acabou
+          // de abrir; a Aura responde com o Pix daquela parcela. Não é resposta de
+          // consentimento: segue direto para a próxima mensagem.
+          const pix = await queroPix.tratarToque({ companyId, msg })
+            .catch((e) => { console.error('[WA-WEBHOOK] quero-pix error:', e.message); return { handled: false }; });
+          if (pix.handled) continue;
           // CRM Fase 1 (340): SAIR/VOLTAR viram EVENTO de consentimento, e
           // "SIM"/"QUERO"/"ACEITO" em resposta a uma mensagem da loja
           // grava o opt-in individual. Clique em botão de template também
@@ -336,6 +401,26 @@ router.post('/', async (req, res) => {
             touched,
             isReply: !!(msg.context && msg.context.id) || msg.type === 'button' || msg.type === 'interactive',
           }).catch((e) => console.error('[WA-WEBHOOK] consent error:', e.message));
+          // Tela de Conversas das lojas: grava a conversa e a mensagem (e baixa
+          // a foto/áudio). Sem Aurinha: a conversa fica "precisa de você".
+          if (hubLojasLigado()) {
+            const contato = (value.contacts || []).find((c) => c && c.wa_id === msg.from);
+            const gravada = await hubWhatsapp.registrarInbound({ companyId, enabled: false, plantao: null, statusAberto: 'precisa_humano' }, msg, {
+              nome: (contato && contato.profile && contato.profile.name) || null,
+            }).catch((e) => { console.error('[WA-WEBHOOK] hub inbound (loja) error:', e.message); return null; });
+            // Toque no tamanho do "Qual tamanho?" (payload TAM:...): etiqueta + sugestão de reservar.
+            // Payload que não é nosso segue o fluxo normal (a mensagem já está gravada).
+            if (gravada && gravada.ok && !gravada.duplicate && gravada.conversationId) {
+              const grade = await produtoGrade.tratarResposta({ companyId, msg, conversationId: gravada.conversationId })
+                .catch((e) => { console.error('[WA-WEBHOOK] produto-grade error:', e.message); return null; });
+              // Respostas da Aura (E4): so texto da cliente que nada acima tratou. Sem await (nao atrasa o webhook);
+              // tratar() nunca lanca e nao faz nada com a loja desligada, adormecida ou sem opcao ligada.
+              if (!(grade && grade.handled)) {
+                respostasAura.tratar({ companyId, msg, conversationId: gravada.conversationId })
+                  .catch((e) => console.error('[WA-WEBHOOK] respostas-aura error:', e.message));
+              }
+            }
+          }
         }
       }
     }

@@ -10,6 +10,7 @@ const { scoreLabel, scoreWarning, _recalculateScore } = require('./score');
 const { computeUnifyPlan } = require('./unify');
 const carneAuto = require('./carneAuto');
 const { returnReleasedCoverage } = require('./releasedCoverage');
+const { shrinkMergedCarne } = require('./shrinkMergedCarne');
 
 const SP_DATE_NOW = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
 
@@ -44,6 +45,28 @@ const BACKDATE_TS = (p) =>
 // transacao do pagamento/venda, entao um 42703 por coluna ausente abortaria a
 // venda inteira. Sondamos uma vez, fora da transacao, e cacheamos.
 let _refColsCache = null;
+// 14/12/2026: sale_payments.is_charge (migration 506) marca o pagamento de
+// multa/juros, que fica fora da comissão. Sem a coluna, grava como antes.
+let _chargeColCache = null;
+let _chargeColCheckedAt = 0;
+async function _hasChargeCol() {
+  // Sem a coluna, reconfere a cada 60 s: aplicar a migration não exige reiniciar.
+  if (_chargeColCache === true) return true;
+  if (_chargeColCache === false && Date.now() - _chargeColCheckedAt < 60000) return false;
+  try {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'sale_payments' AND column_name = 'is_charge' LIMIT 1`
+    );
+    _chargeColCache = rows.length > 0;
+  } catch (e) {
+    console.warn('[credit/ledger] probe de sale_payments.is_charge falhou (segue sem marcar):', e && e.message);
+    _chargeColCache = false;
+  }
+  _chargeColCheckedAt = Date.now();
+  return _chargeColCache;
+}
+
 async function _hasReferenceCols() {
   if (_refColsCache !== null) return _refColsCache;
   try {
@@ -156,6 +179,12 @@ async function createCreditSale(client, {
   // naquele shell nem existe fiado. Default true -- o PDV do Negocio
   // continua barrando exatamente como antes.
   enforceCreditBlock = true,
+  // ap-12c (venda offline, D6): a venda a prazo feita sem internet já
+  // aconteceu; o teto de parcelas da loja (que pode ter mudado enquanto o
+  // aparelho estava offline) não pode recusá-la. false = grava as parcelas
+  // pedidas (até o teto geral MAX_INSTALLMENTS_CEILING) e devolve o aviso
+  // MAX_INSTALLMENTS_EXCEEDED em `warnings`. Default true: nada muda.
+  respeitarMaximoDaLoja = true,
 }) {
   // 0. Bloqueio manual (UNICO impeditivo) + aviso de score (NAO-impeditivo).
   //    Carrega profile/config de forma defensiva (tabela/coluna podem faltar
@@ -303,7 +332,9 @@ async function createCreditSale(client, {
     // no log. Foi o padrao de falha do relato Valen ("nao consigo, e nao ha
     // erro em lugar nenhum"). Agora o pedido acima do teto da loja e RECUSADO
     // com mensagem -- o PDV propaga .statusCode/.code (routes/pdv.js).
-    if (nRequested > maxN) {
+    if (nRequested > maxN && !respeitarMaximoDaLoja) {
+      warnings.push({ code: 'MAX_INSTALLMENTS_EXCEEDED', max_installments: maxN, requested: nRequested });
+    } else if (nRequested > maxN) {
       const err = new Error(
         `Maximo de ${maxN} parcelas configurado para esta loja (pedido: ${nRequested}x). ` +
         `Ajuste em Crediario > Configuracoes.`
@@ -694,10 +725,15 @@ async function applyPayment(client, {
         }
 
         // Reflete o dinheiro de encargos no caixa.
+        // is_charge: entra no caixa, mas fica fora da comissão (services/commission.js).
         if (inst.sale_id) {
+          const marcar = await _hasChargeCol();
           await client.query(
-            `INSERT INTO sale_payments (sale_id, company_id, method, amount, sessao_id, created_at)
-             VALUES ($1, $2, $3, $4, $5, ${BACKDATE_TS('$6')}) ON CONFLICT DO NOTHING`,
+            marcar
+              ? `INSERT INTO sale_payments (sale_id, company_id, method, amount, sessao_id, created_at, is_charge)
+                 VALUES ($1, $2, $3, $4, $5, ${BACKDATE_TS('$6')}, true) ON CONFLICT DO NOTHING`
+              : `INSERT INTO sale_payments (sale_id, company_id, method, amount, sessao_id, created_at)
+                 VALUES ($1, $2, $3, $4, $5, ${BACKDATE_TS('$6')}) ON CONFLICT DO NOTHING`,
             [inst.sale_id, companyId, fifoMethodForCharges, portion, sessaoId, paidAt]
           );
         }
@@ -1034,10 +1070,27 @@ async function applyPayment(client, {
 
 async function cancelCreditSale(client, { companyId, saleId }) {
   const { rows: saleRows } = await client.query(
-    `SELECT customer_id FROM sales WHERE id = $1 AND company_id = $2`,
+    // `contas`: carnes dos debitos da venda, lidos SEM trava na mesma query
+    // (to_jsonb nao quebra se a coluna account_id faltar). Serve so para pegar
+    // a trava por cliente ANTES do DELETE, na mesma ordem da juncao.
+    `SELECT customer_id,
+            ARRAY(SELECT to_jsonb(t) ->> 'account_id'
+                    FROM customer_credit_transactions t
+                   WHERE t.sale_id = $1 AND t.company_id = $2 AND t.type = 'debit') AS contas
+       FROM sales WHERE id = $1 AND company_id = $2`,
     [saleId, companyId]
   );
   const customerId = saleRows[0]?.customer_id;
+
+  // Ordem das travas igual a da juncao/renegociacao (creditMerge.js,
+  // creditReschedule.js): trava por cliente primeiro, linhas depois. Sem ela,
+  // cancelar (que apaga o debito e depois mexe nas parcelas) e juntar (que
+  // trava parcelas e depois move debitos) travam em ordem invertida e dao
+  // deadlock (40P01). Venda sem carne nao paga query nova.
+  const contasDaVenda = ((saleRows[0] && saleRows[0].contas) || []).filter(Boolean);
+  if (customerId && contasDaVenda.length) {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
+  }
 
   // 10/10/2026: RETURNING * (e nao "RETURNING account_id") de proposito -- a
   // coluna pode faltar em deploy parcial e o cancelamento nao pode quebrar por
@@ -1049,6 +1102,16 @@ async function cancelCreditSale(client, { companyId, saleId }) {
     [saleId, companyId]
   );
   const saleAccountIds = ((delDebit && delDebit.rows) || []).map(r => r.account_id).filter(Boolean);
+
+  // Carne JUNTADO ou RENEGOCIADO: o debito da venda foi para o carne novo, cujo
+  // cronograma nao tem o sale_id dela. O valor sai de la (ver shrinkMergedCarne).
+  // Carne normal nao entra: o filtro exige parcela aberta sem venda na conta.
+  let carneAjuste = [];
+  if (customerId && saleAccountIds.length) {
+    carneAjuste = await _shrinkMergedCarnes(client, {
+      companyId, customerId, saleId, debits: delDebit.rows, createdBy: null,
+    });
+  }
 
   await client.query(
     `DELETE FROM transactions
@@ -1111,7 +1174,46 @@ async function cancelCreditSale(client, { companyId, saleId }) {
     released_coverage:     coverage.released,
     reallocated_amount:    coverage.reallocated,
     credit_left:           coverage.credit_left,
+    carne_ajuste:          carneAjuste,
   };
+}
+
+// Por conta (carne) onde o debito da venda esta: debito - o que as parcelas
+// vivas da propria venda ja cobrem naquele carne - devolucoes ja feitas.
+// So o que sobra e tirado das parcelas abertas sem venda do carne.
+async function _shrinkMergedCarnes(client, { companyId, customerId, saleId, debits, createdBy }) {
+  const porConta = {};
+  for (const d of (debits || [])) {
+    if (!d.account_id || d.payment_method === 'credito_cliente') continue;
+    porConta[d.account_id] = (porConta[d.account_id] || 0) + (parseFloat(d.amount) || 0);
+  }
+  const out = [];
+  for (const accountId of Object.keys(porConta)) {
+    let amount = porConta[accountId];
+    if (!(amount > 0.005)) continue;
+    try {
+      const { rows } = await client.query(
+        `SELECT
+           COALESCE((SELECT SUM(amount_due) FROM credit_installments
+                      WHERE company_id = $1 AND account_id = $2 AND sale_id = $3
+                        AND status <> 'cancelled'), 0) AS parcelas_da_venda,
+           COALESCE((SELECT SUM(amount) FROM customer_credit_transactions
+                      WHERE company_id = $1 AND account_id = $2 AND sale_id = $3
+                        AND type = 'refund'), 0) AS devolvido`,
+        [companyId, accountId, saleId]
+      );
+      const lin = (rows && rows[0]) || {};
+      amount -= (parseFloat(lin.parcelas_da_venda) || 0) + (parseFloat(lin.devolvido) || 0);
+    } catch (e) {
+      if (e.code === '42703' || e.code === '42P01') continue;
+      throw e;
+    }
+    const r = await shrinkMergedCarne(client, {
+      companyId, customerId, accountId, saleId, amount, kind: 'cancel', createdBy,
+    });
+    if (r) out.push(r);
+  }
+  return out;
 }
 
 async function getCustomerCreditPreview(companyId, customerId) {
@@ -1333,6 +1435,7 @@ async function applyUnify(client, {
 
 module.exports = {
   _hasReferenceCols,
+  _hasChargeCol,
   _getOrCreateProfile,
   _getOrCreatePlanConfig,
   _updateCreditUsed,

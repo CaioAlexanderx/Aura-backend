@@ -239,3 +239,25 @@ describe('app instalado: prazo deslizante', () => {
     expect(db.linhas[0].token_hash).toBe(s.hashToken(r0.token));
   });
 });
+
+// 12/12/2026 (ap-23b): o app para PC e app instalado como o PWA.
+describe('app para PC (desktop)', () => {
+  test('ehStandalone aceita X-Aura-App desktop/<versao> e a Origin app://aura', () => {
+    expect(s.ehStandalone({ headers: { 'x-aura-app': 'desktop/1.4.0' } })).toBe(true);
+    expect(s.ehStandalone({ headers: { origin: 'app://aura' } })).toBe(true);
+    expect(s.ehStandalone({ headers: { origin: 'app://evil' } })).toBe(false);
+    expect(s.ehStandalone({ headers: { 'x-aura-app': 'browser' } })).toBe(false);
+  });
+
+  test('linha gravada como desktop segue deslizando mesmo sem o cabecalho', async () => {
+    const db = criarDb();
+    const r = s.assinarRefresh({ id: UID }, SECRET, { deslizante: false });
+    await s.gravarRefresh(db, { userId: UID, token: r.token, expiresAt: r.expiresAt, req: req(false), appMode: 'desktop' });
+    const out = await chamar(db, r.token);
+    expect(out.status).toBe(200);
+    expect(out.novoRefresh).toBeTruthy();
+    expect(jwt.verify(out.novoRefresh, SECRET).sl).toBe(1);
+    // a linha nova continua marcada como desktop
+    expect(db.linhas.map((l) => l.app_mode)).toEqual(['desktop', 'desktop']);
+  });
+});

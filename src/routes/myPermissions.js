@@ -138,3 +138,10 @@ router.get('/my-permissions', requireAuth, async (req, res) => {
 });
 
 module.exports = router;
+// 07/12/2026: as mesmas regras servem ao app da Aura no ChatGPT
+// (services/mcp/acesso.js), para o ChatGPT ver o que a pessoa ve na Aura.
+module.exports.parsePermissions = parsePermissions;
+module.exports.isOwnerRow = isOwnerRow;
+module.exports.allows = allows;
+module.exports.intersectPermissions = intersectPermissions;
+module.exports.MEMBER_SELECT = MEMBER_SELECT;

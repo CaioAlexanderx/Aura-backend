@@ -69,6 +69,12 @@ function startServer() {
     try { require('./services/emailLog').ligarRegistroNoMailer(); }
     catch (e) { console.error('[emailLog] registro nao ligado:', e.message); }
 
+    // Licença offline (ap-07b): sem OFFLINE_LICENSE_PRIVATE_KEY, carrega (ou
+    // cria) a chave guardada cifrada em sync_chave_licenca. Nunca derruba o boot.
+    require('./services/sync/licencaOffline')
+      .carregarChaveDoBanco(require('./config/database'))
+      .catch(() => {});
+
     // Iniciar scheduler de relatórios
     const { initReportScheduler } = require('./jobs/reportScheduler');
     initReportScheduler();
@@ -112,6 +118,11 @@ function startServer() {
     const { initPlacarDoDiaJob } = require('./jobs/placarDoDiaJob');
     initPlacarDoDiaJob();
 
+    // 14/12/2026: limpeza da lista de mudanças da sincronização (sync_changes),
+    // 04h BRT, retenção de 30 dias. Kill switch SYNC_CHANGES_LIMPEZA_ENABLED=false.
+    const { initSyncChangesLimpezaJob } = require('./jobs/syncChangesLimpezaJob');
+    initSyncChangesLimpezaJob();
+
     // F3c: régua de cobrança do dojô (dojô→aluno) — diário ~9h10 BRT
     const { initDojoReminderScheduler } = require('./jobs/dojoReminderScheduler');
     initDojoReminderScheduler();
@@ -120,6 +131,18 @@ function startServer() {
     // kill switch WA_DISPATCH_ENABLED=false.
     const { initWaDispatcher } = require('./jobs/waDispatcherJob');
     initWaDispatcher();
+
+    // Alerta de mensagem parada em 'sending' (>15 min): marca sent se a Meta
+    // aceitou, avisa a equipe se nao tem wamid. Nunca reenvia. Kill switch
+    // WA_SENDING_ALERT_ENABLED=false.
+    const { initWaSendingParadaJob } = require('./jobs/waSendingParadaJob');
+    initWaSendingParadaJob();
+
+    // WhatsApp no Essencial (28/11/2026): 14 dias, fim adormecido, e-mail com
+    // os numeros e eventos. So age com WA_SALDO_ATIVO ligado. Kill switch
+    // WA_ESSENCIAL_JOB_ENABLED=false.
+    const { initWaEssencialJob } = require('./jobs/waEssencialJob');
+    initWaEssencialJob();
 
     // FASE 6: régua do crediário pelo WhatsApp oficial — diário 9h BRT,
     // kill switch CREDIT_WA_AUTO_ENABLED=false. Quem despacha continua
@@ -144,6 +167,23 @@ function startServer() {
     // teto pequeno. Kill switch REACTIVATION_WA_AUTO_ENABLED=false.
     const { initReactivationAutoJob } = require('./jobs/reactivationAutoJob');
     initReactivationAutoJob();
+
+    // TELA NOVA DO WHATSAPP (26/11/2026): Aniversário, Venda+ e Crediário,
+    // diário 10h BRT. DESLIGADO por padrão (WA_AUTOMATICAS_ENABLED).
+    const { initWaAutomaticasJob } = require('./jobs/waAutomaticasJob');
+    initWaAutomaticasJob();
+
+    // Rede de segurança dos modelos-base do WhatsApp: a cada 6 h cria na Meta
+    // os modelos que faltam para lojas conectadas (a conexão já tenta uma vez).
+    // Kill switch WA_MODELOS_PREPARO_ENABLED=false.
+    const { initWaModelosPreparoJob } = require('./jobs/waModelosPreparoJob');
+    initWaModelosPreparoJob();
+
+    // Saúde do token do WhatsApp: uma vez por dia marca a loja cujo token a
+    // Meta recusa como "precisa reconectar" (sino uma vez, fila parada).
+    // Kill switch WA_TOKEN_SAUDE_ENABLED=false.
+    const { initWaTokenSaudeJob } = require('./jobs/waTokenSaudeJob');
+    initWaTokenSaudeJob();
 
     // AURINHA (312): dispatcher da fila Instagram (ig_outbox) — tick 15s,
     // kill switch IG_DISPATCH_ENABLED=false.
@@ -213,8 +253,8 @@ function startServer() {
     initLembreteDeFaturaJob();
 
     // Régua de cobrança da assinatura (407/408; tq-77, 78, 84, 93):
-    // lembrete 2 dias antes e no dia, atraso de 1/3/7/11/14 dias e aviso
-    // interno no dia 3 — diário às 9h BRT, tick de 10 min. Kill switch
+    // lembrete 2 dias antes e no dia, atraso nos dias 1, 2, 4 e 7 (telas
+    // pausam no 2, Caixa no 7) e aviso interno no dia 1 — diário às 9h BRT, tick de 10 min. Kill switch
     // EMAILS_COBRANCA_ENABLED=false (ou EMAILS_CICLO_ENABLED=false).
     const { initReguaDeCobrancaJob } = require('./jobs/reguaDeCobrancaJob');
     initReguaDeCobrancaJob();
@@ -240,6 +280,13 @@ function startServer() {
     // Kill switch LIMPEZA_PENDENTES_ENABLED=false; ..._DRY_RUN=true só loga.
     const { initLimpezaPendentesJob } = require('./jobs/limpezaPendentesJob');
     initLimpezaPendentesJob();
+
+    // Troca de plano pendente (E3, migration 482): a cada 10 min expira o Pix
+    // vencido sem pagar, encerra assinatura de pendencia morta e repete o
+    // cancelamento da assinatura antiga que a Asaas recusou. Kill switch
+    // PLANO_PENDENTE_JOB_ENABLED=false.
+    const { initPlanoPendenteJob } = require('./jobs/planoPendenteJob');
+    initPlanoPendenteJob();
   });
 
   instalarEncerramento();

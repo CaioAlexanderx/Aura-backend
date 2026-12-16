@@ -331,6 +331,23 @@ function beltLabel(level, degree) {
   return color.label;
 }
 
+// Nome GRAVADO da faixa (#1529, decisão de 09/12/2026: "deixar igual ao da
+// federação"). É o formato de karate_belt_history (toda a base importada)
+// e da ficha (app buildBeltName): "Marrom 1°kyu", "Preta 1°". beltLabel
+// acima continua sendo o rótulo de EXIBIÇÃO/linha de resultado do exame;
+// tudo que vai para karate_dojo_students.belt_label ou
+// karate_belt_history.belt_name usa ESTE, senão o mesmo grau volta a
+// existir com duas grafias.
+function storedBeltName(level, degree) {
+  const key = normalizeBeltLevel(level);
+  const d = resolveDegreeArg(key, degree);
+  if (key === 'preta') return d.dan != null ? `Preta ${d.dan}°` : 'Preta';
+  const color = colorOf(key);
+  if (!color) return isLegacyOnlyLevel(key) ? 'Vermelha' : null;
+  if (color.kyus.length > 1 && d.kyu != null) return `${color.label} ${d.kyu}°kyu`;
+  return color.label;
+}
+
 // ============================================================
 // Fronteira do sensei
 // ============================================================
@@ -399,5 +416,6 @@ module.exports = {
   kyuFromColor,
   resolveDegree,
   beltLabel,
+  storedBeltName,
   canDojoGrant,
 };

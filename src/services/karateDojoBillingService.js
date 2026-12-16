@@ -26,6 +26,13 @@
 // nunca escrever 'overdue' no banco. Datas são date-puras (to_char /
 // make_date / comparação de string YYYY-MM-DD) — tz-safe, nunca
 // new Date('YYYY-MM-DD').
+//
+// #1208 (08/12/2026) — PLANO ISENTO: plano/assinatura com is_exempt=true tem
+// amount 0 e due_day NULL e NUNCA gera cobrança (nem de R$ 0) — logo nunca
+// entra na régua nem fica inadimplente. Isentos são contados à parte
+// (exempt_count em GET /subscriptions). is_exempt vem da migration
+// 491; sem ela (42703) as leituras caem pro SELECT antigo e tudo é
+// não-isento (cache module-level, igual à 245/pix_payload).
 // ============================================================
 'use strict';
 
@@ -80,8 +87,31 @@ function shapePlan(r) {
     amount: r.amount != null ? Number(r.amount) : 0,
     due_day: r.due_day != null ? Number(r.due_day) : null,
     active: r.active !== false,
+    is_exempt: r.is_exempt === true,
     students_count: r.students_count != null ? Number(r.students_count) : 0,
   };
+}
+
+// ── Schema 491 (is_exempt) — detecção defensiva com cache ──
+// null = ainda não sabemos; true/false depois da 1ª query. 42703 = migration
+// 491 pendente → cai pro SQL antigo e passa a pular direto pra ele.
+let exemptSchema = null;
+async function queryExempt(sqlNew, sqlOld, params) {
+  if (exemptSchema !== false) {
+    try {
+      const r = await db.query(sqlNew, params);
+      exemptSchema = true;
+      return r;
+    } catch (e) {
+      if (!(e && e.code === '42703')) throw e;
+      exemptSchema = false;
+    }
+  }
+  return db.query(sqlOld, params);
+}
+
+function isTruthy(v) {
+  return v === true || v === 'true' || v === 1 || v === '1';
 }
 
 function validatePlanPayload(body, { partial = false } = {}) {
@@ -94,12 +124,21 @@ function validatePlanPayload(body, { partial = false } = {}) {
     if (!name) errors.push('Campo name é obrigatório');
     else data.name = name;
   }
-  if (!partial || b.amount !== undefined) {
+  // #1208: plano isento = R$ 0 e sem vencimento (valor/dia do body são
+  // ignorados e forçados). is_exempt:false explícito volta a exigir os dois.
+  if (b.is_exempt !== undefined) data.is_exempt = isTruthy(b.is_exempt);
+  if (data.is_exempt === true) {
+    data.amount = 0;
+    data.due_day = null;
+    return { errors, data };
+  }
+  const needsBilling = !partial || data.is_exempt === false;
+  if (needsBilling || b.amount !== undefined) {
     const a = Number(b.amount);
-    if (!Number.isFinite(a) || a <= 0) errors.push('amount deve ser maior que zero');
+    if (!Number.isFinite(a) || a <= 0) errors.push('amount deve ser maior que zero (ou marque o plano como isento)');
     else data.amount = a;
   }
-  if (!partial || b.due_day !== undefined) {
+  if (needsBilling || b.due_day !== undefined) {
     const d = Number(b.due_day);
     if (!Number.isInteger(d) || d < 1 || d > 28) errors.push('due_day deve estar entre 1 e 28');
     else data.due_day = d;
@@ -110,51 +149,85 @@ function validatePlanPayload(body, { partial = false } = {}) {
   return { errors, data };
 }
 
-async function listPlans(dojoId) {
-  const { rows } = await db.query(
-    `SELECT p.id, p.name, p.amount, p.due_day, p.active,
+function planSelect(withExempt, where, tail) {
+  return `SELECT p.id, p.name, p.amount, p.due_day, p.active,${withExempt ? ' p.is_exempt,' : ''}
             count(sub.id)::int AS students_count
        FROM karate_dojo_billing_plans p
        LEFT JOIN karate_dojo_subscriptions sub
               ON sub.plan_id = p.id AND sub.canceled_at IS NULL
-      WHERE p.dojo_id = $1
+      ${where}
       GROUP BY p.id
-      ORDER BY p.name ASC
-      LIMIT 500`,
-    [dojoId]
-  );
+      ${tail}`;
+}
+
+async function listPlans(dojoId) {
+  const where = 'WHERE p.dojo_id = $1';
+  const tail = 'ORDER BY p.name ASC\n      LIMIT 500';
+  const { rows } = await queryExempt(planSelect(true, where, tail), planSelect(false, where, tail), [dojoId]);
   return rows.map(shapePlan);
 }
 
 async function getPlan(dojoId, planId) {
-  const { rows } = await db.query(
-    `SELECT p.id, p.name, p.amount, p.due_day, p.active,
-            count(sub.id)::int AS students_count
-       FROM karate_dojo_billing_plans p
-       LEFT JOIN karate_dojo_subscriptions sub
-              ON sub.plan_id = p.id AND sub.canceled_at IS NULL
-      WHERE p.id = $1 AND p.dojo_id = $2
-      GROUP BY p.id
-      LIMIT 1`,
-    [planId, dojoId]
-  );
+  const where = 'WHERE p.id = $1 AND p.dojo_id = $2';
+  const { rows } = await queryExempt(planSelect(true, where, 'LIMIT 1'), planSelect(false, where, 'LIMIT 1'), [planId, dojoId]);
   return rows.length ? shapePlan(rows[0]) : null;
 }
 
+function schemaPendingExempt() {
+  return svcError(503, 'SCHEMA_PENDING', 'Plano isento ainda não disponível (migration 491 pendente)');
+}
+
 async function createPlan(dojoId, data) {
-  const { rows } = await db.query(
-    `INSERT INTO karate_dojo_billing_plans (dojo_id, name, amount, due_day)
-     VALUES ($1, $2, $3, $4)
-     RETURNING id, name, amount, due_day, active`,
-    [dojoId, data.name, data.amount, data.due_day]
-  );
+  let rows;
+  if (data.is_exempt !== undefined) {
+    try {
+      ({ rows } = await db.query(
+        `INSERT INTO karate_dojo_billing_plans (dojo_id, name, amount, due_day, is_exempt)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, name, amount, due_day, active, is_exempt`,
+        [dojoId, data.name, data.amount, data.due_day, data.is_exempt]
+      ));
+    } catch (e) {
+      // 42703 (coluna) / 23502 (due_day NOT NULL) / 23514 (CHECK amount>0) = 491 pendente
+      if (e && ['42703', '23502', '23514'].includes(e.code) && data.is_exempt) throw schemaPendingExempt();
+      if (!(e && e.code === '42703')) throw e;
+      rows = null;
+    }
+  }
+  if (!rows) {
+    ({ rows } = await db.query(
+      `INSERT INTO karate_dojo_billing_plans (dojo_id, name, amount, due_day)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, name, amount, due_day, active`,
+      [dojoId, data.name, data.amount, data.due_day]
+    ));
+  }
   const p = shapePlan(rows[0]);
   p.students_count = 0;
   return p;
 }
 
+// #1208: quando o plano vira (ou deixa de ser) isento, as assinaturas ATIVAS
+// dele acompanham — senão um aluno de plano isento continuaria gerando
+// cobrança com o valor antigo (assinatura guarda snapshot de amount/due_day).
+async function syncPlanSubscriptions(dojoId, planId) {
+  await db.query(
+    `UPDATE karate_dojo_subscriptions sub
+        SET is_exempt = p.is_exempt,
+            amount    = CASE WHEN p.is_exempt THEN 0 ELSE p.amount END,
+            due_day   = CASE WHEN p.is_exempt THEN NULL ELSE p.due_day END,
+            updated_at = now()
+       FROM karate_dojo_billing_plans p
+      WHERE p.id = $1 AND p.dojo_id = $2
+        AND sub.plan_id = p.id AND sub.dojo_id = p.dojo_id
+        AND sub.canceled_at IS NULL
+        AND sub.is_exempt IS DISTINCT FROM p.is_exempt`,
+    [planId, dojoId]
+  );
+}
+
 async function updatePlan(dojoId, planId, data) {
-  const cols = ['name', 'amount', 'due_day', 'active'];
+  const cols = ['name', 'amount', 'due_day', 'active', 'is_exempt'];
   const sets = [];
   const vals = [];
   for (const c of cols) {
@@ -170,13 +243,23 @@ async function updatePlan(dojoId, planId, data) {
   }
   sets.push('updated_at = now()');
   vals.push(planId, dojoId);
-  const upd = await db.query(
-    `UPDATE karate_dojo_billing_plans SET ${sets.join(', ')}
-      WHERE id = $${vals.length - 1} AND dojo_id = $${vals.length}
-      RETURNING id`,
-    vals
-  );
+  let upd;
+  try {
+    upd = await db.query(
+      `UPDATE karate_dojo_billing_plans SET ${sets.join(', ')}
+        WHERE id = $${vals.length - 1} AND dojo_id = $${vals.length}
+        RETURNING id`,
+      vals
+    );
+  } catch (e) {
+    if (e && ['42703', '23502', '23514'].includes(e.code) && data.is_exempt !== undefined) throw schemaPendingExempt();
+    if (e && e.code === '23514') {
+      throw svcError(422, 'VALIDATION_ERROR', 'Plano não isento precisa de valor maior que zero e dia de vencimento');
+    }
+    throw e;
+  }
   if (!upd.rows.length) throw svcError(404, 'NOT_FOUND', 'Plano não encontrado neste dojô');
+  if (data.is_exempt !== undefined) await syncPlanSubscriptions(dojoId, planId);
   return getPlan(dojoId, planId);
 }
 
@@ -184,6 +267,7 @@ async function updatePlan(dojoId, planId, data) {
 const SUB_FIELDS =
   `id, student_id, plan_id, amount, due_day, payer_guardian_id, ` +
   `to_char(active_from, 'YYYY-MM-DD') AS active_from, canceled_at`;
+const SUB_FIELDS_EXEMPT = `${SUB_FIELDS}, is_exempt`;
 
 function shapeSubscriptionFlat(r) {
   return {
@@ -195,6 +279,7 @@ function shapeSubscriptionFlat(r) {
     payer_guardian_id: r.payer_guardian_id || null,
     active_from: r.active_from || null,
     canceled_at: r.canceled_at || null,
+    is_exempt: r.is_exempt === true,
   };
 }
 
@@ -213,25 +298,37 @@ async function subscribeStudent(dojoId, studentId, body) {
   const payer = b.payer_guardian_id != null && String(b.payer_guardian_id).trim() !== ''
     ? String(b.payer_guardian_id).trim() : null;
 
+  // #1208: isento explícito no body OU herdado de plano isento.
+  let exempt = isTruthy(b.is_exempt);
+
   // herança do plano (amount/due_day herdam quando omitidos)
   if (planId) {
-    const p = await db.query(
+    const p = await queryExempt(
+      `SELECT id, amount, due_day, is_exempt FROM karate_dojo_billing_plans WHERE id = $1 AND dojo_id = $2 LIMIT 1`,
       `SELECT id, amount, due_day FROM karate_dojo_billing_plans WHERE id = $1 AND dojo_id = $2 LIMIT 1`,
       [planId, dojoId]
     );
     if (!p.rows.length) throw svcError(404, 'PLAN_NOT_FOUND', 'Plano não encontrado neste dojô');
+    if (p.rows[0].is_exempt === true) exempt = true;
     if (amount === undefined || amount === null || amount === '') amount = Number(p.rows[0].amount);
     if (dueDay === undefined || dueDay === null || dueDay === '') dueDay = Number(p.rows[0].due_day);
   }
 
-  amount = Number(amount);
-  dueDay = Number(dueDay);
-  if (!Number.isFinite(amount) || amount <= 0) {
-    throw svcError(422, 'VALIDATION_ERROR', 'amount deve ser maior que zero (informe amount ou um plan_id com valor)');
+  if (exempt) {
+    // Isento: sem valor e sem vencimento — nunca gera cobrança.
+    amount = 0;
+    dueDay = null;
+  } else {
+    amount = Number(amount);
+    dueDay = Number(dueDay);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw svcError(422, 'VALIDATION_ERROR', 'amount deve ser maior que zero (informe amount ou um plan_id com valor)');
+    }
+    if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > 28) {
+      throw svcError(422, 'VALIDATION_ERROR', 'due_day deve estar entre 1 e 28');
+    }
   }
-  if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > 28) {
-    throw svcError(422, 'VALIDATION_ERROR', 'due_day deve estar entre 1 e 28');
-  }
+  if (exempt && exemptSchema === false) throw schemaPendingExempt();
 
   if (payer) {
     const g = await db.query(
@@ -247,25 +344,39 @@ async function subscribeStudent(dojoId, studentId, body) {
       WHERE student_id = $1 AND dojo_id = $2 AND canceled_at IS NULL LIMIT 1`,
     [studentId, dojoId]
   );
-  let row;
-  if (existing.rows.length) {
-    const upd = await db.query(
-      `UPDATE karate_dojo_subscriptions
-          SET plan_id = $3, amount = $4, due_day = $5, payer_guardian_id = $6, updated_at = now()
-        WHERE id = $1 AND dojo_id = $2
-        RETURNING ${SUB_FIELDS}`,
-      [existing.rows[0].id, dojoId, planId, amount, dueDay, payer]
-    );
-    row = upd.rows[0];
-  } else {
+  // Com a 491 aplicada grava is_exempt; sem ela (42703) só existe o caminho
+  // não-isento (o de antes).
+  const write = async (withExempt) => {
+    const params = [dojoId, planId, amount, dueDay, payer];
+    if (withExempt) params.push(exempt);
+    if (existing.rows.length) {
+      const upd = await db.query(
+        `UPDATE karate_dojo_subscriptions
+            SET plan_id = $3, amount = $4, due_day = $5, payer_guardian_id = $6,${withExempt ? ' is_exempt = $7,' : ''} updated_at = now()
+          WHERE id = $1 AND dojo_id = $2
+          RETURNING ${withExempt ? SUB_FIELDS_EXEMPT : SUB_FIELDS}`,
+        [existing.rows[0].id, ...params]
+      );
+      return upd.rows[0];
+    }
     const ins = await db.query(
       `INSERT INTO karate_dojo_subscriptions
-         (dojo_id, student_id, plan_id, amount, due_day, payer_guardian_id)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING ${SUB_FIELDS}`,
-      [dojoId, studentId, planId, amount, dueDay, payer]
+         (dojo_id, plan_id, amount, due_day, payer_guardian_id,${withExempt ? ' is_exempt,' : ''} student_id)
+       VALUES ($1, $2, $3, $4, $5,${withExempt ? ' $6, $7' : ' $6'})
+       RETURNING ${withExempt ? SUB_FIELDS_EXEMPT : SUB_FIELDS}`,
+      [...params, studentId]
     );
-    row = ins.rows[0];
+    return ins.rows[0];
+  };
+  let row;
+  try {
+    row = await write(exemptSchema !== false);
+    if (exemptSchema === null) exemptSchema = true;
+  } catch (e) {
+    if (e && ['42703', '23502', '23514'].includes(e.code) && exempt) throw schemaPendingExempt();
+    if (!(e && e.code === '42703') || exemptSchema === false) throw e;
+    exemptSchema = false;
+    row = await write(false);
   }
   return shapeSubscriptionFlat(row);
 }
@@ -283,9 +394,9 @@ async function unsubscribeStudent(dojoId, studentId) {
 }
 
 async function listSubscriptions(dojoId) {
-  const { rows } = await db.query(
+  const sql = (withExempt) =>
     `SELECT sub.id, sub.student_id, sub.plan_id, sub.amount, sub.due_day,
-            sub.payer_guardian_id,
+            sub.payer_guardian_id,${withExempt ? ' sub.is_exempt,' : ''}
             to_char(sub.active_from, 'YYYY-MM-DD') AS active_from,
             sub.canceled_at,
             s.full_name AS student_name,
@@ -295,9 +406,8 @@ async function listSubscriptions(dojoId) {
        LEFT JOIN karate_dojo_guardians g ON g.id = sub.payer_guardian_id
       WHERE sub.dojo_id = $1 AND sub.canceled_at IS NULL
       ORDER BY s.full_name ASC
-      LIMIT 2000`,
-    [dojoId]
-  );
+      LIMIT 2000`;
+  const { rows } = await queryExempt(sql(true), sql(false), [dojoId]);
   return rows.map((r) => {
     const sub = shapeSubscriptionFlat(r);
     sub.student = { id: r.student_id, full_name: r.student_name };
@@ -307,6 +417,10 @@ async function listSubscriptions(dojoId) {
 }
 
 // ── Geração de cobranças (idempotente: UNIQUE subscription_id+competence) ──
+// #1208: isento NUNCA gera cobrança. Filtra por valor>0 e vencimento
+// presente (não por is_exempt) — funciona com ou sem a migration 491 e
+// também protege contra qualquer assinatura sem valor/vencimento.
+const BILLABLE_SUB = 'sub.amount > 0 AND sub.due_day IS NOT NULL';
 async function generateCharges(dojoId, competence) {
   if (!isValidCompetence(competence)) {
     throw svcError(422, 'VALIDATION_ERROR', "competence deve estar no formato 'YYYY-MM'");
@@ -317,7 +431,8 @@ async function generateCharges(dojoId, competence) {
     // assinatura à mão. Espelha o filtro do INSERT abaixo p/ o skipped bater.
     `SELECT count(*)::int AS n FROM karate_dojo_subscriptions sub
        JOIN karate_dojo_students s ON s.id = sub.student_id
-      WHERE sub.dojo_id = $1 AND sub.canceled_at IS NULL AND s.status = 'active'`,
+      WHERE sub.dojo_id = $1 AND sub.canceled_at IS NULL AND s.status = 'active'
+        AND ${BILLABLE_SUB}`,
     [dojoId]
   );
   const total = Number(totalRes.rows[0] && totalRes.rows[0].n) || 0;
@@ -336,6 +451,7 @@ async function generateCharges(dojoId, competence) {
        FROM karate_dojo_subscriptions sub
        JOIN karate_dojo_students s ON s.id = sub.student_id
       WHERE sub.dojo_id = $1 AND sub.canceled_at IS NULL AND s.status = 'active'
+        AND ${BILLABLE_SUB}
      ON CONFLICT (subscription_id, competence) DO NOTHING
      RETURNING id`,
     [dojoId, competence]

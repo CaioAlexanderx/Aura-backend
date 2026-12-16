@@ -230,8 +230,8 @@ async function getCompany(cid) {
   const { rows } = await db.query(
     `SELECT id, legal_name, trade_name, cnpj, address_street AS logradouro,
             address_number AS numero, address_complement AS complemento,
-            address_neighborhood AS bairro, address_city AS municipio,
-            address_state AS uf, address_zip AS cep, address_city_code AS codigo_municipio
+            address_district AS bairro, address_city AS municipio,
+            address_state AS uf, address_zip AS cep, ibge_code AS codigo_municipio
        FROM companies WHERE id = $1`,
     [cid]
   );

@@ -14,9 +14,18 @@ const db = require('../config/database');
 const SP_DATE = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
 
 // GET /companies/:id/financial/receivables
+// 07/12/2026: o calculo virou recebiveisDoCrediario (abaixo) para o app da
+// Aura no ChatGPT ler os MESMOS numeros. Resposta igual.
 router.get('/receivables', async (req, res) => {
-  const companyId = req.params.id;
   try {
+    res.json(await recebiveisDoCrediario(req.params.id));
+  } catch (err) {
+    console.error('[financialReceivables] error:', err.message);
+    res.status(500).json({ error: 'Erro ao buscar recebiveis crediario.' });
+  }
+});
+
+async function recebiveisDoCrediario(companyId) {
     const [receivablesRes, receivedRes] = await Promise.all([
       // A Receber pendentes, agrupados por cliente com aging
       db.query(
@@ -60,7 +69,7 @@ router.get('/receivables', async (req, res) => {
     const totalOpen    = receivables.reduce((s, r) => s + parseFloat(r.total_open), 0);
     const totalOverdue = receivables.reduce((s, r) => s + parseFloat(r.overdue_amount), 0);
 
-    res.json({
+    return {
       receivables: receivables.map(r => ({
         customer_id:     r.customer_id,
         customer_name:   r.customer_name,
@@ -80,11 +89,8 @@ router.get('/receivables', async (req, res) => {
           parseFloat(receivedRes.rows[0]?.received_this_month || 0).toFixed(2)
         ),
       },
-    });
-  } catch (err) {
-    console.error('[financialReceivables] error:', err.message);
-    res.status(500).json({ error: 'Erro ao buscar recebiveis crediario.' });
-  }
-});
+    };
+}
 
 module.exports = router;
+module.exports.recebiveisDoCrediario = recebiveisDoCrediario;

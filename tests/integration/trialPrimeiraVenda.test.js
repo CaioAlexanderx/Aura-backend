@@ -64,6 +64,7 @@ function clienteDoCadastro({ codigo = null, semMigration = false } = {}) {
         id: cid, legal_name: params[1], trade_name: params[1], plan: params[2], onboarding_step: 'cnpj',
         trial_ends_at: params[3], access_code_used: params[4], module_overrides: null,
       };
+      estado.inseridoComDias = params[3];
       return { rows: [{ ...estado.empresa }] };
     }
     if (s.startsWith('UPDATE companies SET trial_mode')) {
@@ -91,6 +92,8 @@ describe('POST /auth/register', () => {
     expect(res.status).toBe(201);
     expect(estado.empresa.trial_mode).toBe('primeira_venda');
     expect(diasAte(estado.empresa.trial_ends_at)).toBeCloseTo(15, 2);
+    // o INSERT já nasce com 15 dias (nunca 7), mesmo se o UPDATE do modo falhar
+    expect(diasAte(estado.inseridoComDias)).toBeCloseTo(15, 2);
     // dentro da transação e atrás do SAVEPOINT, antes do COMMIT
     const ordem = (trecho) => estado.sqls.findIndex((s) => s.startsWith(trecho));
     expect(ordem('SAVEPOINT trial_primeira_venda')).toBeGreaterThan(ordem('INSERT INTO companies'));
@@ -98,10 +101,11 @@ describe('POST /auth/register', () => {
 
     expect(res.body.company.plan).toBe('negocio');
     expect(diasAte(res.body.company.trial_ends_at)).toBeCloseTo(15, 2);
+    // 15 dias fixos: o app mostra "termina em", nunca "começa na primeira venda"
     expect(res.body.company.trial).toMatchObject({
-      mode: 'primeira_venda', started_by_sale_at: null, dias_restantes: 15, aguardando_primeira_venda: true,
+      mode: 'fixo', started_by_sale_at: null, dias_restantes: 15, aguardando_primeira_venda: false, teto_em: null,
     });
-    expect(res.body.company.trial.teto_em).toBe(res.body.company.trial.ends_at);
+    expect(res.body.company.trial).not.toHaveProperty('dias_apos_primeira_venda');
   });
 
   test('código de campanha (trial de outro nome) fica fixo: os dias do código, sem tocar no modo', async () => {
@@ -149,7 +153,7 @@ describe('POST /auth/register', () => {
     const ordem = (trecho) => estado.sqls.findIndex((s) => s.startsWith(trecho));
     expect(ordem('SAVEPOINT trial_primeira_venda')).toBeGreaterThan(ordem('INSERT INTO companies'));
     expect(ordem('RELEASE SAVEPOINT trial_primeira_venda')).toBeLessThan(ordem('COMMIT'));
-    expect(res.body.company.trial).toMatchObject({ mode: 'primeira_venda', aguardando_primeira_venda: true });
+    expect(res.body.company.trial).toMatchObject({ mode: 'fixo', aguardando_primeira_venda: false, dias_restantes: 15 });
     expect(res.body.code_applied).toMatchObject({ type: 'trial', plan: 'negocio' });
   });
 
@@ -166,7 +170,7 @@ describe('POST /auth/register', () => {
     expect(estado.empresa.plan).toBe('negocio');
     expect(estado.empresa.access_code_used).toBe('REF-ANA1B2C');
     expect(res.body.code_applied).toMatchObject({ type: 'referral', plan: 'negocio', discount_pct: 20 });
-    expect(res.body.company.trial.mode).toBe('primeira_venda');
+    expect(res.body.company.trial).toMatchObject({ mode: 'fixo', aguardando_primeira_venda: false });
     // a indicação continua registrada, na mesma transação, antes do COMMIT
     const iRef = estado.sqls.findIndex((s) => s.startsWith('INSERT INTO referrals'));
     expect(iRef).toBeGreaterThan(-1);
@@ -196,7 +200,7 @@ describe('POST /auth/register', () => {
     expect(res.body.company.trial.mode).toBe('fixo');
   });
 
-  test('migration 379 pendente: o cadastro não cai e fica com os 7 dias fixos de antes', async () => {
+  test('migration 379 pendente: o cadastro não cai e o self-service nasce com 15 dias, nunca 7', async () => {
     const estado = clienteDoCadastro({ semMigration: true });
 
     const res = await cadastrar({ self_serve: true });
@@ -205,7 +209,8 @@ describe('POST /auth/register', () => {
     expect(estado.sqls).toContain('ROLLBACK TO SAVEPOINT trial_primeira_venda');
     expect(estado.sqls).toContain('COMMIT');
     expect(estado.sqls).not.toContain('ROLLBACK');
-    expect(diasAte(res.body.company.trial_ends_at)).toBeCloseTo(7, 2);
+    expect(diasAte(estado.empresa.trial_ends_at)).toBeCloseTo(15, 2);
+    expect(diasAte(res.body.company.trial_ends_at)).toBeCloseTo(15, 2);
     expect(res.body.company.trial.mode).toBe('fixo');
   });
 });
@@ -231,38 +236,37 @@ describe('POST /auth/me', () => {
     });
   }
 
-  test('antes da primeira venda: mode primeira_venda, sem started_by_sale_at, teto em cadastro + 15', async () => {
-    const teto = new Date(criada.getTime() + 15 * DIA);
-    bancoDoMe({ empresa: { trial_ends_at: teto }, trial: { trial_mode: 'primeira_venda', trial_started_by_sale_at: null, created_at: criada } });
+  test('antes da primeira venda: data fixa em cadastro + 15, sem "aguardando" nem teto', async () => {
+    const fim = new Date(criada.getTime() + 15 * DIA);
+    bancoDoMe({ empresa: { trial_ends_at: fim }, trial: { trial_mode: 'primeira_venda', trial_started_by_sale_at: null, created_at: criada } });
 
     const res = await request(app).post('/api/v1/auth/me').set(auth);
 
     expect(res.status).toBe(200);
     expect(res.body.company.trial).toEqual({
-      mode: 'primeira_venda',
-      ends_at: teto.toISOString(),
+      mode: 'fixo',
+      ends_at: fim.toISOString(),
       started_by_sale_at: null,
       dias_restantes: 12,
-      teto_em: teto.toISOString(),
-      aguardando_primeira_venda: true,
-      dias_apos_primeira_venda: 7,
+      teto_em: null,
+      aguardando_primeira_venda: false,
     });
     // o que o app já lia continua igual
-    expect(res.body.company.trial_ends_at).toBe(teto.toISOString());
+    expect(res.body.company.trial_ends_at).toBe(fim.toISOString());
     expect(res.body.company.trial_active).toBe(true);
     expect(res.body.company.billing_status).toBe('trial');
   });
 
-  test('depois da primeira venda: 7 dias a partir dela', async () => {
+  test('depois da primeira venda: a mesma data; só started_by_sale_at aparece', async () => {
     const venda = new Date(Date.now() - 1 * DIA);
-    const fim = new Date(venda.getTime() + 7 * DIA);
+    const fim = new Date(criada.getTime() + 15 * DIA);
     bancoDoMe({ empresa: { trial_ends_at: fim }, trial: { trial_mode: 'primeira_venda', trial_started_by_sale_at: venda, created_at: criada } });
 
     const res = await request(app).post('/api/v1/auth/me').set(auth);
 
     expect(res.body.company.trial).toMatchObject({
-      mode: 'primeira_venda', ends_at: fim.toISOString(), started_by_sale_at: venda.toISOString(),
-      dias_restantes: 6, aguardando_primeira_venda: false,
+      mode: 'fixo', ends_at: fim.toISOString(), started_by_sale_at: venda.toISOString(),
+      dias_restantes: 12, aguardando_primeira_venda: false, teto_em: null,
     });
   });
 

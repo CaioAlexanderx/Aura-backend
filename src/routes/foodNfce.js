@@ -18,6 +18,7 @@ const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 const QRCode = require('qrcode');
 const { requirePlan } = require('../middleware/auth');
+const { nomeDaLoja } = require('../utils/nomeDaLoja');
 
 // Nota: requireAuth + requireCompanyAccess já aplicados em private.js
 const guard = [requirePlan('negocio', 'expansao')];
@@ -37,7 +38,7 @@ function fmtDate(d) {
 }
 // Nome de exibição da empresa — companies não tem coluna 'name' (memory companies_sem_coluna_name).
 function companyDisplayName(company) {
-  return company.trade_name || company.legal_name || 'Estabelecimento';
+  return nomeDaLoja(company, 'Estabelecimento');
 }
 
 // URLs públicas de consulta NFC-e por UF — espelha tabela do nfce.js
@@ -45,9 +46,11 @@ function companyDisplayName(company) {
 // MG = Portal SPED MG "Web Services" (produção) e ACBr [NFCe_MG_P];
 // RJ = ACBr [NFCe_RJ_P] URL-ConsultaNFCe_2.00. Os hosts antigos não eram
 // o portal de consulta (nfce.fazenda.mg.gov.br é o dos webservices).
+// 23/11/2026: BA = urlChave de produção da ENCAT, a mesma do XML.
 const CONSULTA_NFCE_URL = {
   SP: 'https://www.nfce.fazenda.sp.gov.br/NFCeConsultaPublica',
   RJ: 'https://www.fazenda.rj.gov.br/nfce/consulta',
+  BA: 'https://www.sefaz.ba.gov.br/nfce/consulta',
   MG: 'https://portalsped.fazenda.mg.gov.br/portalnfce',
   RS: 'https://www.sefaz.rs.gov.br/NFCE/NFCE-COM.aspx',
   PR: 'http://www.fazenda.pr.gov.br/nfce',

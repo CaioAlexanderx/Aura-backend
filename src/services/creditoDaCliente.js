@@ -84,6 +84,10 @@ function somaDoPagamentoDeHoje(payments) {
 //   - DEVOLUÇÃO do crediário (refund.js): não grava despesa nenhuma, só abate
 //     a dívida e o "A Receber". O que a cliente pagou entrou como receita no
 //     recebimento; a parte paga com esse crédito NÃO entra (regra do sinal).
+//   - SINAL DE PEDIDO CANCELADO (cancelarPedido.js, source 'pedido'): o sinal
+//     ja entrou como receita no dia em que foi pago e nao saiu. Segue a regra
+//     da devolucao: a parte paga com ele NAO entra de novo (condicao da Celia).
+const SOURCE_PEDIDO = 'pedido';
 const ORIGEM_TROCA = 'credito_troca';
 const ORIGEM_DEVOLUCAO = 'credito_devolucao';
 
@@ -103,8 +107,8 @@ async function saldoPorOrigem(client, { companyId, customerId, travar = false })
   // Mesma conta da view customer_credit_balances (debit soma, o resto abate).
   const { rows } = await client.query(
     `SELECT COALESCE(SUM(CASE type WHEN 'debit' THEN amount ELSE -amount END), 0) AS balance,
-            COALESCE(SUM(amount) FILTER (WHERE type = 'payment' AND payment_method = 'crediario_credito'), 0) AS troca,
-            COALESCE(SUM(amount) FILTER (WHERE type = 'refund' AND payment_method = 'crediario_credito'), 0) AS devolucao,
+            COALESCE(SUM(amount) FILTER (WHERE type = 'payment' AND payment_method = 'crediario_credito' AND source IS DISTINCT FROM '${SOURCE_PEDIDO}'), 0) AS troca,
+            COALESCE(SUM(amount) FILTER (WHERE payment_method = 'crediario_credito' AND (type = 'refund' OR (type = 'payment' AND source = '${SOURCE_PEDIDO}'))), 0) AS devolucao,
             COALESCE(SUM(amount) FILTER (WHERE type = 'debit' AND payment_method = $3 AND source = $4), 0) AS usado_devolucao,
             COALESCE(SUM(amount) FILTER (WHERE type = 'debit' AND payment_method = $3 AND source IS DISTINCT FROM $4), 0) AS usado_troca
        FROM customer_credit_transactions

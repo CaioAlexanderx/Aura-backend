@@ -27,6 +27,13 @@
 process.env.DOJO_BAAS_ENC_KEY = process.env.DOJO_BAAS_ENC_KEY || 'a'.repeat(64);
 
 jest.mock('../src/config/database');
+// E1a: a loja destes testes tem o envio pago liberado e a conexao livre (as recusas tem teste proprio em waHubFundacao.banco.test.js).
+jest.mock('../src/services/waSaldo', () => ({
+  ...jest.requireActual('../src/services/waSaldo'),
+  pagoLiberado: async () => true,
+  bloqueioDeEnvioPago: async () => null,
+  foraDaRegraDoNumero: async () => true,
+}));
 
 const fs = require('fs');
 const path = require('path');

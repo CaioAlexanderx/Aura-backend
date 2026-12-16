@@ -191,6 +191,13 @@ const IDENTITY_COLS = [
 // exatamente o erro que uma lista única evitaria, ao contrário.
 const PARENTAGE_COLS = ['mother_name', 'father_name'];
 
+// #1486 — profissão do aluno (migration 492). Terceira família com probe
+// PRÓPRIO, pelo mesmo motivo da filiação: boundary de migration diferente.
+// Nome igual ao de customers.occupation (migration 463). NÃO entra no
+// sync com a federação nesta versão (decisão de outro PR, como a F10).
+const OCCUPATION_COLS = ['occupation'];
+const OCCUPATION_MAX_LEN = 80;
+
 // F7.2 — quais colunas do ALUNO disparam sincronização com a federação.
 // NÃO é uma lista nova: vem de karateIdentitySync, que por sua vez a tira
 // de IDENTITY_FIELDS (F7.1). Nome, nascimento, CPF e sexo entram aqui e
@@ -228,6 +235,7 @@ let HAS_IS_FEDERATED_COL = true;      // migration 253
 let HAS_REQUEST_STUDENT_ID_COL = true; // migration 253
 let HAS_IDENTITY_COLS = true;          // migration 262 (F7.0)
 let HAS_PARENTAGE_COLS = true;         // migration 272 (F10)
+let HAS_OCCUPATION_COL = true;         // migration 492 (#1486)
 
 // Sem a coluna, practitioner_id NOT NULL é a melhor verdade disponível
 // (é o vínculo real; is_federated é só a declaração).
@@ -274,6 +282,14 @@ function parentageFields(p) {
   return PARENTAGE_COLS.map((c) => `${p}${c}`).join(', ');
 }
 
+// #1486 — mesma mecânica, para a profissão (migration 492).
+function occupationFields(p) {
+  if (!HAS_OCCUPATION_COL) {
+    return OCCUPATION_COLS.map((c) => `NULL::text AS ${c}`).join(', ');
+  }
+  return OCCUPATION_COLS.map((c) => `${p}${c}`).join(', ');
+}
+
 function isFederationSchemaError(e) {
   if (!e || (e.code !== '42703' && e.code !== '42P01')) return false;
   // Só degrada por causa das coisas NOVAS. 42P01 de karate_dojo_students
@@ -292,6 +308,17 @@ function isIdentitySchemaError(e) {
 function isParentageSchemaError(e) {
   if (!e || e.code !== '42703') return false;
   return new RegExp(`\\b(${PARENTAGE_COLS.join('|')})\\b`, 'i').test(e.message || '');
+}
+
+// #1486 — probe da migration 492. Devolve true quando ESTE erro era a
+// coluna de profissão faltando (e já desliga a flag): quem chama só marca
+// que vale UMA retentativa, mesmo contrato de guardianLinks.noteSchemaError.
+function noteOccupationSchemaError(e, where) {
+  if (!HAS_OCCUPATION_COL || !e || e.code !== '42703') return false;
+  if (!new RegExp(`\\b(${OCCUPATION_COLS.join('|')})\\b`, 'i').test(e.message || '')) return false;
+  HAS_OCCUPATION_COL = false;
+  console.warn(`[karateDojoStudentService] profissão ausente (migration 492 pendente) — ${where}:`, e.message);
+  return true;
 }
 
 // UMA única retentativa degradada (armadilha "retry chain 42P01": nunca
@@ -321,6 +348,8 @@ async function withStudentSchemaFallback(run) {
     // de ser servida. O módulo decide (e loga) — aqui só marcamos que
     // vale UMA retentativa.
     if (guardianLinks.noteSchemaError(e)) degraded = true;
+
+    if (noteOccupationSchemaError(e, 'degradando profissão')) degraded = true;
 
     if ((HAS_IS_FEDERATED_COL || HAS_REQUEST_STUDENT_ID_COL) && isFederationSchemaError(e)) {
       HAS_IS_FEDERATED_COL = false;
@@ -442,6 +471,9 @@ function validateStudentPayload(body, { partial = false } = {}) {
     data[field] = b[field] != null && String(b[field]).trim() !== '' ? String(b[field]).trim() : null;
   }
 
+  // #1481: com rótulo de faixa, a ordem é calculada aqui (escala única).
+  if (data.belt_label !== undefined) data.belt_order = beltOrderFromLabel(data.belt_label);
+
   // ── F7.0: identidade da pessoa (migration 262) ──
   // Whitelist explícita, mesmo espírito de UPDATABLE_COLS: nada entra por
   // spread do body. Texto livre é neutro; CEP e UF têm forma conhecida e
@@ -478,6 +510,16 @@ function validateStudentPayload(body, { partial = false } = {}) {
   for (const field of ['mother_name', 'father_name']) {
     if (b[field] === undefined) continue;
     data[field] = b[field] != null && String(b[field]).trim() !== '' ? String(b[field]).trim() : null;
+  }
+
+  // ── #1486: profissão (migration 492) ──
+  // Opcional, texto livre. Mesmo contrato: ausente é neutro, vazio/null
+  // apaga, valor é trim(). Teto de 80 caracteres (igual a
+  // customers.occupation) — passou disso é 422, nunca corte silencioso.
+  if (b.occupation !== undefined) {
+    const v = b.occupation != null ? String(b.occupation).trim() : '';
+    if (v.length > OCCUPATION_MAX_LEN) errors.push(`occupation deve ter no máximo ${OCCUPATION_MAX_LEN} caracteres`);
+    else data.occupation = v || null;
   }
 
   if (b.guardian_id !== undefined) {
@@ -546,7 +588,7 @@ function studentFields(p) {
     `${p}cpf, ${p}sex, ${p}phone, ${p}email, ${p}photo_url, ${p}belt_label, ${p}belt_order, ` +
     `${p}status, ${p}guardian_id, ${p}consent_lgpd, ${p}notes, ${p}practitioner_id, ` +
     `to_char(${p}enrolled_at, 'YYYY-MM-DD') AS enrolled_at, ${p}created_at, ${p}updated_at, ` +
-    identityFields(p) + ', ' + parentageFields(p)
+    identityFields(p) + ', ' + parentageFields(p) + ', ' + occupationFields(p)
   );
 }
 
@@ -609,6 +651,8 @@ function shapeStudent(row) {
     // ── F10 (aditivo, migration 272): filiação — mãe e pai ──
     mother_name: row.mother_name || null,
     father_name: row.father_name || null,
+    // ── #1486 (aditivo, migration 492): profissão ──
+    occupation: row.occupation || null,
     enrolled_at: row.enrolled_at || null,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -631,6 +675,30 @@ const OVERDUE_EXISTS =
   `EXISTS (SELECT 1 FROM karate_dojo_charges kc
             WHERE kc.student_id = s.id AND kc.status = 'pending'
               AND kc.due_date < (now() AT TIME ZONE 'America/Sao_Paulo')::date)`;
+
+// #1482 — ordenação da lista (?sort=name|belt|age&order=asc|desc).
+// WHITELIST: o ORDER BY é montado só com estas strings fixas (nunca com o
+// valor da query), então não há injeção. Lixo vira o default (nome A→Z),
+// igual parsePaging: "dado faltante ≠ pendência".
+// - belt: belt_order na escala ÚNICA (#1481, Branca 10 … Preta 91+).
+// - age: "asc" = mais NOVO primeiro = birth_date mais recente primeiro.
+// - Sem faixa / sem nascimento vão SEMPRE pro fim (NULLS LAST nos dois
+//   sentidos); empate desempata por nome e id (paginação estável).
+const SORT_SQL = {
+  name: { asc: 's.full_name ASC', desc: 's.full_name DESC' },
+  belt: { asc: 's.belt_order ASC NULLS LAST', desc: 's.belt_order DESC NULLS LAST' },
+  age: { asc: 's.birth_date DESC NULLS LAST', desc: 's.birth_date ASC NULLS LAST' },
+};
+function parseSort({ sort, order } = {}) {
+  const key = Object.prototype.hasOwnProperty.call(SORT_SQL, String(sort)) ? String(sort) : 'name';
+  const dir = String(order).toLowerCase() === 'desc' ? 'desc' : 'asc';
+  return { sort: key, order: dir };
+}
+function orderByClause(opts = {}) {
+  const { sort, order } = parseSort(opts);
+  if (sort === 'name') return `${SORT_SQL.name[order]}, s.id ASC`;
+  return `${SORT_SQL[sort][order]}, s.full_name ASC, s.id ASC`;
+}
 
 async function listStudentsPaged(dojoId, opts = {}) {
   const { status = null, q = null, belt = null, federated = null, tag_id = null, overdue = null } = opts;
@@ -679,7 +747,7 @@ async function listStudentsPaged(dojoId, opts = {}) {
         AND ($5::boolean IS NULL OR ${isFederatedExpr('s.')} = $5)
         ${tagClause}
         ${overdueClause}
-      ORDER BY s.full_name ASC
+      ORDER BY ${orderByClause(opts)}
       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
     params
   ));
@@ -804,14 +872,27 @@ async function getDashboard(dojoId) {
   );
 
   // 2) ANIVERSARIANTES do mês (ativos).
+  //    Foto: karate_photo_url (migration 262) com fallback para photo_url.
+  //    Lida via to_jsonb(s) para não quebrar com 42703 num ambiente sem a 262.
+  //    is_today: aniversário HOJE no fuso de SP. Quem nasceu em 29/02 comemora
+  //    em 28/02 nos anos não bissextos (senão o dia nunca chegaria).
   const bdays = await db.query(
-    `SELECT id, full_name, belt_label,
-            to_char(birth_date, 'YYYY-MM-DD') AS birth_date,
-            extract(day from birth_date)::int AS day
-       FROM karate_dojo_students
-      WHERE dojo_id = $1 AND status = 'active' AND birth_date IS NOT NULL
-        AND extract(month from birth_date) = extract(month from ${SP_TODAY})
-      ORDER BY extract(day from birth_date) ASC, full_name ASC`,
+    `SELECT s.id, s.full_name, s.belt_label,
+            NULLIF(COALESCE(to_jsonb(s)->>'karate_photo_url', s.photo_url), '') AS photo_url,
+            to_char(s.birth_date, 'YYYY-MM-DD') AS birth_date,
+            extract(day from s.birth_date)::int AS day,
+            (
+              to_char(s.birth_date, 'MM-DD') = to_char(${SP_TODAY}, 'MM-DD')
+              OR (
+                to_char(s.birth_date, 'MM-DD') = '02-29'
+                AND to_char(${SP_TODAY}, 'MM-DD') = '02-28'
+                AND extract(day from (date_trunc('year', ${SP_TODAY}) + INTERVAL '2 months' - INTERVAL '1 day'))::int = 28
+              )
+            ) AS is_today
+       FROM karate_dojo_students s
+      WHERE s.dojo_id = $1 AND s.status = 'active' AND s.birth_date IS NOT NULL
+        AND extract(month from s.birth_date) = extract(month from ${SP_TODAY})
+      ORDER BY extract(day from s.birth_date) ASC, s.full_name ASC`,
     [dojoId]
   );
 
@@ -852,6 +933,8 @@ async function getDashboard(dojoId) {
       students: bdays.rows.map((r) => ({
         id: r.id, full_name: r.full_name, belt_label: r.belt_label || null,
         birth_date: r.birth_date, day: Number(r.day) || null,
+        photo_url: r.photo_url || null,
+        is_today: r.is_today === true,
       })),
     },
     attendance_ranking: {
@@ -1010,7 +1093,7 @@ async function createStudent(dojoId, data) {
     data.enrolled_at !== undefined ? data.enrolled_at : null,
   ];
 
-  const attempt = (withIdentity, withParentage) => {
+  const attempt = (withIdentity, withParentage, withOccupation) => {
     let cols = CREATE_BASE_COLS;
     let values = CREATE_BASE_VALUES;
     const params = baseParams.slice();
@@ -1028,6 +1111,13 @@ async function createStudent(dojoId, data) {
         values += `, $${params.length}`;
       }
     }
+    if (withOccupation) {
+      for (const c of OCCUPATION_COLS) {
+        params.push(data[c] !== undefined ? data[c] : null);
+        cols += `, ${c}`;
+        values += `, $${params.length}`;
+      }
+    }
     return db.query(
       `INSERT INTO karate_dojo_students (${cols})
        VALUES (${values})
@@ -1038,7 +1128,7 @@ async function createStudent(dojoId, data) {
 
   let rows;
   try {
-    ({ rows } = await attempt(HAS_IDENTITY_COLS, HAS_PARENTAGE_COLS));
+    ({ rows } = await attempt(HAS_IDENTITY_COLS, HAS_PARENTAGE_COLS, HAS_OCCUPATION_COL));
   } catch (e) {
     // Defensivo (CLAUDE.md #1): o backend sobe antes das migrations 262/272.
     // Avalia as DUAS famílias no mesmo catch (mesmo espírito de
@@ -1056,8 +1146,9 @@ async function createStudent(dojoId, data) {
       degraded = true;
       console.warn('[karateDojoStudentService] filiação F10 ausente (migration 272 pendente) — aluno criado sem mãe/pai:', e.message);
     }
+    if (noteOccupationSchemaError(e, 'aluno criado sem profissão')) degraded = true;
     if (!degraded) throw e;
-    ({ rows } = await attempt(HAS_IDENTITY_COLS, HAS_PARENTAGE_COLS));
+    ({ rows } = await attempt(HAS_IDENTITY_COLS, HAS_PARENTAGE_COLS, HAS_OCCUPATION_COL));
   }
 
   // Aluno recém-criado nunca nasce federado nem com solicitação pendente:
@@ -1088,6 +1179,7 @@ function updatableCols() {
   let cols = UPDATABLE_COLS;
   if (HAS_IDENTITY_COLS) cols = cols.concat(IDENTITY_COLS);
   if (HAS_PARENTAGE_COLS) cols = cols.concat(PARENTAGE_COLS);
+  if (HAS_OCCUPATION_COL) cols = cols.concat(OCCUPATION_COLS);
   return cols;
 }
 
@@ -1194,6 +1286,7 @@ async function updateStudent(dojoId, studentId, data, ctx = {}) {
         degraded = true;
         console.warn('[karateDojoStudentService] filiação F10 ausente (migration 272 pendente) — PATCH aplicado sem mãe/pai:', e.message);
       }
+      if (noteOccupationSchemaError(e, 'PATCH aplicado sem profissão')) degraded = true;
       if (!degraded) throw e;
       upd = await runUpdate();
     }
@@ -1223,6 +1316,7 @@ async function updateStudent(dojoId, studentId, data, ctx = {}) {
         degraded = true;
         console.warn('[karateDojoStudentService] filiação F10 ausente (migration 272 pendente) — PATCH refeito sem sync:', e.message);
       }
+      if (noteOccupationSchemaError(e, 'PATCH refeito sem sync')) degraded = true;
       if (!degraded) throw e;
       upd = await runUpdate();
       syncResult = { status: 'skipped', synced: false, fields: [], reason: 'SCHEMA_PENDING' };
@@ -1246,6 +1340,11 @@ async function updateStudent(dojoId, studentId, data, ctx = {}) {
   if (syncResult) s.identity_sync = syncResult;
   if (resolvedGuardians) {
     applyGuardianListToShape(s, await persistGuardianLinks(dojoId, studentId, resolvedGuardians));
+    // #1487: trocou o FINANCEIRO (principal)? O pagador do plano e as
+    // cobranças pendentes acompanham — ver syncSubscriptionPayer.
+    if ((data.guardian_id || null) !== (cur.guardian_id || null)) {
+      await guardianLinks.syncSubscriptionPayer(db, dojoId, studentId, data.guardian_id || null);
+    }
   }
   return s;
 }
@@ -1398,18 +1497,37 @@ async function setStudentPhoto(dojoId, studentId, photoUrl, ctx = {}) {
 }
 
 // Tabelas que apontam para o aluno com ON DELETE CASCADE. Um DELETE real
-// destruiria trilha financeira, presenças que alimentam critérios de exame,
-// graduações e certificados JÁ EMITIDOS (com verify_token público que passaria
-// a devolver 404 para um documento entregue impresso).
-const STUDENT_HISTORY_PROBES = Object.freeze([
-  'SELECT 1 FROM karate_dojo_charges WHERE student_id = $1 LIMIT 1',
-  'SELECT 1 FROM karate_dojo_attendance WHERE student_id = $1 LIMIT 1',
-  'SELECT 1 FROM karate_dojo_belt_exam_results WHERE student_id = $1 LIMIT 1',
-  'SELECT 1 FROM karate_dojo_issued_certificates WHERE student_id = $1 LIMIT 1',
-  'SELECT 1 FROM karate_dojo_event_enrollments WHERE student_id = $1 LIMIT 1',
+// leva junto cobranças (pagas inclusive), presenças, resultados de exame,
+// certificados emitidos (o verify_token público passa a devolver 404) e
+// inscrições em eventos.
+//
+// #1207 — Diretriz do Caio: TODO dado do Aura Dojô é editável e deletável.
+// Então o histórico não BLOQUEIA mais a exclusão: ele exige CONFIRMAÇÃO.
+//   1) DELETE sem confirmação + aluno com histórico → 409 HAS_HISTORY com
+//      `impact` (o que vai junto), para a UI mostrar antes de apagar.
+//   2) GET .../students/:sid/delete-impact devolve o mesmo `impact`.
+//   3) DELETE ?confirm=true → delete real; o banco cascateia tudo acima.
+// Decisão (#1207): cobranças PAGAS vão junto (não anonimiza). O financeiro do
+// dojô vive só em karate_dojo_charges — nada é espelhado em outra tabela —,
+// então a confirmação mostra quantas foram pagas e o total, e quem quiser
+// preservar a trilha continua tendo o Inativar.
+const STUDENT_IMPACT_PROBES = Object.freeze([
+  ['charges',             'SELECT COUNT(*)::int AS n FROM karate_dojo_charges WHERE student_id = $1'],
+  ['attendance',          'SELECT COUNT(*)::int AS n FROM karate_dojo_attendance WHERE student_id = $1'],
+  ['belt_exam_results',   'SELECT COUNT(*)::int AS n FROM karate_dojo_belt_exam_results WHERE student_id = $1'],
+  ['issued_certificates', 'SELECT COUNT(*)::int AS n FROM karate_dojo_issued_certificates WHERE student_id = $1'],
+  ['event_enrollments',   'SELECT COUNT(*)::int AS n FROM karate_dojo_event_enrollments WHERE student_id = $1'],
 ]);
 
-async function deleteStudent(dojoId, studentId) {
+const PAID_CHARGES_SQL =
+  `SELECT COUNT(*)::int AS n, COALESCE(SUM(amount), 0)::numeric(12,2) AS total
+     FROM karate_dojo_charges WHERE student_id = $1 AND status = 'paid'`;
+
+function isTruthyFlag(v) {
+  return v === true || v === 'true' || v === '1' || v === 1;
+}
+
+async function assertStudentInDojo(dojoId, studentId) {
   const ex = await db.query(
     'SELECT id FROM karate_dojo_students WHERE id = $1 AND dojo_id = $2 LIMIT 1',
     [studentId, dojoId]
@@ -1417,30 +1535,61 @@ async function deleteStudent(dojoId, studentId) {
   if (!ex.rows.length) {
     throw svcError(404, 'NOT_FOUND', 'Aluno não encontrado neste dojô');
   }
+}
 
-  // Aluno COM histórico nunca é apagado — preserva a trilha. Espelha deleteClass.
-  // Para "tirar da lista", a UI usa Inativar (status='inactive'), que já existe.
-  let hasHistory = false;
-  for (const sql of STUDENT_HISTORY_PROBES) {
+// Conta o que uma exclusão levaria junto. Tabela/coluna ausente (42P01/42703,
+// deploy parcial) conta 0: se a tabela não existe, não há o que apagar nela.
+async function computeStudentDeleteImpact(studentId) {
+  const impact = {
+    charges: 0, charges_paid: 0, charges_paid_total: 0,
+    attendance: 0, belt_exam_results: 0, issued_certificates: 0, event_enrollments: 0,
+  };
+  for (const [key, sql] of STUDENT_IMPACT_PROBES) {
     try {
       const r = await db.query(sql, [studentId]);
-      if (r.rows.length) { hasHistory = true; break; }
+      impact[key] = Number((r.rows[0] || {}).n) || 0;
     } catch (e) {
-      // 42P01 tabela ausente (deploy parcial) / 42703 coluna ausente: não pode
-      // liberar a exclusão de um aluno que na verdade TEM histórico noutra
-      // tabela — mas essa sonda específica indisponível não prova histórico.
       if (e.code !== '42P01' && e.code !== '42703') throw e;
     }
   }
+  if (impact.charges > 0) {
+    try {
+      const r = await db.query(PAID_CHARGES_SQL, [studentId]);
+      const row = r.rows[0] || {};
+      impact.charges_paid = Number(row.n) || 0;
+      impact.charges_paid_total = Number(row.total) || 0;
+    } catch (e) {
+      if (e.code !== '42P01' && e.code !== '42703') throw e;
+    }
+  }
+  impact.has_history = STUDENT_IMPACT_PROBES.some(([k]) => impact[k] > 0);
+  return impact;
+}
 
-  if (hasHistory) {
-    throw svcError(
-      409, 'HAS_HISTORY',
-      'Aluno com histórico (cobranças, presenças, graduações ou certificados) não pode ser excluído. Inative-o para preservar o histórico.'
-    );
+async function getStudentDeleteImpact(dojoId, studentId) {
+  await assertStudentInDojo(dojoId, studentId);
+  return computeStudentDeleteImpact(studentId);
+}
+
+async function deleteStudent(dojoId, studentId, opts = {}) {
+  await assertStudentInDojo(dojoId, studentId);
+  const confirmed = isTruthyFlag(opts.confirm);
+
+  let impact = null;
+  if (!confirmed) {
+    impact = await computeStudentDeleteImpact(studentId);
+    if (impact.has_history) {
+      const err = svcError(
+        409, 'HAS_HISTORY',
+        'Este aluno tem histórico (cobranças, presenças, exames, certificados ou eventos). Confirme a exclusão para apagar tudo junto, ou inative-o para preservar o histórico.'
+      );
+      err.impact = impact;
+      throw err;
+    }
   }
 
-  // Sem histórico: delete real.
+  // Um único DELETE: o ON DELETE CASCADE do banco apaga o histórico na mesma
+  // instrução (atômico — ou vai tudo, ou nada).
   const del = await db.query(
     'DELETE FROM karate_dojo_students WHERE id = $1 AND dojo_id = $2 RETURNING id',
     [studentId, dojoId]
@@ -1448,7 +1597,7 @@ async function deleteStudent(dojoId, studentId) {
   if (!del.rows.length) {
     throw svcError(404, 'NOT_FOUND', 'Aluno não encontrado neste dojô');
   }
-  return { deleted: true, id: studentId };
+  return { deleted: true, id: studentId, cascade: confirmed };
 }
 
 // ============================================================
@@ -1786,11 +1935,36 @@ function detectImportBeltLevel(raw) {
   let level = normalizeBeltLevel(candidate);
   if (level && (colorOf(level) || isLegacyOnlyLevel(level))) return level;
 
+  // Formato de exibição do próprio app/exame: grau como SUFIXO
+  // ("Marrom 2º kyu", "Marrom 1° Kyu"). Sem isto o rótulo que o exame
+  // de faixa grava não era reconhecido (#1481).
+  const noSuffix = raw.replace(/\s*-?\s*\d+\s*[oº°]?\s*(kyu|dan)?\s*$/i, '').trim();
+  if (noSuffix && noSuffix !== raw.trim()) {
+    level = normalizeBeltLevel(noSuffix);
+    if (level && (colorOf(level) || isLegacyOnlyLevel(level))) return level;
+  }
+
   // Última tentativa: a string inteira já é só a cor (ex. "Branca").
   level = normalizeBeltLevel(raw);
   if (level && colorOf(level)) return level;
 
   return null;
+}
+
+// #1481 — belt_order de aluno do dojô é SEMPRE derivado do rótulo, aqui
+// no backend, na escala de EXIBIÇÃO (beltDisplayRank, Branca 10 … Preta
+// 91+). É a mesma escala que o exame de faixa e o importador gravam. O
+// form do app mandava 1..9; com as duas escalas misturadas a pirâmide
+// punha Laranja (30) acima de Preta (9). O valor enviado pelo cliente é
+// ignorado quando há rótulo. Rótulo livre não reconhecido → null (fim da
+// pirâmide, NULLS LAST).
+function beltOrderFromLabel(label) {
+  if (label == null) return null;
+  const v = String(label).trim();
+  if (!v) return null;
+  const level = detectImportBeltLevel(v);
+  if (!level) return null;
+  return beltDisplayRank(level, parseDegreeFromName(level, v));
 }
 
 function parseImportBeltLabel(raw) {
@@ -2732,10 +2906,13 @@ module.exports = {
   LIST_MAX_LIMIT,
   IDENTITY_COLS,
   PARENTAGE_COLS,
+  OCCUPATION_COLS,
   SYNCED_IDENTITY_COLS,
   computeAge,
   isMinor,
   parsePaging,
+  parseSort,
+  orderByClause,
   touchedIdentityCols,
   validateStudentPayload,
   validateGuardianPayload,
@@ -2748,6 +2925,7 @@ module.exports = {
   createStudent,
   updateStudent,
   deleteStudent,
+  getStudentDeleteImpact,
   importStudents,
   listGuardians,
   createGuardian,
@@ -2759,6 +2937,7 @@ module.exports = {
   splitAddress,
   normalizeImportStatus,
   parseImportBeltLabel,
+  beltOrderFromLabel,
   detectImportBeltLevel,
   // F5a — caminho 2 (solicitação H1). O caminho 1 e o desfederar são da
   // F7.1 (karateStudentIdentityLink); as versões antigas daqui foram

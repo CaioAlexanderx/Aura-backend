@@ -45,7 +45,7 @@ exports[`2.6 nova data combinada valor exato da cobrança e o Pix novo 1`] = `
 </html>"
 `;
 
-exports[`4.1 boas-vindas varejo, teste esperando a primeira venda 1`] = `
+exports[`4.1 boas-vindas varejo, com a data do fim do teste 1`] = `
 "<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -78,7 +78,7 @@ exports[`4.1 boas-vindas varejo, teste esperando a primeira venda 1`] = `
       <tr><td style="padding:22px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Oi, Maria, tudo bem?</p>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Sou o Caio, da Aura. Vi que você criou a conta da Modas da Maria e quis te dar as boas-vindas pessoalmente.</p>
-<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">A Aura reúne caixa, estoque, clientes e fiado num lugar só. O seu teste grátis começa a contar na primeira venda e, a partir dela, dura 7 dias. Se a primeira venda demorar, ele termina no máximo em 08/11.</p>
+<p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">A Aura reúne caixa, estoque, clientes e fiado num lugar só. O seu teste grátis vai até 08/11.</p>
 <p class="a-ink" style="margin:0 0 14px;color:#1b1736;font-size:15px;line-height:1.6;">Se quiser ajuda para trazer seus produtos ou seus clientes, ou se ficar qualquer dúvida no caminho, é só responder este e-mail. Eu leio todos.</p>
 <div style="margin:6px 0 4px;"><a class="a-btn" href="https://app.getaura.com.br/?empresa=emp-1" style="display:inline-block;background:#6d28d9;color:#ffffff;font-weight:700;font-size:14px;text-decoration:none;padding:11px 18px;border-radius:10px;margin:0 10px 10px 0;">Abrir minha conta</a><a class="a-wa" href="https://wa.me/5511956305269?text=Oi%2C%20Caio!%20Acabei%20de%20criar%20a%20conta%20da%20Modas%20da%20Maria%20na%20Aura." style="display:inline-block;background:transparent;color:#0f766e;border:1.5px solid #0f766e;font-weight:700;font-size:14px;text-decoration:none;padding:9.5px 16px;border-radius:10px;margin:0 10px 10px 0;">Falar comigo no WhatsApp</a></div><table role="presentation" cellpadding="0" cellspacing="0" style="margin:4px 0 0;"><tr><td><p class="a-ink" style="margin:0;color:#1b1736;font-size:15px;">Um abraço,</p><img class="a-sig" src="https://app.getaura.com.br/email/assinatura-caio-alexander-v1.png" width="170" alt="Caio Alexander" style="display:block;width:170px;height:auto;margin:2px 0 0 -2px;border:0;"><p class="a-ink" style="margin:0;color:#1b1736;font-size:14px;">Caio Alexander, fundador da Aura</p></td></tr></table>
       </td></tr>

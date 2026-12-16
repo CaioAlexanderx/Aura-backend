@@ -11,9 +11,21 @@
 //   POST   /federation/:id/dojo/graduation-exams
 //   GET    /federation/:id/dojo/graduation-exams            (?status=&page=&pageSize=)
 //   GET    /federation/:id/dojo/graduation-exams/:examId
-//   PATCH  /federation/:id/dojo/graduation-exams/:examId    (só enquanto draft)
+//   PATCH  /federation/:id/dojo/graduation-exams/:examId    (qualquer estado, #1484)
+//   DELETE /federation/:id/dojo/graduation-exams/:examId    (?confirm=true, #1484)
+//   DELETE /federation/:id/dojo/graduation-exams/:examId/results/:resultId
+//   GET    /federation/:id/dojo/students/:sid/belt-exams    (linha do tempo, #1485)
+//   POST   /federation/:id/dojo/students/:sid/past-exams    (exame antigo, #1485)
+//   PATCH  /federation/:id/dojo/students/:sid/past-exams/:pid
+//   DELETE /federation/:id/dojo/students/:sid/past-exams/:pid
 //   POST   /federation/:id/dojo/graduation-exams/:examId/cancel
 //   POST   /federation/:id/dojo/graduation-exams/:examId/results
+//   GET    /federation/:id/dojo/graduation-exams/:examId/roster   (convocados, 494)
+//   PUT    /federation/:id/dojo/graduation-exams/:examId/roster   (salva a lista inteira)
+//   GET    /federation/:id/dojo/graduation-exams/:examId/export/kyu-request.docx (JKA-SP)
+//   GET    /federation/:id/dojo/senseis                        (ficha de sensei, 497)
+//   PUT    /federation/:id/dojo/students/:sid/sensei
+//   DELETE /federation/:id/dojo/students/:sid/sensei
 //   GET    /federation/:id/dojo/graduation-exams/:examId/attachments
 //   POST   /federation/:id/dojo/graduation-exams/:examId/attachments
 //   DELETE /federation/:id/dojo/graduation-exams/:examId/attachments/:docId
@@ -50,6 +62,10 @@ const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const { requireDojoAccess } = require('../middleware/requireDojoAccess');
 const svc = require('../services/karateDojoBeltExamService');
+const timelineSvc = require('../services/karateDojoStudentBeltTimelineService');
+const rosterSvc = require('../services/karateDojoBeltExamRosterService');
+const senseiSvc = require('../services/karateDojoSenseiService');
+const kyuDocx = require('../services/karateDojoKyuRequestDocx');
 const { uploadToR2, getSignedUrl, deleteFromR2, generateDocKey } = require('../utils/r2Storage');
 
 // ── Limites do anexo, e por quê ────────────────────────────
@@ -128,6 +144,16 @@ function handleWriteError(res, e, ctx) {
       code: 'SQL_SCHEMA_MISMATCH',
       pg_code: '42703',
       detail: e.message,
+    });
+  }
+  if (e && e.code === '23514' && /_(kihon|kata|kumite)_check/.test(String(e.constraint || e.message || ''))) {
+    // Nota da escala oficial (#1492) num banco que ainda tem o CHECK
+    // antigo 〇 △ □: a migration 493 não rodou. Não é bug do sensei.
+    console.error(`[karateDojoBeltExams] ${ctx}: 23514 escala de notas antiga (493 pendente):`, e.message);
+    return res.status(503).json({
+      error: 'A nova escala de notas ainda não está ativa no banco (migration 493 pendente). Nada foi registrado.',
+      code: 'SCHEMA_PENDING',
+      pg_code: '23514',
     });
   }
   if (e && e.code === '23514') {
@@ -231,7 +257,75 @@ router.get('/dojo/graduation-exams/:examId', requireDojoAccess, async (req, res)
   }
 });
 
-// ── PATCH /dojo/graduation-exams/:examId ── (só enquanto draft)
+// ── GET / PUT /dojo/graduation-exams/:examId/roster ── (494, pedido do Caio)
+// Convocados do exame ANTES do resultado. GET → { data: [{ student_id,
+// name, belt_label, draft }], schema_pending }. PUT { items: [{ student_id,
+// draft? }] } substitui a lista inteira → { saved }. Não gradua ninguém.
+router.get('/dojo/graduation-exams/:examId/roster', requireDojoAccess, async (req, res) => {
+  try {
+    const out = await rosterSvc.getRoster({ dojoId: req.dojoId, examId: req.params.examId });
+    return res.json({ data: out.data, count: out.data.length, schema_pending: out.schema_pending });
+  } catch (e) {
+    return handleReadError(res, e, 'GET /dojo/graduation-exams/:examId/roster', { data: [] });
+  }
+});
+
+router.put('/dojo/graduation-exams/:examId/roster', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const out = await rosterSvc.saveRoster({ dojoId: req.dojoId, examId: req.params.examId, body: req.body });
+    return res.json(out);
+  } catch (e) {
+    return handleWriteError(res, e, 'PUT /dojo/graduation-exams/:examId/roster');
+  }
+});
+
+// ── GET /dojo/graduation-exams/:examId/export/kyu-request.docx ── (pedido da Sensei, 08/12)
+// "Solicitação de Diplomas (Kyu)" da JKA-SP preenchida (modelo em
+// templates/). Só os APROVADOS com kyu de destino; header
+// X-Aura-Aprovados diz quantos entraram (o app avisa quando é zero).
+router.get('/dojo/graduation-exams/:examId/export/kyu-request.docx', requireDojoAccess, async (req, res) => {
+  try {
+    const out = await kyuDocx.buildForExam({ dojoId: req.dojoId, examId: req.params.examId });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+    res.setHeader('X-Aura-Aprovados', String(out.aprovados));
+    res.setHeader('Access-Control-Expose-Headers', 'X-Aura-Aprovados, Content-Disposition');
+    return res.send(out.buf);
+  } catch (e) {
+    return handleWriteError(res, e, 'GET /dojo/graduation-exams/:examId/export/kyu-request.docx');
+  }
+});
+
+// ── Ficha de sensei (497) ── Professor(es) + Supervisor Técnico do Word.
+//   GET    /dojo/senseis                → { data: [{ student_id, name, belt_label, technical_supervisor }] }
+//   PUT    /dojo/students/:sid/sensei   { technical_supervisor? } → marca/atualiza
+//   DELETE /dojo/students/:sid/sensei   → desmarca (a ficha do aluno fica)
+router.get('/dojo/senseis', requireDojoAccess, async (req, res) => {
+  try {
+    const out = await senseiSvc.listSenseis({ dojoId: req.dojoId });
+    return res.json({ data: out.data, count: out.data.length, schema_pending: out.schema_pending });
+  } catch (e) {
+    return handleReadError(res, e, 'GET /dojo/senseis');
+  }
+});
+
+router.put('/dojo/students/:sid/sensei', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    return res.json(await senseiSvc.setSensei({ dojoId: req.dojoId, studentId: req.params.sid, body: req.body }));
+  } catch (e) {
+    return handleWriteError(res, e, 'PUT /dojo/students/:sid/sensei');
+  }
+});
+
+router.delete('/dojo/students/:sid/sensei', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    return res.json(await senseiSvc.unsetSensei({ dojoId: req.dojoId, studentId: req.params.sid }));
+  } catch (e) {
+    return handleWriteError(res, e, 'DELETE /dojo/students/:sid/sensei');
+  }
+});
+
+// ── PATCH /dojo/graduation-exams/:examId ── (qualquer estado, #1484)
 router.patch('/dojo/graduation-exams/:examId', requireDojoAccess, requireChannelA, async (req, res) => {
   try {
     const out = await svc.updateExam({ dojoId: req.dojoId, examId: req.params.examId, body: req.body });
@@ -248,6 +342,126 @@ router.post('/dojo/graduation-exams/:examId/cancel', requireDojoAccess, requireC
     return res.json({ exam: out.exam, results: out.results, count: out.results.length });
   } catch (e) {
     return handleWriteError(res, e, 'POST /dojo/graduation-exams/:examId/cancel');
+  }
+});
+
+// ── DELETE /dojo/graduation-exams/:examId ── (#1484, ?confirm=true)
+// Com resultados e sem confirm → 409 HAS_HISTORY + impact (quem volta para
+// qual faixa). Com confirm → desfaz as graduações, apaga o exame (os
+// resultados vão em cascata) e, por último, os anexos (best-effort: o
+// exame já sumiu; arquivo órfão no R2 só vai para o log).
+router.delete('/dojo/graduation-exams/:examId', requireDojoAccess, requireChannelA, async (req, res) => {
+  const confirm = req.query.confirm === 'true' || req.query.confirm === '1';
+  try {
+    const out = await svc.deleteExam({ dojoId: req.dojoId, examId: req.params.examId, confirm });
+    out.attachments_deleted = await deleteExamAttachments(req.federationId, req.params.examId);
+    return res.json(out);
+  } catch (e) {
+    if (e && e.code === 'HAS_HISTORY') {
+      return res.status(409).json({ error: e.message, code: e.code, impact: e.impact });
+    }
+    return handleWriteError(res, e, 'DELETE /dojo/graduation-exams/:examId');
+  }
+});
+
+// ── DELETE /dojo/graduation-exams/:examId/results/:resultId ── (#1484/#1485)
+// Tira UM aluno do exame (também usado pela linha do tempo do aluno).
+router.delete(
+  '/dojo/graduation-exams/:examId/results/:resultId',
+  requireDojoAccess,
+  requireChannelA,
+  async (req, res) => {
+    try {
+      const out = await svc.deleteResult({
+        dojoId: req.dojoId,
+        examId: req.params.examId,
+        resultId: req.params.resultId,
+      });
+      return res.json(out);
+    } catch (e) {
+      return handleWriteError(res, e, 'DELETE /dojo/graduation-exams/:examId/results/:resultId');
+    }
+  }
+);
+
+async function deleteExamAttachments(federationId, examId) {
+  if (!federationId) return 0;
+  try {
+    const { rows } = await db.query(
+      `-- f81:delete-exam-attachments
+       DELETE FROM karate_documents
+        WHERE federation_id = $1 AND owner_type = $2 AND owner_id = $3
+       RETURNING r2_key`,
+      [federationId, OWNER_TYPE, examId]
+    );
+    for (const r of rows || []) {
+      try {
+        await deleteFromR2(r.r2_key);
+      } catch (err) {
+        console.error('[karateDojoBeltExams] anexo órfão no R2:', r.r2_key, err && err.message);
+      }
+    }
+    return (rows || []).length;
+  } catch (e) {
+    console.error('[karateDojoBeltExams] não consegui apagar os anexos do exame', examId, e && e.code, e && e.message);
+    return 0;
+  }
+}
+
+// ============================================================
+// 1b) HISTÓRICO DE EXAMES DO ALUNO (#1485)
+// Linha do tempo = exames do Aura + exames antigos lançados à mão.
+// ============================================================
+router.get('/dojo/students/:sid/belt-exams', requireDojoAccess, async (req, res) => {
+  try {
+    const out = await timelineSvc.timeline({ dojoId: req.dojoId, studentId: req.params.sid });
+    return res.json(out);
+  } catch (e) {
+    return handleReadError(res, e, 'GET /dojo/students/:sid/belt-exams');
+  }
+});
+
+// { exam_date, result?, from_belt_level?, from_belt_kyu?, from_belt_dan?,
+//   to_belt_level, to_belt_kyu?, to_belt_dan?, kihon?, kata?, kumite?,
+//   examiner_name?, location?, registry_number?, notes?, update_current_belt? }
+router.post('/dojo/students/:sid/past-exams', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const out = await timelineSvc.createPast({
+      dojoId: req.dojoId,
+      studentId: req.params.sid,
+      body: req.body,
+      createdBy: (req.user && req.user.id) || null,
+    });
+    return res.status(201).json(out);
+  } catch (e) {
+    return handleWriteError(res, e, 'POST /dojo/students/:sid/past-exams');
+  }
+});
+
+router.patch('/dojo/students/:sid/past-exams/:pid', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const out = await timelineSvc.updatePast({
+      dojoId: req.dojoId,
+      studentId: req.params.sid,
+      pastId: req.params.pid,
+      body: req.body,
+    });
+    return res.json(out);
+  } catch (e) {
+    return handleWriteError(res, e, 'PATCH /dojo/students/:sid/past-exams/:pid');
+  }
+});
+
+router.delete('/dojo/students/:sid/past-exams/:pid', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const out = await timelineSvc.deletePast({
+      dojoId: req.dojoId,
+      studentId: req.params.sid,
+      pastId: req.params.pid,
+    });
+    return res.json(out);
+  } catch (e) {
+    return handleWriteError(res, e, 'DELETE /dojo/students/:sid/past-exams/:pid');
   }
 });
 
@@ -276,6 +490,13 @@ router.post('/dojo/graduation-exams/:examId/results', requireDojoAccess, require
       body: req.body,
       ...actor(req),
     });
+    // 494: quem recebeu resultado deixa de ser só "convocado" (best-effort).
+    const done = (Array.isArray(req.body && req.body.results) ? req.body.results : [])
+      .map((r) => r && r.student_id)
+      .filter(Boolean);
+    await rosterSvc
+      .clearStudents({ dojoId: req.dojoId, examId: req.params.examId, studentIds: done })
+      .catch((e) => console.warn('[karateDojoBeltExams] limpar convocados falhou:', e && e.code, e && e.message));
     return res.json(out);
   } catch (e) {
     return handleWriteError(res, e, 'POST /dojo/graduation-exams/:examId/results');

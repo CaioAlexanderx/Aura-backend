@@ -35,6 +35,9 @@ const request = require('supertest');
 const db = require('../src/config/database');
 const wa = require('../src/services/whatsapp');
 const outbox = require('../src/services/waOutbox');
+
+// E1a: a loja deste teste tem o envio pago liberado.
+jest.spyOn(require('../src/services/waSaldo'), 'pagoLiberado').mockResolvedValue(true);
 const consent = require('../src/services/customerConsent');
 const addons = require('../src/services/addons');
 

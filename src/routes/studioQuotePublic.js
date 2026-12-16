@@ -17,10 +17,13 @@
 // sai so o primeiro nome (o link pode ser reencaminhado).
 // ============================================================
 const express = require('express');
+const { nomeDaLoja } = require('../utils/nomeDaLoja');
 const router  = express.Router();
 const db      = require('../config/database');
 // 04/11/2026: aceite pelo link avisa a loja no celular e no sino.
 const lojaEvents = require('../services/lojaEvents');
+// B1c (26/11/2026): validade pelo dia, em Sao Paulo.
+const validade = require('../utils/validadeDoOrcamento');
 
 // ─── Matcon ─────────────────────────────────────────────────
 const SP_TODAY = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
@@ -82,7 +85,7 @@ function respostaMatcon(q) {
     // e uma data pura viraria o dia anterior no fuso do Brasil.
     expires_at: q.valid_until + 'T23:59:59-03:00',
     shop: {
-      name:            q.site_name || q.trade_name || q.legal_name || 'Loja',
+      name:            q.site_name || nomeDaLoja(q, 'Loja'),
       logo_url:        q.logo_url || q.company_logo_url || null,
       primary_color:   q.primary_color || null,
       secondary_color: q.secondary_color || null,
@@ -203,6 +206,10 @@ router.get('/:token', async function(req, res) {
   try {
     // 19/08/2026 — marca do lojista no orçamento: logo, cores e contato
     // vêm do digital_channel_config (mesma fonte da vitrine pública).
+    // 25/11/2026: cada item traz `customization_fields` (id, label e type
+    // dos campos da personalização do produto), para a página mostrar
+    // "Nome: Ana" em vez do id do campo. Aditivo: a página antiga ignora;
+    // item livre ou produto sem config = null.
     const r = await db.query(
       `SELECT q.id, q.token, q.status, q.expires_at,
               q.customer_name, q.subtotal, q.discount, q.total,
@@ -215,7 +222,15 @@ router.get('/:token', async function(req, res) {
                 'description', qi.description,
                 'quantity', qi.quantity,
                 'unit_price', qi.unit_price,
-                'customization', qi.customization
+                'customization', qi.customization,
+                'customization_fields', (
+                  SELECT json_agg(json_build_object(
+                    'id', f->>'id', 'label', f->>'label', 'type', f->>'type'))
+                    FROM products p
+                    CROSS JOIN LATERAL jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(p.customization_config->'fields') = 'array'
+                           THEN p.customization_config->'fields' ELSE '[]'::jsonb END) f
+                   WHERE p.id = qi.product_id AND f->>'id' IS NOT NULL)
               ) ORDER BY qi.sort_order, qi.created_at)
                FROM studio_quote_items qi WHERE qi.quote_id = q.id) AS items
          FROM studio_quotes q
@@ -238,7 +253,7 @@ router.get('/:token', async function(req, res) {
     marcarVisualizado(q.id);
 
     // Verificar expiração: se status ainda é 'sent' mas já venceu → retornar 'expired'
-    const expired = q.expires_at && new Date(q.expires_at) < new Date();
+    const expired = validade.vencido(q.expires_at);
     // 361 (28/09/2026): 'closed' é a loja encerrando sem venda. A página
     // pública só conhece os status de sempre; para o cliente, é um
     // orçamento que não vale mais ("peça à loja um novo").
@@ -253,7 +268,7 @@ router.get('/:token', async function(req, res) {
       status,
       expires_at:     q.expires_at,
       shop: {
-        name:            q.site_name || q.trade_name || q.legal_name || 'Estúdio',
+        name:            q.site_name || nomeDaLoja(q, 'Estúdio'),
         logo_url:        q.logo_url || null,
         primary_color:   q.primary_color || null,
         secondary_color: q.secondary_color || null,
@@ -305,19 +320,26 @@ router.post('/:token/respond', async function(req, res) {
     }
     const q = qRes.rows[0];
 
+    // B1c: orcamento vencido (dia da validade em Sao Paulo anterior a hoje)
+    // nao e aprovado nem recusado pelo link: 409 com codigo proprio. A loja
+    // renova a validade (PATCH /studio/quotes/:qid/validade) e o mesmo link
+    // volta a valer. 'expired' (marcado antes) responde igual.
+    if ((q.status === 'sent' && validade.vencido(q.expires_at)) || q.status === 'expired') {
+      if (q.status === 'sent') {
+        await client.query(
+          `UPDATE studio_quotes SET status = 'expired', updated_at = NOW() WHERE id = $1`,
+          [q.id]
+        );
+        await client.query('COMMIT');
+      } else {
+        await client.query('ROLLBACK');
+      }
+      return res.status(409).json({ error: validade.MSG_VENCIDO_CLIENTE, code: 'ORCAMENTO_VENCIDO' });
+    }
+
     if (q.status !== 'sent') {
       await client.query('ROLLBACK');
       return res.status(409).json({ error: 'Este orçamento já foi respondido' });
-    }
-
-    if (q.expires_at && new Date(q.expires_at) < new Date()) {
-      // Marca expirado e rejeita
-      await client.query(
-        `UPDATE studio_quotes SET status = 'expired', updated_at = NOW() WHERE id = $1`,
-        [q.id]
-      );
-      await client.query('COMMIT');
-      return res.status(410).json({ error: 'Orçamento expirado — peça à loja um novo orçamento' });
     }
 
     const newStatus = action === 'accept' ? 'accepted' : 'rejected';

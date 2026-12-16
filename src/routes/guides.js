@@ -20,6 +20,7 @@
 const express = require('express');
 const router  = express.Router({ mergeParams: true });
 const db      = require('../config/database');
+const { consultaSoClt } = require('../utils/vinculoDoFuncionario');
 const { requireAuth, requireRole } = require('../middleware/auth');
 
 // ── Utilitários ──────────────────────────────────────────────────
@@ -318,9 +319,10 @@ async function computeGuideValues(slug, companyId, period) {
         totalLiquido  = parseFloat(folhaR.rows[0]?.total_liquido    || 0);
         numFunc       = parseInt(folhaR.rows[0]?.num_func           || 0);
       } else {
-        const empR = await db.query(
+        // Freelancer fora da folha CLT (migration 505).
+        const empR = await consultaSoClt(f =>
           `SELECT COALESCE(SUM(base_salary),0) AS total_sal, COUNT(*) AS cnt
-           FROM employees WHERE company_id=$1 AND status='active'`,
+           FROM employees WHERE company_id=$1 AND status='active'${f}`,
           [companyId]
         );
         totalBruto    = parseFloat(empR.rows[0]?.total_sal || 0);
@@ -360,8 +362,8 @@ async function computeGuideValues(slug, companyId, period) {
 
       let totalBruto = parseFloat(folhaR.rows[0]?.total_bruto || 0);
       if (totalBruto === 0) {
-        const empR = await db.query(
-          `SELECT COALESCE(SUM(base_salary),0) AS s FROM employees WHERE company_id=$1 AND status='active'`,
+        const empR = await consultaSoClt(f =>
+          `SELECT COALESCE(SUM(base_salary),0) AS s FROM employees WHERE company_id=$1 AND status='active'${f}`,
           [companyId]
         );
         totalBruto = parseFloat(empR.rows[0]?.s || 0);

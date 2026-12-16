@@ -1,7 +1,7 @@
 // ============================================================
 // POST /referrals/generate — codigo de indicacao (13/10/2026).
 //
-// O codigo novo nasce igual ao COMECAR: Negocio, 7 dias de teste, 20% no
+// O codigo novo nasce igual ao COMECAR: Negocio, 15 dias de teste, 20% no
 // primeiro pagamento. O codigo ativo mas VENCIDO e renovado (o link que o
 // cliente ja compartilhou volta a valer); o vigente e devolvido como esta.
 // ============================================================
@@ -28,7 +28,7 @@ const gerar = () => request(makeApp()).post('/referrals/generate').set('Authoriz
 afterEach(() => db.query.mockReset());
 
 describe('POST /referrals/generate', () => {
-  test('sem codigo: cria Negocio, 7 dias, 20%, 5 usos e 90 dias', async () => {
+  test('sem codigo: cria Negocio, 15 dias, 20%, 5 usos e 90 dias', async () => {
     db.query.mockImplementation(async (sql) => {
       if (/FROM access_codes WHERE referrer_id/.test(sql)) return { rows: [] };
       if (/FROM users WHERE id/.test(sql)) return { rows: [{ full_name: 'Maria Silva' }] };
@@ -41,7 +41,7 @@ describe('POST /referrals/generate', () => {
     expect(insert[0]).toMatch(/trial_days/);
     expect(insert[0]).toContain("INTERVAL '90 days'");
     // [code, plan, trial_days, referrer_id]
-    expect(insert[1].slice(1)).toEqual(['negocio', 7, USER]);
+    expect(insert[1].slice(1)).toEqual(['negocio', 15, USER]);
   });
 
   test('codigo vigente e devolvido como esta, sem escrita', async () => {

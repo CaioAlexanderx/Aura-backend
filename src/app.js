@@ -101,8 +101,11 @@ app.use('/api/v1/storefront', function(req, res, next) {
 for (const prefixo of ['/api/v1/aprovacao', '/api/v1/acompanhar']) {
   app.use(prefixo, function(req, res, next) {
     res.setHeader('Access-Control-Allow-Origin', '*');
+    // Authorization so passa no preflight: a lojista que abre o proprio link
+    // com sessao da Aura (o app manda o token) nao pode ser barrada. A rota
+    // nao le nem exige o token; a credencial e o token da URL.
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Request-ID');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-ID');
     res.setHeader('Access-Control-Max-Age', '600');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
@@ -138,13 +141,27 @@ app.use('/api/v1/public/karate', function(req, res, next) {
 });
 
 // ── CORS global (rotas autenticadas) ──────────────────────
+// 12/12/2026 (ap-23b): o app da Aura para PC (Electron) serve o painel pelo
+// endereco proprio app://aura, e toda requisicao dele chega com essa Origin.
+// Ela entra SEMPRE, alem da lista do ALLOWED_ORIGINS (mudar a variavel no
+// Railway exige o dono). So a string exata: nada de curinga, 'null' ou
+// file://. O cors() compara cada item da lista com === (Origin app://evil
+// ou app://aura.evil.com nao passam). Fica fora do CSP (connectSrc): ali e
+// para onde as paginas servidas POR ESTA API podem conectar, nao quem chama.
+const { ORIGEM_DO_APP_DESKTOP } = require('./utils/appMode');
+const origensDoCors = allowedOrigins.includes(ORIGEM_DO_APP_DESKTOP)
+  ? allowedOrigins
+  : [...allowedOrigins, ORIGEM_DO_APP_DESKTOP];
 app.use(cors({
-  origin: env.ALLOWED_ORIGINS === '*' ? '*' : allowedOrigins,
+  origin: env.ALLOWED_ORIGINS === '*' ? '*' : origensDoCors,
   credentials: true,
   methods:        ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
   // X-Aura-App (22/09/2026, PWA Fase 2): o painel instalado se identifica em
-  // toda requisicao. Sem ele aqui o preflight recusa e NADA funciona pelo app.
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID', 'X-Idempotency-Key', 'Idempotency-Key', 'X-Aura-App'],
+  // toda requisicao (standalone no PWA, desktop/<versao> no app para PC).
+  // Sem ele aqui o preflight recusa e NADA funciona pelo app.
+  // X-Aura-Device e X-Aura-Contract (12/12/2026, ap-23b): os outros dois
+  // cabecalhos do contrato de sync (docs/CONTRACT_SYNC_OFFLINE.md secao 1).
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID', 'X-Idempotency-Key', 'Idempotency-Key', 'X-Aura-App', 'X-Aura-Device', 'X-Aura-Contract'],
   exposedHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'],
   maxAge:         600,
 }));
@@ -377,6 +394,11 @@ app.get('/health/r2', async function(req, res) {
 app.get('/', function(req, res) {
   res.json({ name: 'Aura. API', version: env.GIT_SHA || '1.0.0', status: 'online' });
 });
+
+// ── App da Aura no ChatGPT (MCP), 07/12/2026 ────────────
+// /.well-known/*, /oauth/* e /mcp na RAIZ do host, fora de /api/v1. Sem CORS
+// aberto (o ChatGPT chama servidor a servidor). Ver routes/mcpRaiz.js.
+app.use(require('./routes/mcpRaiz'));
 
 // ── Rotas da API ────────────────────────────────────
 // Limitadores ANTES do apiRouter (tq-71): o Express roda as camadas na

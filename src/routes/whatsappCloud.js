@@ -40,6 +40,9 @@ const quota = require('../services/marketing/marketingQuota');
 const placarDoDia = require('../services/placarDoDia');
 const { asaasRequest } = require('../services/asaasClient');
 const { encrypt } = require('../services/dojoBaasCrypto');
+const waConexaoPos = require('../services/waConexao/posConexao');
+const waConexaoProgresso = require('../services/waConexao/progresso');
+const { causaDoErro } = require('../services/waConexao/causas');
 
 const guard = [requireAuth, requireCompanyAccess({})];
 
@@ -295,7 +298,20 @@ function alreadyRegistered(err) {
 // conexão (o token já é válido e o dojô pode terminar pelo suporte),
 // mas o carimbo (wa_subscribed_at/wa_registered_at) só existe em caso
 // de sucesso — o status precisa contar a verdade.
+// Loja sem o WhatsApp (teste fechado, Essencial fechado/encerrado): nao conecta. So com WA_SALDO_ATIVO
+// ligado; Negocio, dojo, add-on, equipe e sandbox seguem como antes (liberacao 'plano'). Desconectar
+// nunca passa por aqui. Erro de leitura da liberacao nao bloqueia ninguem.
+async function recusarSeIndisponivel(req, res) {
+  if (await require('../services/waSaldo').indisponivel(req.params.id)) {
+    const w = require('../services/waSaldo');
+    res.status(403).json({ error: w.MSG_INDISPONIVEL, code: w.CODE_INDISPONIVEL });
+    return true;
+  }
+  return false;
+}
+
 router.post('/whatsapp/connect', ...guard, async (req, res) => {
+  if (await recusarSeIndisponivel(req, res)) return;
   const { code, waba_id, mode: modeRaw } = req.body || {};
   if (!code) return res.status(400).json({ error: 'Authorization code obrigatorio', code: 'VALIDATION_ERROR' });
 
@@ -327,6 +343,26 @@ router.post('/whatsapp/connect', ...guard, async (req, res) => {
         }
       } catch (e) {
         warn('Não foi possível listar os números da conta', e);
+      }
+    }
+
+    // Todas as lojas (fora dojo/federacao e conta da equipe) so conectam o numero que ja usam
+    // (coexistencia). Recusa ANTES de assinar o webhook, compartilhar a linha de credito, registrar o
+    // numero ou gravar a credencial: nada fica pela metade do nosso lado. O dado da Meta
+    // (is_on_biz_app) vence o `mode` mandado pelo app; sem resposta da Meta, vale o `mode`.
+    const waSaldoMod = require('../services/waSaldo');
+    if (!(await waSaldoMod.foraDaRegraDoNumero(req.params.id))) {
+      let coexistenciaNoTeste = mode === 'coexistence';
+      if (phoneNumberId) {
+        try {
+          const ob = await wa.getPhoneOnboarding(phoneNumberId, accessToken);
+          if (ob && typeof ob.is_on_biz_app === 'boolean') coexistenciaNoTeste = ob.is_on_biz_app;
+        } catch (e) {
+          console.warn('[whatsappCloud] getPhoneOnboarding (teste) falhou:', e.message);
+        }
+      }
+      if (!coexistenciaNoTeste) {
+        return res.status(403).json({ error: waSaldoMod.MSG_NUMERO_NOVO, code: waSaldoMod.CODE_NUMERO_NOVO });
       }
     }
 
@@ -426,6 +462,10 @@ router.post('/whatsapp/connect', ...guard, async (req, res) => {
     );
     // Reconectou: a recusa anterior (309) não vale mais.
     await clearTokenInvalid(req.params.id);
+    // Que token a Meta deu (debug_token): grava wa_token_expires_at e avisa
+    // se ele expira (configuração do Embedded Signup pedindo token de usuário).
+    const validade = await require('../services/waTokenSaude').registrarNaConexao(req.params.id, accessToken);
+    if (validade.aviso) warnings.push(validade.aviso);
     // Colunas da 328 — em UPDATE separado, 42703-safe: migration pendente
     // não pode impedir a conexão de acontecer.
     await saveConnExtras(req.params.id, { encryptedPin, subscribed, registered, quality });
@@ -435,7 +475,7 @@ router.post('/whatsapp/connect', ...guard, async (req, res) => {
     // padrão depois de já ter sido coexistence precisa desligar a flag.
     await saveCoexistence(req.params.id, coexistence);
 
-    return res.json({
+    res.json({
       connected: true,
       phone_display: phoneDisplay,
       waba_id: wabaId,
@@ -447,9 +487,63 @@ router.post('/whatsapp/connect', ...guard, async (req, res) => {
       is_on_biz_app: isOnBizApp,
       warnings,
     });
+    // Depois da resposta o servidor termina sozinho (a lojista não aperta
+    // nada): perfil do WhatsApp pelo cadastro e modelos-base das
+    // automáticas. Cada item vira ✓ em GET /whatsapp/connect/progresso;
+    // um que falha não derruba os outros nem a conexão. Se o preparo dos
+    // modelos falhar, a rede de segurança (jobs/waModelosPreparoJob) tenta
+    // de novo.
+    waConexaoPos.dispararSeguro(req.params.id, {
+      registered, subscribed, coexistence, wabaId, phoneNumberId, accessToken,
+    });
+    return undefined;
   } catch (err) {
     console.error('[whatsappCloud] connect error:', err.message);
-    return res.status(502).json({ error: String(err.message).slice(0, 200) });
+    // A causa (para o quadro certo na tela) e o código curto (para o
+    // "Chamar a Aura") vão junto; o texto da Meta segue em `error`.
+    const { causa, codigo } = causaDoErro(err);
+    waConexaoProgresso.registrarPasso(req.params.id, req.user && req.user.id, 'erro', { causa, origem: 'servidor' }).catch(() => {});
+    return res.status(502).json({ error: String(err.message).slice(0, 200), causa, codigo });
+  }
+});
+
+// ── Conexão nova: progresso, funil e link por e-mail ───────────
+// GET /whatsapp/connect/progresso: cada item do "Quase lá" (número,
+// eventos, perfil, modelos) com estado pendente|rodando|ok|erro. A tela
+// consulta de poucos em poucos segundos; nada aqui chama a Meta.
+router.get('/whatsapp/connect/progresso', ...guard, async (req, res) => {
+  try {
+    return res.json(await waConexaoProgresso.lerProgresso(req.params.id));
+  } catch (err) {
+    console.error('[whatsappCloud] progresso error:', err.message);
+    return res.status(500).json({ error: 'Erro ao ler o progresso' });
+  }
+});
+
+// POST /whatsapp/connect/funil { passo, causa? }: os passos que só o app vê
+// (abriu, entrou na janela, terminou a janela, erro, chamou a Aura).
+router.post('/whatsapp/connect/funil', ...guard, async (req, res) => {
+  const { passo, causa } = req.body || {};
+  if (!waConexaoProgresso.PASSOS_DO_APP.includes(passo)) {
+    return res.status(400).json({ error: 'Passo inválido', code: 'VALIDATION_ERROR' });
+  }
+  await waConexaoProgresso.registrarPasso(req.params.id, req.user && req.user.id, passo, {
+    causa: typeof causa === 'string' ? causa : null, origem: 'app',
+  });
+  return res.json({ ok: true });
+});
+
+// POST /whatsapp/connect/link-por-email: no celular a janela do Facebook
+// não abre; manda o link da tela para o e-mail de quem está logado.
+router.post('/whatsapp/connect/link-por-email', ...guard, async (req, res) => {
+  if (await recusarSeIndisponivel(req, res)) return;
+  try {
+    const r = await require('../services/waConexao/linkPorEmail').enviar(req.params.id, req.user && req.user.id);
+    await waConexaoProgresso.registrarPasso(req.params.id, req.user && req.user.id, 'celular_link_pedido', { origem: 'app' });
+    return res.json({ ok: true, enviado: r.enviado });
+  } catch (err) {
+    console.error('[whatsappCloud] link-por-email error:', err.message);
+    return res.status(500).json({ error: 'Não foi possível mandar o e-mail agora' });
   }
 });
 
@@ -604,6 +698,11 @@ router.get('/whatsapp/status', ...guard, async (req, res) => {
       connected: !!(conn && conn.wa_phone_number_id && conn.has_token && !tokenExpired),
       token_expired: tokenExpired,
       token_expired_at: (conn && conn.wa_token_invalid_at) || null,
+      // Mesmo fato, no nome que a tela nova lê (28/11): a loja tem de refazer
+      // a conexão. Sai sozinho quando reconecta (clearTokenInvalid no connect).
+      precisa_reconectar: tokenExpired,
+      // Quando o token atual expira; null = não expira (token de sistema) ou não sabemos.
+      token_expira_em: await require('../services/waTokenSaude').validadeDoToken(req.params.id),
       phone_display: (conn && conn.wa_phone_display) || null,
       waba_id: (conn && conn.wa_waba_id) || null,
       phone_number_id: (conn && conn.wa_phone_number_id) || null,
@@ -842,10 +941,25 @@ router.post('/whatsapp/templates', ...guard, async (req, res) => {
 router.get('/whatsapp/outbox', ...guard, async (req, res) => {
   try {
     const { rows } = await db.query(
-      `SELECT id, to_phone, kind, template_name, status, skip_reason, attempts,
-              last_error, source_type, created_at, updated_at
-         FROM wa_outbox WHERE company_id = $1
-        ORDER BY created_at DESC LIMIT 50`,
+      // customer_name: a wa_outbox nao guarda customer_id, entao o nome vem
+      // do cadastro pelo telefone normalizado, SEMPRE da mesma empresa
+      // (c.company_id = o.company_id). LATERAL + LIMIT 1 evita duplicar a
+      // linha se houver dois cadastros com o mesmo telefone. Sem cliente: NULL.
+      `SELECT o.id, o.to_phone, o.kind, o.template_name, o.status, o.skip_reason,
+              o.attempts, o.last_error, o.source_type, o.created_at, o.updated_at,
+              cu.name AS customer_name
+         FROM wa_outbox o
+         LEFT JOIN LATERAL (
+           SELECT c.name FROM customers c
+            WHERE c.company_id = o.company_id
+              AND NULLIF(regexp_replace(COALESCE(c.phone, ''), '[^0-9]', '', 'g'), '') IS NOT NULL
+              AND (regexp_replace(c.phone, '[^0-9]', '', 'g') = o.to_phone
+                   OR '55' || regexp_replace(c.phone, '[^0-9]', '', 'g') = o.to_phone)
+            ORDER BY c.created_at DESC
+            LIMIT 1
+         ) cu ON true
+        WHERE o.company_id = $1
+        ORDER BY o.created_at DESC LIMIT 50`,
       [req.params.id]
     );
     return res.json({ data: rows });
@@ -1005,6 +1119,10 @@ router.post('/whatsapp/test-send', ...guard, async (req, res) => {
       textBody: b.text || null,
       sourceType: 'teste',
     });
+    if (!r.queued && r.reason === 'ENVIO_PAGO_INDISPONIVEL') {
+      const w = require('../services/waSaldo');
+      return res.status(409).json({ error: w.MSG_ENVIO_PAGO, code: w.CODE_ENVIO_PAGO });
+    }
     if (!r.queued && r.reason !== 'DUPLICADO') {
       return res.status(422).json({ error: `Não enfileirado: ${r.reason}`, code: r.reason });
     }
@@ -1140,6 +1258,12 @@ router.get('/whatsapp/marketing-packs', ...guard, async (req, res) => {
 
 router.post('/whatsapp/marketing-packs', ...guard, async (req, res) => {
   const b = req.body || {};
+  // Rota antiga de pacote: mesma recusa da nova (nada pago sai: 409 ENVIO_PAGO_INDISPONIVEL).
+  try {
+    const w = require('../services/waSaldo');
+    const bloq = await w.bloqueioDeEnvioPago(req.params.id);
+    if (bloq) return res.status(bloq.status).json({ error: bloq.error, code: bloq.code });
+  } catch (_) { return res.status(503).json({ error: 'Não consegui conferir agora. Nada foi enviado.', code: 'SALDO_INDISPONIVEL' }); }
   // Só o pacote da vitrine por ora. Aceitar qty livre aqui seria deixar
   // o cliente escolher o preço — o valor da cobrança sai do nosso lado,
   // nunca do corpo da requisição.

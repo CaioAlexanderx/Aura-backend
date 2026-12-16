@@ -45,15 +45,19 @@ function comDescadastro(c) {
 const AGORA = Date.parse('2026-10-24T16:00:00Z');
 
 describe('{linha_do_teste} (4.1) diz a verdade do modo da conta', () => {
-  test('começa na primeira venda e ainda não vendeu: 7 dias da venda, teto na data', () => {
+  test('self-service que ainda não vendeu: a data fixa, sem "começa na primeira venda" nem "7 dias"', () => {
     const trial = montarTrial({
       trial_mode: 'primeira_venda', created_at: '2026-10-24T15:00:00Z',
       trial_ends_at: '2026-11-08T15:00:00Z', trial_started_by_sale_at: null,
     }, new Date(AGORA));
-    expect(C.linhaDoTeste(trial, { agora: AGORA })).toBe(
-      'O seu teste grátis começa a contar na primeira venda e, a partir dela, dura 7 dias. ' +
-      'Se a primeira venda demorar, ele termina no máximo em 08/11.'
-    );
+    expect(C.linhaDoTeste(trial, { agora: AGORA })).toBe('O seu teste grátis vai até 08/11.');
+  });
+
+  test('a venda não muda a frase: antes e depois dá a mesma data', () => {
+    const base = { trial_mode: 'primeira_venda', created_at: '2026-10-24T15:00:00Z', trial_ends_at: '2026-11-08T15:00:00Z' };
+    const antes = C.linhaDoTeste(montarTrial({ ...base, trial_started_by_sale_at: null }, new Date(AGORA)), { agora: AGORA });
+    const depois = C.linhaDoTeste(montarTrial({ ...base, trial_started_by_sale_at: '2026-10-24T17:00:00Z' }, new Date(AGORA)), { agora: AGORA });
+    expect(depois).toBe(antes);
   });
 
   test('já vendeu: a data em que termina', () => {
@@ -81,16 +85,16 @@ describe('{linha_do_teste} (4.1) diz a verdade do modo da conta', () => {
 });
 
 describe('4.1 boas-vindas', () => {
-  test('varejo, teste esperando a primeira venda', () => {
+  test('varejo, com a data do fim do teste', () => {
     const c = C.boasVindas({
       nome: 'Maria', loja: 'Modas da Maria', varejo: true,
-      linhaDoTeste: 'O seu teste grátis começa a contar na primeira venda e, a partir dela, dura 7 dias. Se a primeira venda demorar, ele termina no máximo em 08/11.',
+      linhaDoTeste: 'O seu teste grátis vai até 08/11.',
       link: 'https://app.getaura.com.br/?empresa=emp-1', ...LINKS,
     });
     regras(c);
     comDescadastro(c);
     expect(c.assunto).toBe('Oi, Maria, bem-vindo à Aura');
-    expect(c.text).toContain('A Aura reúne caixa, estoque, clientes e fiado num lugar só. O seu teste grátis começa a contar na primeira venda');
+    expect(c.text).toContain('A Aura reúne caixa, estoque, clientes e fiado num lugar só. O seu teste grátis vai até 08/11.');
     expect(c.html).toContain('Abrir minha conta');
     expect(c.html).toContain('https://app.getaura.com.br/?empresa=emp-1');
     expect(c.html).toMatchSnapshot();

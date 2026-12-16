@@ -65,8 +65,8 @@ async function calcular({ hoje, periodo = 30, db = b.pool, empresas } = {}) {
       viu_checkout_em: f.checkout_em,
       criado_em: e.criado_em,
       vence_em: e.pagante ? null : e.trial_ate,
-      // 'primeira_venda' sem started_by_sale_at = o relógio ainda não começou
-      // (vence_em é o teto de 15 dias do cadastro).
+      // vence_em é sempre o fim real (15 dias do cadastro); a venda só grava
+      // started_by_sale_at.
       trial_mode: m.trial_mode || 'fixo',
       started_by_sale_at: m.trial_started_by_sale_at || null,
       vencido: !e.pagante && !!e.trial_ate && e.trial_ate < hoje,

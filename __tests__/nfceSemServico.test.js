@@ -260,7 +260,9 @@ async function rodarCaso(c) {
 }
 
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const semRelogio = (w) => JSON.parse(JSON.stringify(w), (k, v) => (typeof v === 'string' && ISO.test(v) ? '<agora>' : v));
+// A chave provisoria (antes da Sefaz) leva o AAMM de hoje: o mes nao faz parte do retrato.
+const CHAVE_PROVISORIA = /^(\d{2})\d{4}(0{14}\d{24})$/;
+const semRelogio = (w) => JSON.parse(JSON.stringify(w), (k, v) => (typeof v !== 'string' ? v : ISO.test(v) ? '<agora>' : v.replace(CHAVE_PROVISORIA, '$1<aamm>$2')));
 
 describe('regra de ouro: venda sem servico sai identica', () => {
   const golden = RECORD ? {} : JSON.parse(fs.readFileSync(GOLDEN_FILE, 'utf8'));

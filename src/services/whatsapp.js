@@ -41,6 +41,41 @@ async function exchangeCodeForToken(code) {
   return data.access_token;
 }
 
+// ── Que token a Meta nos deu? (GET /debug_token) ────────────
+// A troca do code acima é a da doc ("Exchange the token code for a
+// business token"), mas QUAL token volta depende da configuração do
+// Facebook Login for Business usada no popup (WA_ES_CONFIG_ID): com
+// "System-user access token" vem o token de sistema da integração, que
+// não expira; com "User access token" (ou o template "...With 60
+// Expiration Token") vem token que morre em semanas. Foi o que derrubou
+// a Kondei (expirou em 14/09). O debug_token responde type, is_valid e
+// expires_at (0 = nunca expira) — assim a conexão SABE o que guardou.
+// Usa o token do APP (app_id|app_secret), nunca o do cliente, como
+// access_token. Sem WA_APP_ID/WA_APP_SECRET devolve null (não sabe dizer).
+async function debugToken(inputToken) {
+  if (!META_APP_ID || !META_APP_SECRET || !inputToken) return null;
+  const qs = `input_token=${encodeURIComponent(inputToken)}`
+    + `&access_token=${encodeURIComponent(`${META_APP_ID}|${META_APP_SECRET}`)}`;
+  const resp = await fetch(`${GRAPH_URL}/debug_token?${qs}`);
+  const data = await resp.json();
+  if (data.error) throw graphError(data, resp.status);
+  return lerDebugToken(data);
+}
+
+// Parte pura do debug_token. expires_at em segundos; 0 = não expira.
+function lerDebugToken(resposta) {
+  const d = (resposta && resposta.data) || {};
+  const exp = Number(d.expires_at);
+  const temExp = Number.isFinite(exp) && exp > 0;
+  return {
+    tipo: d.type || null,
+    valido: d.is_valid === true,
+    expira_em: temExp ? new Date(exp * 1000) : null,
+    nunca_expira: Number.isFinite(exp) && exp === 0,
+    erro: (d.error && (d.error.message || d.error.code)) || null,
+  };
+}
+
 // Send template message (requires pre-approved template)
 async function sendTemplate(phoneNumberId, accessToken, to, templateName, language, components) {
   const body = {
@@ -175,6 +210,16 @@ async function getPhoneOnboarding(phoneNumberId, accessToken) {
   return data;
 }
 
+// Helper: GET na Graph API com erro estruturado (graphError).
+async function graphGet(path, accessToken) {
+  const resp = await fetch(`${GRAPH_URL}${path}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  const data = await resp.json();
+  if (data.error) throw graphError(data, resp.status);
+  return data;
+}
+
 // Helper: POST to Graph API
 async function graphPost(path, accessToken, body) {
   const resp = await fetch(`${GRAPH_URL}${path}`, {
@@ -190,11 +235,44 @@ async function graphPost(path, accessToken, body) {
   return data;
 }
 
+// ── Perfil do WhatsApp (business profile) ───────────────────
+// POST /{phone_number_id}/whatsapp_business_profile — about (1-139),
+// address (256), description (512), email (128), websites (até 2, com
+// http/https), profile_picture_handle. Doc: Cloud API > Business Profiles.
+async function updateBusinessProfile(phoneNumberId, accessToken, perfil) {
+  return graphPost(`/${phoneNumberId}/whatsapp_business_profile`, accessToken, {
+    messaging_product: 'whatsapp',
+    ...perfil,
+  });
+}
+
+// Foto do perfil: a Meta não aceita URL, só um "handle" gerado pelo
+// Resumable Upload API (1: abre a sessão no app; 2: envia os bytes).
+async function uploadProfilePictureHandle(accessToken, buffer, mimeType) {
+  if (!META_APP_ID) throw new Error('WA_APP_ID ausente');
+  const open = await fetch(
+    `${GRAPH_URL}/${META_APP_ID}/uploads?file_length=${buffer.length}&file_type=${encodeURIComponent(mimeType)}`,
+    { method: 'POST', headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  const sess = await open.json();
+  if (sess.error) throw graphError(sess, open.status);
+  const up = await fetch(`${GRAPH_URL}/${sess.id}`, {
+    method: 'POST',
+    headers: { Authorization: `OAuth ${accessToken}`, file_offset: '0', 'Content-Type': mimeType },
+    body: buffer,
+  });
+  const data = await up.json();
+  if (data.error) throw graphError(data, up.status);
+  if (!data.h) throw new Error('A Meta não devolveu o identificador da foto');
+  return data.h;
+}
+
 module.exports = {
-  exchangeCodeForToken,
+  exchangeCodeForToken, debugToken, lerDebugToken,
   sendTemplate, sendText, sendMedia,
   listTemplates, createTemplate,
-  getPhoneInfo, getPhoneOnboarding, graphPost, graphError,
+  getPhoneInfo, getPhoneOnboarding, graphGet, graphPost, graphError,
   listPhoneNumbers, subscribeApp, unsubscribeApp, registerPhone,
   shareCreditLine,
+  updateBusinessProfile, uploadProfilePictureHandle,
 };

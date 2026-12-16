@@ -73,6 +73,27 @@
 //   suprimentos no dinheiro_esperado e grava os totais no snapshot
 //   (total_sangrias/total_suprimentos). Tudo defensivo à migration ausente
 //   (42P01/42703, cache de módulo), como manda o CLAUDE.md.
+//
+// 17/11/2026 (B4b / p-62b, pedido separado de venda, migration 461):
+// - O sinal do pedido do balcão entra no caixa da sessão, na forma em que foi
+//   pago, e SAI do total_outros (lá ele contava como "outra entrada"):
+//     dinheiro  movimento 'sinal_pedido' da sessão (sinalDoPedido.js grava,
+//               com o caixa aberto) → soma em totais.dinheiro e, por isso,
+//               no dinheiro esperado;
+//     Pix / crédito / débito  a entrada "Sinal de pedido" (chave
+//               pedido-sinal-<pedido>) com paid_at na janela da sessão, com
+//               a forma lida de studio_payments → totais.pix /
+//               cartao_credito / cartao_debito. Nenhum desses exige caixa.
+//   A devolução do sinal em dinheiro (movimento 'devolucao_sinal', B6) sai de
+//   totais.dinheiro, como o reembolso da troca. Pix e estorno do sinal não
+//   passam pela gaveta (B6 só registra).
+// - totais.geral continua a soma das formas: o sinal já estava nele (via
+//   outros) e continua, agora na forma certa.
+// - O detalhamento vai em `sinais_pedido` (status, fechamento, detalhe da
+//   sessão) SÓ quando a sessão teve sinal ou devolução: a loja sem pedido
+//   recebe exatamente a mesma resposta de antes, chave por chave.
+// - removerMovimento só desfaz sangria e suprimento: o movimento do sinal é
+//   o espelho de um lançamento do Financeiro e não se apaga pela gaveta.
 // ============================================================
 
 const pool = require('../config/database');
@@ -248,8 +269,10 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
   // Sem este filtro, o caixa fechado contaria o recebimento DUAS vezes
   // (uma via sale_payments por método, outra via total_outros).
   const { rows: txRows } = await pool.query(
-    `SELECT COALESCE(SUM(amount), 0)::numeric(12,2) AS total
-     FROM transactions
+    `SELECT COALESCE(SUM(amount), 0)::numeric(12,2) AS total,
+            -- B4b: loja sem pedido do balcao nao faz consulta a mais.
+            EXISTS (SELECT 1 FROM digital_orders d WHERE d.company_id = $1 AND d.origem = 'balcao') AS tem_pedido_do_balcao
+     FROM transactions t
      WHERE company_id = $1
        AND type = 'income'
        AND status = 'confirmed'
@@ -261,6 +284,19 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
            idempotency_key NOT LIKE 'pdv-sale-%'
            AND idempotency_key NOT LIKE 'pdv-troca-%'
            AND idempotency_key NOT LIKE 'pdv-credit-receivable-%'
+           -- B4b: so o sinal do pedido do BALCAO sai daqui (entra na forma,
+           -- abaixo). O sinal do orcamento dos Personalizados usa a mesma
+           -- chave (p-185) e nao tem movimento de caixa: continua em outras
+           -- entradas, senao o sinal em dinheiro sumiria do fechamento.
+           AND NOT (
+             idempotency_key LIKE 'pedido-sinal-%'
+             AND EXISTS (
+               SELECT 1 FROM digital_orders o
+                WHERE o.company_id = t.company_id
+                  AND o.origem = 'balcao'
+                  AND t.idempotency_key = 'pedido-sinal-' || o.id::text
+             )
+           )
          )
        )`,
     [companyId, openedAt, until]
@@ -363,6 +399,19 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
     if (err.code !== '42P01' && err.code !== '42703') throw err;
   }
 
+  // 17/11/2026 (B4b): o sinal do pedido do balcão na forma em que foi pago, e
+  // a devolução dele em dinheiro. null = a sessão não teve nenhum (a loja sem
+  // pedido do balcão nem consulta).
+  const sinais = txRows[0] && txRows[0].tem_pedido_do_balcao
+    ? await calcularSinaisDoPedido(companyId, sessaoId, openedAt, until)
+    : null;
+  if (sinais) {
+    totais.dinheiro       += sinais.dinheiro - sinais.devolvido_dinheiro;
+    totais.pix            += sinais.pix - sinais.devolvido_pix;
+    totais.cartao_credito += sinais.cartao_credito - sinais.devolvido_cartao_credito;
+    totais.cartao_debito  += sinais.cartao_debito - sinais.devolvido_cartao_debito;
+  }
+
   totais.geral = Object.values(totais).reduce((acc, v) => acc + v, 0);
   for (const k of Object.keys(totais)) {
     totais[k] = Math.round(totais[k] * 100) / 100;
@@ -370,7 +419,122 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
   // Informativo (NÃO entra em totais.geral nem é persistido em
   // caixa_fechamentos — a tabela é snapshot imutável de colunas fixas).
   totais.devolucoes = Math.round(devolucoes * 100) / 100;
+  // B4b: informativo, JÁ SOMADO nas formas acima. Só aparece quando houve.
+  if (sinais) totais.sinais_pedido = sinais;
   return totais;
+}
+
+/**
+ * 17/11/2026 (B4b): sinais de pedido do balcão da sessão, por forma, e a
+ * devolução de sinal em dinheiro. Devolve null quando não houve nenhum.
+ *   dinheiro            movimentos 'sinal_pedido' da sessão
+ *   devolvido_dinheiro  movimentos 'devolucao_sinal' da sessão (B6)
+ *   devolvido_pix / devolvido_cartao_*  (decisão da Célia, 18/11) a devolução
+ *                       do sinal em Pix ou por estorno no cartão abate a forma
+ *                       usada nela, na sessão em que ela acontece: a saída
+ *                       "Devolução de sinal" (pedido-devolucao-<pedido>) com
+ *                       paid_at na janela, a forma em digital_orders.refund_kind
+ *                       (o estorno vai ao cartão do sinal: débito ou crédito).
+ *                       Pode deixar a forma negativa numa sessão posterior; a
+ *                       sessão do sinal não muda. Dinheiro: pelo movimento.
+ *   pix / cartao_*      entradas "Sinal de pedido" (pedido-sinal-<pedido>)
+ *                       com paid_at na janela, forma de studio_payments.
+ *                       O dinheiro fica de fora daqui: entra pelo movimento,
+ *                       que é o que diz em que gaveta ele está.
+ *   total               dinheiro + pix + cartões (o que entrou de sinal)
+ * Defensivo a deploy parcial (42P01/42703): sem as tabelas, null.
+ */
+async function calcularSinaisDoPedido(companyId, sessaoId, openedAt, until) {
+  const s = {
+    dinheiro: 0, pix: 0, cartao_credito: 0, cartao_debito: 0, total: 0,
+    devolvido_dinheiro: 0, devolvido_pix: 0, devolvido_cartao_credito: 0, devolvido_cartao_debito: 0,
+  };
+  let houve = false;
+  try {
+    if (movimentosDisponiveis !== false) {
+      const { rows } = await pool.query(
+        `SELECT tipo, COALESCE(SUM(valor), 0)::numeric(12,2) AS total
+           FROM caixa_movimentos
+          WHERE sessao_id = $1 AND tipo IN ('sinal_pedido', 'devolucao_sinal')
+          GROUP BY tipo`,
+        [sessaoId]
+      );
+      for (const row of rows) {
+        const v = parseFloat(row.total) || 0;
+        if (row.tipo === 'sinal_pedido') s.dinheiro = r2(v);
+        else if (row.tipo === 'devolucao_sinal') s.devolvido_dinheiro = r2(v);
+        houve = true;
+      }
+    }
+  } catch (err) {
+    if (err.code !== '42P01' && err.code !== '42703') throw err;
+  }
+  try {
+    // O sinal e a devolucao numa ida so (cada linha diz o que e).
+    const { rows } = await pool.query(
+      `SELECT 'sinal' AS tipo,
+              COALESCE(sp.forma, CASE sp.method WHEN 'pix' THEN 'pix' WHEN 'card' THEN 'cartao' WHEN 'cash' THEN 'dinheiro' END) AS forma,
+              NULL::text AS forma_sinal,
+              COALESCE(SUM(t.amount), 0)::numeric(12,2) AS total
+         FROM transactions t
+         JOIN digital_orders o
+           ON t.idempotency_key = 'pedido-sinal-' || o.id::text
+          AND o.company_id = t.company_id AND o.origem = 'balcao'
+         JOIN LATERAL (
+           SELECT forma, method FROM studio_payments p
+            WHERE p.order_id = o.id AND p.company_id = o.company_id
+              AND p.kind = 'deposit' AND p.status = 'paid' AND p.forma IS NOT NULL
+            ORDER BY p.paid_at NULLS LAST LIMIT 1
+         ) sp ON TRUE
+        WHERE t.company_id = $1
+          AND t.type = 'income'
+          AND t.status = 'confirmed'
+          AND t.idempotency_key LIKE 'pedido-sinal-%'
+          AND t.paid_at >= $2
+          AND t.paid_at < $3
+        GROUP BY 1, 2, 3
+       UNION ALL
+       SELECT 'devolucao', to_jsonb(o)->>'refund_kind',
+              (SELECT p.forma
+                 FROM studio_payments p
+                WHERE p.order_id = o.id AND p.kind = 'deposit' AND p.status = 'paid' AND p.forma IS NOT NULL
+                ORDER BY p.paid_at NULLS LAST LIMIT 1),
+              COALESCE(SUM(t.amount), 0)::numeric(12,2)
+         FROM transactions t
+         JOIN digital_orders o
+           ON t.idempotency_key = 'pedido-devolucao-' || o.id::text
+          AND o.company_id = t.company_id AND o.origem = 'balcao'
+        WHERE t.company_id = $1
+          AND t.type = 'expense'
+          AND t.status = 'confirmed'
+          AND t.idempotency_key LIKE 'pedido-devolucao-%'
+          AND to_jsonb(o)->>'refund_kind' IN ('pix', 'estorno')
+          AND t.paid_at >= $2
+          AND t.paid_at < $3
+        GROUP BY 1, 2, 3`,
+      [companyId, openedAt, until]
+    );
+    for (const row of rows) {
+      const v = r2(row.total);
+      if (!(v > 0)) continue;
+      if (row.tipo === 'sinal') {
+        if (row.forma === 'pix') { s.pix = r2(s.pix + v); houve = true; }
+        else if (row.forma === 'cartao') { s.cartao_credito = r2(s.cartao_credito + v); houve = true; }
+        else if (row.forma === 'debito') { s.cartao_debito = r2(s.cartao_debito + v); houve = true; }
+        // dinheiro: pelo movimento da sessão (acima).
+        continue;
+      }
+      houve = true;
+      if (row.forma === 'pix') s.devolvido_pix = r2(s.devolvido_pix + v);
+      else if (row.forma_sinal === 'debito') s.devolvido_cartao_debito = r2(s.devolvido_cartao_debito + v);
+      else s.devolvido_cartao_credito = r2(s.devolvido_cartao_credito + v);
+    }
+  } catch (err) {
+    if (err.code !== '42P01' && err.code !== '42703') throw err;
+  }
+  if (!houve) return null;
+  s.total = r2(s.dinheiro + s.pix + s.cartao_credito + s.cartao_debito);
+  return s;
 }
 
 /**
@@ -632,6 +796,54 @@ async function listarTrocasDaSessao(companyId, sessaoId) {
   }
 }
 
+// ── Vendas com outra data (01/12/2026) ─────────────────────────────────────
+// A venda lançada hoje com data anterior entra no caixa aberto (dinheiro de
+// hoje) e, na DRE e em Vendas, no dia da venda. Os dois estão certos; o
+// fechamento só passa a dizer quanto é, para a conta com a DRE bater. Nenhum
+// total muda. Fora do snapshot, como as trocas.
+//
+// "Outra data" = due_date da receita da venda (a data que a DRE usa) diferente
+// do dia em que ela foi lançada e do dia em que o caixa abriu (caixa aberto
+// por mais de um dia). A receita ter nascido dentro da sessão e o
+// teto em t.amount deixam de fora o recebimento de crediário de venda antiga,
+// que também grava sale_payments na venda original.
+async function listarVendasDeOutraData(companyId, sessaoId, openedAt, closedAt) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT v.dia, COUNT(*)::int AS quantidade, SUM(v.valor)::numeric(12,2) AS total
+         FROM (
+           SELECT to_char(t.due_date, 'YYYY-MM-DD') AS dia,
+                  LEAST(SUM(sp.amount), t.amount) AS valor
+             FROM sale_payments sp
+             JOIN sales s ON s.id = sp.sale_id
+             JOIN transactions t
+               ON t.company_id = sp.company_id
+              AND t.idempotency_key = 'pdv-sale-' || s.id::text
+            WHERE sp.company_id = $1
+              AND sp.sessao_id = $2
+              AND COALESCE(s.status, 'completed') <> 'cancelled'
+              AND COALESCE(s.type, 'sale') <> 'troca'
+              AND t.type = 'income'
+              AND t.status = 'confirmed'
+              AND t.created_at >= $3::timestamptz
+              AND t.created_at < $4::timestamptz
+              AND t.due_date <> (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date
+              AND t.due_date <> ($3::timestamptz AT TIME ZONE 'America/Sao_Paulo')::date
+            GROUP BY t.id, t.due_date, t.amount
+         ) v
+        WHERE v.valor > 0
+        GROUP BY v.dia
+        ORDER BY v.dia`,
+      [companyId, sessaoId, openedAt, closedAt || new Date()]
+    );
+    return rows.map((r) => ({ data: r.dia, quantidade: r.quantidade, total: r2(r.total) }));
+  } catch (err) {
+    // Informativo: nunca derruba o fechamento já gravado nem o detalhe.
+    console.error('[caixa] vendas de outra data:', err.message);
+    return [];
+  }
+}
+
 // ── Operações públicas ────────────────────────────────────────────────────
 
 /**
@@ -718,6 +930,8 @@ async function getStatus(companyId) {
  *   - closed_at (timestamp de fechamento)
  *   - trocas / trocas_resumo (16/11/2026): trocas e devoluções da sessão,
  *     vazio quando não houve. Fora do snapshot.
+ *   - vendas_outras_datas (01/12/2026): o que entrou nesta sessão de vendas
+ *     com outra data, por dia. Só informa, fora do snapshot.
  */
 async function fechar(companyId, userId, dinheiroContado, observacao = null) {
   await assertCaixaEnabled(companyId);
@@ -805,6 +1019,9 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
   // explicarem a diferença entre Vendas e Entradas. Best-effort, como as
   // métricas: nunca derruba o fechamento já gravado.
   const { trocas, trocas_resumo } = await listarTrocasDaSessao(companyId, sessao.id);
+  const vendas_outras_datas = await listarVendasDeOutraData(
+    companyId, sessao.id, sessao.opened_at, closedAt
+  );
 
   // Placar do dia no WhatsApp do dono (13/10/2026). Fire-and-forget: o
   // fechamento ja esta gravado e a resposta nao espera a fila. Desligado por
@@ -829,6 +1046,9 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
     total_suprimentos: mov.suprimentos,
     trocas,
     trocas_resumo,
+    vendas_outras_datas,
+    // B4b: só quando a sessão teve sinal de pedido (já somado nas formas).
+    ...(totais.sinais_pedido ? { sinais_pedido: totais.sinais_pedido } : {}),
   };
 }
 
@@ -916,7 +1136,10 @@ async function removerMovimento(companyId, movimentoId) {
   let rowCount = 0;
   try {
     const r = await pool.query(
-      `DELETE FROM caixa_movimentos WHERE id = $1 AND company_id = $2 AND sessao_id = $3`,
+      // B4b: só sangria e suprimento. O sinal do pedido e a devolução dele
+      // espelham um lançamento do Financeiro: desfazer é pelo pedido.
+      `DELETE FROM caixa_movimentos WHERE id = $1 AND company_id = $2 AND sessao_id = $3
+          AND tipo IN ('sangria', 'suprimento')`,
       [movimentoId, companyId, sessao.id]
     );
     rowCount = r.rowCount;
@@ -1026,11 +1249,49 @@ async function getSessao(companyId, sessaoId) {
   if (!rows.length) throw new AppError('Sessão não encontrada', 404);
   // 30/10/2026 (422): as movimentações da sessão, para o detalhe e o PDF.
   const movimentos = await listarMovimentosDaSessao(rows[0].id);
-  return { ...rows[0], movimentos };
+  const relatorio = await relatorioDaSessaoFechada(companyId, rows[0]);
+  return { ...rows[0], movimentos, ...relatorio };
+}
+
+/**
+ * 23/11/2026 (reimpressão do fechamento, pedido do Caio): os campos do
+ * relatório que o /fechar devolve e que não ficam no snapshot
+ * caixa_fechamentos (métricas, devoluções, trocas). Recalculados com as
+ * MESMAS funções e a MESMA janela (abertura → fechamento), para o
+ * relatório reimpresso sair igual ao do dia. Só para sessão fechada;
+ * best-effort como no fechar(): nunca derruba o detalhe. Se uma venda da
+ * janela foi cancelada depois, o número acompanha (é a mesma conta de hoje).
+ */
+async function relatorioDaSessaoFechada(companyId, sessao) {
+  if (!sessao || sessao.status !== 'fechada' || !sessao.closed_at) return {};
+  const sessao_label = '#' + String(sessao.id).replace(/-/g, '').slice(0, 5).toUpperCase();
+  const [metricas, trocas, totais, vendasOutrasDatas] = await Promise.all([
+    calcularMetricas(companyId, sessao.id, sessao.opened_at, sessao.closed_at),
+    listarTrocasDaSessao(companyId, sessao.id),
+    calcularTotais(companyId, sessao.id, sessao.opened_at, sessao.closed_at)
+      .catch(() => null),
+    listarVendasDeOutraData(companyId, sessao.id, sessao.opened_at, sessao.closed_at),
+  ]);
+  const out = {
+    sessao_label,
+    sales_count: metricas.sales_count,
+    new_customers_count: metricas.new_customers_count,
+    total_vendas: metricas.total_vendas,
+    trocas: trocas.trocas,
+    trocas_resumo: trocas.trocas_resumo,
+    vendas_outras_datas: vendasOutrasDatas,
+  };
+  if (totais && totais.devolucoes != null) out.total_devolucoes = totais.devolucoes;
+  // B4b: os sinais de pedido da sessão (já somados nas formas do snapshot).
+  // Só aparece quando houve: a sessão sem pedido responde como antes.
+  if (totais && totais.sinais_pedido) out.sinais_pedido = totais.sinais_pedido;
+  return out;
 }
 
 module.exports = {
   abrir, getStatus, fechar, getHistorico, getSessao,
   registrarMovimento, listarMovimentos, removerMovimento,
   _resetCache,
+  // Só para testes: os totais de uma sessão sem a trava da chave do caixa.
+  _calcularTotais: calcularTotais,
 };

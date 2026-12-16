@@ -42,6 +42,10 @@ const db = require('../src/config/database');
 const wa = require('../src/services/whatsapp');
 const outbox = require('../src/services/waOutbox');
 const addons = require('../src/services/addons');
+
+// E1a: a loja destes testes tem o envio pago liberado (a recusa tem teste proprio em waHubFundacao.banco.test.js).
+jest.spyOn(require('../src/services/waSaldo'), 'pagoLiberado').mockResolvedValue(true);
+jest.spyOn(require('../src/services/waSaldo'), 'bloqueioDeEnvioPago').mockResolvedValue(null);
 const mkt = require('../src/services/marketing/marketingCommon');
 const reactivationAuto = require('../src/services/marketing/reactivationAuto');
 const birthdayAuto = require('../src/services/marketing/birthdayAuto');

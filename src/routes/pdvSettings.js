@@ -18,6 +18,8 @@
 //           card_fee_credit_pct, card_fee_debit_pct, card_fee_pix_pct
 //   NUMBER OU NULL (percentual 0-100): card_price_pct
 //   INTEIRO NA FAIXA: vale_troca_prazo_dias (1-365, padrao 30)
+//                     condicional_prazo_padrao (1-30, padrao 3)
+//   TEXTO OU NULL: warranty_terms (6000), condicional_termos (3000)
 //   STRING (enum) OU NULL: label_size (99x21 | 30x25 | 58mm | 105x21 | 40x25),
 //                          label_design (classico | editorial)
 //   LISTA OU NULL: label_custom_specs (medidas proprias de etiqueta, ate 20)
@@ -94,6 +96,12 @@ const ALLOWED_BOOL_KEYS = [
   // pode dizer "neste aparelho nao" (guardado no navegador, no app). A nota
   // fiscal continua sempre manual. Sem migration: pdv_settings e jsonb.
   'auto_print_receipt',
+  // 29/11/2026 — Venda condicional no Caixa (pedido do Caio). Desligado por
+  // padrao: a loja liga em Configuracoes > Politicas do Caixa, depois que a
+  // Aura liberar (CONDICIONAL_LIBERADA). Ligado, o Caixa ganha Opcoes >
+  // Condicional. Desligar nao apaga nada: as condicionais abertas continuam
+  // em Vendas > Condicionais. Sem migration: pdv_settings e jsonb.
+  'condicional_enabled',
 ];
 
 // 22/09/2026 — Matcon: lista de unidades habilitadas ("Minha loja vende
@@ -132,7 +140,10 @@ const ALLOWED_NULLABLE_STRING_KEYS = {
 
 // 01/10/2026 — Modelo dos termos da Garantia de produto (texto livre). null/''
 // volta ao modelo padrao da Aura (utils/warrantyTerms.js).
-const ALLOWED_TEXT_KEYS = { warranty_terms: 6000 };
+// 25/11/2026 (C1/C2) — Termos da venda condicional (texto livre da loja,
+// copiado para cada condicional ao guardar; services/condicional.js). null/''
+// = a loja nao tem texto e o comprovante nao tem quadro. A Aura nao escreve.
+const ALLOWED_TEXT_KEYS = { warranty_terms: 6000, condicional_termos: 3000 };
 
 const ALLOWED_NUMBER_KEYS = [
   'service_fee_pct',
@@ -177,6 +188,9 @@ const ALLOWED_RANGED_KEYS = {
 // nao numerico e fracao => 400 e nada e gravado. Texto numerico ("30") vale.
 const ALLOWED_STRICT_INT_KEYS = {
   vale_troca_prazo_dias: { min: valeTrocaPrazo.PRAZO_MIN_DIAS, max: valeTrocaPrazo.PRAZO_MAX_DIAS, integer: true },
+  // 25/11/2026 (C1/C2) — prazo padrao da venda condicional, em dias (1-30,
+  // teto da decisao 3 do Caio). Ausente = 3 (services/condicional.js).
+  condicional_prazo_padrao: { min: 1, max: 30, integer: true },
 };
 
 // 15/10/2026 — configuracao de impressao de etiqueta salva na CONTA (pedido
@@ -192,6 +206,7 @@ const ALLOWED_STRICT_INT_KEYS = {
 //     entao fora da faixa aqui e bug ou chamada manual);
 //   - chave desconhecida dentro de uma medida ou de um modelo => descartada
 //     (campos de uma medida: id, nome, larguraMm, alturaMm, colunas,
+//     folhaA4 (so quando true; traz linhas, margemEsquerdaMm, margemTopoMm),
 //     espacoLadoMm, espacoLinhaMm, ajusteXMm, ajusteYMm, dobraMm, estilo,
 //     paginaEmPe e barrasTermicas (so quando true); o
 //     estilo so existe quando vale exatamente "boutique", qualquer outro
@@ -219,6 +234,10 @@ const LABEL_CUSTOM_FIELDS = {
   // 0 = sem dobra, e a medida NAO ganha a chave (o que ja esta gravado nao
   // muda). Precisa ser menor que alturaMm (conferido depois do laco).
   dobraMm:       { min: 0,  max: 300, opcional: true },
+  // 09/12/2026: desce (positivo) ou sobe (negativo) SO o preco, em mm, sem
+  // mexer no resto da etiqueta (tag que encaixa o preco no picote). Opcional
+  // sem padrao: ausente/0 = sem a chave, a etiqueta sai como antes.
+  precoYMm:      { min: -5, max: 5,   opcional: true },
 };
 
 // Espelha aura-app labelPrinterPrefs.ts + buildLabelHtml.ts: so os modelos
@@ -232,6 +251,17 @@ const LABEL_PRINTER_MODELS = {
   '40x25':  { rowPitchMm: { min: 25, max: 30.5 } },
 };
 const LABEL_OFFSET_Y_MAX = 10;
+
+// Folha A4 (opt-in, `folhaA4: true`): grade de colunas x linhas com margens.
+// Sem a chave a medida e de rolo e nada abaixo se aplica.
+const LABEL_FOLHA_COLUNAS_MAX = 8;
+const LABEL_FOLHA_FIELDS = {
+  linhas:          { min: 1, max: 40, padrao: 1, integer: true },
+  margemEsquerdaMm: { min: 0, max: 40, padrao: 0 },
+  margemTopoMm:     { min: 0, max: 40, padrao: 0 },
+};
+const A4_LARGURA_MM = 210;
+const A4_ALTURA_MM = 297;
 
 function decimos(n) {
   const r = Math.round(n * 10) / 10;
@@ -275,8 +305,10 @@ function validarMedidasDeEtiqueta(raw) {
       throw new AppError(onde + '.id deve ser texto de 1 a ' + LABEL_CUSTOM_ID_MAX + ' caracteres', 400);
     }
     const spec = { id };
+    const folha = m.folhaA4 === true;
     for (const campo of Object.keys(LABEL_CUSTOM_FIELDS)) {
-      const regra = LABEL_CUSTOM_FIELDS[campo];
+      let regra = LABEL_CUSTOM_FIELDS[campo];
+      if (folha && campo === 'colunas') regra = { ...regra, max: LABEL_FOLHA_COLUNAS_MAX };
       const valor = m[campo];
       if (valor === undefined || valor === null || valor === '') {
         if (regra.obrigatorio) throw new AppError(onde + '.' + campo + ' e obrigatorio', 400);
@@ -287,6 +319,28 @@ function validarMedidasDeEtiqueta(raw) {
       const v = numeroNaFaixa(onde + '.' + campo, valor, regra);
       if (regra.opcional && v === 0) continue; // 0 = ausente
       spec[campo] = v;
+    }
+    if (folha) {
+      spec.folhaA4 = true;
+      for (const campo of Object.keys(LABEL_FOLHA_FIELDS)) {
+        const regra = LABEL_FOLHA_FIELDS[campo];
+        const valor = m[campo];
+        spec[campo] = (valor === undefined || valor === null || valor === '')
+          ? regra.padrao
+          : numeroNaFaixa(onde + '.' + campo, valor, regra);
+      }
+      const larguraFolha = spec.margemEsquerdaMm + spec.colunas * spec.larguraMm
+        + (spec.colunas - 1) * spec.espacoLadoMm;
+      const alturaFolha = spec.margemTopoMm + spec.linhas * spec.alturaMm
+        + (spec.linhas - 1) * spec.espacoLinhaMm;
+      if (larguraFolha > A4_LARGURA_MM + 1e-9) {
+        throw new AppError(onde + ': a folha nao cabe na largura da A4 (' + decimos(larguraFolha)
+          + ' mm, maximo ' + A4_LARGURA_MM + ' mm). Diminua colunas, largura, espaco ou margem esquerda.', 400);
+      }
+      if (alturaFolha > A4_ALTURA_MM + 1e-9) {
+        throw new AppError(onde + ': a folha nao cabe na altura da A4 (' + decimos(alturaFolha)
+          + ' mm, maximo ' + A4_ALTURA_MM + ' mm). Diminua linhas, altura, espaco ou margem de cima.', 400);
+      }
     }
     if (spec.dobraMm !== undefined && spec.dobraMm >= spec.alturaMm) {
       throw new AppError(onde + '.dobraMm (linha de dobra) deve ser menor que alturaMm ('
@@ -416,6 +470,12 @@ const DEFAULT_SETTINGS = {
   label_custom_specs:        null,
   label_printer_prefs:       null,
   warranty_terms:            null,
+  // 25/11/2026 (C1/C2) — venda condicional: sem texto de termos (sem quadro)
+  // e devolucao em 3 dias, ate a loja escolher.
+  condicional_termos:        null,
+  condicional_prazo_padrao:  3,
+  // 29/11/2026 — desligado = so Orcamento no menu Opcoes do Caixa, como hoje.
+  condicional_enabled:       false,
 };
 
 function validateSettings(settings) {
@@ -555,6 +615,11 @@ function applyVerticalInvariants(settings, verticalActive) {
 // frente pela primeira vez (studio_enabled de desligado para ligado), grava
 // a hora. Regras em services/personalizadosAtivacao.js.
 function aplicarDataDeAtivacao(clean, saved, verticalActive) {
+  // loja_unica: fora das chaves que o lojista edita, como a data; o PUT
+  // mantém a do banco (13/12/2026).
+  if (saved[ativacao.CHAVE_LOJA_UNICA] !== undefined) {
+    clean[ativacao.CHAVE_LOJA_UNICA] = saved[ativacao.CHAVE_LOJA_UNICA];
+  }
   const gravada = saved[ativacao.CHAVE];
   if (ativacao.temValorGravado(gravada)) {
     clean[ativacao.CHAVE] = gravada;
@@ -565,7 +630,10 @@ function aplicarDataDeAtivacao(clean, saved, verticalActive) {
     verticalAntes: verticalActive,
     ligadaDepois: clean.studio_enabled === true,
   });
-  if (marca) clean[ativacao.CHAVE] = marca;
+  if (marca) {
+    clean[ativacao.CHAVE] = marca;
+    clean[ativacao.CHAVE_LOJA_UNICA] = true;
+  }
   return clean;
 }
 

@@ -16,9 +16,8 @@
 //        recuperação), uma vez por período de ausência.
 //
 // Regra de fim de teste: a mesma do app e do backend — trial_ends_at, que
-// services/trialRegra escreve (teste que começa na primeira venda: teto de
-// 15 dias do cadastro, encurtado para 7 dias a partir da venda; código: 7
-// dias fixos). Nada aqui recalcula a data.
+// services/trialRegra escreve (self-service: 15 dias corridos do cadastro,
+// sem mudar com a venda; código: os dias do código). Nada aqui recalcula a data.
 //
 // Segurança dos envios (regras comuns):
 //   - idempotência pelo email_log, chave por etapa (e, no teste, pela data

@@ -120,8 +120,9 @@ const { sendSelfServeSignupNotification } = require('../services/mailer');
 const { issueVerification } = require('./verification');
 const { resolveKarateContext } = require('../config/karateRoles');
 const { getExtraSeatsForCompany, getExtraSeatsMap } = require('../services/extraSeats');
-const { appModeDoCabecalho } = require('../utils/appMode');
+const { appModeDaRequisicao } = require('../utils/appMode');
 const trialRegra = require('../services/trialRegra');
+const waSaldo = require('../services/waSaldo');
 const { applySegment, isValidSegment, normalizeCnae, ALLOWED_EXTRAS } = require('../services/segment');
 const signupOrigem = require('../services/signupOrigem');
 const { lookupCNPJ } = require('../services/cnpj');
@@ -136,6 +137,7 @@ const { datasDoAtraso } = require('../services/cobrancaAssinatura');
 const refreshDeSessao = require('../services/refreshDeSessao');
 const { buscarEmpresaComAcesso } = require('../services/empresaComAcesso');
 const equipeAura = require('../utils/equipeAura');
+const { nomeDaLoja } = require('../utils/nomeDaLoja');
 
 let redis = null;
 try { redis = require('../config/redis').default || require('../config/redis'); } catch (_) {}
@@ -204,7 +206,8 @@ function parseSignupSegment(body) {
 function signAccessToken(payload) {
   return jwt.sign({ ...payload, type: 'access' }, JWT_SECRET, { expiresIn: ACCESS_TTL });
 }
-// 09/11/2026: refresh token do app instalado (X-Aura-App: standalone) e
+// 09/11/2026: refresh token do app instalado (X-Aura-App: standalone; desde
+// 12/12/2026 tambem o app para PC, X-Aura-App: desktop/<versao>) e
 // deslizante -- 30 dias sem uso, nao 7 dias do login. Regras e motivo em
 // services/refreshDeSessao.js. O navegador comum segue com os 7 dias.
 function signRefreshToken(payload, req) {
@@ -219,7 +222,9 @@ function clearRefreshCookie(res) { res.clearCookie('aura_refresh', { path: '/api
 async function storeRefreshToken(userId, refreshToken, req, expiresAt) {
   // 22/09/2026 (PWA Fase 2): por onde a pessoa abriu o painel (X-Aura-App),
   // para medir quem usa pelo app instalado. Coluna da migration 349.
-  const appMode = appModeDoCabecalho(req.headers['x-aura-app']);
+  // 12/12/2026 (ap-23b): app para PC = 'desktop' (X-Aura-App: desktop/<versao>
+  // ou Origin app://aura). Ver utils/appMode.js.
+  const appMode = appModeDaRequisicao(req);
   try {
     await refreshDeSessao.gravarRefresh(db, {
       userId, token: refreshToken, req, appMode,
@@ -236,8 +241,8 @@ async function storeRefreshToken(userId, refreshToken, req, expiresAt) {
 // billing_status — contrato com o app (muro de assinatura):
 //   billing_overdue_since    AAAA-MM-DD, vencimento da cobranca OVERDUE mais
 //                            antiga; null fora de atraso
-//   billing_pause_screens_on overdue_since + 7 (DIAS_ATE_PAUSA_TELAS)
-//   billing_pause_caixa_on   overdue_since + 14 (DIAS_ATE_PAUSA_CAIXA)
+//   billing_pause_screens_on overdue_since + 2 (DIAS_ATE_PAUSA_TELAS)
+//   billing_pause_caixa_on   overdue_since + 7 (DIAS_ATE_PAUSA_CAIXA)
 // So consulta o banco quando billing_status = 'overdue'; nunca lanca.
 async function withBillingDates(shaped, companyId, billingStatus) {
   if (!shaped) return shaped;
@@ -319,11 +324,16 @@ function shapeCompany(company, fallbackMemberRole) {
   const karate = resolveKarateContext({ ...company, member_role });
   return {
     id: company.id,
-    name: company.legal_name || company.name || company.trade_name,
-    // 24/10/2026: nome fantasia e razao social separados. `name` continua o
-    // mesmo de sempre (razao social primeiro); a etiqueta do app usa
-    // trade_name para o nome da loja no topo. null quando vazio.
-    trade_name: company.trade_name || null,
+    // 21/11/2026: `name` e o NOME DA LOJA pela regra unica
+    // (utils/nomeDaLoja.js): nome fantasia, senao razao social. Antes vinha
+    // a razao social primeiro (24/10) e o app mostrava, em mensagens,
+    // fechamento de caixa e telas, o nome da dona (conta CPF/MEI) ou o nome
+    // antigo, enquanto a troca de loja ja mostrava o fantasia. A razao
+    // social, para o que a lei pede, continua em `legal_name`.
+    name: nomeDaLoja(company, company.name || null),
+    // 24/10/2026: nome fantasia e razao social separados. null quando vazio
+    // (21/11: so espacos tambem e vazio).
+    trade_name: typeof company.trade_name === 'string' && company.trade_name.trim() ? company.trade_name : null,
     legal_name: company.legal_name || null,
     plan: company.plan,
     onboarding_step: company.onboarding_step,
@@ -504,14 +514,13 @@ router.post('/register', async (req, res) => {
     }
 
     // Cadastro self-service (site /comecar e app /cadastro): sem codigo de acesso,
-    // trial padrao Negocio 7 dias. Cadastros internos (sem a flag) seguem essencial.
-    // 13/10/2026: o trial do self-service passa a contar da PRIMEIRA VENDA
-    // (services/trialRegra). O INSERT abaixo ainda nasce com os 7 dias fixos;
-    // logo depois ligarPrimeiraVendaNoCadastro troca pelo teto de 15 dias e
-    // liga trial_mode='primeira_venda'. Codigo de acesso, convite e dojo
-    // seguem 'fixo'.
+    // trial padrao Negocio 15 dias corridos. Cadastros internos (sem a flag) seguem essencial.
+    // 01/12/2026 (b-mk-48): o trial do self-service e de 15 dias corridos do
+    // cadastro (services/trialRegra); a venda nao muda o fim. O INSERT ja nasce
+    // com 15 dias e ligarPrimeiraVendaNoCadastro so liga trial_mode='primeira_venda'
+    // (gancho da venda). Codigo de acesso, convite e dojo seguem 'fixo'.
     if (!access_code && isSelfServe) {
-      plan = 'negocio'; trialDays = trialRegra.DIAS_FIXO_LEGADO; codeType = 'self_serve';
+      plan = 'negocio'; trialDays = trialRegra.TETO_DIAS; codeType = 'self_serve';
     }
     // 17/10/2026 (t1-14): o cadastro do site manda COMECAR ou REF- (indicacao).
     // Plano, desconto e dias do codigo ficam como o codigo deu; so o relogio
@@ -663,8 +672,8 @@ router.post('/register', async (req, res) => {
       }
 
       // 13/10/2026: self-service sem codigo (e que nao e dojo) entra no modo
-      // primeira_venda. Sem as colunas da migration 379 volta null e os 7
-      // dias fixos do INSERT ficam valendo.
+      // primeira_venda. Sem as colunas da migration 379 volta null e os 15
+      // dias do INSERT ficam valendo.
       if ((codeType === 'self_serve' || codigoNaPrimeiraVenda) && !isDojoSignup) {
         const modo = await trialRegra.ligarPrimeiraVendaNoCadastro(client, company.id);
         if (modo) {
@@ -740,11 +749,11 @@ router.post('/register', async (req, res) => {
 
     // E-mail de follow-up pra CS quando uma conta self-service e criada (best-effort, nao bloqueia).
     // 13/10/2026: cadastro por codigo de indicacao (REF-) tambem avisa a CS:
-    // ele agora entra com teste de Negocio de 7 dias, como o COMECAR.
+    // ele entra com teste de Negocio de 15 dias, como o COMECAR.
     if (isNewCompany && trialDays > 0 && (isSelfServe || codeType === 'trial' || codeType === 'referral')) {
       sendSelfServeSignupNotification({
         name: user.name,
-        companyName: company.trade_name || company.legal_name,
+        companyName: nomeDaLoja(company, null),
         email: user.email,
         phone: telefoneDaPessoa || null,
         cnpj: cnpj || null,
@@ -792,6 +801,8 @@ router.post('/register', async (req, res) => {
       user: { id: user.id, name: user.name, email: user.email, role: user.role, is_staff: user.is_staff === true, email_verified: user.email_verified || false },
       company: company ? {
         ...company,
+        // 21/11/2026: o cadastro tambem manda o nome da loja (regra unica).
+        name: nomeDaLoja(company, company.name || null),
         module_overrides: company.module_overrides || {},
         trial_active: !!(company.trial_ends_at),
         trial_ends_at: company.trial_ends_at,
@@ -1127,6 +1138,13 @@ router.post('/me', requireAuth, async (req, res) => {
       const handshakeP = memberRole === 'owner' ? handshakeDoDono(company.id) : null;
       companyOut = await billingP;
       whatsappHandshake = handshakeP ? await handshakeP : null;
+      // 28/11/2026 (WhatsApp no teste e no Essencial): quem decide se o item
+      // WhatsApp existe para ESTA loja e o servidor (services/waSaldo). Por
+      // ultimo e sem lancar: erro = campo ausente = o app segue so pelo plano.
+      try {
+        const wl = await waSaldo.lerLiberacao(company.id);
+        if (wl) companyOut = { ...companyOut, whatsapp_loja: wl };
+      } catch (_) { /* campo ausente */ }
     }
 
     // 18/11/2026 (e-mail que volta): so para quem ainda nao confirmou, por

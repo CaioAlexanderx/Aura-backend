@@ -51,6 +51,13 @@
 //   /companies/:id/sales). A troca SEMPRE apareceu na listagem (sem
 //   filtro de type); so faltava o campo no retorno. Agregados de receita
 //   seguem excluindo troca (analytics/dashboard) — sem mudanca.
+//
+// 09/12/2026 (lucro por venda): /me/sales aceita ?lucro=1, ?itens=1 e
+//   ?todas=1 com o mesmo contrato do per-company (routes/sales.js). Com
+//   lucro=1 vem pode_ver_custo; se em QUALQUER loja da lista a pessoa nao e
+//   dona/staff e podeVerCusto da false, a resposta inteira sai sem lucro.
+//   Com permissao: sales[i].lucro, stats.lucro e breakdown[i].lucro.
+//   Sem lucro=1, nada muda. Regras em services/lucroDasVendas.js.
 // ============================================================
 const router = require('express').Router();
 const { requireAuth, requirePlan } = require('../middleware/auth');
@@ -60,7 +67,16 @@ const { hasSaleNumberColumn, saleNumberSelect } = require('../utils/saleNumber')
 const { hasSaleHiddenColumn, visibleInListCond } = require('../utils/saleHidden');
 const attribution = require('../services/marketingAttribution');
 const { addressFromRow, isMissingReferenceColumn } = require('../services/customerAddress');
+// 23/11/2026 (p-204): rg/gender/occupation, documento mascarado e o aviso
+// customer_fields -- mesmo contrato do per-company (customers.js).
+const {
+  isMissingOccupationColumn, mascararDocumento, customerFieldsAceitos, ocupacao,
+} = require('../services/customerDadosCompletos');
 const catSql = require('../utils/categoriaDoLancamento');
+const { nomeDaLoja } = require('../utils/nomeDaLoja');
+const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
+const lucroDasVendas = require('../services/lucroDasVendas');
+const { podeVerCusto } = require('../middleware/estoqueSoConsulta');
 
 // 09/11/2026: address_reference e da migration 433. Sem ela, a lista
 // consolidada segue sem o ponto de referencia (mesmo contrato do
@@ -68,6 +84,43 @@ const catSql = require('../utils/categoriaDoLancamento');
 let meReferenceColumnAvailable = null;
 
 router.use(requireAuth);
+
+function lerPermissoesDoMembro(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== 'string') return raw;
+  try { return JSON.parse(raw); } catch (_) { return null; }
+}
+
+// 09/12/2026 (lucro por venda): a pessoa ve custo em TODAS as lojas da
+// lista? Staff (role admin) ve tudo. Uma consulta so: dono pela companies,
+// o resto pela permissao do membro (mesma regra de
+// middleware/estoqueSoConsulta.js e de relatorioProdutos.lojasDoConsolidado).
+// Falha ao ler: nao ve (a lista segue sem lucro).
+async function veCustoEmTodas(user, companyIds) {
+  if (!user || !companyIds.length) return false;
+  if (user.role === 'admin') return true;
+  try {
+    const { rows } = await db.query(
+      `SELECT c.id, (c.owner_id = $2) AS is_owner, cm.role_label, cm.permissions
+         FROM companies c
+         LEFT JOIN company_members cm
+           ON cm.company_id = c.id AND cm.user_id = $2
+          AND cm.status = 'active' AND cm.is_active = true
+        WHERE c.id = ANY($1::uuid[])`,
+      [companyIds, user.id]
+    );
+    const porLoja = new Map(rows.map((r) => [String(r.id), r]));
+    return companyIds.every((id) => {
+      const r = porLoja.get(String(id));
+      if (!r) return false;
+      if (r.is_owner === true) return true;
+      return podeVerCusto({ isOwner: r.is_owner, roleLabel: r.role_label, permissions: lerPermissoesDoMembro(r.permissions) });
+    });
+  } catch (err) {
+    console.error('[meAggregates] permissao de custo:', err.message);
+    return false;
+  }
+}
 
 // ──────────────────────────────────────────────────────────
 // Helper: lista IDs e nomes das empresas que o user tem acesso
@@ -114,15 +167,6 @@ function emptyDashboardResponse() {
   };
 }
 
-function getPlanLimit(plan) {
-  switch ((plan || '').toLowerCase()) {
-    case 'expansao':
-    case 'personalizado': return 999999;
-    case 'negocio':       return 5000;
-    default:              return 1000;
-  }
-}
-
 // ──────────────────────────────────────────────────────────
 // GET /me/dashboard — Onda 2.1
 // ──────────────────────────────────────────────────────────
@@ -137,7 +181,7 @@ router.get('/dashboard', async (req, res) => {
 
     const companyIds = companies.map(c => c.id);
     const companyNameById = new Map(
-      companies.map(c => [c.id, c.trade_name || c.legal_name || 'Empresa'])
+      companies.map(c => [c.id, nomeDaLoja(c, 'Empresa')])
     );
 
     const [
@@ -264,7 +308,7 @@ router.get('/dashboard', async (req, res) => {
 
       return {
         company_id: c.id,
-        company_name: c.trade_name || c.legal_name || 'Empresa',
+        company_name: nomeDaLoja(c, 'Empresa'),
         is_primary: c.is_primary,
         revenue: inflow,
         expenses: exp,
@@ -516,7 +560,7 @@ router.get('/transactions', async (req, res) => {
         idempotency_key: r.idempotency_key,
         source: r.idempotency_key && /^pdv-sale-/i.test(r.idempotency_key) ? 'pdv' : 'manual',
         company_id: r.company_id,
-        company_name: c ? (c.trade_name || c.legal_name || 'Empresa') : 'Empresa',
+        company_name: c ? nomeDaLoja(c, 'Empresa') : 'Empresa',
       };
     });
 
@@ -530,7 +574,7 @@ router.get('/transactions', async (req, res) => {
       const expenses = parseFloat(s.expenses) || 0;
       return {
         company_id: c.id,
-        company_name: c.trade_name || c.legal_name || 'Empresa',
+        company_name: nomeDaLoja(c, 'Empresa'),
         is_primary: c.is_primary,
         income,
         expenses,
@@ -569,7 +613,9 @@ router.get('/customers', async (req, res) => {
     const userId = req.user.id;
     const companies = await getUserCompanies(userId);
 
-    const planLimit = getPlanLimit(req.user?.plan);
+    const planLimit = await limiteDeClientesDaEmpresa({
+      plan: req.user?.plan, companyId: companies[0]?.id, companyIds: companies.map(c => c.id),
+    });
     const limit = Math.min(parseInt(req.query.limit) || planLimit, planLimit);
     const offset = parseInt(req.query.offset) || 0;
     const search = req.query.search;
@@ -578,12 +624,13 @@ router.get('/customers', async (req, res) => {
       return res.json({
         customers: [], total: 0, limit, offset,
         plan_limit: planLimit, company_count: 0,
+        customer_fields: customerFieldsAceitos(),
       });
     }
 
     const companyIds = companies.map(c => c.id);
     const companyNameById = new Map(
-      companies.map(c => [c.id, c.trade_name || c.legal_name || 'Empresa'])
+      companies.map(c => [c.id, nomeDaLoja(c, 'Empresa')])
     );
 
     let where = 'WHERE company_id = ANY($1)';
@@ -609,22 +656,41 @@ router.get('/customers', async (req, res) => {
               total_purchases, total_spent, last_purchase_at, first_purchase_at,
               notes, is_active, created_at, company_id,
               zip_code, street, number, complement, neighborhood, city, state,
-              ${meReferenceColumnAvailable !== false ? 'address_reference' : 'NULL::text AS address_reference'}
+              ${meReferenceColumnAvailable !== false ? 'address_reference' : 'NULL::text AS address_reference'},
+              rg, gender, ${ocupacao.get() !== false ? 'occupation' : 'NULL::text AS occupation'}
          FROM customers ${where}
         ${orderBy}
         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
+    // Sem a 433 (address_reference) ou a 463 (occupation), a coluna sai e a
+    // lista segue.
     let dataRes;
-    try {
-      dataRes = await db.query(selectMeCustomers(), [...params, limit, offset]);
-    } catch (e) {
-      if (meReferenceColumnAvailable === false || !isMissingReferenceColumn(e)) throw e;
-      meReferenceColumnAvailable = false;
-      dataRes = await db.query(selectMeCustomers(), [...params, limit, offset]);
+    for (let tentativa = 0; tentativa < 3 && !dataRes; tentativa++) {
+      try {
+        dataRes = await db.query(selectMeCustomers(), [...params, limit, offset]);
+        if (ocupacao.get() === null) ocupacao.set(true);
+      } catch (e) {
+        if (meReferenceColumnAvailable !== false && isMissingReferenceColumn(e)) {
+          meReferenceColumnAvailable = false;
+          continue;
+        }
+        if (ocupacao.get() !== false && isMissingOccupationColumn(e)) {
+          ocupacao.set(false);
+          continue;
+        }
+        throw e;
+      }
     }
+    if (!dataRes) dataRes = await db.query(selectMeCustomers(), [...params, limit, offset]);
 
     const customers = dataRes.rows.map(r => ({
       id: r.id, name: r.name || '', email: r.email || '', phone: r.phone || '',
-      cpf_cnpj: r.cpf_cnpj || '',
+      // 23/11/2026 (p-204): documento mascarado na lista; inteiro no
+      // GET /companies/:id/customers/:cid.
+      cpf_cnpj: mascararDocumento(r.cpf_cnpj),
+      rg: r.rg ? mascararDocumento(r.rg) : null,
+      gender: r.gender || null,
+      occupation: r.occupation || null,
+      docs_masked: true,
       birthday: r.birth_date ? new Date(r.birth_date).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) : '',
       birth_date: r.birth_date,
       instagram: r.instagram_handle || '',
@@ -653,6 +719,7 @@ router.get('/customers', async (req, res) => {
       limit, offset,
       plan_limit: planLimit,
       company_count: companies.length,
+      customer_fields: customerFieldsAceitos(),
     });
   } catch (err) {
     console.error('[meAggregates] /customers error:', err.message, err.stack);
@@ -668,15 +735,20 @@ router.get('/sales', async (req, res) => {
     const userId = req.user.id;
     const companies = await getUserCompanies(userId);
 
-    const limitNum = Math.min(parseInt(req.query.limit) || 50, 200);
+    // 09/12/2026: ?todas=1 (planilha) sobe o teto de 200 para 5000.
+    const comLucro = lucroDasVendas.ligado(req.query.lucro);
+    const teto = lucroDasVendas.ligado(req.query.todas) ? 5000 : 200;
+    const limitNum = Math.min(parseInt(req.query.limit) || 50, teto);
     const offsetNum = parseInt(req.query.offset) || 0;
 
     if (companies.length === 0) {
-      return res.json({
+      const vazio = {
         sales: [], total: 0, limit: limitNum, offset: offsetNum,
         stats: { total_sales: 0, active_sales: 0, cancelled_sales: 0, revenue: 0, avg_ticket: 0 },
         breakdown: [], company_count: 0, filtered_company_id: null,
-      });
+      };
+      if (comLucro) vazio.pode_ver_custo = false;
+      return res.json(vazio);
     }
 
     let companyIds = companies.map(c => c.id);
@@ -813,7 +885,7 @@ router.get('/sales', async (req, res) => {
       const b = breakdownMap.get(c.id) || {};
       return {
         company_id: c.id,
-        company_name: c.trade_name || c.legal_name || 'Empresa',
+        company_name: nomeDaLoja(c, 'Empresa'),
         is_primary: c.is_primary,
         total_sales: parseInt(b.total_sales) || 0,
         active_sales: parseInt(b.active_sales) || 0,
@@ -841,11 +913,11 @@ router.get('/sales', async (req, res) => {
         items_count: r.items_count,
         transaction_id: r.transaction_id,
         company_id: r.company_id,
-        company_name: c ? (c.trade_name || c.legal_name || 'Empresa') : 'Empresa',
+        company_name: c ? nomeDaLoja(c, 'Empresa') : 'Empresa',
       };
     });
 
-    res.json({
+    const resposta = {
       sales,
       total,
       limit: limitNum,
@@ -860,7 +932,28 @@ router.get('/sales', async (req, res) => {
       breakdown,
       company_count: companies.length,
       filtered_company_id: filterCompanyId,
-    });
+    };
+
+    // 09/12/2026: lucro por venda (so com ?lucro=1).
+    if (comLucro) {
+      const veCusto = await veCustoEmTodas(req.user, companyIds);
+      resposta.pode_ver_custo = veCusto;
+      if (veCusto) {
+        const totais = await lucroDasVendas.anexarLucro(db, {
+          sales,
+          companyIds,
+          conds: whereClause,
+          vals,
+          comItens: lucroDasVendas.ligado(req.query.itens),
+        });
+        resposta.stats.lucro = totais.total;
+        for (const b of breakdown) {
+          b.lucro = totais.porEmpresa.get(String(b.company_id)) || lucroDasVendas.lucroDoTotal(null);
+        }
+      }
+    }
+
+    res.json(resposta);
   } catch (err) {
     console.error('[meAggregates] /sales error:', err.message, err.stack);
     res.status(500).json({ error: 'Erro ao listar vendas consolidadas' });
@@ -1156,7 +1249,7 @@ router.get('/marketing/results', requirePlan('negocio', 'expansao'), async (req,
       rotulo: 'estimativa',
       breakdown: porEmpresa.map(({ company, resultado: r }) => ({
         company_id: company.id,
-        company_name: company.trade_name || company.legal_name,
+        company_name: nomeDaLoja(company, null),
         enviadas: r.enviadas, entregues: r.entregues, lidas: r.lidas,
         clientes_que_voltaram: r.clientes_que_voltaram,
         receita_total: r.receita_total,

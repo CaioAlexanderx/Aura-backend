@@ -56,6 +56,8 @@ test('os tipos com push sao exatamente os que pedem acao imediata', () => {
     'loja_ajuste_pedido', 'loja_arte_aprovada',
     'loja_comprovante_enviado', 'loja_crediario_recebido', 'loja_orcamento_aprovado',
     'loja_pagamento_a_conferir', 'loja_pedido_novo', 'loja_pedido_pago', 'loja_venda_realizada',
+    // E6 (29/11/2026): aviso pessoal a quem estava com a conversa (so push, opts.apenas)
+    'loja_wa_conversa_passou',
   ]);
 });
 

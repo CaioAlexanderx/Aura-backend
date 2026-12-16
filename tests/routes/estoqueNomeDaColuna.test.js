@@ -86,7 +86,7 @@ describe('Food: baixa por receita ao entregar usa stock_qty', () => {
     const lock = client.emitidos.find((e) => /FROM products[\s\S]*FOR UPDATE/.test(e.sql));
     const baixa = client.emitidos.find((e) => /UPDATE products/.test(e.sql));
     expect(lock.sql).toMatch(/SELECT id, stock_qty FROM products/);
-    expect(baixa.sql).toMatch(/SET stock_qty = GREATEST\(0, stock_qty - \$1\)/);
+    expect(baixa.sql).toMatch(/SET stock_qty = stock_qty - \$1/);
     // 2 (receita) x 3 (quantidade do item) = 6, no produto e na loja certos
     expect(baixa.params).toEqual([6, prodId, cid]);
     expect(sqls.some((s) => /stock_quantity/.test(s))).toBe(false);
@@ -116,7 +116,7 @@ describe('Barbearia: baixa de material ao criar agendamento usa stock_qty', () =
 
     expect(res.status).toBe(201);
     const baixa = client.emitidos.find((e) => /UPDATE products/.test(e.sql));
-    expect(baixa.sql).toBe('UPDATE products SET stock_qty=GREATEST(stock_qty-$1,0) WHERE id=$2 AND company_id=$3');
+    expect(baixa.sql).toBe('UPDATE products SET stock_qty=stock_qty-$1 WHERE id=$2 AND company_id=$3');
     expect(baixa.params).toEqual([0.5, prodId, cid]);
     expect(client.emitidos.some((e) => /stock_quantity/.test(e.sql))).toBe(false);
     expect(client.emitidos.some((e) => /ROLLBACK/.test(e.sql))).toBe(false);

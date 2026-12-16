@@ -3,9 +3,11 @@
 //
 //   - lembrete 2 dias antes e no dia; cartão não recebe; pago não recebe;
 //     duas voltas não repetem; lembrete antigo com e-mail fica fora
-//   - atraso nos dias 1, 3 (com aviso interno), 7, 11 e 14; nos outros
-//     dias nada; nada retroativo (dia 20 não manda o do dia 7); recuperação
-//     de 1 dia; empresa que deixou de estar 'overdue' não recebe
+//   - atraso (05/12/2026: telas pausam no dia 2, Caixa no 7): dia 1 (com
+//     aviso interno, sem recuperação), 2-3 telas pausadas, 4-5 Caixa pausa
+//     em n dias, 7 Caixa pausado; nos outros dias nada; nada retroativo
+//     (dia 10 não manda o do dia 7); empresa que deixou de estar 'overdue'
+//     não recebe
 //   - VALOR NO E-MAIL: sempre o da cobrança relida na Asaas (cupom aparece
 //     com o valor menor; vencida com juros mostra o mesmo valor do Pix);
 //     leitura que falha não manda valor inventado
@@ -149,44 +151,64 @@ describe('atraso (tq-78, tq-93)', () => {
   const pVencida = (extra) => pg({ status: 'OVERDUE', dueDate: '2026-10-20', ...extra });
 
   test.each([
-    ['2026-10-21', 'A mensalidade da Aura de 20/10 ainda está em aberto'],
-    ['2026-10-22', 'A mensalidade da Aura de 20/10 ainda está em aberto'], // recuperação de 1 dia
-    ['2026-10-23', 'Sobre a mensalidade da Aura: posso ajudar?'],
-    ['2026-10-27', 'Preciso falar com você sobre a mensalidade da Aura'],
-    ['2026-10-31', 'Seu Caixa da Aura pausa em 3 dias'],
-    ['2026-11-01', 'Seu Caixa da Aura pausa em 2 dias'],
-    ['2026-11-03', 'O Caixa da Aura está pausado'],
+    ['2026-10-21', 'A mensalidade da Aura de 20/10 ainda está em aberto'], // dia 1
+    ['2026-10-22', 'Sobre a mensalidade da Aura: as outras telas estão pausadas'], // dia 2
+    ['2026-10-23', 'Sobre a mensalidade da Aura: as outras telas estão pausadas'], // dia 3, recuperação
+    ['2026-10-24', 'Seu Caixa da Aura pausa em 3 dias'], // dia 4
+    ['2026-10-25', 'Seu Caixa da Aura pausa em 2 dias'], // dia 5, recuperação
+    ['2026-10-27', 'O Caixa da Aura está pausado'], // dia 7
   ])('%s: %s', async (dia, assunto) => {
     const db = banco({ empresa: { billing_status: 'overdue' }, cobrancas: [vencida()] });
     const { enviados } = await rodar(db, asaasCom({ pagamentos: { pay_1: pVencida() } }), dia);
     expect(enviados.map((e) => e.subject)).toEqual([assunto]);
   });
 
-  test.each(['2026-10-25', '2026-10-26', '2026-10-29', '2026-11-04', '2026-11-09'])('%s: nada (fora da régua / retroativo)', async (dia) => {
+  test.each(['2026-10-26', '2026-10-28', '2026-10-30', '2026-11-03', '2026-11-04'])('%s: nada (fora da régua / retroativo)', async (dia) => {
     const db = banco({ empresa: { billing_status: 'overdue' }, cobrancas: [vencida()] });
     expect((await rodar(db, asaasCom({ pagamentos: { pay_1: pVencida() } }), dia)).enviados).toHaveLength(0);
   });
 
-  test('dia 3: aviso no sino interno da Aura, uma vez, para a empresa da equipe', async () => {
+  test('dia 1: aviso no sino interno da Aura, uma vez, para a empresa da equipe', async () => {
     const db = banco({ empresa: { billing_status: 'overdue' }, cobrancas: [vencida()] });
-    const { notifications } = await rodar(db, asaasCom({ pagamentos: { pay_1: pVencida() } }), '2026-10-23');
+    const { notifications } = await rodar(db, asaasCom({ pagamentos: { pay_1: pVencida() } }), '2026-10-21');
     expect(notifications.avisos).toHaveLength(1);
     expect(notifications.avisos[0]).toMatchObject({
       cid: R.ALERTA_COMPANY_ID_PADRAO,
-      title: 'Mensalidade em atraso há 3 dias: Modas da Maria',
-      dedupeKey: 'atraso-3-dias:pay_1',
+      title: 'Mensalidade em atraso há 1 dia: Modas da Maria',
+      dedupeKey: 'atraso-1-dia:pay_1',
     });
+    expect(notifications.avisos[0].body).toContain('As outras telas pausam em');
   });
 
-  test('textos com as datas das pausas (+7 telas, +14 Caixa)', async () => {
+  test('aviso interno só no dia 1 (dias 2 a 7 não avisam o sino)', async () => {
+    for (const dia of ['2026-10-22', '2026-10-23', '2026-10-24', '2026-10-25', '2026-10-27']) {
+      const db = banco({ empresa: { billing_status: 'overdue' }, cobrancas: [vencida()] });
+      const { notifications } = await rodar(db, asaasCom({ pagamentos: { pay_1: pVencida() } }), dia);
+      expect(notifications.avisos).toHaveLength(0);
+    }
+  });
+
+  test('textos com as datas das pausas (+2 telas, +7 Caixa)', async () => {
     const db = banco({ empresa: { billing_status: 'overdue' }, cobrancas: [vencida()] });
     const a = asaasCom({ pagamentos: { pay_1: pVencida() } });
-    const t3 = (await rodar(db, a, '2026-10-23')).enviados[0].text;
-    expect(t3).toContain('a partir de 27/10 o acesso às outras telas fica pausado');
-    const t7 = (await rodar(db, a, '2026-10-27')).enviados[0].text;
-    expect(t7).toContain('vender até 03/11');
-    const t11 = (await rodar(db, a, '2026-10-31')).enviados[0].text;
-    expect(t11).toContain('se o pagamento não entrar até 03/11, ele para nesse dia');
+    const t1 = (await rodar(db, a, '2026-10-21')).enviados[0].text;
+    expect(t1).toContain('amanhã, 22/10, o acesso às outras telas fica pausado');
+    expect(t1).toContain('o Caixa segue funcionando para você vender até 27/10');
+    const t2 = (await rodar(db, a, '2026-10-22')).enviados[0].text;
+    expect(t2).toContain('o acesso às outras telas da Aura está pausado');
+    expect(t2).toContain('vender até 27/10');
+    const t4 = (await rodar(db, a, '2026-10-24')).enviados[0].text;
+    expect(t4).toContain('se o pagamento não entrar até 27/10, ele para nesse dia');
+  });
+
+  test('dia 1 e dia 2 já enviados: a recuperação do dia 3 não repete', async () => {
+    const db = banco({ empresa: { billing_status: 'overdue' }, cobrancas: [vencida()] });
+    const a = asaasCom({ pagamentos: { pay_1: pVencida() } });
+    expect((await rodar(db, a, '2026-10-21')).enviados).toHaveLength(1);
+    expect((await rodar(db, a, '2026-10-22')).enviados).toHaveLength(1);
+    expect((await rodar(db, a, '2026-10-23')).enviados).toHaveLength(0);
+    expect(db.emailLog.map((l) => l.chave_idempotencia)).toEqual(['atraso-1:pay_1', 'telas-pausadas:pay_1']);
+    expect(db.emailLog.map((l) => l.tipo)).toEqual(['cobranca_atraso_1', 'cobranca_telas_pausadas']);
   });
 
   test('empresa que não está mais overdue (pagou outra cobrança): nada', async () => {
@@ -208,12 +230,12 @@ describe('atraso (tq-78, tq-93)', () => {
     });
     const { enviados } = await rodar(db, asaasCom({ pagamentos: { pay_1: pVencida(), pay_2: pVencida({ id: 'pay_2' }) } }), '2026-10-23');
     expect(enviados).toHaveLength(1);
-    expect(db.emailLog[0].chave_idempotencia).toBe('atraso-3:pay_1');
+    expect(db.emailLog[0].chave_idempotencia).toBe('telas-pausadas:pay_1');
   });
 
   test('EMAILS_COBRANCA_ENABLED=false: nada', async () => {
     const db = banco({ empresa: { billing_status: 'overdue' }, cobrancas: [vencida()] });
-    const { enviados, notifications } = await rodar(db, asaasCom({ pagamentos: { pay_1: pVencida() } }), '2026-10-23', { env: { EMAILS_COBRANCA_ENABLED: 'false' } });
+    const { enviados, notifications } = await rodar(db, asaasCom({ pagamentos: { pay_1: pVencida() } }), '2026-10-21', { env: { EMAILS_COBRANCA_ENABLED: 'false' } });
     expect(enviados).toHaveLength(0);
     expect(notifications.avisos).toHaveLength(0);
   });
@@ -252,7 +274,7 @@ describe('valor no e-mail (regra do Caio, 24/10)', () => {
     expect(s.adiados).toBe(1);
     expect(db.emailLog[0]).toMatchObject({ chave_idempotencia: 'atraso-1:pay_1', status: 'failed' });
     expect(db.emailLog[0].erro).toMatch(/^adiado: valor da cobrança indisponível/);
-    // No dia seguinte (recuperação), com a Asaas de volta, sai com o valor dela.
+    // No dia seguinte (dia 2), com a Asaas de volta, sai a etapa do dia com o valor dela.
     const { enviados: depois } = await rodar(db, asaasCom({ pagamentos: { pay_1: pg({ status: 'OVERDUE', dueDate: '2026-10-20', value: 99.5 }) } }), '2026-10-22');
     expect(depois).toHaveLength(1);
     expect(depois[0].text).toContain('R$ 99,50');
@@ -338,7 +360,11 @@ describe('nova tentativa no cartão (tq-84)', () => {
 describe('etapas', () => {
   test('etapaDoAtraso e etapaDoLembrete', () => {
     expect([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].map((d) => (R.etapaDoAtraso(d) || {}).chave || '-'))
-      .toEqual(['-', 'atraso-1', 'atraso-1', 'atraso-3', 'atraso-3', '-', '-', 'atraso-7', 'atraso-7', '-', '-', 'caixa-pausa-3', 'caixa-pausa-3', '-', 'caixa-pausado', '-']);
+      .toEqual(['-', 'atraso-1', 'telas-pausadas', 'telas-pausadas', 'caixa-pausa-3', 'caixa-pausa-3', '-', 'caixa-pausado', '-', '-', '-', '-', '-', '-', '-', '-']);
+    // só o dia 1 avisa o sino interno da Aura
+    expect([1, 2, 3, 4, 5, 7].map((d) => !!R.etapaDoAtraso(d).alertaInterno)).toEqual([true, false, false, false, false, false]);
+    expect(R.etapaDoAtraso(2).tipo).toBe('cobranca_telas_pausadas');
+    expect(R.etapaDoAtraso(2).montar).toBe('telasPausadas');
     expect([3, 2, 1, 0, -1].map((d) => (R.etapaDoLembrete(d) || {}).chave || '-'))
       .toEqual(['-', 'lembrete-2-dias', 'lembrete-2-dias', 'vence-hoje', '-']);
   });

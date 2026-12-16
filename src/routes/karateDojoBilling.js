@@ -129,9 +129,11 @@ router.delete('/dojo/billing/students/:sid/subscribe', requireDojoAccess, requir
 router.get('/dojo/billing/subscriptions', requireDojoAccess, async (req, res) => {
   try {
     const data = await svc.listSubscriptions(req.dojoId);
-    return res.json({ data, count: data.length });
+    // #1208: isentos contados à parte (quantos; quem = data[].is_exempt).
+    const exempt_count = data.filter((d) => d.is_exempt).length;
+    return res.json({ data, count: data.length, exempt_count });
   } catch (e) {
-    if (e && e.code === '42P01') return res.json({ data: [], count: 0, schema_pending: true });
+    if (e && e.code === '42P01') return res.json({ data: [], count: 0, exempt_count: 0, schema_pending: true });
     console.error('[karateDojoBilling] list subscriptions:', e.message);
     return res.status(500).json({ error: 'Erro ao listar assinaturas' });
   }

@@ -47,7 +47,7 @@
 // Defensivo 42P01 (migration 242 pendente): GETs de lista devolvem vazio +
 // schema_pending; writes e ficha devolvem 503 SCHEMA_PENDING.
 //
-//   GET    /federation/:id/dojo/students             (?status=&q=&belt=&federated=&tag_id=&summary=1&limit=&offset=)
+//   GET    /federation/:id/dojo/students             (?status=&q=&belt=&federated=&tag_id=&sort=name|belt|age&order=asc|desc&summary=1&limit=&offset=)
 //   POST   /federation/:id/dojo/students             (422 inválido / menor sem responsável)
 //   POST   /federation/:id/dojo/students/import      ({rows:[...]}, máx 500)
 //   GET    /federation/:id/dojo/students/:sid        (ficha + responsável)
@@ -59,12 +59,15 @@
 //   GET    /federation/:id/dojo/guardians            (+ contagem de alunos vinculados)
 //   POST   /federation/:id/dojo/guardians
 //   PATCH  /federation/:id/dojo/guardians/:gid       (F8 — sincroniza alunos adotados vinculados a este responsável)
+//   GET    /federation/:id/dojo/guardians/:gid/delete-impact (#1505)
+//   DELETE /federation/:id/dojo/guardians/:gid[?confirm=true] (#1505 — 409 HAS_LINKS + impact)
 // ============================================================
 'use strict';
 
 const router = require('express').Router({ mergeParams: true });
 const { requireDojoAccess } = require('../middleware/requireDojoAccess');
 const svc = require('../services/karateDojoStudentService');
+const guardianDelete = require('../services/karateDojoGuardianDelete');
 const identityLink = require('../services/karateStudentIdentityLink');
 const { isDojoLinked } = require('../services/karateDojoLinkStatus');
 const { uploadToR2 } = require('../utils/r2Storage');
@@ -90,6 +93,8 @@ function handleWriteError(res, e, ctx) {
     // o sensei precisa ver a lista inteira para saber o que corrigir.
     if (e.blockers) body.blockers = e.blockers;
     if (e.legacy_code) body.legacy_code = e.legacy_code;
+    // #1207: 409 HAS_HISTORY leva o impacto da exclusão para a confirmação.
+    if (e.impact) body.impact = e.impact;
     return res.status(e.status).json(body);
   }
   if (e && e.code === '23505') {
@@ -159,6 +164,9 @@ router.get('/dojo/students', requireDojoAccess, async (req, res) => {
       federated,
       tag_id: tagId,
       overdue,
+      // #1482: ordenação no servidor — vale pra lista inteira, não só a página.
+      sort: req.query.sort,
+      order: req.query.order,
       limit: req.query.limit,
       offset: req.query.offset,
     });
@@ -265,12 +273,26 @@ router.patch('/dojo/students/:sid', requireDojoAccess, requireChannelA, async (r
   }
 });
 
-// ── DELETE /federation/:id/dojo/students/:sid ──
-// Por ora DELETE REAL (aluno F2 não tem dependências). Quando a F3 criar
-// cobranças, deve virar 409 HAS_HISTORY (ver comentário no service).
+// ── GET /federation/:id/dojo/students/:sid/delete-impact ──
+// #1207 — o que uma exclusão levaria junto (contagens), para a confirmação.
+router.get('/dojo/students/:sid/delete-impact', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const impact = await svc.getStudentDeleteImpact(req.dojoId, req.params.sid);
+    return res.json(impact);
+  } catch (e) {
+    return handleWriteError(res, e, 'student delete impact');
+  }
+});
+
+// ── DELETE /federation/:id/dojo/students/:sid[?confirm=true] ──
+// #1207 — sem histórico: delete real. Com histórico: 409 HAS_HISTORY + impact,
+// a menos que venha ?confirm=true (ou body { confirm: true }); aí apaga o
+// aluno e o banco cascateia cobranças, presenças, exames, certificados e
+// inscrições.
 router.delete('/dojo/students/:sid', requireDojoAccess, requireChannelA, async (req, res) => {
   try {
-    const result = await svc.deleteStudent(req.dojoId, req.params.sid);
+    const confirm = (req.query || {}).confirm ?? (req.body || {}).confirm;
+    const result = await svc.deleteStudent(req.dojoId, req.params.sid, { confirm });
     return res.json(result);
   } catch (e) {
     return handleWriteError(res, e, 'delete student');
@@ -509,6 +531,34 @@ router.patch('/dojo/guardians/:gid', requireDojoAccess, requireChannelA, async (
     return res.json(guardian);
   } catch (e) {
     return handleWriteError(res, e, 'update guardian');
+  }
+});
+
+// ── GET /federation/:id/dojo/guardians/:gid/delete-impact ──
+// #1505 — o que excluir este responsável muda: alunos que ficam sem ele,
+// quem passa a ser o financeiro, menores que ficam sem responsável e
+// plano/cobranças que ele paga. A UI mostra isso ANTES de confirmar.
+router.get('/dojo/guardians/:gid/delete-impact', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const impact = await guardianDelete.getGuardianDeleteImpact(req.dojoId, req.params.gid);
+    return res.json(impact);
+  } catch (e) {
+    return handleWriteError(res, e, 'guardian delete impact');
+  }
+});
+
+// ── DELETE /federation/:id/dojo/guardians/:gid[?confirm=true] ──
+// #1505 — padrão do #1207: sem vínculo/cobrança apaga direto; com, 409
+// HAS_LINKS + impact, a menos que venha ?confirm=true (ou body
+// { confirm: true }). Ao apagar, o financeiro de cada aluno passa para o
+// próximo responsável (ou o aluno fica sem) e o pagador do plano acompanha.
+router.delete('/dojo/guardians/:gid', requireDojoAccess, requireChannelA, async (req, res) => {
+  try {
+    const confirm = (req.query || {}).confirm ?? (req.body || {}).confirm;
+    const result = await guardianDelete.deleteGuardian(req.dojoId, req.params.gid, { confirm });
+    return res.json(result);
+  } catch (e) {
+    return handleWriteError(res, e, 'delete guardian');
   }
 });
 

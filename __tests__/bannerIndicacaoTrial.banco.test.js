@@ -88,8 +88,13 @@ const volta = async (instante) => {
   const log = jest.spyOn(console, 'log').mockImplementation(() => {});
   try {
     const r = await svc.tickBannerIndicacaoTrial({ db: client, notifications, now: instante.getTime(), env: {} });
-    // A mesma volta repetida uma hora depois (reinício): não duplica.
-    await svc.tickBannerIndicacaoTrial({ db: client, notifications, now: instante.getTime() + 3600000, env: {} });
+    // A mesma volta repetida até uma hora depois (reinício), no MESMO dia de
+    // Brasília: não duplica. Sem o teto, o CI que roda entre 23h e 00h BRT
+    // jogava a repetição no dia seguinte, e ela abria um ciclo de verdade
+    // (06/12/2026: a main ficou vermelha e o deploy do #1204 foi pulado).
+    const fimDoDiaBrt = Date.parse(`${svc.diaBrt(instante)}T03:00:00Z`) + 24 * 3600000 - 1;
+    const repeticao = Math.min(instante.getTime() + 3600000, fimDoDiaBrt);
+    await svc.tickBannerIndicacaoTrial({ db: client, notifications, now: repeticao, env: {} });
     return r;
   } finally {
     log.mockRestore();

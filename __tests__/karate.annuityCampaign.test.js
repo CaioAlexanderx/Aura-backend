@@ -1027,9 +1027,9 @@ describe('buildCampaignSpecs (helper puro exposto via router.__testables)', () =
 
   it('quando há parcelas restantes, usa o comportamento normal (igual ao /charge individual) — sem ajuste', () => {
     const { specs, due_date_ajustada } = buildCampaignSpecs({
-      plan: 'trimestral', amount: 150, dueMonths: [2, 5, 8, 11], seasonYear: 2026,
+      plan: 'trimestral', amount: 150, dueMonths: [2, 5, 8, 11], seasonYear: new Date().getUTCFullYear() + 1,
     });
-    // "hoje" nos testes é a data real de execução — as parcelas futuras
+    // "hoje" nos testes é a data real de execução (em dezembro o ano corrente já não tem parcela) — as parcelas futuras
     // relativas a hoje devem aparecer normalmente.
     expect(due_date_ajustada).toBe(false);
     expect(Array.isArray(specs)).toBe(true);
