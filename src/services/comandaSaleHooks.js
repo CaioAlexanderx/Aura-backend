@@ -36,8 +36,16 @@
 //   - sem a 392 (coluna sale_id nos itens): sem comanda_item_ids (ou com
 //     todos os itens inteiros) fecha a comanda inteira como antes; cobranca
 //     parcial responde 409 COMANDA_PARCIAL_UNAVAILABLE.
-//   As duas sondagens tem cache module-level ("existe" fica; "nao existe" e
+//   - sem a 511 (cancelled_at nos itens): nenhum item esta cancelado; os
+//     SQL sao os de antes, sem o filtro.
+//   As sondagens tem cache module-level ("existe" fica; "nao existe" e
 //   reperguntado depois de 60 s).
+//
+// ITEM CANCELADO (511, Adegas e Bares fase 0, 16/12/2026): o item cancelado
+// na comanda continua na tabela (cancelled_at preenchido) e NUNCA entra na
+// venda: nao conta como pendente, nao recebe sale_id no "cobrar tudo", nao
+// segura a comanda aberta e, pedido pelo id, responde 409
+// COMANDA_ITEM_CANCELLED (a venda inteira volta).
 // ============================================================
 'use strict';
 
@@ -94,9 +102,41 @@ async function temItemVenda(q) {
   return _temItemVenda;
 }
 
+// pdv_comanda_items.cancelled_at (511) existe? A 511 traz junto o motivo, o
+// autor e a tabela pdv_comanda_envios (reenvio sem duplicar): um "sim" aqui
+// vale para tudo isso.
+let _temCancelamento = null;
+let _cancelamentoCheckedAt = 0;
+
+async function temCancelamento(q) {
+  if (_temCancelamento === true) return true;
+  const now = Date.now();
+  if (_temCancelamento === false && (now - _cancelamentoCheckedAt) < 60000) return false;
+  try {
+    const r = await q.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'pdv_comanda_items'
+            AND column_name = 'cancelled_at'
+       ) AS cancelamento`
+    );
+    _temCancelamento = !!(r && r.rows && r.rows[0] && r.rows[0].cancelamento === true);
+  } catch (e) {
+    _temCancelamento = false;
+  }
+  _cancelamentoCheckedAt = now;
+  return _temCancelamento;
+}
+
+/** Filtro SQL do item valendo (nao cancelado). '' sem a 511: SQL de antes. */
+function soValendo(comCancelamento, alias) {
+  return comCancelamento ? ` AND ${alias ? alias + '.' : ''}cancelled_at IS NULL` : '';
+}
+
 function _resetCache() {
   _tabelaExiste = null; _tabelaCheckedAt = 0;
   _temItemVenda = null; _itemVendaCheckedAt = 0;
+  _temCancelamento = null; _cancelamentoCheckedAt = 0;
 }
 
 /**
@@ -170,6 +210,7 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
     throw erro(409, 'COMANDA_UNAVAILABLE', 'As comandas ainda não estão disponíveis. Tente de novo em instantes.');
   }
   const comItemVenda = await temItemVenda(client);
+  const valendo = soValendo(await temCancelamento(client));
 
   const { rows } = await client.query(
     `SELECT id, number, status FROM pdv_comandas
@@ -191,7 +232,7 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
   if (!comItemVenda) {
     if (pedidos) {
       const { rows: todos } = await client.query(
-        'SELECT id, quantity FROM pdv_comanda_items WHERE comanda_id = $1',
+        'SELECT id, quantity FROM pdv_comanda_items WHERE comanda_id = $1' + valendo,
         [comanda.id]
       );
       const qtdPorId = new Map(todos.map((r) => [String(r.id).toLowerCase(), round3(Number(r.quantity))]));
@@ -212,16 +253,17 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
   // trava cobre quem mexe no item sem passar pela comanda (tirar item).
   const { rows: pendentes } = await client.query(
     `SELECT id, quantity FROM pdv_comanda_items
-      WHERE comanda_id = $1 AND sale_id IS NULL
+      WHERE comanda_id = $1 AND sale_id IS NULL${valendo}
       ORDER BY seq ASC
       FOR UPDATE`,
     [comanda.id]
   );
 
   if (!pedidos) {
-    // Tudo o que esta pendente vai nesta venda (comportamento de antes).
+    // Tudo o que esta pendente vai nesta venda (comportamento de antes). O
+    // cancelado (511) fica de fora.
     await client.query(
-      'UPDATE pdv_comanda_items SET sale_id = $1 WHERE comanda_id = $2 AND sale_id IS NULL',
+      'UPDATE pdv_comanda_items SET sale_id = $1 WHERE comanda_id = $2 AND sale_id IS NULL' + valendo,
       [sale.id, comanda.id]
     );
     await fecharComanda(client, { comandaId: comanda.id, saleId: sale.id, pct });
@@ -239,6 +281,16 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
     );
     if (cobrados.length) {
       throw erro(409, 'COMANDA_ITEM_ALREADY_CHARGED', `Um dos itens da comanda ${comanda.number} já foi cobrado. Abra a comanda de novo para ver o que falta.`);
+    }
+    if (valendo) {
+      const { rows: cancelados } = await client.query(
+        `SELECT id FROM pdv_comanda_items
+          WHERE comanda_id = $1 AND id = ANY($2::uuid[]) AND cancelled_at IS NOT NULL`,
+        [comanda.id, faltando.map((p) => p.id)]
+      );
+      if (cancelados.length) {
+        throw erro(409, 'COMANDA_ITEM_CANCELLED', `Um dos itens foi cancelado na comanda ${comanda.number}. Abra a comanda de novo para ver o que falta.`);
+      }
     }
     throw erro(409, 'COMANDA_ITEM_NOT_FOUND', `Um dos itens não está mais na comanda ${comanda.number}. Abra a comanda de novo para ver o que falta.`);
   }
@@ -337,4 +389,6 @@ async function afterSaleCancel(client, { companyId, saleId }) {
   return { comandas_reopened: reopened };
 }
 
-module.exports = { afterSaleInsert, afterSaleCancel, tabelaExiste, temItemVenda, itensCobrados, _resetCache };
+module.exports = {
+  afterSaleInsert, afterSaleCancel, tabelaExiste, temItemVenda, temCancelamento, soValendo, itensCobrados, _resetCache,
+};
