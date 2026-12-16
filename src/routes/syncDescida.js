@@ -19,6 +19,7 @@ const AppError = require('../errors/AppError');
 const db = require('../config/database');
 const descida = require('../services/sync/descida');
 const aparelhos = require('../services/sync/aparelhos');
+const saude = require('../services/sync/saudeAparelhos');
 const { freioDaSync } = require('../middleware/freioDaSync');
 
 const RENOVAR_DEPOIS_MS = 60 * 60 * 1000;
@@ -51,6 +52,20 @@ async function aparelhoDaEmpresa(req) {
   return rows[0];
 }
 
+// ap-15 (migration 508): hora da última descida, a fila que o aparelho contou
+// (`?fila=N&fila_desde=<ISO>`, opcionais) e a versão. Regrava no máximo 1x por minuto se nada
+// mudou; nunca lança.
+function registrarDescida(req, aparelho) {
+  return saude.registrarContato({
+    companyId: req.params.id,
+    deviceId: aparelho.id,
+    tipo: 'pull',
+    fila: req.query.fila,
+    filaDesde: req.query.fila_desde,
+    appVersion: versaoDoApp(req),
+  });
+}
+
 router.get('/snapshot', freioDaSync(), asyncHandler(async (req, res) => {
   const aparelho = await aparelhoDaEmpresa(req);
   const r = await descida.snapshot(db, {
@@ -60,6 +75,7 @@ router.get('/snapshot', freioDaSync(), asyncHandler(async (req, res) => {
     pagina: req.query.pagina,
     limite: req.query.limite,
   });
+  await registrarDescida(req, aparelho);
   res.json(r);
 }));
 
@@ -85,6 +101,7 @@ router.get('/pull', freioDaSync(), asyncHandler(async (req, res) => {
       console.warn('[sync/pull] licença não renovada:', e.message);
     }
   }
+  await registrarDescida(req, aparelho);
   res.json({ ...r, licenca });
 }));
 

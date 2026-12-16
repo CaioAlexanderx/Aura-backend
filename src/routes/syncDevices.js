@@ -2,7 +2,8 @@
 // AURA. — Aparelhos do modo offline (ap-07)
 //
 // POST   /companies/:id/sync/devices                  — cadastra e devolve a licença
-// GET    /companies/:id/sync/devices                  — lista (tela Aparelhos)
+// GET    /companies/:id/sync/devices                  — lista (tela Aparelhos);
+//                                                       dono/admin: + saúde (ap-15)
 // POST   /companies/:id/sync/devices/:deviceId/renovar — renova a licença (7 dias)
 // DELETE /companies/:id/sync/devices/:deviceId        — bloqueia (dono ou admin)
 //
@@ -39,8 +40,11 @@ router.post('/', exigirSyncLigada(), asyncHandler(async (req, res) => {
   res.status(201).json(r);
 }));
 
+// ap-15: dono ou admin recebem também a `saude` de cada aparelho (fila,
+// última sincronização, pendências e rejeições). Os outros, a lista de antes.
 router.get('/', asyncHandler(async (req, res) => {
-  res.json({ aparelhos: await aparelhos.listar(req.params.id) });
+  const comSaude = ['owner', 'admin'].includes(req.companyRole);
+  res.json({ aparelhos: await aparelhos.listar(req.params.id, { comSaude }) });
 }));
 
 router.post('/:deviceId/renovar', exigirSyncLigada(), asyncHandler(async (req, res) => {
