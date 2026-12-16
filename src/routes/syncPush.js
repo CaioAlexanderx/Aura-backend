@@ -17,6 +17,7 @@ const router = require('express').Router({ mergeParams: true });
 const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const push = require('../services/sync/push');
+const saude = require('../services/sync/saudeAparelhos');
 
 const { freioDaSync } = require('../middleware/freioDaSync');
 
@@ -32,15 +33,47 @@ function versaoDoApp(req) {
   return i >= 0 ? v.slice(i + 1).slice(0, 40) || null : null;
 }
 
+// ── SAÚDE (ap-15, migration 508) ──────────────────────────────
+// Depois do lote, guarda o contato do aparelho: hora do push, resumo por
+// status, a fila que ele contou (campos opcionais `fila` e `fila_desde`; aparelho
+// antigo não manda e nada muda) e a versão. Lote recusado inteiro (SEQ_GAP,
+// LOTE_INVALIDO...) guarda o code do erro. Fica aqui, fora do services/sync,
+// e nunca muda a resposta: registrarContato não lança.
+const DEVICE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
+function deviceDoLote(req) {
+  const id = req.body && typeof req.body.device_id === 'string' ? req.body.device_id : '';
+  return DEVICE_ID.test(id) ? id : null;
+}
+
 router.post('/', freioDaSync(), asyncHandler(async (req, res) => {
-  const r = await push.processarLote({
+  const contato = {
     companyId: req.params.id,
-    user: req.user,
-    body: req.body,
-    cabecalhoDevice: req.get('X-Aura-Device') || null,
+    deviceId: deviceDoLote(req),
+    fila: req.body ? req.body.fila : null,
+    filaDesde: req.body ? req.body.fila_desde : null,
     appVersion: versaoDoApp(req),
-    bytes: req.rawBody ? req.rawBody.length : null,
-  });
+  };
+  let r;
+  try {
+    r = await push.processarLote({
+      companyId: req.params.id,
+      user: req.user,
+      body: req.body,
+      cabecalhoDevice: req.get('X-Aura-Device') || null,
+      appVersion: versaoDoApp(req),
+      bytes: req.rawBody ? req.rawBody.length : null,
+    });
+  } catch (e) {
+    const code = e instanceof AppError && e.details && e.details.code;
+    // Só recusa do lote (4xx). Aparelho bloqueado ou de outra empresa, e
+    // servidor sem a migration 500 (503), não têm o que registrar.
+    const lote = e instanceof AppError && e.statusCode >= 400 && e.statusCode < 500;
+    if (lote && code && contato.deviceId && !['DEVICE_REVOKED', 'DEVICE_NOT_FOUND'].includes(code)) {
+      await saude.registrarContato({ ...contato, tipo: 'erro', erroCode: code });
+    }
+    throw e;
+  }
+  await saude.registrarContato({ ...contato, tipo: 'push', resultados: r.resultados });
   res.json(r);
 }));
 
