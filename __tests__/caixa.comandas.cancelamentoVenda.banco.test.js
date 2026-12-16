@@ -108,9 +108,10 @@ describe('comanda com item cancelado vira venda (POST /pdv/sale)', () => {
     expect(Number(sale.total_amount)).toBe(55);
     expect(sale.comanda_id).toBe(comanda.id);
     const { rows: itens } = await pool.query(
-      `SELECT product_name_snapshot AS nome FROM sale_items WHERE sale_id = $1 ORDER BY 1`, [saleId]
+      `SELECT product_name_snapshot AS nome FROM sale_items WHERE sale_id = $1`, [saleId]
     );
-    expect(itens.map((i) => i.nome)).toEqual(['Copão Gin + Energético', 'Água'].sort());
+    // Ordem dos dois lados no JS: a collation do banco do CI põe "Água" antes.
+    expect(itens.map((i) => i.nome).sort()).toEqual(['Copão Gin + Energético', 'Água'].sort());
 
     const { rows: linhas } = await pool.query(
       `SELECT name, sale_id, cancelled_at FROM pdv_comanda_items WHERE comanda_id = $1 ORDER BY seq`, [comanda.id]
