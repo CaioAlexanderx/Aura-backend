@@ -41,6 +41,9 @@ CREATE TABLE IF NOT EXISTS sync_clientes_locais (
 CREATE INDEX IF NOT EXISTS idx_sync_clientes_locais_cliente
   ON sync_clientes_locais (customer_id);
 
+-- Só o backend lê e grava (o papel do backend ignora RLS); fora da API pública.
+ALTER TABLE sync_clientes_locais ENABLE ROW LEVEL SECURITY;
+
 COMMENT ON TABLE sync_clientes_locais IS
   'ap-13a: cliente criada offline (customer_local_id do aparelho) -> customers.id. Preenchida pelo cliente.criar do /sync/push.';
 COMMENT ON COLUMN sync_clientes_locais.juntado IS
