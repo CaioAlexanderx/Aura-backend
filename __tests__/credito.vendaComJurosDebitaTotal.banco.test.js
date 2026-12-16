@@ -152,12 +152,13 @@ describe('tq-22: venda no crediario com juros debita o total', () => {
     expect(rows.map((x) => x.status)).toEqual(['paid']);
   });
 
-  test('5. 1x sem data com juros na config: sem parcela e sem juros (como hoje)', async () => {
+  // 06/12/2026 (decisao do Caio): 1x sem data nasce com 1 parcela para 30 dias.
+  test('5. 1x sem data com juros na config: 1 parcela pelo valor, sem juros', async () => {
     await taxaDaLoja(0.10);
     const c = await cliente('1x sem data');
     const { saleId } = await vender(c, 80);
     expect(await debito(saleId)).toBe(80);
-    expect(await somaParcelas(saleId)).toBe(0);
+    expect(await somaParcelas(saleId)).toBe(80);
     expect(await saldo(c)).toBe(80);
   });
 });

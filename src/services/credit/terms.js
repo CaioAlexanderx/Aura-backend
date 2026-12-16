@@ -66,6 +66,10 @@ function todayBrt(now = Date.now()) {
   return new Date(now - 3 * 3600000).toISOString().slice(0, 10);
 }
 
+// 06/12/2026 (decisao do Caio): toda venda no crediario tem vencimento. Sem
+// data escolhida, a venda em 1x vence em 30 dias.
+const PRAZO_PADRAO_DIAS = 30;
+
 function isoAddDays(iso, n) {
   const [y, m, d] = iso.split('-').map(Number);
   return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
@@ -164,4 +168,7 @@ module.exports = {
   FIRST_DUE_MAX_DAYS,
   validateFirstDueDate,
   defaultFirstDueDate,
+  todayBrt,
+  isoAddDays,
+  PRAZO_PADRAO_DIAS,
 };

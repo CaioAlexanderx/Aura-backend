@@ -55,6 +55,7 @@ const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/c
 // 10/10/2026: um carne por compra -- detalhe por carne na ficha e nome automatico.
 const carneSummary = require('../services/credit/carneSummary');
 const carneAuto    = require('../services/credit/carneAuto');
+const equilibrio   = require('../services/credit/equilibrio');
 
 async function assertCrediarioEnabled(companyId) {
   const { rows } = await db.query(
@@ -565,8 +566,20 @@ router.get('/customer/:cid', async (req, res) => {
       return acc + Math.max(0, (parseFloat(i.amount_due) || 0) - (parseFloat(i.covered_amount) || 0));
     }, 0) * 100) / 100;
 
+    // 06/12/2026: a conferencia entre o saldo e as parcelas (classe, diferenca
+    // e o que a lojista pode fazer). Falha aqui nunca derruba a ficha.
+    let conferencia = null;
+    try {
+      conferencia = await equilibrio.conferir(db, req.params.id, req.params.cid);
+      // So dono e gerente acertam a conta (decisao do Caio, 06/12).
+      conferencia.pode_acertar = await equilibrio.podeAcertar(req, db);
+    } catch (confErr) {
+      console.error('[credit] conferencia error:', confErr.message);
+    }
+
     res.json({
       customer:          cust[0],
+      conferencia,
       group_open:        groupOpen,
       balance:           ledgerBalance,
       total_debited:     parseFloat(b.total_debited) || 0,
@@ -1832,6 +1845,11 @@ router.post('/manual-entry', async (req, res) => {
       return res.status(404).json(CUSTOMER_NOT_FOUND_BODY);
     }
     const custRows = [entryCust];
+    // Regra unica (services/credit/equilibrio.js): a foto de antes.
+    await equilibrio.travar(client, companyId, custId);
+    // Trava (06/12): ficha divergente nao recebe lancamento novo ate o acerto.
+    await equilibrio.exigirConferida(client, companyId, custId, 'lançar uma compra nova');
+    const antesDoLancamento = await equilibrio.medir(client, companyId, custId);
 
     // 2. F3: resolve account_id
     let resolvedAccountId = account_id || null;
@@ -1971,6 +1989,24 @@ router.post('/manual-entry', async (req, res) => {
       createdInstallments.push(row);
     }
 
+    // 06/12/2026 -- regra unica. O lancamento nasce com parcelas do mesmo
+    // valor do debito. Se a cliente tinha CREDITO na loja, o razao ja desconta
+    // esse credito da divida nova; as parcelas passam a mostrar o mesmo (as
+    // mais antigas primeiro), em vez de cobrar o lancamento inteiro.
+    let creditoAbatido = 0;
+    const eq = await equilibrio.manter(client, {
+      companyId, customerId: custId, caminho: 'lancamento_manual', antes: antesDoLancamento,
+      seSobrar: 'cobrir', faltaPermitida: 0,
+    });
+    if (eq && eq.ajuste && eq.ajuste.tipo === 'cobrir') {
+      creditoAbatido = eq.ajuste.valor;
+      const porId = new Map(eq.ajuste.parcelas.map((p) => [p.id, p]));
+      for (const r of createdInstallments) {
+        const p = porId.get(r.id);
+        if (p) { r.covered_amount = (parseFloat(r.covered_amount) || 0) + p.covered; r.status = p.status; }
+      }
+    }
+
     await creditLedger._updateCreditUsed(client, companyId, custId);
     await client.query('COMMIT');
 
@@ -1983,6 +2019,7 @@ router.post('/manual-entry', async (req, res) => {
       customer:     custRows[0],
       transaction:  { ...transaction, amount: parseFloat(transaction.amount) },
       account_id:   resolvedAccountId || null,
+      ...(creditoAbatido > 0 ? { credito_abatido: creditoAbatido } : {}),
       installments: createdInstallments.map(r => ({
         ...r,
         amount_due:     parseFloat(r.amount_due),
@@ -1992,6 +2029,7 @@ router.post('/manual-entry', async (req, res) => {
     });
   } catch (err) {
     await client.query('ROLLBACK');
+    if (equilibrio.responderTrava(res, err)) return;
     console.error('[credit] manual-entry error:', err.message);
     res.status(500).json({ error: 'Erro ao criar lancamento manual' });
   } finally {

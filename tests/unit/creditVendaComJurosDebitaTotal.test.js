@@ -46,17 +46,23 @@ beforeAll(() => {
   db.query.mockResolvedValue({ rows: [{ n: 0 }] });
 });
 
+// 06/12/2026 (decisao do Caio): toda venda no crediario nasce com parcela e a
+// ficha e conferida antes (trava CREDIARIO_CONFERIR_ANTES): uma leitura a mais
+// por venda, e a venda em 1x sem data ganha 1 parcela para 30 dias.
 describe('sem juros: as mesmas queries de antes', () => {
-  test('1x sem data: perfil, config, debito, A Receber, credit_used -- nada mais', async () => {
+  test('1x sem data: perfil, conferencia, config, debito, A Receber, parcela, credit_used -- nada mais', async () => {
     const { client, calls } = recorder();
     const r = await ledger.createCreditSale(client, { companyId: COMPANY, customerId: CUST, saleId: SALE, amount: 100 });
     expect(kinds(calls)).toEqual([
       expect.stringMatching(/^INSERT INTO customer_credit_profiles/),
+      expect.stringMatching(/^SELECT COALESCE\(\(SELECT balance/),
       expect.stringMatching(/^INSERT INTO credit_plan_configs/),
       expect.stringMatching(/^INSERT INTO customer_credit_transactions/),
       expect.stringMatching(/^INSERT INTO transactions/),
+      expect.stringMatching(/^INSERT INTO credit_installments/),
       expect.stringMatching(/^UPDATE customer_credit_profiles/),
     ]);
+    expect(parcelas(calls)).toEqual([100]);
     expect(debitInsert(calls).params[3]).toBe(100);
     expect(r.debited.amount).toBe('100');
   });
@@ -66,7 +72,7 @@ describe('sem juros: as mesmas queries de antes', () => {
     await ledger.createCreditSale(client, {
       companyId: COMPANY, customerId: CUST, saleId: SALE, amount: 300, installments: 3, firstDueDate: '2026-12-01',
     });
-    expect(calls).toHaveLength(9); // perfil, config, debito, A Receber, 3 parcelas, sales, credit_used
+    expect(calls).toHaveLength(10); // perfil, conferencia, config, debito, A Receber, 3 parcelas, sales, credit_used
     expect(debitInsert(calls).params[3]).toBe(300);
     expect(parcelas(calls)).toEqual([100, 100, 100]);
     expect(debitUpdates(calls)).toHaveLength(0);
@@ -83,11 +89,11 @@ describe('sem juros: as mesmas queries de antes', () => {
     expect(debitUpdates(calls)).toHaveLength(0);
   });
 
-  test('1x sem data com juros na config: sem parcela, sem juros, debito pelo valor (como hoje)', async () => {
+  test('1x sem data com juros na config: 1 parcela pelo valor, sem juros, debito pelo valor', async () => {
     const { client, calls } = recorder({ configRate: '0.10' });
     await ledger.createCreditSale(client, { companyId: COMPANY, customerId: CUST, saleId: SALE, amount: 80 });
     expect(debitInsert(calls).params[3]).toBe(80);
-    expect(parcelas(calls)).toEqual([]);
+    expect(parcelas(calls)).toEqual([80]);
     expect(debitUpdates(calls)).toHaveLength(0);
   });
 });

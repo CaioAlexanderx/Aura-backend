@@ -1036,6 +1036,13 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
         for (let k = 0; k < poRows.rows.length; k++) {
           const cid = poRows.rows[k].credit_transaction_id;
           if (cid) {
+            // Regra unica (equilibrio.js): o credito sai do razao; o que ele
+            // tinha abatido de parcela volta -- e, se a parcela foi trocada
+            // numa renegociacao, o valor ganha uma parcela nova.
+            await require('../services/credit/equilibrio').retirarCredito(client, {
+              companyId: companyId, transactionId: cid, caminho: 'cancelar_troca',
+              nota: 'Troca cancelada: o valor voltou a ser devido',
+            });
             await client.query('DELETE FROM customer_credit_transactions WHERE id = $1', [cid]);
           }
         }
@@ -1104,6 +1111,8 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     await client.query('ROLLBACK');
     // Recusas com code (o handler global so repassa a mensagem).
     if (err.isRefundError) return res.status(err.status).json(err.body);
+    // Trava do crediario (CREDIARIO_DIVERGENCIA): 409 com code e mensagem.
+    if (equilibrio.responderTrava(res, err)) return;
     throw err;
   } finally {
     client.release();

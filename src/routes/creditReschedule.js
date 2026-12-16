@@ -22,7 +22,13 @@ const db     = require('../config/database');
 const { randomUUID } = require('crypto');
 // 16/09/2026: cliente de outra loja do mesmo dono tambem vale (utils/customerScope.js).
 const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/customerScope');
-const { computeReschedulePlan, applyReschedule, loadOpenInstallments, sumRemaining, getUnscheduledBalance } = require('../services/credit/reschedule');
+const { computeReschedulePlan, applyReschedule, loadOpenInstallments, sumRemaining, getUnscheduledBalance, baseDoSaldo } = require('../services/credit/reschedule');
+const equilibrio = require('../services/credit/equilibrio');
+
+/** ?ajustar_ao_saldo=1 / { ajustar_ao_saldo: true } -- ver applyReschedule. */
+function querAjustarAoSaldo(v) {
+  return v === true || v === 1 || v === '1' || v === 'true';
+}
 const { validateFirstDueDate, defaultFirstDueDate } = require('../services/credit/terms');
 
 // ─── 1a parcela no passado (24/11/2026) ─────────────────────────────────
@@ -93,7 +99,20 @@ const FINGERPRINT_WINDOW_SECONDS = 60;
  * total, no mesmo numero de parcelas e mesma data duas vezes seguidas nao
  * significa nada alem de "a primeira resposta se perdeu".
  */
-function rescheduleFingerprint({ accountId, total, installments, firstDueDate, periodUnit, periodCount }) {
+function rescheduleFingerprint({ accountId, total, installments, firstDueDate, periodUnit, periodCount, ajustarAoSaldo }) {
+  // O sexto elemento so existe no pedido novo: a impressao do pedido de
+  // sempre continua identica (recibos antigos seguem casando).
+  if (ajustarAoSaldo) {
+    return JSON.stringify([
+      accountId || 'general',
+      total == null ? 'same' : Number(total).toFixed(2),
+      installments,
+      firstDueDate || 'auto',
+      periodUnit || 'month',
+      periodCount || 1,
+      'saldo',
+    ]);
+  }
   return JSON.stringify([
     accountId || 'general',
     total == null ? 'same' : Number(total).toFixed(2),
@@ -215,7 +234,13 @@ router.get('/customers/:cid/accounts/:accountId/reschedule/preview', async (req,
     const openRows = await loadOpenInstallments(db, companyId, customerId, accountId, false);
     // Parcelar saldo (10/07): sem parcela aberta, base = saldo sem cronograma.
     let baseRemaining = sumRemaining(openRows);
-    if (openRows.length === 0) {
+    // 06/12/2026: a previa sempre diz se ha divida sem parcela ou parcela a
+    // mais, para a tela poder oferecer "refazer pelo saldo".
+    const medida = await equilibrio.medir(db, companyId, customerId);
+    const ajustar = querAjustarAoSaldo(req.query.ajustar_ao_saldo);
+    if (ajustar) {
+      baseRemaining = baseDoSaldo(baseRemaining, medida);
+    } else if (openRows.length === 0) {
       baseRemaining = await getUnscheduledBalance(db, companyId, customerId);
     }
     const plan = computeReschedulePlan({
@@ -225,8 +250,17 @@ router.get('/customers/:cid/accounts/:accountId/reschedule/preview', async (req,
       firstDueDate: resolveFirstDueDate(firstDueDate),
       periodUnit:  periodUnit  || period.periodUnit,
       periodCount: periodCount || period.periodCount,
+      semParcelaZerada: ajustar,
     });
-    return res.status(200).json({ ...plan, open_installments_count: openRows.length });
+    return res.status(200).json({
+      ...plan,
+      open_installments_count: openRows.length,
+      saldo:              medida.saldo,
+      saldo_sem_parcela:  medida.semParcela,
+      parcelas_a_mais:    medida.sobra,
+      base_pelo_saldo:    baseDoSaldo(sumRemaining(openRows), medida),
+      ajustado_ao_saldo:  ajustar,
+    });
   } catch (err) {
     console.error('[creditReschedule] preview error:', err.code, err.message);
     return res.status(500).json({ error: 'Erro ao calcular preview da renegociacao' });
@@ -247,6 +281,14 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
   const firstDueDate = req.body?.first_due_date || null;
   const periodUnit   = req.body?.period_unit  || null;
   const periodCount  = req.body?.period_count ? parseInt(req.body.period_count, 10) : null;
+  const ajustarAoSaldo = querAjustarAoSaldo(req.body?.ajustar_ao_saldo);
+  // Refazer as parcelas pelo saldo e acertar a conta: so dono e gerente.
+  if (ajustarAoSaldo && !(await equilibrio.podeAcertar(req, db))) {
+    return res.status(403).json({
+      error: 'Só o dono ou o gerente da loja pode acertar a conta de um cliente. Chame um deles para concluir.',
+      code: 'SO_DONO_OU_GERENTE',
+    });
+  }
   const idempotencyKey = req.headers['idempotency-key']
     ? String(req.headers['idempotency-key']).trim()
     : null;
@@ -290,7 +332,7 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
   // mesmo numero de parcelas e mesma data, duas vezes em menos de um minuto,
   // nunca e uma segunda intencao: e a primeira resposta que se perdeu.
   const fingerprint = rescheduleFingerprint({
-    accountId, total, installments, firstDueDate, periodUnit, periodCount,
+    accountId, total, installments, firstDueDate, periodUnit, periodCount, ajustarAoSaldo,
   });
   try {
     let by = 'key';
@@ -324,6 +366,13 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
     // logo abaixo. Advisory lock de transacao: solta sozinho no COMMIT/ROLLBACK.
     await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [companyId + ':' + customerId]);
 
+    // Trava (06/12): ficha divergente so pode ser renegociada PELO SALDO
+    // (`ajustar_ao_saldo`), que e o proprio acerto. A renegociacao comum
+    // carregaria a diferenca adiante.
+    if (!ajustarAoSaldo) {
+      await equilibrio.exigirConferida(client, companyId, customerId, 'renegociar');
+    }
+
     // Re-checagem DENTRO da transacao (o vencedor da corrida ja commitou).
     // Mesmas duas checagens da entrada -- a impressao digital vale com header.
     const priorInTx = (await loadRescheduleReceipt(companyId, idempotencyKey, client))
@@ -347,6 +396,7 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
       periodUnit:  periodUnit  || period.periodUnit,
       periodCount: periodCount || period.periodCount,
       createdBy:   req.user?.id || null,
+      ajustarAoSaldo,
     });
     // Recibo dentro da MESMA transacao: ou o carne novo e o recibo existem
     // juntos, ou nenhum dos dois. SAVEPOINT para que uma tabela ausente
@@ -401,6 +451,7 @@ router.post('/customers/:cid/accounts/:accountId/reschedule', async (req, res) =
     return res.status(200).json(result);
   } catch (err) {
     try { await client.query('ROLLBACK'); } catch (_) {}
+    if (equilibrio.responderTrava(res, err)) return;
     if (err.status && err.code) {
       return res.status(err.status).json({ error: err.message, code: err.code });
     }

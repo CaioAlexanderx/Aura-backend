@@ -31,6 +31,7 @@
 const { round2 } = require('./terms');
 const { computeUnifyPlan } = require('./unify');
 const creditLedger = require('../creditLedger');
+const equilibrio = require('./equilibrio');
 
 // -------------------------------------------------------------
 // Motor PURO. Recebe o saldo aberto do escopo (open_remaining) e o total
@@ -45,6 +46,10 @@ function computeReschedulePlan({
   firstDueDate = null,
   periodUnit = 'month',
   periodCount = 1,
+  // So o "refazer pelo saldo" pode terminar sem parcela nenhuma (as parcelas
+  // passavam do saldo e o alvo deu zero). No pedido de sempre, total 0
+  // continua devolvendo as N parcelas de R$ 0,00 de antes.
+  semParcelaZerada = false,
 } = {}) {
   const openRem = round2(Math.max(0, Number(openRemaining) || 0));
   const target  = total == null ? openRem : round2(Math.max(0, Number(total) || 0));
@@ -59,12 +64,15 @@ function computeReschedulePlan({
     periodCount,
   });
 
+  // Total zero (as parcelas do carne passavam do saldo e o acerto zerou o
+  // carne): nao ha o que agendar -- nada de N parcelas de R$ 0,00.
+  const semNada = semParcelaZerada && target <= 0.005;
   return {
     open_remaining:     openRem,
     target_total:       target,
     delta:              round2(target - openRem),
-    installments_count: dist.installments_count,
-    schedule:           dist.schedule,
+    installments_count: semNada ? 0 : dist.installments_count,
+    schedule:           semNada ? [] : dist.schedule,
   };
 }
 
@@ -205,20 +213,36 @@ async function applyReschedule(client, {
   periodUnit = null,
   periodCount = null,
   createdBy = null,
+  // 06/12/2026 (regra unica): "refazer as parcelas pelo saldo". A base deixa
+  // de ser so o que as parcelas do carne somam e passa a ser o que a cliente
+  // DEVE por este carne: as parcelas dele + a divida que ficou sem parcela -
+  // o que as parcelas cobram a mais. Manter o total nao mexe no razao; o
+  // desconto e o acrescimo continuam indo para o razao como sempre.
+  ajustarAoSaldo = false,
 }) {
   // 1. Lock das parcelas abertas do escopo.
   const openRows = await loadOpenInstallments(client, companyId, customerId, accountId, true);
   const openRemaining = sumRemaining(openRows);
   const replacedIds = (openRows || []).map((i) => i.id).filter(Boolean);
   // Antes de cancelar qualquer parcela: quanto do cronograma o razao NAO cobre.
-  const excess = await installmentExcess(client, companyId, customerId);
+  // Com ajustarAoSaldo a base ja sai do saldo: nao ha excesso a descontar.
+  const excess = ajustarAoSaldo ? 0 : await installmentExcess(client, companyId, customerId);
+  const medida = ajustarAoSaldo ? await equilibrio.medir(client, companyId, customerId) : null;
 
   // 2. Base da renegociacao. Sem parcela aberta, a base vira o saldo do ledger
   //    SEM cronograma ("Parcelar saldo", 10/07): delta = total - saldo_sem_agenda,
   //    logo manter o total nao mexe no ledger (sem double count) e desconto/
   //    acrescimo seguem funcionando. So erra se nao ha nem saldo sem agenda.
   let baseRemaining = openRemaining;
-  if (replacedIds.length === 0) {
+  if (medida) {
+    baseRemaining = baseDoSaldo(openRemaining, medida);
+    if (replacedIds.length === 0 && baseRemaining <= 0.005) {
+      const e = new Error('Nao ha parcelas abertas nem saldo sem parcelas para renegociar.');
+      e.status = 422;
+      e.code   = 'NO_OPEN_INSTALLMENTS';
+      throw e;
+    }
+  } else if (replacedIds.length === 0) {
     baseRemaining = await getUnscheduledBalance(client, companyId, customerId);
     if (baseRemaining <= 0.005) {
       const e = new Error('Nao ha parcelas abertas nem saldo sem parcelas para renegociar.');
@@ -236,6 +260,7 @@ async function applyReschedule(client, {
     firstDueDate,
     periodUnit: periodUnit || 'month',
     periodCount: periodCount || 1,
+    semParcelaZerada: !!ajustarAoSaldo,
   });
 
   // 4. Cancela as parcelas substituidas (preserva historico; covered=0).
@@ -334,7 +359,17 @@ async function applyReschedule(client, {
     applied_installment_ids:  appliedIds,
     adjustment,
     new_balance: newBalance,
+    ...(medida ? { ajustado_ao_saldo: true, parcelas_antes: openRemaining } : {}),
   };
+}
+
+/**
+ * Base do "refazer pelo saldo" para um carne: o que as parcelas dele somam,
+ * mais a divida do cliente que esta sem parcela, menos o que as parcelas do
+ * cliente cobram a mais. Nunca negativa.
+ */
+function baseDoSaldo(openRemaining, medida) {
+  return round2(Math.max(0, round2(openRemaining) + (medida.semParcela || 0) - (medida.sobra || 0)));
 }
 
 // INSERT defensivo no ledger (fallback 42703 sem source/account_id).
@@ -403,7 +438,7 @@ async function reduceReceivables(client, companyId, customerId, amount) {
 
 module.exports = {
   computeReschedulePlan, applyReschedule, loadOpenInstallments, sumRemaining, getUnscheduledBalance,
-  installmentExcess, ledgerBackedDiscount,
+  installmentExcess, ledgerBackedDiscount, baseDoSaldo,
   // 10/10/2026: a juncao de carnes (mergeCarnes.js) lanca o delta do total do
   // MESMO jeito da renegociacao -- reusa em vez de copiar.
   insertLedger, reduceReceivables,

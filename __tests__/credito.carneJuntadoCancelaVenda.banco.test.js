@@ -342,16 +342,28 @@ describe('cancelar/devolver venda de carne juntado ou renegociado', () => {
     expect(j.account.id).toBeTruthy();
   });
 
-  test('10. juncao com carne quitado e devolucao que gerou credito passa', async () => {
+  // 06/12/2026 (regra unica, equilibrio.js): a devolucao de uma compra JA PAGA
+  // vira credito no razao -- e o razao ja desconta esse credito da outra
+  // compra. Antes ficava "credito de 100" com a parcela da outra compra aberta
+  // pelo valor cheio (parcelas cobrando mais que o saldo); agora o credito
+  // abate a parcela aberta e os dois numeros continuam iguais.
+  test('10. juncao com carne quitado e devolucao de compra ja paga: o credito abate a outra parcela', async () => {
     const c = await cliente('Quitado com credito');
     const v1 = await venda(c, 'Compra Q1', [100]);
-    const v2 = await venda(c, 'Compra Q2', [100]);
+    const v2 = await venda(c, 'Compra Q2', [300]);
     await client.query(`UPDATE credit_installments SET due_date = CURRENT_DATE - 5 WHERE sale_id = $1`, [v1.saleId]);
     await pagar(c, 100); // quita a 1a parcela (a mais antiga)
     const dev = await refund.refundCreditSale(client, {
       companyId, saleId: v1.saleId, items: [{ sale_item_id: v1.itemId, quantity: 1 }], createdBy: userId,
     });
-    expect(dev.credit_generated).toBe(100);
+    expect(dev.credit_generated).toBe(0);
+    const { rows: [m] } = await client.query(
+      `SELECT (SELECT balance FROM customer_credit_balances WHERE company_id = $1 AND customer_id = $2) AS saldo,
+              (SELECT SUM(amount_due - covered_amount) FROM credit_installments
+                WHERE company_id = $1 AND customer_id = $2 AND status IN ('pending','overdue')) AS abertas`,
+      [companyId, c]);
+    expect(Number(m.saldo)).toBe(200);
+    expect(Number(m.abertas)).toBe(200);
     const j = await juntar(c, [v1.accountId, v2.accountId], 1);
     expect(j.account.id).toBeTruthy();
   });
