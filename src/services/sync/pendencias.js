@@ -10,10 +10,10 @@
 // Nada daqui muda a venda: a tela só pede que alguém confira, e o
 // "Conferido" grava quem e quando (migration 510).
 //
-// Quem vê: dono, admin (papel ou equipe Aura) e membro com Estoque, Caixa
-// (pdv), Vendas ou Financeiro. Quem marca "Conferido": dono, admin e quem tem
-// Estoque (decisão do mockup v2 aprovado). "Estoque só consulta" vê, mas não
-// marca (é perfil que não grava nada).
+// Quem vê: dono, admin (papel ou equipe Aura) e membro com Estoque, Vendas ou
+// Financeiro (as mesmas chaves que mostram a tela no app). Quem marca
+// "Conferido": dono, admin e quem tem Estoque (decisão do mockup v2
+// aprovado). "Estoque só consulta" não vê valores, então não entra.
 //
 // Multi-CNPJ: tudo é por empresa (:id). O consolidado do app chama uma vez
 // por loja; o aparelho e a venda são sempre de uma empresa só.
@@ -52,7 +52,9 @@ function regras({ papel, permissions }) {
   const p = lerPermissoes(permissions) || {};
   const estoque = p.estoque === true;
   const consulta = p.estoque_consulta === true;
-  const podeVer = estoque || consulta || p.pdv === true || p.vendas === true || p.financeiro === true;
+  // "Estoque só consulta" não vê valores (a lista traz o total da venda): só
+  // entra se tiver também Vendas ou Financeiro.
+  const podeVer = (estoque && !consulta) || p.vendas === true || p.financeiro === true;
   return { podeVer, podeConferir: estoque && !consulta };
 }
 

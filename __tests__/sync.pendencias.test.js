@@ -10,12 +10,14 @@ const p = require('../src/services/sync/pendencias');
 
 beforeEach(() => { db.query.mockReset(); p._limparCache(); });
 
-test('regras: dono/admin marcam; Estoque marca; consulta, Caixa e Financeiro só veem; vazio não vê', () => {
+test('regras: dono/admin marcam; Estoque marca; Vendas e Financeiro só veem; consulta e Caixa não veem', () => {
   expect(p.regras({ papel: 'owner' })).toEqual({ podeVer: true, podeConferir: true });
   expect(p.regras({ papel: 'admin' })).toEqual({ podeVer: true, podeConferir: true });
   expect(p.regras({ papel: 'employee', permissions: { estoque: true } })).toEqual({ podeVer: true, podeConferir: true });
-  expect(p.regras({ papel: 'employee', permissions: '{"estoque":true,"estoque_consulta":true}' })).toEqual({ podeVer: true, podeConferir: false });
-  expect(p.regras({ papel: 'employee', permissions: { pdv: true } })).toEqual({ podeVer: true, podeConferir: false });
+  expect(p.regras({ papel: 'employee', permissions: '{"estoque":true,"estoque_consulta":true}' })).toEqual({ podeVer: false, podeConferir: false });
+  expect(p.regras({ papel: 'employee', permissions: { estoque: true, estoque_consulta: true, vendas: true } })).toEqual({ podeVer: true, podeConferir: false });
+  expect(p.regras({ papel: 'employee', permissions: { pdv: true } })).toEqual({ podeVer: false, podeConferir: false });
+  expect(p.regras({ papel: 'employee', permissions: { vendas: true } })).toEqual({ podeVer: true, podeConferir: false });
   expect(p.regras({ papel: 'employee', permissions: { financeiro: true } })).toEqual({ podeVer: true, podeConferir: false });
   expect(p.regras({ papel: 'employee', permissions: {} })).toEqual({ podeVer: false, podeConferir: false });
   expect(p.regras({ papel: 'employee', permissions: null })).toEqual({ podeVer: false, podeConferir: false });

@@ -7,7 +7,7 @@
 // POST /companies/:id/sync/pendencias/:opId/conferir   — marca como conferida (idempotente)
 //
 // Regras em services/sync/pendencias.js. Quem vê: dono, admin e membro com
-// Estoque, Caixa, Vendas ou Financeiro. Quem marca: dono, admin e quem tem
+// Estoque, Vendas ou Financeiro. Quem marca: dono, admin e quem tem
 // Estoque (403 SEM_PERMISSAO). Sem requirePlan: a venda offline já entrou, a
 // conferência nunca é bloqueada por plano (CLAUDE.md, armadilha 3).
 // Sem freio de versão: é tela de gestão (navegador e app para PC), não sync.

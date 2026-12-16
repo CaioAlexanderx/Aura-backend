@@ -7,8 +7,8 @@
 //   3. filtro por aparelho; outra empresa não vê nada
 //   4. conferir: grava quem/quando, sai das abertas, entra nas conferidas;
 //      a 2ª vez é idempotente (ja_estava) e não troca quem marcou
-//   5. permissões: Estoque marca; "Estoque só consulta" e Caixa veem mas não
-//      marcam (403); membro sem nada não vê (403)
+//   5. permissões: Estoque marca; Vendas vê mas não marca (403); "Estoque só
+//      consulta" (sem valores) e membro sem nada não veem (403)
 //   6. op aplicada ou de outra empresa → 404; resumo do menu
 // Tudo dentro de UMA transação revertida no afterAll.
 // ============================================================
@@ -64,7 +64,7 @@ beforeAll(async () => {
   const membro = (u, p) => q(`INSERT INTO company_members (company_id, user_id, role_label, permissions) VALUES ($1, $2, 'employee', $3::jsonb)`, [empresa, u, JSON.stringify(p)]);
   await membro(estoquista, { estoque: true });
   await membro(consulta, { estoque: true, estoque_consulta: true });
-  await membro(caixa, { pdv: true });
+  await membro(caixa, { pdv: true, vendas: true });
   await membro(ninguem, {});
   await q(`INSERT INTO sync_devices (id, company_id, nome, plataforma) VALUES ($1, $3, 'Caixa 1', 'windows'), ($2, $3, 'Caixa 2', 'windows'), ($4, $5, 'Lá', 'windows')`,
     [cx1, cx2, empresa, cxOutra, outra]);
@@ -178,8 +178,8 @@ test('4. conferir grava quem/quando e é idempotente', async () => {
   expect(conferidas.body.itens[0].conferido_por_nome).toBe('Bia do Estoque');
 });
 
-test('5. permissões: consulta e Caixa veem sem marcar; sem nada, 403', async () => {
-  for (const id of [consulta, caixa]) {
+test('5. permissões: Vendas vê sem marcar; consulta e sem nada, 403', async () => {
+  for (const id of [caixa]) {
     comoMembro(id);
     const r = await request(app).get(base);
     expect(r.status).toBe(200);
@@ -188,9 +188,12 @@ test('5. permissões: consulta e Caixa veem sem marcar; sem nada, 403', async ()
     expect(c.status).toBe(403);
     expect(c.body.code).toBe('SEM_PERMISSAO');
   }
-  comoMembro(ninguem);
-  expect((await request(app).get(base)).status).toBe(403);
-  expect((await request(app).get(`${base}/resumo`)).status).toBe(403);
+  for (const id of [consulta, ninguem]) {
+    comoMembro(id);
+    expect((await request(app).get(base)).status).toBe(403);
+    expect((await request(app).get(`${base}/resumo`)).status).toBe(403);
+    expect((await request(app).post(`${base}/${opCred}/conferir`)).status).toBe(403);
+  }
 });
 
 test('6. op aplicada, de outra empresa ou id torto → 404; resumo do menu', async () => {

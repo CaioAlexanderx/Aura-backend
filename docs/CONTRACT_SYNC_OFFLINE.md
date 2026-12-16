@@ -537,8 +537,8 @@ migration 510: `sync_ops.conferido_em` / `conferido_por`). Rotas, sempre em `/co
 | `GET /sync/pendencias/resumo` | `{ abertas, pode_conferir, pronto }` para o contador do menu. |
 | `POST /sync/pendencias/:opId/conferir` | Marca a operação. Idempotente (`ja_estava: true` na 2ª vez, mantém quem marcou primeiro). 404 `PENDENCIA_NAO_ENCONTRADA` para op aplicada, de outra empresa ou inexistente. |
 
-Quem vê: dono, admin e membro com Estoque, Caixa, Vendas ou Financeiro (senão 403 `SEM_PERMISSAO`).
-Quem marca: dono, admin e quem tem Estoque ("Estoque só consulta" não marca). Sem a 510 a lista
+Quem vê: dono, admin e membro com Estoque, Vendas ou Financeiro (senão 403 `SEM_PERMISSAO`;
+"Estoque só consulta" sozinho não vê, a lista tem valores). Quem marca: dono, admin e quem tem Estoque. Sem a 510 a lista
 sai com tudo aberto (`pronto: "sem_conferencia"`) e o POST responde 503 `MIGRATION_PENDENTE`.
 
 ## 6. Telemetria (ap-15)
