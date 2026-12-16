@@ -12,7 +12,7 @@
 //         food_nfce_manual_enabled, food_comanda_print_enabled,
 //         card_fee_enabled, os_enabled, otica_enabled, card_price_enabled,
 //         allow_sale_without_stock, comanda_enabled, vale_troca_enabled (false),
-//         frete_enabled
+//         frete_enabled, comanda_cancel_manager_only (false)
 //   STRING (enum): studio_approval_mode (wa_me | whatsapp_business)
 //   NUMBER: service_fee_pct, food_service_fee_pct,
 //           card_fee_credit_pct, card_fee_debit_pct, card_fee_pix_pct
@@ -38,6 +38,7 @@ const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const valeTrocaPrazo = require('../utils/valeTrocaPrazo');
 const ativacao = require('../services/personalizadosAtivacao');
+const { ehDonoOuGerente } = require('../utils/donoOuGerente');
 
 const ALLOWED_BOOL_KEYS = [
   'require_customer',
@@ -82,6 +83,10 @@ const ALLOWED_BOOL_KEYS = [
   // 09/10/2026 — Comandas do Caixa (migration 368). Liga "Adicionar a
   // comanda" e "Fechar comanda" no Caixa. Desligado por padrao.
   'comanda_enabled',
+  // 16/12/2026 — so dono/gerente cancela item e comanda (migration 511,
+  // routes/comandas.js). Desligado por padrao: qualquer um que usa o Caixa
+  // cancela, como sempre. So dono/gerente muda a chave (ver o PUT).
+  'comanda_cancel_manager_only',
   // 13/10/2026 — vale-troca por QR no cupom (aura-app#1056). Ligado por
   // padrao: era a unica preferencia do Caixa guardada so no navegador,
   // entao nao valia em outro aparelho da loja.
@@ -416,6 +421,8 @@ const DEFAULT_SETTINGS = {
   // 06/10/2026 — desligado = a trava de "Estoque insuficiente" de sempre.
   allow_sale_without_stock:  false,
   comanda_enabled:           false,
+  // 16/12/2026 — desligado = qualquer um cancela item e comanda, como hoje.
+  comanda_cancel_manager_only: false,
   // 30/10/2026 — desligado = carrinho de sempre, sem o atalho "Frete".
   frete_enabled:             false,
   // 17/11/2026 — desligado = cupom so pelo botao "Imprimir cupom", como hoje.
@@ -669,6 +676,13 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
   );
   if (!rows.length) throw new AppError('Empresa nao encontrada', 404);
   const saved = rows[0].pdv_settings || {};
+  // 16/12/2026: "so gerente cancela" nao pode ser desligado por quem ele
+  // barra. O app manda o objeto inteiro que leu: valor igual ao salvo passa.
+  if (settings && typeof settings.comanda_cancel_manager_only === 'boolean'
+      && settings.comanda_cancel_manager_only !== (saved.comanda_cancel_manager_only === true)
+      && !ehDonoOuGerente(req)) {
+    throw new AppError('Só o dono ou o gerente muda quem pode cancelar na comanda.', 403);
+  }
   const clean = applyVerticalInvariants(
     validateSettings({ ...saved, ...(settings || {}) }),
     rows[0].vertical_active
