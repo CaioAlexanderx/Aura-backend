@@ -13,8 +13,10 @@
 // venda (services/sync/vendaOffline.js); dois envios simultâneos da mesma
 // venda batem no sales_pkey (sale_id) e o segundo vira repetida.
 //
-// Neste card só venda.criar é aplicada. Os outros tipos do contrato ficam na
-// fila com `adiar` TIPO_AINDA_NAO_SUPORTADO até o card deles subir.
+// Aplicadas: venda.criar (ap-12a) e cliente.criar (ap-13a, clienteOffline.js,
+// com a mesma idempotência: sync_ops na transação do cadastro). Os outros
+// tipos do contrato ficam na fila com `adiar` TIPO_AINDA_NAO_SUPORTADO até o
+// card deles subir.
 // ============================================================
 'use strict';
 
@@ -23,14 +25,15 @@ const db = require('../../config/database');
 const AppError = require('../../errors/AppError');
 const aparelhos = require('./aparelhos');
 const vendaOffline = require('./vendaOffline');
+const clienteOffline = require('./clienteOffline');
 
 const DEVICE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_OPS = 100;
 const MAX_BYTES = 1024 * 1024;
 // Tipos do contrato (seção 3) que ainda não têm card no ar.
+// cliente.criar saiu daqui no ap-13a (não trava mais a fila).
 const TIPOS_FUTUROS = {
-  'cliente.criar': 'ap-13a',
   'caixa.abrir': 'ap-13b',
   'caixa.sangria': 'ap-13b',
   'caixa.suprimento': 'ap-13b',
@@ -244,6 +247,19 @@ async function processarOp(ctx, op) {
       return resultado;
     }
     // aplicada/pendente: sync_ops já foi gravada dentro da transação da venda.
+    if (r.status === 'aplicada' || r.status === 'pendente') return r;
+  } else if (op.tipo === 'cliente.criar') {
+    r = await clienteOffline.aplicar(ctx, op, {
+      registrar: (client, resultado) => registrar(client, ctx, op, hash, resultado),
+    });
+    if (r.concorrente) {
+      // Outro envio simultâneo gravou este op_id: responde o que ele gravou.
+      const g = await opGuardada(ctx.companyId, op.op_id);
+      if (!g) return { status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 5 } };
+      await avancarSeq(db, ctx, op.device_seq);
+      return resultadoGuardado(g, hash);
+    }
+    // aplicada/pendente: sync_ops já foi gravada dentro da transação do cadastro.
     if (r.status === 'aplicada' || r.status === 'pendente') return r;
   } else if (typeof op.tipo === 'string' && Object.prototype.hasOwnProperty.call(TIPOS_FUTUROS, op.tipo)) {
     r = {

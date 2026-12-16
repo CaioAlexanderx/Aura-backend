@@ -24,14 +24,15 @@
 //     e o 1º vencimento do aparelho; limite, bloqueio e teto de parcelas
 //     viram pendência, nunca recusa.
 //
-// Fora deste card (a operação fica na fila do aparelho com `adiar`, nada se
-// perde): cliente criado offline (ap-13a).
+//   - cliente criada offline (ap-13a): customer_local_id vira a cliente do
+//     servidor pelo mapa do cliente.criar (sync_clientes_locais).
 // ============================================================
 'use strict';
 
 const db = require('../../config/database');
 const { productVisibilityWhere } = require('../../utils/companyGroup');
 const vendaNaPromocao = require('../vendaNaPromocao');
+const clienteOffline = require('./clienteOffline');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Hora com fuso obrigatório (Z ou ±hh:mm): sem fuso não dá para saber a hora real.
@@ -183,8 +184,10 @@ function lerVenda(payload) {
   if (crediario) crediario.valor = Math.round(crediario.valor * 100) / 100;
 
   if (p.customer_id != null && !ehUuid(p.customer_id)) return rejeitar('PAYLOAD_INVALIDO', 'customer_id deve ser um UUID.', { campo: 'customer_id' });
-  if (!p.customer_id && p.customer_local_id) {
-    return adiar('CLIENTE_LOCAL_AINDA_NAO', 'Cliente criado offline chega no ap-13a.');
+  // ap-13a: cliente criada offline. O id local é resolvido no aplicar (mapa
+  // do cliente.criar). customer_id, se vier, vale mais que o id local.
+  if (!p.customer_id && p.customer_local_id != null && p.customer_local_id !== '' && !ehUuid(p.customer_local_id)) {
+    return rejeitar('PAYLOAD_INVALIDO', 'customer_local_id deve ser um UUID.', { campo: 'customer_local_id' });
   }
   for (const campo of ['seller_id', 'employee_id']) {
     if (p[campo] != null && !ehUuid(p[campo])) return rejeitar('PAYLOAD_INVALIDO', `${campo} deve ser um UUID.`, { campo });
@@ -205,6 +208,7 @@ function lerVenda(payload) {
       sale_id: p.sale_id.toLowerCase(),
       itens, pagamentos, desconto, crediario,
       customer_id: p.customer_id || null,
+      customer_local_id: !p.customer_id && p.customer_local_id ? p.customer_local_id.toLowerCase() : null,
       seller_id: p.seller_id || null,
       employee_id: p.employee_id || null,
       notes: p.notes ? p.notes.slice(0, 1000) : null,
@@ -539,7 +543,20 @@ async function aplicar(ctx, op, { registrar }) {
 
   const produtos = await conferirProdutos(ctx.companyId, venda.itens);
   if (produtos.recusa) return produtos.recusa;
-  const pessoas = await conferirPessoas(ctx.companyId, venda);
+  // ap-13a: cliente criada offline (customer_local_id) → a cliente do
+  // servidor pelo mapa do cliente.criar. Id local que o servidor ainda não
+  // conhece (a venda chegou antes da cliente, ou a cliente não veio): a
+  // venda entra sem cliente, com pendência CLIENTE_LOCAL_DESCONHECIDO; se o
+  // cliente.criar chegar depois, a venda é ligada a ela (clienteOffline.js).
+  // Nunca `adiar` aqui: a cliente pode estar DEPOIS na fila e travaria tudo.
+  const semClienteLocal = [];
+  if (!venda.customer_id && venda.customer_local_id) {
+    const id = await clienteOffline.clienteDoIdLocal(ctx.companyId, venda.customer_local_id);
+    if (id === undefined) return adiar('CLIENTE_LOCAL_AINDA_NAO', 'Cliente criada offline ainda não é aceita pelo servidor.', 600);
+    if (id) venda.customer_id = id;
+    else semClienteLocal.push({ tipo: 'CLIENTE_LOCAL_DESCONHECIDO', customer_local_id: venda.customer_local_id });
+  }
+  const pessoas = [...semClienteLocal, ...await conferirPessoas(ctx.companyId, venda)];
   // ap-12c: venda a prazo sem cliente no servidor (apagada ou indisponível
   // enquanto o aparelho estava offline, ou o aparelho mandou sem cliente).
   // A venda entra; o valor a prazo fica fora do caixa e da receita, sem
@@ -549,6 +566,7 @@ async function aplicar(ctx, op, { registrar }) {
     const original = op.payload && ehUuid(op.payload.customer_id) ? op.payload.customer_id.toLowerCase() : null;
     pessoas.push({
       tipo: 'CREDIARIO_SEM_CLIENTE', customer_id: original,
+      ...(venda.customer_local_id ? { customer_local_id: venda.customer_local_id } : {}),
       valor: venda.crediario.valor, parcelas: venda.crediario.parcelas,
     });
   }

@@ -41,6 +41,12 @@
 //   sal, verificador }. O verificador é DESTE aparelho (pinOperador.js): o
 //   hash do servidor nunca desce. Sem a tabela employee_pins (migration
 //   pendente), o vendedor desce com `pin: null`.
+//
+// CLIENTE CRIADA OFFLINE (ap-13a, migration 509)
+//   A cliente desce com `ids_locais`: os customer_local_id (de qualquer
+//   aparelho da empresa) que viraram ela no cliente.criar. O aparelho apaga a
+//   cópia local com esse id (local = 1) e fica com a do servidor. Sem a
+//   tabela, `ids_locais` desce vazio.
 // ============================================================
 'use strict';
 
@@ -68,6 +74,11 @@ const COLUNAS_CATEGORIA = 'c.id, c.company_id, c.name, c.color, c.parent_id, c.s
 
 const COLUNAS_CLIENTE = `c.id, c.company_id, c.name, c.cpf_cnpj, c.phone, c.email, c.birth_date,
   c.is_active, c.updated_at`;
+
+// ap-13a (migration 509): ids locais do aparelho que viraram esta cliente.
+// Só os desta empresa (o mapa é por empresa da operação).
+const COLUNA_IDS_LOCAIS = `COALESCE((SELECT array_agg(m.customer_local_id::text ORDER BY m.customer_local_id)
+     FROM sync_clientes_locais m WHERE m.company_id = $1 AND m.customer_id = c.id), '{}') AS ids_locais`;
 
 const COLUNAS_VENDEDOR = 'e.id, e.company_id, e.user_id, e.name, e.social_name, e.role_title, e.is_active, e.updated_at';
 // ap-33: o PIN vem junto, por LEFT JOIN (sem PIN = colunas nulas).
@@ -111,6 +122,15 @@ const ENTIDADES = {
   },
   clientes: {
     singular: 'cliente',
+    // ap-13a: as mesmas, com os ids locais (cliente criada offline) que
+    // apontam para esta cliente. Usadas enquanto a tabela existir.
+    paginaComLocais: `SELECT ${COLUNAS_CLIENTE}, ${COLUNA_IDS_LOCAIS} FROM customers c
+              WHERE c.company_id = $1 AND COALESCE(c.is_active, true) = true AND c.merged_into_id IS NULL
+                AND c.id > $2
+              ORDER BY c.id LIMIT $3`,
+    porIdsComLocais: `SELECT ${COLUNAS_CLIENTE}, ${COLUNA_IDS_LOCAIS} FROM customers c
+              WHERE c.company_id = $1 AND COALESCE(c.is_active, true) = true AND c.merged_into_id IS NULL
+                AND c.id = ANY($2::uuid[])`,
     pagina: `SELECT ${COLUNAS_CLIENTE} FROM customers c
               WHERE c.company_id = $1 AND COALESCE(c.is_active, true) = true AND c.merged_into_id IS NULL
                 AND c.id > $2
@@ -137,17 +157,19 @@ const ENTIDADES = {
 
 // ap-33: tabela employee_pins ausente (migration 505 pendente) → lembra no
 // processo e segue sem PIN por 10 minutos, sem repetir o erro a cada pull.
+// ap-13a: o mesmo para o mapa de clientes locais (migration 509): sem a
+// tabela, a cliente desce sem `ids_locais` (lista vazia) por 10 minutos.
 const TENTAR_PIN_DE_NOVO_MS = 10 * 60 * 1000;
-let semTabelaDePinAte = 0;
+const semTabelaAte = {}; // singular → até quando seguir sem a coluna extra
 
 async function consultar(db, e, qual, params) {
-  const comPin = e[qual + 'ComPin'];
-  if (comPin && Date.now() >= semTabelaDePinAte) {
+  const completa = e[qual + 'ComPin'] || e[qual + 'ComLocais'];
+  if (completa && Date.now() >= (semTabelaAte[e.singular] || 0)) {
     try {
-      return await db.query(comPin, params);
+      return await db.query(completa, params);
     } catch (err) {
       if (!(err && (err.code === '42P01' || err.code === '42703'))) throw err;
-      semTabelaDePinAte = Date.now() + TENTAR_PIN_DE_NOVO_MS;
+      semTabelaAte[e.singular] = Date.now() + TENTAR_PIN_DE_NOVO_MS;
     }
   }
   return db.query(e[qual], params);
@@ -173,6 +195,7 @@ function paraItem(singular, r, deviceId = null) {
     delete dados.pin_algoritmo; delete dados.pin_iteracoes; delete dados.pin_sal; delete dados.pin_hash;
     dados.pin = pin;
   }
+  if (singular === 'cliente') dados.ids_locais = Array.isArray(r.ids_locais) ? r.ids_locais.map(String) : [];
   if (singular === 'produto') {
     dados.price = num(dados.price);
     dados.card_price = num(dados.card_price);
@@ -317,6 +340,6 @@ async function pull(db, { companyId, deviceId = null, cursor, limite, env = proc
   return { mudancas, cursor: lida.proximo_cursor, tem_mais: lida.tem_mais };
 }
 
-function _esquecerTabelaDePin() { semTabelaDePinAte = 0; }
+function _esquecerTabelaDePin() { for (const k of Object.keys(semTabelaAte)) delete semTabelaAte[k]; }
 
 module.exports = { ENTIDADES, snapshot, pull, idDoSaldo, paraItem, lerPagina, tokenDaPagina, _esquecerTabelaDePin };

@@ -6,7 +6,7 @@
 //   2. hash da operação: mesmo conteúdo, mesmo hash (ordem das chaves não
 //      importa; device_seq fica de fora)
 //   3. venda.criar: payload torto → rejeitada; cupom → CUPOM_OFFLINE;
-//      crediário aceito (ap-12c); cliente local → adiar (ap-13a)
+//      crediário aceito (ap-12c); cliente local resolvida no aplicar (ap-13a)
 //   4. hora: feito_em exige fuso; relógio adiantado ou antes do cadastro do
 //      aparelho → RELOGIO e a hora da chegada; data em São Paulo
 //   5. promoção: vale se feito_em estava dentro de valida_ate
@@ -95,7 +95,7 @@ describe('3. payload do venda.criar', () => {
     expect(code(payload({ coupon_code: 'DEZ' }))).toBe('rejeitada:CUPOM_OFFLINE');
   });
 
-  test('crediário (ap-12c) é aceito; cliente local fica na fila (adiar) até o ap-13a', () => {
+  test('crediário (ap-12c) é aceito; cliente local (ap-13a) passa na leitura e é resolvida no aplicar', () => {
     const cred = v.lerVenda(payload({ customer_id: P, pagamentos: [
       { method: 'dinheiro', value: 9.8 },
       { method: 'crediario', value: 20, crediario: { parcelas: 2, primeiro_vencimento: '2027-01-05', juros_pct: 2 } },
@@ -113,9 +113,13 @@ describe('3. payload do venda.criar', () => {
     expect(torto({ juros_pct: -1 })).toBe('rejeitada:PAYLOAD_INVALIDO');
     expect(torto('3x')).toBe('rejeitada:PAYLOAD_INVALIDO');
     expect(torto({ parcelas: 500, juros_pct: 0 })).toBe('ok');
-    expect(code(payload({ customer_local_id: U }))).toBe('adiar:CLIENTE_LOCAL_AINDA_NAO');
-    expect(code(payload({ customer_local_id: U, pagamentos: [{ method: 'crediario', value: 39.8 }] }))).toBe('adiar:CLIENTE_LOCAL_AINDA_NAO');
+    expect(code(payload({ customer_local_id: U }))).toBe('ok');
+    expect(v.lerVenda(payload({ customer_local_id: U.toUpperCase() })).venda.customer_local_id).toBe(U.toLowerCase());
+    expect(code(payload({ customer_local_id: U, pagamentos: [{ method: 'crediario', value: 39.8 }] }))).toBe('ok');
+    expect(code(payload({ customer_local_id: 'cli-1' }))).toBe('rejeitada:PAYLOAD_INVALIDO');
+    // customer_id vale mais que o id local.
     expect(code(payload({ customer_id: P, customer_local_id: U }))).toBe('ok');
+    expect(v.lerVenda(payload({ customer_id: P, customer_local_id: U })).venda.customer_local_id).toBeNull();
   });
 
   test('corpo do /pdv/sale com crediário: parcelas e 1º vencimento (um mês depois do dia da venda quando falta)', () => {
