@@ -181,7 +181,8 @@ Lote de operações de **um** aparelho, em ordem de `device_seq`. Até 100 opera
   "resultados": [
     { "op_id": "0193a6f0-...", "status": "aplicada", "server_id": "sale_uuid", "pendencias": [] },
     { "op_id": "0193a6f1-...", "status": "pendente", "server_id": "sale_uuid",
-      "pendencias": [{ "tipo": "ESTOQUE_NEGATIVO", "product_id": "...", "saldo_depois": -2 }] },
+      "pendencias": [{ "tipo": "ESTOQUE_NEGATIVO", "product_id": "...", "variant_id": null, "nome": "Camiseta",
+                       "quantidade": 3, "saldo_antes": 1, "saldo_depois": -2 }] },
     { "op_id": "0193a6f2-...", "status": "adiar", "erro": { "code": "TEMPORARIO", "retry_after": 30 } }
   ],
   "licenca": "...",
@@ -258,7 +259,15 @@ Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync
   **outros** itens (o carrinho mudou depois), a da fila entra como venda nova, com pendência
   `VENDA_ONLINE_PARECIDA` (`sale_id`, `sale_number` da online) para conferir.
 - **Preço fixado:** o servidor grava `preco_unit` como veio. Se o preço do cadastro mudou, grava assim mesmo e marca pendência `PRECO_DIVERGENTE`. A promoção vale se `feito_em` estava dentro de `valida_ate`.
-- **Estoque (D5):** baixa por delta sem piso. Saldo abaixo de zero depois da baixa: pendência `ESTOQUE_NEGATIVO`. Nunca 409.
+- **Estoque (D5, ap-12b):** baixa por delta sem piso. Saldo abaixo de zero depois da baixa: a venda entra igual, com pendência `ESTOQUE_NEGATIVO`. Nunca 409, nunca `rejeitada` nem `adiar` por estoque (nem com "vender sem estoque" desligado na loja).
+  ```json
+  { "tipo": "ESTOQUE_NEGATIVO", "product_id": "...", "variant_id": null, "nome": "Camiseta",
+    "quantidade": 5, "saldo_antes": 2, "saldo_depois": -3 }
+  ```
+  - Uma pendência por item (produto, ou produto + variante). Várias linhas do mesmo item na venda viram uma: `quantidade` somada, `saldo_antes` antes da primeira baixa, `saldo_depois` depois da última.
+  - Com variante, o saldo é o da variante. Saldo que já estava negativo e desceu mais também avisa (`saldo_antes` negativo).
+  - Os saldos são os do servidor na hora em que a venda chegou (outras vendas podem ter baixado antes), não os que o aparelho via.
+  - Serviço (unidade `srv`) e item sem vínculo (produto/variante apagados) não baixam estoque, logo não geram esta pendência.
 - **Apagado no servidor (D5):** produto, variante, cliente ou funcionária que não existem mais no servidor (apagados enquanto o aparelho estava offline) não recusam a venda. Ela entra sem o vínculo, com pendência `PRODUTO_APAGADO` (o item fica com o `nome` que o aparelho mandou, opcional, e sem baixa de estoque), `VARIANTE_APAGADA` (o item entra sem vínculo, como o produto apagado, porque o saldo da variante sumiu junto), `CLIENTE_APAGADO` ou `FUNCIONARIO_APAGADO`. Produto, cliente ou funcionária de outra loja do **mesmo dono** que deixou de ser visível (compartilhamento desligado, loja saiu do grupo ou foi desativada) tem o mesmo tratamento, com `PRODUTO_INDISPONIVEL` / `CLIENTE_INDISPONIVEL` / `FUNCIONARIO_INDISPONIVEL`. Id de empresa de **outro dono** continua `rejeitada` (`PRODUTO_INVALIDO`, `VARIANTE_INVALIDA`, cliente 404): isso é id errado, não mudança. Se o apagado acontecer entre a conferência e a gravação, a operação volta `adiar` (5 s) e entra no reenvio.
 - **Pagamento x total:** a soma de `pagamentos[].value` é comparada com o total que o servidor calculou. Diferença acima de 1 centavo: a venda entra igual, com pendência `PAGAMENTO_DIVERGENTE` (`total`, `pago`, `diferenca`), para conferir caixa x Financeiro.
 - **Crediário (D6, ap-12c):** exige cliente (`customer_id` ou `customer_local_id`). O limite é conferido no aparelho com o dado local; no servidor, estourar o limite vira pendência `LIMITE_CREDIARIO`, não recusa.
@@ -278,7 +287,7 @@ Implementado no ap-12a: a venda passa pelo mesmo `handleSale` do `POST /pdv/sale
   `customer_local_id` sem `customer_id` → `adiar` `CLIENTE_LOCAL_AINDA_NAO`.
 - Produto fora da empresa/grupo → `rejeitada` `PRODUTO_INVALIDO`; variante de outro produto → `VARIANTE_INVALIDA`.
 - `seller_id` (ou `user_id` da operação) só vale se o usuário existe; senão fica quem fez o push.
-- Pendências `ESTOQUE_NEGATIVO`, `PRECO_DIVERGENTE` e `PROMOCAO_VENCIDA` ainda não são calculadas (ap-12b).
+- `ESTOQUE_NEGATIVO` é calculada desde o ap-12b. `PRECO_DIVERGENTE` e `PROMOCAO_VENCIDA` ainda não são calculadas.
 
 ### cliente.criar (ap-13a)
 

@@ -14,7 +14,8 @@
 //   - preço do momento: unit_price = preco_unit como veio. Nada é recalculado
 //     com o preço de hoje (PRECO_DIVERGENTE é do ap-12b);
 //   - sessão do caixa = a ligada ao sessao_local_id, nunca a aberta na chegada;
-//   - estoque sem piso e sem 409 (D5). Produto, variante, cliente ou
+//   - estoque sem piso e sem 409 (D5): saldo abaixo de zero vira pendência
+//     ESTOQUE_NEGATIVO (ap-12b). Produto, variante, cliente ou
 //     funcionária apagados no servidor: a venda entra sem o vínculo, com
 //     pendência; valor pago diferente do total: pendência (nunca recusa);
 //   - nenhuma nota fiscal sai daqui (D3: a NFC-e da venda offline é o ap-38b).
@@ -337,6 +338,40 @@ function conferirPagamento(pagamentos, totalVenda) {
 }
 
 /**
+ * ap-12b (D5): a baixa do estoque da venda offline não tem piso e nunca é
+ * recusada. Item (produto ou variante) que ficou com saldo abaixo de zero
+ * depois da baixa vira pendência ESTOQUE_NEGATIVO, para a tela Para conferir.
+ * `baixas` vem do handleSale (uma por linha da venda, na ordem das baixas,
+ * com o saldo que ficou). Linhas do mesmo produto/variante viram uma só
+ * pendência: saldo_antes é o de antes da primeira baixa, saldo_depois o da
+ * última, quantidade a soma. Pura (testada sem banco).
+ */
+function pendenciasDeEstoque(baixas) {
+  const porItem = new Map();
+  for (const b of baixas || []) {
+    if (!b || !Number.isFinite(b.saldo_depois) || !Number.isFinite(b.quantidade)) continue;
+    const chave = `${b.product_id}|${b.variant_id || ''}`;
+    const atual = porItem.get(chave);
+    if (atual) {
+      atual.quantidade += b.quantidade;
+      atual.saldo_depois = b.saldo_depois;
+    } else {
+      porItem.set(chave, {
+        product_id: b.product_id, variant_id: b.variant_id || null, nome: b.nome || null,
+        quantidade: b.quantidade, saldo_antes: b.saldo_depois + b.quantidade, saldo_depois: b.saldo_depois,
+      });
+    }
+  }
+  const arred = (v) => Math.round(v * 1000) / 1000;
+  return [...porItem.values()]
+    .filter((i) => i.saldo_depois < 0)
+    .map((i) => ({
+      tipo: 'ESTOQUE_NEGATIVO', product_id: i.product_id, variant_id: i.variant_id, nome: i.nome,
+      quantidade: arred(i.quantidade), saldo_antes: arred(i.saldo_antes), saldo_depois: arred(i.saldo_depois),
+    }));
+}
+
+/**
  * Quem vendeu: seller_id do payload, senão o user_id da operação (quem estava
  * no aparelho), senão quem fez o push. Só vale id de usuário que existe
  * (sales.seller_id → users): um id torto não pode derrubar a venda.
@@ -445,6 +480,7 @@ async function aplicar(ctx, op, { registrar }) {
           WHERE reference_id = $1 AND reference_type = 'sale'`,
         [sale.id, offline.criadoEm]
       );
+      pendencias.push(...pendenciasDeEstoque(offline.baixas));
       const divergente = conferirPagamento(venda.pagamentos, sale.total_amount);
       if (divergente) pendencias.push(divergente);
       await registrar(client, {
@@ -476,6 +512,7 @@ async function aplicar(ctx, op, { registrar }) {
     req.headers = {};
     res = respostaCapturada();
     offline.erro = undefined;
+    offline.baixas = [];
     await handleSale(req, res, { offline });
   }
 
@@ -517,5 +554,5 @@ async function aplicar(ctx, op, { registrar }) {
 
 module.exports = {
   aplicar, lerVenda, conferirPagamento, lerFeitoEm, horaDaVenda, dataEmSaoPaulo, marcacoesDoAparelho,
-  corpoDaVenda, sessaoDoCaixa, METODOS,
+  corpoDaVenda, sessaoDoCaixa, pendenciasDeEstoque, METODOS,
 };
