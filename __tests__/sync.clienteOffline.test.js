@@ -47,6 +47,30 @@ describe('decidir', () => {
     expect(c.decidir(semNome, [cand({ phone_e164: '5511999990000' })])).toMatchObject({ parecido: { id: 'c1' } });
   });
 
+  test('duas compatíveis no mesmo telefone (número genérico): só junta com o nome inteiro igual a UMA', () => {
+    const fone = { phone_e164: '5511999990000' };
+    const duas = [cand({ id: 'c1', name: 'Maria Oliveira', ...fone }), cand({ id: 'c2', name: 'Maria Souza', ...fone })];
+    // "Maria Silva" não é nenhuma das duas: cria e avisa (antes juntava com a c1).
+    const r = c.decidir(base({ nome: 'Maria Silva', telefone: '11999990000' }), duas);
+    expect(r.juntar).toBeUndefined();
+    expect(r).toMatchObject({ parecido: { id: 'c1' }, criterio: 'telefone' });
+    // Nome inteiro igual a uma só: junta com ela, mesmo não sendo a primeira.
+    expect(c.decidir(base({ nome: 'maria souza', telefone: '11999990000' }), duas)).toMatchObject({ juntar: { id: 'c2' } });
+    // Nome inteiro igual às duas: ambíguo, não junta.
+    const gemeas = [cand({ id: 'c1', name: 'Maria Souza', ...fone }), cand({ id: 'c2', name: 'Maria Souza', ...fone })];
+    expect(c.decidir(base({ nome: 'Maria Souza', telefone: '11999990000' }), gemeas).juntar).toBeUndefined();
+    // O documento continua decidindo sozinho.
+    expect(c.decidir(base({ nome: 'Maria Silva', telefone: '11999990000', cpf: '52998224725' }),
+      [...duas, cand({ id: 'c3', name: 'Outra', cpf_cnpj: '52998224725' })])).toMatchObject({ juntar: { id: 'c3' }, criterio: 'cpf_cnpj' });
+  });
+
+  test('nascimento com ano 0000 (o Postgres recusaria a cliente inteira) vira dado inválido', () => {
+    const r = c.lerCliente({ customer_local_id: L, nome: 'Ana', nascimento: '0000-01-01' });
+    expect(r.cliente.nascimento).toBeNull();
+    expect(r.pendencias).toMatchObject([{ tipo: 'CLIENTE_DADO_INVALIDO', campo: 'nascimento', valor: '0000-01-01' }]);
+    expect(c.lerCliente({ customer_local_id: L, nome: 'Ana', nascimento: '1931-05-20' }).cliente.nascimento).toBe('1931-05-20');
+  });
+
   test('e-mail igual junta; nada igual: cria', () => {
     expect(c.decidir(base({ email: 'm@x.com' }), [cand({ email: ' M@X.com ' })])).toMatchObject({ criterio: 'email' });
     expect(c.decidir(base({}), [])).toEqual({});

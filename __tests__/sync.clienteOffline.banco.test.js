@@ -310,6 +310,40 @@ test('8. grupo do dono: junta com a cliente da loja irmã; nunca com a de outro 
   expect((await clientesComDoc(cpfAlheio)).map((c) => c.company_id).sort()).toEqual([empresa, deOutroDono].sort());
 });
 
+test('10. telefone genérico em 55 cadastros não esconde a cliente do CPF, nem junta com a "de mais compras"', async () => {
+  const doc = cpf(777888999);
+  const generico = '11900000000';
+  for (let i = 0; i < 55; i++) {
+    await q(`INSERT INTO customers (company_id, name, phone, total_purchases) VALUES ($1, $2, $3, 5)`,
+      [empresa, `Joana Balcao ${i}`, generico]);
+  }
+  const { rows: [real] } = await q(
+    `INSERT INTO customers (company_id, name, phone, cpf_cnpj) VALUES ($1, 'Joana Real', $2, $3) RETURNING id`,
+    [empresa, generico, doc]);
+  // Mesmo CPF: junta com a Joana Real, mesmo ela sendo a 56ª pela ordem antiga (LIMIT 50).
+  const comCpf = novaCliente(pcA, { nome: 'Joana Real', cpf: doc, telefone: generico });
+  const r1 = await enviar(pcA, [comCpf]);
+  expect(r1.body.resultados[0]).toMatchObject({ status: 'aplicada', server_id: real.id, merged_into: real.id, criterio: 'cpf_cnpj' });
+  expect(await clientesComDoc(doc)).toHaveLength(1);
+  // Sem CPF, "Joana Nova" no telefone genérico: 56 Joanas servem, nenhuma é ela. Cria e avisa.
+  const semCpf = novaCliente(pcA, { nome: 'Joana Nova', telefone: generico });
+  const r2 = await enviar(pcA, [semCpf]);
+  expect(r2.body.resultados[0]).toMatchObject({
+    status: 'pendente', server_id: semCpf.payload.customer_local_id,
+    pendencias: [{ tipo: 'CLIENTE_PARECIDO', criterio: 'telefone' }],
+  });
+  expect(r2.body.resultados[0].merged_into).toBeUndefined();
+});
+
+test('11. nascimento com ano 0000 não rejeita a cliente', async () => {
+  const cli = novaCliente(pcA, { nome: 'Ano Zero', nascimento: '0000-01-01' });
+  const r = await enviar(pcA, [cli]);
+  expect(r.body.resultados[0]).toMatchObject({
+    status: 'pendente', server_id: cli.payload.customer_local_id,
+    pendencias: [{ tipo: 'CLIENTE_DADO_INVALIDO', campo: 'nascimento' }],
+  });
+});
+
 test('9. descida: a cliente desce com ids_locais (os dois aparelhos)', async () => {
   const db = { query: (sql, params) => client.query(sql, params) };
   const idA = mariaA.payload.customer_local_id;

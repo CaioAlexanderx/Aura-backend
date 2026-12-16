@@ -367,7 +367,12 @@ venda com `customer_id`: `utils/customerScope.js`).
 3. Telefone ou e-mail igual sem o item 2 (outro primeiro nome, documento diferente, ou nome vazio no
    aparelho): cria cadastro novo e marca `CLIENTE_PARECIDO`, para a lojista conferir e, se for a mesma
    pessoa, mesclar no CRM (Clientes > duplicados).
-4. Vários candidatos: primeiro os da própria loja, depois o de mais compras, depois o mais antigo.
+4. Vários candidatos com o mesmo documento: primeiro os da própria loja, depois o de mais compras, depois
+   o mais antigo.
+5. Mais de uma cliente serve no item 2 (duas "Maria" com o mesmo telefone: telefone da loja ou número
+   genérico do balcão): só junta se **uma** delas tem o nome inteiro igual; senão cria cadastro novo com
+   `CLIENTE_PARECIDO`. O contato não identifica a pessoa, e juntar com a de mais compras poria a venda e o
+   crediário na ficha de outra.
 
 Na junção, o cadastro do servidor **não** é sobrescrito. Só campo vazio no servidor (telefone, e-mail,
 nascimento) é completado com o do aparelho. Diferença em nome, telefone, e-mail, nascimento, ou CPF que a
@@ -381,7 +386,7 @@ do servidor não tem (CPF nunca é completado por junção via telefone/e-mail) 
 Juntou e nada difere: `aplicada`, sem pendência.
 
 **Nunca recusa por dado (D5).** CPF/CNPJ inválido, telefone com dígitos a mais, e-mail torto, data
-inexistente ou nome vazio: a cliente é criada (ou juntada) sem aquele campo (nome vazio vira "Cliente sem
+inexistente (ou com ano antes de 1900) ou nome vazio: a cliente é criada (ou juntada) sem aquele campo (nome vazio vira "Cliente sem
 nome"), com pendência `CLIENTE_DADO_INVALIDO` (`customer_local_id`, `campo`, `valor` que veio, `motivo`).
 O limite de clientes do plano também não recusa a cliente criada offline.
 

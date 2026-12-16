@@ -29,8 +29,10 @@
 //      Junta. Telefone/e-mail igual SEM as duas condições: cria cadastro
 //      novo, com pendência CLIENTE_PARECIDO para a lojista conferir (e
 //      mesclar no CRM, se for a mesma pessoa).
-//   c. Vários candidatos: primeiro os da própria loja, depois o de mais
-//      compras, depois o mais antigo.
+//   c. Vários candidatos com o mesmo documento: primeiro os da própria loja,
+//      depois o de mais compras, depois o mais antigo.
+//   d. Mais de uma compatível em (b) (duas "Maria" no mesmo telefone): só
+//      junta se UMA tem o nome inteiro igual; senão cria + CLIENTE_PARECIDO.
 //   Juntou e algum dado é diferente (nome, telefone, e-mail, nascimento, ou
 //   CPF que a do servidor não tem): pendência CLIENTE_JUNTADO com as
 //   diferenças. O cadastro do servidor NÃO é sobrescrito; só campo vazio no
@@ -84,9 +86,14 @@ async function tabelaPronta(q = db) {
 // documento e e-mail (lembrado no processo).
 let semPerfil = false;
 
-/** AAAA-MM-DD que existe no calendário. */
+/**
+ * AAAA-MM-DD que existe no calendário. Ano antes de 1900 não é nascimento de
+ * cliente (e o ano 0000 passa no JS mas o Postgres recusa, 22008: a cliente
+ * inteira seria rejeitada por causa da data): vira CLIENTE_DADO_INVALIDO.
+ */
 function ehData(v) {
   if (typeof v !== 'string' || !DATA_RE.test(v)) return false;
+  if (Number(v.slice(0, 4)) < 1900) return false;
   const d = new Date(`${v}T12:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
 }
@@ -190,13 +197,27 @@ function decidir(cliente, candidatos) {
   };
   const porContato = candidatos.filter((c) => criterioDe(c));
   const pn = cliente.semNome ? null : primeiroNome(cliente.nome);
-  const compativel = porContato.find((c) => {
+  const compativeis = porContato.filter((c) => {
     const docDela = chaveDoc(c.cpf_cnpj);
     if (cliente.doc && docDela && docDela !== cliente.doc) return false;
     return !!pn && primeiroNome(c.name) === pn;
   });
+  // Mais de uma compatível (duas "Maria" com o mesmo telefone: telefone da
+  // loja ou número genérico usado no balcão): o contato não identifica a
+  // pessoa. Só junta se UMA delas tem o nome inteiro igual; senão cria e
+  // avisa. Juntar com "a de mais compras" poria a venda e o crediário na
+  // ficha de outra pessoa.
+  let compativel = compativeis.length === 1 ? compativeis[0] : null;
+  if (compativeis.length > 1) {
+    const nome = nomeNormalizado(cliente.nome);
+    const iguais = compativeis.filter((c) => nomeNormalizado(c.name) === nome);
+    if (iguais.length === 1) compativel = iguais[0];
+  }
   if (compativel) return { juntar: compativel, criterio: criterioDe(compativel) };
-  if (porContato.length) return { parecido: porContato[0], criterio: criterioDe(porContato[0]) };
+  if (porContato.length) {
+    const parecido = compativeis[0] || porContato[0];
+    return { parecido, criterio: criterioDe(parecido) };
+  }
   return {};
 }
 
@@ -250,8 +271,12 @@ const ESCOPO_DONO = `(c.company_id = $1 OR c.company_id IN (
        AND o.is_active = true))`;
 
 async function buscarCandidatos(client, companyId, cliente) {
-  const ordem = 'ORDER BY (c.company_id = $1) DESC, c.total_purchases DESC NULLS LAST, c.created_at ASC, c.id LIMIT 50';
   const docSql = `regexp_replace(COALESCE(c.cpf_cnpj, ''), '[^0-9]', '', 'g')`;
+  // Quem tem o MESMO documento vem primeiro: com um telefone genérico em
+  // dezenas de cadastros, o LIMIT cortaria justamente a cliente do CPF e o
+  // cadastro sairia duplicado.
+  const ordem = `ORDER BY ($2::text IS NOT NULL AND ${docSql} = $2) DESC, (c.company_id = $1) DESC,
+                 c.total_purchases DESC NULLS LAST, c.created_at ASC, c.id LIMIT 50`;
   const params = [companyId, cliente.doc, cliente.email];
   if (!semPerfil) {
     // SAVEPOINT: um 42703 aqui não pode abortar a transação do cadastro.
