@@ -14,6 +14,7 @@ const crypto = require('crypto');
 const db = require('../../config/database');
 const AppError = require('../../errors/AppError');
 const { getVisibleModules } = require('../modules');
+const saudeAparelhos = require('./saudeAparelhos');
 const { assinarLicenca, chavePublicaTexto, isoSaoPaulo, LicencaNaoConfigurada, carregarChaveDoBanco } = require('./licencaOffline');
 
 const PLATAFORMAS = ['windows', 'mac', 'linux', 'ios', 'android'];
@@ -121,7 +122,10 @@ async function renovar(companyId, deviceId, userId, { agora = new Date(), app_ve
 }
 
 // Tela Aparelhos (ap-35). Leitura nunca é bloqueada por plano (armadilha 3).
-async function listar(companyId) {
+// ap-15: com { comSaude: true } (dono ou admin) cada aparelho leva `saude`:
+// fila, última sincronização, último lote, último erro e contagens de
+// sync_ops (services/sync/saudeAparelhos.js).
+async function listar(companyId, { comSaude = false } = {}) {
   const { rows } = await db.query(
     `SELECT d.id, d.nome, d.plataforma, d.app_version, d.criado_em, d.visto_em,
             d.licenca_expira_em, d.revogado_em,
@@ -132,6 +136,7 @@ async function listar(companyId) {
       ORDER BY d.revogado_em IS NOT NULL, d.criado_em DESC`,
     [companyId]
   );
+  const saude = comSaude && rows.length ? await saudeAparelhos.saudeDosAparelhos(companyId) : null;
   return rows.map((r) => ({
     device_id: r.id,
     nome: r.nome,
@@ -143,6 +148,7 @@ async function listar(companyId) {
     licenca_expira_em: r.licenca_expira_em ? isoSaoPaulo(new Date(r.licenca_expira_em)) : null,
     bloqueado: !!r.revogado_em,
     bloqueado_em: r.revogado_em,
+    ...(saude ? { saude: saude.get(r.id) || saudeAparelhos.saudeVazia() } : null),
   }));
 }
 

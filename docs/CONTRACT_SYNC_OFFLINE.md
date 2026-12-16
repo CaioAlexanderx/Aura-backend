@@ -84,7 +84,7 @@ para de vender quando a licença local vencer.
 
 Implementado no ap-07 (migration 498, `sync_devices`), sob `/companies/:id`:
 
-- `GET /sync/devices` lista os aparelhos da empresa (tela Aparelhos, ap-35).
+- `GET /sync/devices` lista os aparelhos da empresa (tela Aparelhos, ap-35). Dono/admin recebem também `saude` (ap-15, seção 6).
 - `POST /sync/devices/:id/renovar` renova a licença por mais 7 dias até o push/pull existirem.
 - `DELETE /sync/devices/:id` só para dono ou admin; repetir não muda nada.
 - Erros com `code`: `PLAN_WITHOUT_CAIXA` (403), `DEVICE_REVOKED` (403), `DEVICE_NOT_FOUND` (404),
@@ -660,13 +660,55 @@ copiado não confere em outro aparelho nem revela o hash do servidor.
 | `RELOGIO` | `feito_em` incoerente com a hora do servidor. |
 | `REJEITADA` | Operação que o servidor não pôde gravar, com o motivo. |
 
-Pendências ficam numa tabela própria (`sync_pendencias`, migration no ap-12b) e o
-lojista marca como conferidas.
+Pendências ficam em `sync_ops.pendencias` (operação `pendente`); a operação `rejeitada` também
+aparece na tela, como `REJEITADA` ("Não enviadas"). O "Conferido" é por operação (ap-34,
+migration 510: `sync_ops.conferido_em` / `conferido_por`). Rotas, sempre em `/companies/:id`
+(multi-CNPJ: o consolidado chama uma vez por loja):
+
+| Rota | O quê |
+| --- | --- |
+| `GET /sync/pendencias` | `situacao=aberta` (padrão) ou `conferida`, `device_id`, `limit` (até 200), `antes` (o `proximo` da página anterior). Devolve `itens[]` (`op_id`, `status`, `recebido_em`, `feito_em`, `aparelho`, `enviado_por_nome`, `venda {id, numero, total, status, cliente_nome}`, `pendencias[]` com `cliente_nome`/`nome` atuais, `resumo` da rejeitada, `conferido_em`, `conferido_por_nome`), `abertas`, `contagem` por tipo e `aparelhos` (só na 1ª página das abertas), `proximo`, `pode_conferir`, `pronto`. |
+| `GET /sync/pendencias/resumo` | `{ abertas, pode_conferir, pronto }` para o contador do menu. |
+| `POST /sync/pendencias/:opId/conferir` | Marca a operação. Idempotente (`ja_estava: true` na 2ª vez, mantém quem marcou primeiro). 404 `PENDENCIA_NAO_ENCONTRADA` para op aplicada, de outra empresa ou inexistente. |
+
+Quem vê: dono, admin e membro com Estoque, Vendas ou Financeiro (senão 403 `SEM_PERMISSAO`;
+"Estoque só consulta" sozinho não vê, a lista tem valores). Quem marca: dono, admin e quem tem Estoque. Sem a 510 a lista
+sai com tudo aberto (`pronto: "sem_conferencia"`) e o POST responde 503 `MIGRATION_PENDENTE`.
 
 ## 6. Telemetria (ap-15)
 
 Cada push e pull grava, por aparelho: tamanho da fila, idade da operação mais velha,
 idade do último pull e pendências abertas. É o painel de suporte do piloto (ap-40).
+
+**Implementado no ap-15 (migration 508, `services/sync/saudeAparelhos.js`):**
+
+- O aparelho pode contar a própria fila (tudo **opcional**; aparelho antigo não manda e nada muda):
+  - `POST /sync/push`: campos `fila` (inteiro >= 0, operações esperando para subir, contadas
+    antes do lote) e `fila_desde` (ISO com fuso, a operação mais velha ainda na fila) no corpo,
+    ao lado de `device_id` e `ops`. Não entram no hash das operações.
+  - `GET /sync/pull` e `GET /sync/snapshot`: `?fila=N&fila_desde=<ISO>`.
+  - Nada de cabeçalho novo (sem mudar o preflight de CORS). A versão vem do `X-Aura-App`.
+- O servidor guarda em `sync_devices`: `ultimo_push_em` (push que deu certo), `ultimo_pull_em`
+  (pull/snapshot que deu certo; pull ocioso regrava no máximo 1x por minuto),
+  `fila_reportada` / `fila_reportada_em` / `fila_mais_antiga_em`, `ultimo_push_resumo`
+  (contagem por status do último lote, inclui `adiar`), `ultimo_erro_code` / `ultimo_erro_em`
+  (lote recusado inteiro com 4xx, ex.: `SEQ_GAP`) e a `app_version` do `X-Aura-App` em todo contato.
+  Registrar nunca muda a resposta nem derruba a sync. Sem a 508, não registra nada.
+- `GET /sync/devices` para **dono ou admin** traz, em cada aparelho, `saude`:
+
+```json
+"saude": {
+  "ultimo_push_em": "...", "ultimo_pull_em": "...", "ultima_sincronizacao_em": "...",
+  "fila_reportada": 3, "fila_reportada_em": "...", "fila_mais_antiga_em": "...",
+  "ultimo_lote": { "aplicada": 2, "repetida": 0, "pendente": 1, "rejeitada": 0, "adiar": 0 },
+  "ultimo_erro": { "code": "SEQ_GAP", "em": "..." },
+  "operacoes": { "aplicadas": 120, "pendentes": 4, "rejeitadas": 1,
+                 "pendentes_7d": 2, "rejeitadas_7d": 0, "ultima_em": "..." }
+}
+```
+
+  `ultimo_erro` só vem quando é mais novo que o último push bom (senão `null`). `operacoes`
+  conta `sync_ops` (500) por status. Outros papéis recebem a lista sem `saude`.
 
 ## 7. Perguntas em aberto para o Teo
 
