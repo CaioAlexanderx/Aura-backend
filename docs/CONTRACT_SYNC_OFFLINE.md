@@ -217,8 +217,8 @@ Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync
 - Idempotência em `sync_ops` (PK `company_id, op_id`) com o hash do conteúdo (sem `device_seq`).
   Reenvio de operação rejeitada devolve a mesma rejeição. A operação crua fica guardada só quando é rejeitada.
 - Depois de um `adiar`, as seguintes do lote voltam `adiar` com `AGUARDA_ANTERIOR`.
-- Tipos do contrato ainda sem card no ar (`cliente.criar`, `caixa.*`, `estoque.*`): `adiar` com
-  `TIPO_AINDA_NAO_SUPORTADO` e `retry_after: 3600`. Tipo fora do contrato: `rejeitada` `TIPO_DESCONHECIDO`.
+- Tipos do contrato ainda sem card no ar (`caixa.*`, `estoque.*`): `adiar` com
+  `TIPO_AINDA_NAO_SUPORTADO` e `retry_after: 3600`. `cliente.criar` é aplicada desde o ap-13a. Tipo fora do contrato: `rejeitada` `TIPO_DESCONHECIDO`.
 - `SEQ_GAP` também quando o lote pula um número no meio. Primeiro push do aparelho aceita qualquer começo.
 - Lote com mais de 100 operações ou 1 MB: 413 `LOTE_GRANDE`. Lote torto: 400 `LOTE_INVALIDO`.
   Sem a migration 500 no banco: 503 `SYNC_NAO_PRONTO` (a fila fica).
@@ -283,8 +283,10 @@ Implementado no ap-12a: a venda passa pelo mesmo `handleSale` do `POST /pdv/sale
 - `sessao_local_id`: se for o id de uma `caixa_sessoes` da empresa (caixa aberto online antes de cair a
   internet), é essa sessão; senão o mapa `sync_sessoes_caixa` (preenchido pelo ap-13b); senão sem sessão.
 - `pagamentos[].value` é o que fica no caixa (ou a prazo, no crediário); `troco` não é gravado. Formas aceitas: dinheiro, pix, cartao, debito, crediario.
-- Enquanto o ap-13a não sobe: `customer_local_id` sem `customer_id` → `adiar` `CLIENTE_LOCAL_AINDA_NAO`
-  (inclusive no crediário). O `adiar` `CREDIARIO_OFFLINE_AINDA_NAO` (ap-12a) não existe mais desde o ap-12c:
+- `customer_local_id` sem `customer_id` (ap-13a): vira a cliente do servidor pelo mapa do `cliente.criar`
+  (detalhes em `cliente.criar`). `customer_id` presente vale mais que o id local. Id local fora do formato UUID:
+  `rejeitada` `PAYLOAD_INVALIDO`. Só sem a migration 509 no servidor a venda volta `adiar`
+  `CLIENTE_LOCAL_AINDA_NAO` (600 s). O `adiar` `CREDIARIO_OFFLINE_AINDA_NAO` (ap-12a) não existe mais desde o ap-12c:
   app antigo que ficou com venda a prazo parada na fila recebe `aplicada`/`pendente` no próximo envio.
 - Produto fora da empresa/grupo → `rejeitada` `PRODUTO_INVALIDO`; variante de outro produto → `VARIANTE_INVALIDA`.
 - `seller_id` (ou `user_id` da operação) só vale se o usuário existe; senão fica quem fez o push.
@@ -330,13 +332,87 @@ O score baixo continua só aviso, como online (não vira pendência).
 ### cliente.criar (ap-13a)
 
 ```json
-{ "customer_local_id": "0193a6e9-...", "nome": "Maria", "telefone": "11999990000", "cpf": null }
+{ "customer_local_id": "0193a6e9-...", "nome": "Maria Souza", "telefone": "11999990000",
+  "cpf": "52998224725", "email": "maria@ex.com", "nascimento": "1990-02-01" }
 ```
 
-Se já existe cliente com o mesmo telefone ou CPF na empresa (ou no grupo do dono), o
-servidor junta: `status: "repetida"`, `server_id` do cliente existente e
-`merged_into` no resultado. O aparelho troca o id local em tudo que o usa.
-Deve vir antes, em `device_seq`, das vendas que o usam.
+- `customer_local_id` (UUID, obrigatório): id que o aparelho deu à cliente. As vendas dela levam
+  `customer_local_id` com esse valor. Sem ele (ou fora do formato UUID): `rejeitada` `PAYLOAD_INVALIDO`.
+- Os outros campos são opcionais. Aceita também `cpf_cnpj` no lugar de `cpf` e `birth_date` no lugar de
+  `nascimento`.
+- **Deve vir antes, em `device_seq`, das vendas que a usam.** Se vier depois, nada se perde (abaixo).
+
+**Resposta.**
+
+| Caso | Resultado |
+| --- | --- |
+| Cliente nova | `aplicada`, `server_id` = o próprio `customer_local_id` (o servidor cria o cadastro com esse id; se o id já estiver em uso no banco, um id novo). |
+| Juntada com uma que já existia | `aplicada` (ou `pendente`, abaixo), `server_id` = `merged_into` = id da cliente que já existia, `criterio`: `cpf_cnpj`, `telefone` ou `email`. |
+| Reenvio (mesmo `op_id`) | `repetida`, mesmo `server_id` e mesmas pendências. |
+| Mesmo `customer_local_id` com outro `op_id` | `aplicada`, mesmo `server_id`, nada criado. |
+| Ligou vendas que tinham chegado antes | Campo extra `vendas_ligadas: ["<sale_id>", ...]`. |
+
+O aparelho troca o id local por `server_id` em tudo que guarda (a cópia da cliente). As vendas que ainda
+estão na fila **não** precisam ser reescritas: o servidor resolve `customer_local_id` sozinho (abaixo).
+Reescrever o payload de uma operação já enviada mudaria o hash e daria `OP_ID_REUSED`.
+
+**Quando junta (regra conservadora: na dúvida, cria e avisa).** A busca é entre as clientes ativas e não
+juntadas da empresa e das outras empresas ativas do **mesmo dono** (clientes são do dono, a mesma regra da
+venda com `customer_id`: `utils/customerScope.js`).
+
+1. Mesmo CPF/CNPJ (só dígitos, válido): junta, mesmo com nome diferente.
+2. Sem documento igual: mesmo telefone (normalizado, `phone_e164`) ou mesmo e-mail (sem caixa), **e** o
+   mesmo primeiro nome (sem acento e sem caixa: "Maria" e "maria souza" sim; "Maria" e "Joana", que dividem
+   o telefone da casa, não), **e** nenhum documento em conflito (as duas com CPF/CNPJ, diferentes), **e** a
+   cliente é da **própria loja** (telefone/e-mail não junta com cliente de loja irmã: o aparelho nunca viu
+   essa ficha; vira o item 3). Junta.
+3. Telefone ou e-mail igual sem o item 2 (outro primeiro nome, documento diferente, nome vazio no
+   aparelho, ou cliente de loja irmã): cria cadastro novo e marca `CLIENTE_PARECIDO`, para a lojista conferir e, se for a mesma
+   pessoa, mesclar no CRM (Clientes > duplicados).
+4. Vários candidatos com o mesmo documento: primeiro os da própria loja, depois o de mais compras, depois
+   o mais antigo.
+5. Mais de uma cliente serve no item 2 (duas "Maria" com o mesmo telefone: telefone da loja ou número
+   genérico do balcão): só junta se **uma** delas tem o nome inteiro igual; senão cria cadastro novo com
+   `CLIENTE_PARECIDO`. O contato não identifica a pessoa, e juntar com a de mais compras poria a venda e o
+   crediário na ficha de outra.
+
+Na junção, o cadastro do servidor **não** é sobrescrito. Só campo vazio no servidor (telefone, e-mail,
+nascimento) é completado com o do aparelho. Diferença em nome, telefone, e-mail, nascimento, ou CPF que a
+do servidor não tem (CPF nunca é completado por junção via telefone/e-mail) → pendência `CLIENTE_JUNTADO`:
+
+```json
+{ "tipo": "CLIENTE_JUNTADO", "customer_local_id": "...", "customer_id": "...", "criterio": "cpf_cnpj",
+  "diferencas": [ { "campo": "telefone", "aparelho": "11 98888-0002", "servidor": "(11) 99999-0001" } ] }
+```
+
+Juntou e nada difere: `aplicada`, sem pendência.
+
+**Nunca recusa por dado (D5).** CPF/CNPJ inválido, telefone com dígitos a mais, e-mail torto, data
+inexistente (ou com ano antes de 1900) ou nome vazio: a cliente é criada (ou juntada) sem aquele campo (nome vazio vira "Cliente sem
+nome"), com pendência `CLIENTE_DADO_INVALIDO` (`customer_local_id`, `campo`, `valor` que veio, `motivo`).
+O limite de clientes do plano também não recusa a cliente criada offline.
+
+**Dois aparelhos ao mesmo tempo.** O `cliente.criar` das lojas do mesmo dono é feito um por vez (trava por
+dono no banco): o segundo já enxerga a cliente do primeiro e junta.
+
+**Venda com `customer_local_id`.**
+
+- O servidor guarda o mapa id local → cliente (`sync_clientes_locais`, migration 509, por empresa; vale
+  para id local de qualquer aparelho). A venda usa a cliente do mapa; se ela foi juntada a outra pelo CRM
+  depois (`merged_into_id`), usa a que ficou. Cliente do mapa apagada no servidor: `CLIENTE_APAGADO`, como
+  qualquer cliente apagada.
+- Id local que o servidor ainda não conhece (a venda chegou antes do `cliente.criar`, por ordem errada na
+  fila ou versão antiga do app): a venda **entra sem cliente**, com pendência
+  `CLIENTE_LOCAL_DESCONHECIDO` (`customer_local_id`). Não fica `adiar`: o `cliente.criar` poderia estar
+  depois dela na fila e travaria tudo. Quando o `cliente.criar` chegar, a venda é ligada à cliente
+  (`vendas_ligadas` na resposta; as compras da cliente são recontadas) e a pendência guardada ganha
+  `customer_id` e `resolvida_em` (o reenvio da venda devolve assim).
+- Venda a prazo nesse caso: entra também com `CREDIARIO_SEM_CLIENTE` (com `customer_local_id`) e o
+  crediário **não** é lançado depois, nem quando a venda é ligada: a lojista lança na ficha da cliente.
+
+**App antigo.** Até o ap-13a o servidor respondia `adiar` (`TIPO_AINDA_NAO_SUPORTADO`, 3600 s) para
+`cliente.criar` e `CLIENTE_LOCAL_AINDA_NAO` para a venda com id local. Fila parada assim anda sozinha no
+próximo envio, sem mudança no app.
 
 ### caixa.abrir, caixa.sangria, caixa.suprimento (ap-13b, ap-37)
 
@@ -377,6 +453,14 @@ Entidades: `produtos`, `variantes`, `categorias`, `clientes`, `vendedores` (com 
 ativo e é da própria empresa (produto e variante: `company_id` da empresa, por enquanto sem o
 compartilhado de outra loja do grupo, que não vende offline; cliente: ativo e não juntado a outro;
 vendedor = `employees` ativo).
+
+**Cliente criada offline (ap-13a).** Toda `cliente` (carga e pull) desce com `dados.ids_locais`: os
+`customer_local_id` (de qualquer aparelho da empresa) que viraram ela no `cliente.criar`, ou `[]`. O
+aparelho, ao gravar a cliente, apaga a cópia local (`local = 1`) com qualquer desses ids e troca o id
+local pelo do servidor no que guarda. É a rede de segurança para a resposta do push que se perdeu: o
+`cliente.criar` grava `cliente`/`upsert` na lista de mudanças (também quando juntou com uma que já existia),
+então a cliente desce de novo no próximo pull. Cliente juntada com a de **outra loja do mesmo dono** não
+desce (a descida é só da própria empresa): o aparelho fica com a cópia local, já com o `server_id`.
 
 ```json
 { "entidade": "produtos",
@@ -569,7 +653,10 @@ copiado não confere em outro aparelho nem revela o hash do servidor.
 | `PRECO_DIVERGENTE` | Preço da venda diferente do cadastro na hora em que chegou. |
 | `PROMOCAO_VENCIDA` | Promoção usada fora da validade pelo relógio do servidor. |
 | `LIMITE_CREDIARIO` | Venda a prazo acima do limite do cliente (D6). |
-| `CLIENTE_JUNTADO` | Cliente criado offline foi juntado com um que já existia. |
+| `CLIENTE_JUNTADO` | Cliente criada offline foi juntada com uma que já existia e algum dado difere (ap-13a). |
+| `CLIENTE_PARECIDO` | Cliente criada offline com o telefone/e-mail de outra, mas outro nome ou documento: criada à parte (ap-13a). |
+| `CLIENTE_DADO_INVALIDO` | Campo da cliente criada offline que não pôde ser gravado (CPF inválido etc.), com o valor que veio (ap-13a). |
+| `CLIENTE_LOCAL_DESCONHECIDO` | Venda com `customer_local_id` que o servidor ainda não conhecia; entra sem cliente e é ligada quando a cliente chegar (ap-13a). |
 | `RELOGIO` | `feito_em` incoerente com a hora do servidor. |
 | `REJEITADA` | Operação que o servidor não pôde gravar, com o motivo. |
 

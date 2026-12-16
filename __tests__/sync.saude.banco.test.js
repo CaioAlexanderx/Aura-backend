@@ -77,7 +77,7 @@ const linha = async (id = caixa) => (await q('SELECT * FROM sync_devices WHERE i
 const opDe = (seq, tipo) => ({ op_id: uuid(), device_seq: seq, tipo, feito_em: '2026-12-15T10:00:00-03:00', payload: {} });
 
 test('1. push guarda hora, resumo do lote, fila e versão', async () => {
-  const r = await push({ device_id: caixa, fila: 7, fila_desde: '2026-12-15T09:00:00-03:00', ops: [opDe(1, 'tipo.inexistente'), opDe(2, 'cliente.criar'), opDe(3, 'cliente.criar')] });
+  const r = await push({ device_id: caixa, fila: 7, fila_desde: '2026-12-15T09:00:00-03:00', ops: [opDe(1, 'tipo.inexistente'), opDe(2, 'caixa.abrir'), opDe(3, 'caixa.abrir')] });
   expect(r.status).toBe(200);
   expect(r.body.resultados.map((x) => x.status)).toEqual(['rejeitada', 'adiar', 'adiar']);
   const l = await linha();

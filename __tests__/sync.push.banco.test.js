@@ -211,7 +211,8 @@ test('4. lote com operação inválida no meio: resposta por operação', async 
     op(2, venda({ pagamentos: [{ method: 'pix', value: 39.80 }] })),
     op(3, venda({ itens: [{ product_id: produtoDeFora, quantidade: 1, preco_unit: 5 }], pagamentos: [{ method: 'pix', value: 5 }] })),
     op(4, venda({ desconto_manual: { discount_type: 'fixed', discount_value: 4.8 }, pagamentos: [{ method: 'cartao', value: 35 }] })),
-    { op_id: uuid(), device_seq: 5, tipo: 'cliente.criar', feito_em: FEITO_EM, payload: { nome: 'Maria' } },
+    // Tipo do contrato ainda sem card no ar (cliente.criar entrou no ap-13a).
+    { op_id: uuid(), device_seq: 5, tipo: 'estoque.ajuste', feito_em: FEITO_EM, payload: { delta: 1 } },
     op(6, venda()),
   ];
   const r = await enviar(ops);
