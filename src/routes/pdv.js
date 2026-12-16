@@ -842,17 +842,30 @@ async function handleSale(req, res, opts = {}) {
          ...(marca ? [marca.preco_lista, marca.em_promocao] : [])]
       );
       if (item.product_id && !item.sem_baixa_de_estoque) {
+        // ap-12b: na venda offline a baixa devolve o saldo que ficou, para a
+        // pendência ESTOQUE_NEGATIVO (services/sync/vendaOffline.js). Sem
+        // `offline` o SQL é exatamente o de sempre.
+        const depois = offline ? ' RETURNING stock_qty' : '';
+        let baixa;
         if (item.variant_id) {
           // A variante só baixa se o produto dela é o validado acima, na
           // empresa dona (mesma trava do produto sem variante): variante de
           // produto fora do grupo não mexe em estoque.
-          await client.query(
+          baixa = await client.query(
             `UPDATE product_variants SET stock_qty=stock_qty-$1,updated_at=NOW()
-             WHERE id=$2 AND product_id IN (SELECT id FROM products WHERE id=$3 AND company_id=$4)`,
+             WHERE id=$2 AND product_id IN (SELECT id FROM products WHERE id=$3 AND company_id=$4)${depois}`,
             [item.quantity, item.variant_id, item.product_id, item.stock_company_id]
           );
         } else {
-          await client.query(`UPDATE products SET stock_qty=stock_qty-$1,updated_at=NOW() WHERE id=$2 AND company_id=$3`, [item.quantity, item.product_id, item.stock_company_id]);
+          baixa = await client.query(`UPDATE products SET stock_qty=stock_qty-$1,updated_at=NOW() WHERE id=$2 AND company_id=$3${depois}`, [item.quantity, item.product_id, item.stock_company_id]);
+        }
+        if (offline && baixa && baixa.rows && baixa.rows.length) {
+          offline.baixas = offline.baixas || [];
+          offline.baixas.push({
+            product_id: String(item.product_id), variant_id: item.variant_id ? String(item.variant_id) : null,
+            nome: item.product_name_snapshot || null,
+            quantidade: Number(item.quantity), saldo_depois: Number(baixa.rows[0].stock_qty),
+          });
         }
         await client.query(
           `INSERT INTO stock_movements (product_id,company_id,type,quantity,reference_id,reference_type,notes)

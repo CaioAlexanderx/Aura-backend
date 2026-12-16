@@ -13,6 +13,8 @@
 //   7. cupom: rejeitada CUPOM_OFFLINE
 //   8. mesma venda (sale_id) com outro op_id: repetida
 //   9. aparelho de outra empresa: 404; aparelho bloqueado: 403, nada gravado
+//  22. ap-12b: acima do estoque (produto e variante, duas linhas do mesmo
+//      item) entra com ESTOQUE_NEGATIVO; serviço e item com saldo não
 // Tudo dentro de UMA transação revertida no afterAll (BEGIN/COMMIT do
 // handleSale viram SAVEPOINT).
 // ============================================================
@@ -144,7 +146,9 @@ test('1. venda nova: hora real, preço do aparelho, sessão do aparelho, estoque
   primeira = primeiraOp.payload.sale_id;
   const r = await enviar([primeiraOp]);
   expect(r.status).toBe(200);
-  expect(r.body.resultados).toEqual([{ op_id: primeiraOp.op_id, status: 'aplicada', server_id: primeira, pendencias: [] }]);
+  // ap-12b: vendeu 2 com saldo 1. A venda entra igual (D5), com pendência.
+  const negativo = { tipo: 'ESTOQUE_NEGATIVO', product_id: produto, variant_id: null, nome: 'Camiseta', quantidade: 2, saldo_antes: 1, saldo_depois: -1 };
+  expect(r.body.resultados).toEqual([{ op_id: primeiraOp.op_id, status: 'pendente', server_id: primeira, pendencias: [negativo] }]);
   expect(r.body.pull_sugerido).toBe(true);
   expect(lic.conferirLicenca(r.body.licenca, lic.chavePublicaTexto()).device_id).toBe(aparelho);
 
@@ -176,7 +180,7 @@ test('1. venda nova: hora real, preço do aparelho, sessão do aparelho, estoque
   expect(Number(tx.amount)).toBe(39.8);
 
   const { rows: [o] } = await q('SELECT status, server_id, device_seq, enviado_por, op_crua FROM sync_ops WHERE company_id = $1 AND op_id = $2', [empresa, primeiraOp.op_id]);
-  expect(o).toMatchObject({ status: 'aplicada', server_id: primeira, enviado_por: userId, op_crua: null });
+  expect(o).toMatchObject({ status: 'pendente', server_id: primeira, enviado_por: userId, op_crua: null });
   const { rows: [d] } = await q('SELECT ultimo_seq, visto_em > now() - interval \'1 minute\' AS visto FROM sync_devices WHERE id = $1', [aparelho]);
   expect(Number(d.ultimo_seq)).toBe(1);
 });
@@ -184,7 +188,8 @@ test('1. venda nova: hora real, preço do aparelho, sessão do aparelho, estoque
 test('2. reenvio do mesmo lote: repetida, nada duplicado', async () => {
   const r = await enviar([primeiraOp]);
   expect(r.status).toBe(200);
-  expect(r.body.resultados).toEqual([{ op_id: primeiraOp.op_id, status: 'repetida', server_id: primeira, pendencias: [] }]);
+  expect(r.body.resultados).toEqual([{ op_id: primeiraOp.op_id, status: 'repetida', server_id: primeira,
+    pendencias: [expect.objectContaining({ tipo: 'ESTOQUE_NEGATIVO', saldo_depois: -1 })] }]);
   const { rows: [c] } = await q(`SELECT
       (SELECT count(*) FROM sales WHERE id = $1)::int AS vendas,
       (SELECT count(*) FROM sale_payments WHERE sale_id = $1)::int AS pags,
@@ -200,6 +205,8 @@ test('3. mesmo op_id com outro conteúdo: OP_ID_REUSED', async () => {
 });
 
 test('4. lote com operação inválida no meio: resposta por operação', async () => {
+  // Daqui em diante o saldo não é o assunto: repõe para não somar ESTOQUE_NEGATIVO.
+  await q('UPDATE products SET stock_qty = 1000 WHERE id = $1', [produto]);
   const ops = [
     op(2, venda({ pagamentos: [{ method: 'pix', value: 39.80 }] })),
     op(3, venda({ itens: [{ product_id: produtoDeFora, quantidade: 1, preco_unit: 5 }], pagamentos: [{ method: 'pix', value: 5 }] })),
@@ -471,4 +478,54 @@ test('21. ap-30: o nome de quem vendeu (seller_name) digitado no Caixa vai junto
   expect(s.seller_name).toBe('Ana');
   const torto = await enviar([op(30, venda({ seller_name: 42 }))]);
   expect(torto.body.resultados[0]).toMatchObject({ status: 'rejeitada' });
+});
+
+test('22. ap-12b: venda acima do estoque nunca é recusada; ESTOQUE_NEGATIVO por produto e por variante', async () => {
+  const pouco = uuid();
+  const comGrade = uuid();
+  const tamanhoP = uuid();
+  const sobra = uuid();
+  const servico = uuid();
+  await q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty, unit)
+           VALUES ($1, $5, 'Boné', 30, 10, 2, 'un'), ($2, $5, 'Vestido', 80, 30, 0, 'un'),
+                  ($3, $5, 'Meião', 15, 5, 50, 'un'), ($4, $5, 'Ajuste', 20, 0, 0, 'srv')`,
+    [pouco, comGrade, sobra, servico, empresa]);
+  await q(`INSERT INTO product_variants (id, product_id, sku_suffix, stock_qty) VALUES ($1, $2, 'P', 1)`,
+    [tamanhoP, comGrade]);
+  const o = op(31, venda({
+    itens: [
+      // Duas linhas do mesmo boné: 2 + 3 com saldo 2 → uma pendência só, 2 → -3.
+      { product_id: pouco, variant_id: null, quantidade: 2, preco_unit: 30 },
+      { product_id: comGrade, variant_id: tamanhoP, quantidade: 4, preco_unit: 80 },
+      { product_id: pouco, variant_id: null, quantidade: 3, preco_unit: 30 },
+      { product_id: sobra, variant_id: null, quantidade: 1, preco_unit: 15 },
+      { product_id: servico, variant_id: null, quantidade: 1, preco_unit: 20 },
+    ],
+    pagamentos: [{ method: 'pix', value: 505 }],
+  }));
+  const r = await enviar([o]);
+  expect(r.status).toBe(200);
+  const res = r.body.resultados[0];
+  expect(res).toMatchObject({ status: 'pendente', server_id: o.payload.sale_id });
+  expect(res.pendencias).toEqual([
+    { tipo: 'ESTOQUE_NEGATIVO', product_id: pouco, variant_id: null, nome: 'Boné', quantidade: 5, saldo_antes: 2, saldo_depois: -3 },
+    { tipo: 'ESTOQUE_NEGATIVO', product_id: comGrade, variant_id: tamanhoP, nome: 'Vestido', quantidade: 4, saldo_antes: 1, saldo_depois: -3 },
+  ]);
+  const { rows: saldos } = await q(
+    `SELECT (SELECT stock_qty FROM products WHERE id = $1)::int AS bone,
+            (SELECT stock_qty FROM product_variants WHERE id = $2)::int AS p,
+            (SELECT stock_qty FROM products WHERE id = $3)::int AS meiao,
+            (SELECT stock_qty FROM products WHERE id = $4)::int AS servico`, [pouco, tamanhoP, sobra, servico]);
+  expect(saldos[0]).toEqual({ bone: -3, p: -3, meiao: 49, servico: 0 });
+  const { rows: [g] } = await q(`SELECT status, pendencias FROM sync_ops WHERE company_id = $1 AND op_id = $2`, [empresa, o.op_id]);
+  expect(g.status).toBe('pendente');
+  expect(g.pendencias).toEqual(res.pendencias);
+  // Reenvio: as mesmas pendências, nada baixa de novo.
+  const de = await enviar([o]);
+  expect(de.body.resultados[0]).toMatchObject({ status: 'repetida', pendencias: res.pendencias });
+  const { rows: [b] } = await q('SELECT stock_qty::int AS s FROM products WHERE id = $1', [pouco]);
+  expect(b.s).toBe(-3);
+  // Saldo que já estava negativo: a próxima venda também avisa (antes -3, depois -4).
+  const outra = await enviar([op(32, venda({ itens: [{ product_id: pouco, quantidade: 1, preco_unit: 30 }], pagamentos: [{ method: 'pix', value: 30 }] }))]);
+  expect(outra.body.resultados[0].pendencias).toEqual([expect.objectContaining({ saldo_antes: -3, saldo_depois: -4 })]);
 });
