@@ -96,4 +96,13 @@ describe('sem a migration 509', () => {
     expect(db.connect).not.toHaveBeenCalled();
     expect(await c.clienteDoIdLocal('x', L)).toBeUndefined();
   });
+  test('telefone igual em loja irmã não junta: cria e avisa; CPF junta entre lojas do mesmo dono', () => {
+    const cand = (x) => ({ id: 'c1', name: 'Maria', phone_e164: null, email: null, cpf_cnpj: null, ...x });
+    const cli = base({ nome: 'Maria', telefone: '11999990000' });
+    const irma = cand({ company_id: 'loja-irma', phone_e164: '5511999990000' });
+    expect(c.decidir(cli, [irma], 'loja-1')).toMatchObject({ parecido: { id: 'c1' }, criterio: 'telefone' });
+    expect(c.decidir(cli, [{ ...irma, company_id: 'loja-1' }], 'loja-1')).toMatchObject({ juntar: { id: 'c1' } });
+    const comCpf = base({ cpf: '52998224725', nome: 'Joana' });
+    expect(c.decidir(comCpf, [cand({ company_id: 'loja-irma', cpf_cnpj: '52998224725' })], 'loja-1')).toMatchObject({ juntar: { id: 'c1' }, criterio: 'cpf_cnpj' });
+  });
 });

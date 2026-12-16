@@ -185,7 +185,7 @@ function lerCliente(payload) {
  * mais compras, mais antigo). Pura (testada sem banco).
  * Devolve { juntar: candidato, criterio } | { parecido: candidato, criterio } | {}.
  */
-function decidir(cliente, candidatos) {
+function decidir(cliente, candidatos, companyId) {
   if (cliente.doc) {
     const porDoc = candidatos.find((c) => chaveDoc(c.cpf_cnpj) === cliente.doc);
     if (porDoc) return { juntar: porDoc, criterio: 'cpf_cnpj' };
@@ -197,7 +197,13 @@ function decidir(cliente, candidatos) {
   };
   const porContato = candidatos.filter((c) => criterioDe(c));
   const pn = cliente.semNome ? null : primeiroNome(cliente.nome);
+  // Telefone/e-mail é pista fraca: só junta com cliente da PRÓPRIA loja. Em
+  // loja irmã (mesmo dono) o aparelho nunca viu a ficha, e juntar escreveria
+  // na ficha de outra loja: cria e avisa (CLIENTE_PARECIDO). CPF/CNPJ, acima,
+  // continua valendo para todas as lojas do mesmo dono.
+  const daLoja = (c) => !companyId || c.company_id == null || String(c.company_id) === String(companyId);
   const compativeis = porContato.filter((c) => {
+    if (!daLoja(c)) return false;
     const docDela = chaveDoc(c.cpf_cnpj);
     if (cliente.doc && docDela && docDela !== cliente.doc) return false;
     return !!pn && primeiroNome(c.name) === pn;
@@ -431,7 +437,7 @@ async function aplicar(ctx, op, { registrar }) {
       resultado = { status: 'aplicada', server_id: id, pendencias: lida.pendencias, ...(id !== cliente.local_id ? { merged_into: id } : {}) };
     } else {
       const candidatos = await buscarCandidatos(client, ctx.companyId, cliente);
-      const d = decidir(cliente, candidatos);
+      const d = decidir(cliente, candidatos, ctx.companyId);
       const pendencias = [...lida.pendencias];
       let customerId;
       let juntado = false;

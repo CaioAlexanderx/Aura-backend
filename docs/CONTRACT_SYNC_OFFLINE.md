@@ -363,9 +363,11 @@ venda com `customer_id`: `utils/customerScope.js`).
 1. Mesmo CPF/CNPJ (só dígitos, válido): junta, mesmo com nome diferente.
 2. Sem documento igual: mesmo telefone (normalizado, `phone_e164`) ou mesmo e-mail (sem caixa), **e** o
    mesmo primeiro nome (sem acento e sem caixa: "Maria" e "maria souza" sim; "Maria" e "Joana", que dividem
-   o telefone da casa, não), **e** nenhum documento em conflito (as duas com CPF/CNPJ, diferentes). Junta.
-3. Telefone ou e-mail igual sem o item 2 (outro primeiro nome, documento diferente, ou nome vazio no
-   aparelho): cria cadastro novo e marca `CLIENTE_PARECIDO`, para a lojista conferir e, se for a mesma
+   o telefone da casa, não), **e** nenhum documento em conflito (as duas com CPF/CNPJ, diferentes), **e** a
+   cliente é da **própria loja** (telefone/e-mail não junta com cliente de loja irmã: o aparelho nunca viu
+   essa ficha; vira o item 3). Junta.
+3. Telefone ou e-mail igual sem o item 2 (outro primeiro nome, documento diferente, nome vazio no
+   aparelho, ou cliente de loja irmã): cria cadastro novo e marca `CLIENTE_PARECIDO`, para a lojista conferir e, se for a mesma
    pessoa, mesclar no CRM (Clientes > duplicados).
 4. Vários candidatos com o mesmo documento: primeiro os da própria loja, depois o de mais compras, depois
    o mais antigo.
