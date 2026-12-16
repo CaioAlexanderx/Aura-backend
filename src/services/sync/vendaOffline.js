@@ -20,8 +20,12 @@
 //     pendência; valor pago diferente do total: pendência (nunca recusa);
 //   - nenhuma nota fiscal sai daqui (D3: a NFC-e da venda offline é o ap-38b).
 //
+//   - crediário (ap-12c, D6): lançado como na venda online, com as parcelas
+//     e o 1º vencimento do aparelho; limite, bloqueio e teto de parcelas
+//     viram pendência, nunca recusa.
+//
 // Fora deste card (a operação fica na fila do aparelho com `adiar`, nada se
-// perde): crediário (ap-12c) e cliente criado offline (ap-13a).
+// perde): cliente criado offline (ap-13a).
 // ============================================================
 'use strict';
 
@@ -32,14 +36,32 @@ const vendaNaPromocao = require('../vendaNaPromocao');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Hora com fuso obrigatório (Z ou ±hh:mm): sem fuso não dá para saber a hora real.
 const FEITO_EM_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})$/;
-// Formas de pagamento que a venda offline aceita. crediario: ap-12c.
+// Formas de pagamento que a venda offline aceita. crediario: ap-12c (D6).
 // credito_cliente fica fora: o saldo a favor da cliente só o servidor conhece.
-const METODOS = ['dinheiro', 'pix', 'cartao', 'debito'];
+const METODOS = ['dinheiro', 'pix', 'cartao', 'debito', 'crediario'];
+// Teto geral de parcelas (services/credit/terms.js). O teto da LOJA não recusa
+// a venda offline: vira pendência PARCELAS_ACIMA_DO_MAXIMO.
+const { MAX_INSTALLMENTS_CEILING } = require('../credit/terms');
+const DATA_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_ITENS = 500;
 // Contrato, seção 2: mais de 10 minutos no futuro = relógio errado.
 const FOLGA_RELOGIO_MS = 10 * 60 * 1000;
 // Operação parada até o card que a trata subir: espera longa, nada se perde.
 const ESPERA_CARD_FUTURO_S = 3600;
+
+/** AAAA-MM-DD que existe no calendário. */
+function ehData(v) {
+  if (typeof v !== 'string' || !DATA_RE.test(v)) return false;
+  const d = new Date(`${v}T12:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
+}
+
+/** Mesmo dia, um mês depois (dia 31 cai no último dia do mês seguinte). */
+function umMesDepois(data) {
+  const [a, m, d] = data.split('-').map(Number);
+  const ultimo = new Date(Date.UTC(a, m + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(a, m, Math.min(d, ultimo))).toISOString().slice(0, 10);
+}
 
 const ehUuid = (v) => typeof v === 'string' && UUID_RE.test(v);
 const numero = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -129,16 +151,36 @@ function lerVenda(payload) {
     return rejeitar('PAYLOAD_INVALIDO', 'Informe ao menos um pagamento.', { campo: 'pagamentos' });
   }
   const pagamentos = [];
+  // ap-12c (D6): condições do crediário. Mais de uma linha de crediário soma
+  // os valores e vale a condição da primeira (o online também soma).
+  let crediario = null;
   for (const [i, pg] of p.pagamentos.entries()) {
     const campo = `pagamentos[${i}]`;
     const metodo = pg && typeof pg.method === 'string' ? pg.method.toLowerCase() : '';
-    if (metodo === 'crediario') return adiar('CREDIARIO_OFFLINE_AINDA_NAO', 'Venda a prazo offline chega no ap-12c.');
     if (!METODOS.includes(metodo)) return rejeitar('PAYLOAD_INVALIDO', 'Forma de pagamento inválida na venda offline.', { campo: `${campo}.method`, aceitas: METODOS });
     const valor = numero(pg.value);
     if (valor === null || valor < 0) return rejeitar('PAYLOAD_INVALIDO', 'value inválido.', { campo: `${campo}.value` });
-    // `value` é o que fica no caixa; `troco` é só informação do cupom.
+    if (metodo === 'crediario') {
+      const c = pg.crediario == null ? {} : pg.crediario;
+      if (typeof c !== 'object' || Array.isArray(c)) return rejeitar('PAYLOAD_INVALIDO', 'crediario inválido.', { campo: `${campo}.crediario` });
+      const parcelas = c.parcelas == null ? 1 : c.parcelas;
+      if (!Number.isSafeInteger(parcelas) || parcelas < 1 || parcelas > MAX_INSTALLMENTS_CEILING) {
+        return rejeitar('PAYLOAD_INVALIDO', `parcelas deve ser inteiro de 1 a ${MAX_INSTALLMENTS_CEILING}.`, { campo: `${campo}.crediario.parcelas` });
+      }
+      if (c.primeiro_vencimento != null && !ehData(c.primeiro_vencimento)) {
+        return rejeitar('PAYLOAD_INVALIDO', 'primeiro_vencimento deve ser AAAA-MM-DD.', { campo: `${campo}.crediario.primeiro_vencimento` });
+      }
+      const juros = c.juros_pct == null ? null : numero(c.juros_pct);
+      if (c.juros_pct != null && (juros === null || juros < 0 || juros > 1000)) {
+        return rejeitar('PAYLOAD_INVALIDO', 'juros_pct inválido.', { campo: `${campo}.crediario.juros_pct` });
+      }
+      if (crediario) crediario.valor += valor;
+      else crediario = { valor, parcelas, primeiro_vencimento: c.primeiro_vencimento || null, juros_pct: juros };
+    }
+    // `value` é o que fica no caixa (ou a prazo); `troco` é só informação do cupom.
     pagamentos.push({ method: metodo, value: valor });
   }
+  if (crediario) crediario.valor = Math.round(crediario.valor * 100) / 100;
 
   if (p.customer_id != null && !ehUuid(p.customer_id)) return rejeitar('PAYLOAD_INVALIDO', 'customer_id deve ser um UUID.', { campo: 'customer_id' });
   if (!p.customer_id && p.customer_local_id) {
@@ -161,7 +203,7 @@ function lerVenda(payload) {
   return {
     venda: {
       sale_id: p.sale_id.toLowerCase(),
-      itens, pagamentos, desconto,
+      itens, pagamentos, desconto, crediario,
       customer_id: p.customer_id || null,
       seller_id: p.seller_id || null,
       employee_id: p.employee_id || null,
@@ -183,7 +225,13 @@ function marcacoesDoAparelho(itens, feitoEm) {
 
 /** Corpo do POST /pdv/sale equivalente à venda do aparelho. */
 function corpoDaVenda(venda, { sellerId, saleDate }) {
+  // ap-12c: parcelas e 1º vencimento como o aparelho combinou. Parcelado sem
+  // data: um mês depois do DIA DA VENDA (não da chegada). 1x sem data segue
+  // a venda online (sem parcela agendada).
+  const c = venda.crediario;
+  const vencimento = c && (c.primeiro_vencimento || (c.parcelas > 1 ? umMesDepois(saleDate) : null));
   return {
+    ...(c ? { installments: c.parcelas, ...(vencimento ? { first_due_date: vencimento } : {}) } : {}),
     items: venda.itens.map((it) => ({
       product_id: it.apagado ? null : it.product_id,
       variant_id: it.apagado ? null : it.variant_id,
@@ -338,6 +386,55 @@ function conferirPagamento(pagamentos, totalVenda) {
 }
 
 /**
+ * ap-12c (D6): o crediário da venda offline é conferido de novo no servidor,
+ * depois de lançado (mesma transação). Nada aqui recusa: o que passou do
+ * combinado vira pendência para a tela Para conferir.
+ *   - LIMITE_CREDIARIO: a cliente tem limite (credit_limit > 0) e o saldo
+ *     devedor passou dele com esta venda;
+ *   - CLIENTE_BLOQUEADO: o crédito da cliente está bloqueado (manual);
+ *   - PARCELAS_ACIMA_DO_MAXIMO: mais parcelas que o teto da loja.
+ * Também põe a hora real da venda no débito, no A Receber e nas parcelas.
+ */
+async function conferirCrediario(client, { companyId, sale, crediario, criadoEm }) {
+  const pendencias = [];
+  if (!crediario || !sale.customer_id) return pendencias;
+  const customerId = String(sale.customer_id);
+  await client.query(
+    `UPDATE customer_credit_transactions SET created_at = $3
+      WHERE sale_id = $1 AND company_id = $2 AND type = 'debit'`, [sale.id, companyId, criadoEm]);
+  await client.query(
+    'UPDATE transactions SET created_at = $3 WHERE company_id = $2 AND idempotency_key = $1',
+    ['pdv-credit-receivable-' + sale.id, companyId, criadoEm]);
+  await client.query(
+    'UPDATE credit_installments SET created_at = $3 WHERE sale_id = $1 AND company_id = $2', [sale.id, companyId, criadoEm]);
+
+  const { rows: [perfil] } = await client.query(
+    `SELECT credit_limit, status, blocked_reason FROM customer_credit_profiles
+      WHERE company_id = $1 AND customer_id = $2`, [companyId, customerId]);
+  const { rows: [saldo] } = await client.query(
+    'SELECT balance FROM customer_credit_balances WHERE company_id = $1 AND customer_id = $2', [companyId, customerId]);
+  const valor = Number(crediario.debited && crediario.debited.amount) || 0;
+  const limite = perfil ? Number(perfil.credit_limit) || 0 : 0;
+  const depois = saldo ? Number(saldo.balance) || 0 : valor;
+  const c2 = (v) => Math.round(v * 100) / 100;
+  if (limite > 0 && depois - limite > 0.005) {
+    pendencias.push({
+      tipo: 'LIMITE_CREDIARIO', customer_id: customerId, limite: c2(limite), valor: c2(valor),
+      saldo_antes: c2(depois - valor), saldo_depois: c2(depois), excedente: c2(depois - limite),
+    });
+  }
+  if (perfil && perfil.status === 'blocked') {
+    pendencias.push({ tipo: 'CLIENTE_BLOQUEADO', customer_id: customerId, motivo: perfil.blocked_reason || null });
+  }
+  for (const w of crediario.warnings || []) {
+    if (w && w.code === 'MAX_INSTALLMENTS_EXCEEDED') {
+      pendencias.push({ tipo: 'PARCELAS_ACIMA_DO_MAXIMO', customer_id: customerId, parcelas: w.requested, maximo: w.max_installments });
+    }
+  }
+  return pendencias;
+}
+
+/**
  * ap-12b (D5): a baixa do estoque da venda offline não tem piso e nunca é
  * recusada. Item (produto ou variante) que ficou com saldo abaixo de zero
  * depois da baixa vira pendência ESTOQUE_NEGATIVO, para a tela Para conferir.
@@ -443,6 +540,18 @@ async function aplicar(ctx, op, { registrar }) {
   const produtos = await conferirProdutos(ctx.companyId, venda.itens);
   if (produtos.recusa) return produtos.recusa;
   const pessoas = await conferirPessoas(ctx.companyId, venda);
+  // ap-12c: venda a prazo sem cliente no servidor (apagada ou indisponível
+  // enquanto o aparelho estava offline, ou o aparelho mandou sem cliente).
+  // A venda entra; o valor a prazo fica fora do caixa e da receita, sem
+  // lançamento no crediário, para a lojista acertar (nunca recusa, D5/D6).
+  const crediarioSemCliente = !!(venda.crediario && !venda.customer_id);
+  if (crediarioSemCliente) {
+    const original = op.payload && ehUuid(op.payload.customer_id) ? op.payload.customer_id.toLowerCase() : null;
+    pessoas.push({
+      tipo: 'CREDIARIO_SEM_CLIENTE', customer_id: original,
+      valor: venda.crediario.valor, parcelas: venda.crediario.parcelas,
+    });
+  }
 
   const { criadoEm, pendencias: doRelogio } = horaDaVenda(feitoEm, { agora: ctx.agora, aparelhoCriadoEm: ctx.aparelho.criado_em });
   const pendencias = [...doRelogio, ...produtos.pendencias, ...pessoas];
@@ -471,6 +580,9 @@ async function aplicar(ctx, op, { registrar }) {
     deviceId: ctx.aparelho.id,
     sessaoId,
     marcacoes: comMarcacao ? marcacoesDoAparelho(venda.itens, feitoEm) : null,
+    crediarioSemCliente,
+    // juros_pct do aparelho (2 = 2%) na taxa do ledger (fração). null = a da loja.
+    jurosCrediario: venda.crediario && venda.crediario.juros_pct != null ? venda.crediario.juros_pct / 100 : null,
     antesDoCommit: async (client, sale) => {
       // A hora da venda também no pagamento e na baixa do estoque: caixa e
       // estoque contam a venda quando ela aconteceu, não quando chegou.
@@ -481,6 +593,10 @@ async function aplicar(ctx, op, { registrar }) {
         [sale.id, offline.criadoEm]
       );
       pendencias.push(...pendenciasDeEstoque(offline.baixas));
+      pendencias.push(...(offline.pendencias || []));
+      pendencias.push(...await conferirCrediario(client, {
+        companyId: ctx.companyId, sale, crediario: offline.crediario, criadoEm: offline.criadoEm,
+      }));
       const divergente = conferirPagamento(venda.pagamentos, sale.total_amount);
       if (divergente) pendencias.push(divergente);
       await registrar(client, {
@@ -513,6 +629,8 @@ async function aplicar(ctx, op, { registrar }) {
     res = respostaCapturada();
     offline.erro = undefined;
     offline.baixas = [];
+    offline.pendencias = [];
+    offline.crediario = undefined;
     await handleSale(req, res, { offline });
   }
 
@@ -554,5 +672,5 @@ async function aplicar(ctx, op, { registrar }) {
 
 module.exports = {
   aplicar, lerVenda, conferirPagamento, lerFeitoEm, horaDaVenda, dataEmSaoPaulo, marcacoesDoAparelho,
-  corpoDaVenda, sessaoDoCaixa, pendenciasDeEstoque, METODOS,
+  corpoDaVenda, sessaoDoCaixa, pendenciasDeEstoque, umMesDepois, METODOS,
 };

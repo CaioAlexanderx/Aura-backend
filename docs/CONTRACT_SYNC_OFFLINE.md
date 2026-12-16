@@ -270,7 +270,7 @@ Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync
   - Serviço (unidade `srv`) e item sem vínculo (produto/variante apagados) não baixam estoque, logo não geram esta pendência.
 - **Apagado no servidor (D5):** produto, variante, cliente ou funcionária que não existem mais no servidor (apagados enquanto o aparelho estava offline) não recusam a venda. Ela entra sem o vínculo, com pendência `PRODUTO_APAGADO` (o item fica com o `nome` que o aparelho mandou, opcional, e sem baixa de estoque), `VARIANTE_APAGADA` (o item entra sem vínculo, como o produto apagado, porque o saldo da variante sumiu junto), `CLIENTE_APAGADO` ou `FUNCIONARIO_APAGADO`. Produto, cliente ou funcionária de outra loja do **mesmo dono** que deixou de ser visível (compartilhamento desligado, loja saiu do grupo ou foi desativada) tem o mesmo tratamento, com `PRODUTO_INDISPONIVEL` / `CLIENTE_INDISPONIVEL` / `FUNCIONARIO_INDISPONIVEL`. Id de empresa de **outro dono** continua `rejeitada` (`PRODUTO_INVALIDO`, `VARIANTE_INVALIDA`, cliente 404): isso é id errado, não mudança. Se o apagado acontecer entre a conferência e a gravação, a operação volta `adiar` (5 s) e entra no reenvio.
 - **Pagamento x total:** a soma de `pagamentos[].value` é comparada com o total que o servidor calculou. Diferença acima de 1 centavo: a venda entra igual, com pendência `PAGAMENTO_DIVERGENTE` (`total`, `pago`, `diferenca`), para conferir caixa x Financeiro.
-- **Crediário (D6, ap-12c):** exige cliente (`customer_id` ou `customer_local_id`). O limite é conferido no aparelho com o dado local; no servidor, estourar o limite vira pendência `LIMITE_CREDIARIO`, não recusa.
+- **Crediário (D6, ap-12c):** exige cliente (`customer_id` ou `customer_local_id`). O limite é conferido no aparelho com o dado local e de novo no servidor; lá nada do crediário recusa a venda: vira pendência. Detalhes no bloco "Crediário offline (ap-12c)" abaixo.
 - **Cupom (D6):** `coupon_code` presente → `rejeitada` com `CUPOM_OFFLINE`. O app nem mostra o campo offline (ap-32).
 - **NFC-e (D3):** a resposta não traz nota. Depois do COMMIT, o servidor enfileira a emissão (ap-38b) usando `sale_payments`. O cupom impresso offline traz o aviso da fase 1 (ap-38).
 - **Caixa:** a venda entra na sessão do servidor ligada ao `sessao_local_id`, não na sessão aberta na hora da chegada.
@@ -282,12 +282,50 @@ Implementado no ap-12a: a venda passa pelo mesmo `handleSale` do `POST /pdv/sale
   entra na hora da chegada, com o `feito_em` original em `sales.feito_em`, e volta `pendente`.
 - `sessao_local_id`: se for o id de uma `caixa_sessoes` da empresa (caixa aberto online antes de cair a
   internet), é essa sessão; senão o mapa `sync_sessoes_caixa` (preenchido pelo ap-13b); senão sem sessão.
-- `pagamentos[].value` é o que fica no caixa; `troco` não é gravado. Formas aceitas: dinheiro, pix, cartao, debito.
-- Enquanto o ap-12c e o ap-13a não sobem: `crediario` → `adiar` `CREDIARIO_OFFLINE_AINDA_NAO`;
-  `customer_local_id` sem `customer_id` → `adiar` `CLIENTE_LOCAL_AINDA_NAO`.
+- `pagamentos[].value` é o que fica no caixa (ou a prazo, no crediário); `troco` não é gravado. Formas aceitas: dinheiro, pix, cartao, debito, crediario.
+- Enquanto o ap-13a não sobe: `customer_local_id` sem `customer_id` → `adiar` `CLIENTE_LOCAL_AINDA_NAO`
+  (inclusive no crediário). O `adiar` `CREDIARIO_OFFLINE_AINDA_NAO` (ap-12a) não existe mais desde o ap-12c:
+  app antigo que ficou com venda a prazo parada na fila recebe `aplicada`/`pendente` no próximo envio.
 - Produto fora da empresa/grupo → `rejeitada` `PRODUTO_INVALIDO`; variante de outro produto → `VARIANTE_INVALIDA`.
 - `seller_id` (ou `user_id` da operação) só vale se o usuário existe; senão fica quem fez o push.
 - `ESTOQUE_NEGATIVO` é calculada desde o ap-12b. `PRECO_DIVERGENTE` e `PROMOCAO_VENCIDA` ainda não são calculadas.
+
+#### Crediário offline (ap-12c)
+
+O crediário da venda offline é lançado pelo mesmo caminho da venda online (`createCreditSale`, dentro da
+transação da venda): débito na ficha da cliente, "A Receber" no Financeiro, carnê novo "Compra de DD/MM"
+e, com mais de 1 parcela ou com vencimento, a agenda de parcelas. Idempotente como o resto da venda
+(`sale_id` + `op_id`): reenvio não lança de novo.
+
+```json
+{ "method": "crediario", "value": 30.00,
+  "crediario": { "parcelas": 3, "primeiro_vencimento": "2027-01-05", "juros_pct": 0 } }
+```
+
+- `parcelas`: inteiro de 1 a 500 (teto geral); ausente = 1. `primeiro_vencimento`: `AAAA-MM-DD`, opcional.
+  Sem ele, com mais de 1 parcela, o 1º vence um mês depois do **dia da venda** (`feito_em`, em São Paulo),
+  não do dia da chegada; com 1 parcela e sem data, como na venda online (sem parcela agendada).
+- `juros_pct` (2 = 2%): a taxa que o aparelho mostrou à cliente, sobre o valor a prazo (mesma conta da
+  online: total com juros = valor × (1 + taxa), dividido pelas parcelas). Ausente ou `null` = a taxa da loja
+  no servidor, como online.
+- Mais de uma linha `crediario` na venda: os valores somam; vale a condição da primeira.
+- Hora real: débito, "A Receber" e parcelas ficam com `created_at` = hora da venda.
+- Caixa e receita: só as outras formas (a entrada). O valor a prazo não entra em `sale_payments` nem na
+  receita da venda, como online.
+- Formato torto (`parcelas` fora de 1..500 ou não inteiro, data inexistente, `juros_pct` negativo ou acima
+  de 1000, `crediario` que não é objeto): `rejeitada` `PAYLOAD_INVALIDO` (erro do aparelho, não do limite).
+
+Conferência no servidor. Nada recusa; tudo vira pendência (a venda entra com o crediário lançado):
+
+| Pendência | Quando | Campos |
+| --- | --- | --- |
+| `LIMITE_CREDIARIO` | A cliente tem limite (`credit_limit > 0` no perfil de crédito desta loja) e o saldo devedor passou dele com esta venda. Limite 0 = sem limite (como a ficha da cliente). | `customer_id`, `limite`, `valor` (o débito, com juros), `saldo_antes`, `saldo_depois`, `excedente` |
+| `CLIENTE_BLOQUEADO` | Crédito da cliente bloqueado à mão. Online isso recusa (422 `CUSTOMER_BLOCKED`); offline, não. | `customer_id`, `motivo` |
+| `CREDITO_A_FAVOR_NAO_USADO` | A cliente tinha crédito a favor (troca/devolução) e a venda foi a prazo sem usá-lo. Online recusa (`CREDITO_ANTES_DO_CREDIARIO`). | `customer_id`, `saldo_a_favor`, `valor_crediario` |
+| `PARCELAS_ACIMA_DO_MAXIMO` | Mais parcelas que o máximo configurado na loja. As parcelas pedidas são gravadas. Online recusa (`MAX_INSTALLMENTS_EXCEEDED`). | `customer_id`, `parcelas`, `maximo` |
+| `CREDIARIO_SEM_CLIENTE` | A cliente não existe mais no servidor (junto de `CLIENTE_APAGADO`/`CLIENTE_INDISPONIVEL`) ou a venda chegou sem cliente. A venda entra **sem** lançamento no crediário; o valor a prazo fica fora do caixa e da receita, para a lojista lançar na cliente certa. | `customer_id` (o que o aparelho mandou, ou `null`), `valor`, `parcelas` |
+
+O score baixo continua só aviso, como online (não vira pendência).
 
 ### cliente.criar (ap-13a)
 

@@ -6,7 +6,7 @@
 //   2. hash da operação: mesmo conteúdo, mesmo hash (ordem das chaves não
 //      importa; device_seq fica de fora)
 //   3. venda.criar: payload torto → rejeitada; cupom → CUPOM_OFFLINE;
-//      crediário e cliente local → adiar (cards ap-12c / ap-13a)
+//      crediário aceito (ap-12c); cliente local → adiar (ap-13a)
 //   4. hora: feito_em exige fuso; relógio adiantado ou antes do cadastro do
 //      aparelho → RELOGIO e a hora da chegada; data em São Paulo
 //   5. promoção: vale se feito_em estava dentro de valida_ate
@@ -95,12 +95,39 @@ describe('3. payload do venda.criar', () => {
     expect(code(payload({ coupon_code: 'DEZ' }))).toBe('rejeitada:CUPOM_OFFLINE');
   });
 
-  test('crediário e cliente local ficam na fila (adiar) até o card deles', () => {
-    const cred = v.lerVenda(payload({ customer_id: P, pagamentos: [{ method: 'crediario', value: 39.8, crediario: { parcelas: 2 } }] }));
-    expect(cred).toMatchObject({ status: 'adiar', erro: { code: 'CREDIARIO_OFFLINE_AINDA_NAO' } });
-    expect(cred.erro.retry_after).toBeGreaterThan(0);
+  test('crediário (ap-12c) é aceito; cliente local fica na fila (adiar) até o ap-13a', () => {
+    const cred = v.lerVenda(payload({ customer_id: P, pagamentos: [
+      { method: 'dinheiro', value: 9.8 },
+      { method: 'crediario', value: 20, crediario: { parcelas: 2, primeiro_vencimento: '2027-01-05', juros_pct: 2 } },
+      { method: 'crediario', value: 10, crediario: { parcelas: 9 } },
+    ] }));
+    expect(cred.venda.crediario).toEqual({ valor: 30, parcelas: 2, primeiro_vencimento: '2027-01-05', juros_pct: 2 });
+    // Sem condição: 1x, sem data, juros da loja.
+    expect(v.lerVenda(payload({ customer_id: P, pagamentos: [{ method: 'crediario', value: 39.8 }] })).venda.crediario)
+      .toEqual({ valor: 39.8, parcelas: 1, primeiro_vencimento: null, juros_pct: null });
+    const torto = (crediario) => code(payload({ customer_id: P, pagamentos: [{ method: 'crediario', value: 39.8, crediario }] }));
+    expect(torto({ parcelas: 0 })).toBe('rejeitada:PAYLOAD_INVALIDO');
+    expect(torto({ parcelas: 2.5 })).toBe('rejeitada:PAYLOAD_INVALIDO');
+    expect(torto({ parcelas: 501 })).toBe('rejeitada:PAYLOAD_INVALIDO');
+    expect(torto({ primeiro_vencimento: '2027-02-30' })).toBe('rejeitada:PAYLOAD_INVALIDO');
+    expect(torto({ juros_pct: -1 })).toBe('rejeitada:PAYLOAD_INVALIDO');
+    expect(torto('3x')).toBe('rejeitada:PAYLOAD_INVALIDO');
+    expect(torto({ parcelas: 500, juros_pct: 0 })).toBe('ok');
     expect(code(payload({ customer_local_id: U }))).toBe('adiar:CLIENTE_LOCAL_AINDA_NAO');
+    expect(code(payload({ customer_local_id: U, pagamentos: [{ method: 'crediario', value: 39.8 }] }))).toBe('adiar:CLIENTE_LOCAL_AINDA_NAO');
     expect(code(payload({ customer_id: P, customer_local_id: U }))).toBe('ok');
+  });
+
+  test('corpo do /pdv/sale com crediário: parcelas e 1º vencimento (um mês depois do dia da venda quando falta)', () => {
+    const base = v.lerVenda(payload({ customer_id: P, pagamentos: [{ method: 'crediario', value: 39.8, crediario: { parcelas: 3 } }] })).venda;
+    const corpo = v.corpoDaVenda(base, { sellerId: null, saleDate: '2026-01-31' });
+    expect(corpo).toMatchObject({ installments: 3, first_due_date: '2026-02-28', payments: [{ method: 'crediario', value: 39.8 }] });
+    const umaVez = v.lerVenda(payload({ customer_id: P, pagamentos: [{ method: 'crediario', value: 39.8 }] })).venda;
+    const c1 = v.corpoDaVenda(umaVez, { sellerId: null, saleDate: '2026-12-05' });
+    expect(c1.installments).toBe(1);
+    expect(c1.first_due_date).toBeUndefined();
+    expect(v.umMesDepois('2026-12-31')).toBe('2027-01-31');
+    expect(v.umMesDepois('2027-01-30')).toBe('2027-02-28');
   });
 });
 

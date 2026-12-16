@@ -354,7 +354,11 @@ async function handleSale(req, res, opts = {}) {
   const hasCreditInPayments = Array.isArray(payments) &&
     payments.some(p => (p.method || '').toLowerCase() === 'crediario');
   const isCrediario = (payment_method || '').toLowerCase() === 'crediario' || hasCreditInPayments;
-  if (!opts.signalSale && isCrediario && !customerId) {
+  // ap-12c: venda a prazo offline cuja cliente sumiu no servidor (ou que
+  // chegou sem cliente) não é recusada: entra sem o lançamento do crediário,
+  // com pendência CREDIARIO_SEM_CLIENTE (services/sync/vendaOffline.js).
+  const crediarioSuspenso = !!(offline && offline.crediarioSemCliente);
+  if (!opts.signalSale && isCrediario && !customerId && !crediarioSuspenso) {
     return res.status(422).json({
       error: 'Cliente obrigatorio para venda no crediario.',
       code: 'CREDIARIO_REQUIRES_CUSTOMER',
@@ -692,7 +696,9 @@ async function handleSale(req, res, opts = {}) {
       }
     } else {
       const rawCreditAmount = calcCreditAmount({ payment_method, payments, totalAmount });
-      creditAmount = (rawCreditAmount > 0 && customerId) ? rawCreditAmount : 0;
+      // ap-12c: no crediário suspenso (offline sem cliente) o valor a prazo
+      // continua fora do caixa e da receita; só não vira lançamento.
+      creditAmount = (rawCreditAmount > 0 && (customerId || crediarioSuspenso)) ? rawCreditAmount : 0;
     }
     // INC-2026-11-17-03: o credito a favor da cliente (troca, devolucao, sobra
     // de pagamento) abate a venda como forma de pagamento 'credito_cliente'.
@@ -717,11 +723,22 @@ async function handleSale(req, res, opts = {}) {
     // J (17/11, aprovado pelo Caio): crediario de quem tem credito de troca ou
     // devolucao sobrando e recusado ate o credito ser usado. So consulta quando
     // a venda vai no crediario (e nao e venda com sinal).
-    if (creditAmount > 0 && !opts.signalSale) {
-      await creditoDaCliente.exigirCreditoAntesDoCrediario(client, {
-        companyId: req.params.id, customerId, crediarioAmount: creditAmount,
-        restante: creditoConferido ? parseFloat((creditoConferido.saldoAntes - creditoUsado).toFixed(2)) : undefined,
-      });
+    if (creditAmount > 0 && !opts.signalSale && !crediarioSuspenso) {
+      try {
+        await creditoDaCliente.exigirCreditoAntesDoCrediario(client, {
+          companyId: req.params.id, customerId, crediarioAmount: creditAmount,
+          restante: creditoConferido ? parseFloat((creditoConferido.saldoAntes - creditoUsado).toFixed(2)) : undefined,
+        });
+      } catch (e) {
+        // ap-12c (D6): a venda offline já aconteceu; crédito a favor que o
+        // aparelho não usou vira pendência, não recusa.
+        if (!(offline && e && e.code === 'CREDITO_ANTES_DO_CREDIARIO')) throw e;
+        offline.pendencias = offline.pendencias || [];
+        offline.pendencias.push({
+          tipo: 'CREDITO_A_FAVOR_NAO_USADO', customer_id: String(customerId),
+          saldo_a_favor: e.extra ? e.extra.saldo_a_favor : null, valor_crediario: creditAmount,
+        });
+      }
     }
     const cashAmount = parseFloat((aPagarHoje - creditAmount - creditoUsado).toFixed(2));
     // Revisao da Celia (17/11): o credito de TROCA ja saiu como despesa
@@ -911,7 +928,7 @@ async function handleSale(req, res, opts = {}) {
     //     pelo card do pedido (applyPayment com saleId), nao e fiado de ficha.
     let creditSaleResult = null;
     let creditAccount = null; // { id, name, created }
-    if (creditAmount > 0 && !opts.signalSale) {
+    if (creditAmount > 0 && !opts.signalSale && !crediarioSuspenso) {
       const chosenAccountId = req.body?.credit_account_id || null;
       if (chosenAccountId) {
         const acc = await carneAuto.findCustomerCarne(client, {
@@ -934,7 +951,7 @@ async function handleSale(req, res, opts = {}) {
         if (novo) creditAccount = { id: novo.id, name: novo.name, created: true };
       }
     }
-    if (creditAmount > 0) {
+    if (creditAmount > 0 && !crediarioSuspenso) {
       creditSaleResult = await createCreditSale(client, {
         companyId:    req.params.id,
         customerId,
@@ -950,11 +967,16 @@ async function handleSale(req, res, opts = {}) {
         // parametros sao os de sempre (periodo null: nada muda na gravacao).
         installments: opts.signalSale ? signalInstallments : parseInt(req.body?.installments || 1),
         firstDueDate: opts.signalSale ? signalDueDate : (req.body?.first_due_date || null),
-        interestRate: opts.signalSale ? 0 : undefined,
+        // ap-12c: venda offline com juros_pct leva a taxa que o aparelho
+        // mostrou à cliente (null = a da loja, como online).
+        interestRate: opts.signalSale ? 0 : (offline && offline.jurosCrediario != null ? offline.jurosCrediario : undefined),
         ...(opts.signalSale && signalInstallments > 1 ? { periodUnit: 'day', periodCount: 30 } : {}),
         // Venda com sinal nao e fiado: bloqueio de credito do cliente nao
         // pode derrubar uma venda em que a lojista ja recebeu o sinal.
-        enforceCreditBlock: !opts.signalSale,
+        // ap-12c (D6): na venda offline nem o bloqueio nem o teto de
+        // parcelas da loja recusam; viram pendência (vendaOffline.js).
+        enforceCreditBlock: !opts.signalSale && !offline,
+        respeitarMaximoDaLoja: !offline,
         productNames,
         createdBy:    req.user?.id || null,
       });
@@ -968,6 +990,7 @@ async function handleSale(req, res, opts = {}) {
         createdBy: req.user?.id || null,
       });
     }
+    if (offline) offline.crediario = creditSaleResult;
     timing.etapa('crediario');
 
     let activeSessaoId = null;
@@ -1194,7 +1217,7 @@ async function handleSale(req, res, opts = {}) {
        LEFT JOIN products p ON p.id=si.product_id WHERE si.sale_id=$1`, [sale.id]
     ))).rows;
     let creditInfo = null;
-    if (creditAmount > 0) {
+    if (creditAmount > 0 && !crediarioSuspenso) {
       const { rows: bal } = await timing.foraDaTransacao(db.query(
         `SELECT balance FROM customer_credit_balances WHERE customer_id=$1 AND company_id=$2`,
         [customerId, req.params.id]

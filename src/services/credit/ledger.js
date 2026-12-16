@@ -179,6 +179,12 @@ async function createCreditSale(client, {
   // naquele shell nem existe fiado. Default true -- o PDV do Negocio
   // continua barrando exatamente como antes.
   enforceCreditBlock = true,
+  // ap-12c (venda offline, D6): a venda a prazo feita sem internet já
+  // aconteceu; o teto de parcelas da loja (que pode ter mudado enquanto o
+  // aparelho estava offline) não pode recusá-la. false = grava as parcelas
+  // pedidas (até o teto geral MAX_INSTALLMENTS_CEILING) e devolve o aviso
+  // MAX_INSTALLMENTS_EXCEEDED em `warnings`. Default true: nada muda.
+  respeitarMaximoDaLoja = true,
 }) {
   // 0. Bloqueio manual (UNICO impeditivo) + aviso de score (NAO-impeditivo).
   //    Carrega profile/config de forma defensiva (tabela/coluna podem faltar
@@ -326,7 +332,9 @@ async function createCreditSale(client, {
     // no log. Foi o padrao de falha do relato Valen ("nao consigo, e nao ha
     // erro em lugar nenhum"). Agora o pedido acima do teto da loja e RECUSADO
     // com mensagem -- o PDV propaga .statusCode/.code (routes/pdv.js).
-    if (nRequested > maxN) {
+    if (nRequested > maxN && !respeitarMaximoDaLoja) {
+      warnings.push({ code: 'MAX_INSTALLMENTS_EXCEEDED', max_installments: maxN, requested: nRequested });
+    } else if (nRequested > maxN) {
       const err = new Error(
         `Maximo de ${maxN} parcelas configurado para esta loja (pedido: ${nRequested}x). ` +
         `Ajuste em Crediario > Configuracoes.`
