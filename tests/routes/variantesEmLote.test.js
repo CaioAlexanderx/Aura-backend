@@ -49,6 +49,7 @@ describe('GET /products/variants (lote)', () => {
     expect(r.body.variants_by_product[p1]).toEqual([{
       id: 'v1', product_id: p1, sku_suffix: 'AZUL-M', price_override: '59.90', stock_qty: '2.000',
       barcode: '2100000000015', color_name: 'Azul',
+      nao_vende: false, cost_override: null,   // 17/12/2026 (515): perfumaria
       attributes: [{ attribute: 'Cor', value: '#3B82F6' }, { attribute: 'Tamanho', value: 'M' }],
       color: '#3B82F6', size: 'M', price: 59.9, is_active: true,
       // 08/11/2026 (De/Por, 427): os unicos campos novos; sem promocao,

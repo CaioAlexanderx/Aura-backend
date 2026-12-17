@@ -568,7 +568,8 @@ async function fetchVariantesPorProduto(productIds) {
            ) AS values
     FROM product_variants pv
     LEFT JOIN product_variant_values pvv ON pvv.variant_id = pv.id
-    WHERE pv.product_id = ANY($1::uuid[]) AND pv.is_active = true
+    -- 17/12/2026 (Perfumaria fase 0, 515): o tester (nao_vende) nao aparece.
+    WHERE pv.product_id = ANY($1::uuid[]) AND pv.is_active = true AND pv.nao_vende = false
     GROUP BY pv.id
     ORDER BY
       CAST(NULLIF(regexp_replace(split_part(pv.sku_suffix, '/', 1), '[^0-9]', '', 'g'), '') AS numeric) NULLS LAST,

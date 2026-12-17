@@ -204,12 +204,13 @@ test('loja sem promocao: GET /products e variantes iguais, so com os campos novo
   const um = await request(app).get(`/companies/${matriz}/products/${pid}/variants`);
   expect(um.status).toBe(200);
   expect(Object.keys(um.body.variants[0]).sort()).toEqual(
-    ['id', 'sku_suffix', 'price_override', 'stock_qty', 'barcode', 'color_name', 'attributes', ...NOVOS].sort());
+    // 17/12/2026 (515): nao_vende e cost_override (perfumaria) entram nas duas.
+    ['id', 'sku_suffix', 'price_override', 'cost_override', 'stock_qty', 'barcode', 'color_name', 'nao_vende', 'attributes', ...NOVOS].sort());
   expect(um.body.variants[0]).toMatchObject({ id: vid, price_override: '64.90', em_promocao: false, preco_efetivo: 64.9, promo_price: null });
 
   const lote = await request(app).get(`/companies/${matriz}/products/variants`).query({ product_ids: pid });
   expect(Object.keys(lote.body.variants_by_product[pid][0]).sort()).toEqual(
-    ['id', 'product_id', 'sku_suffix', 'price_override', 'stock_qty', 'barcode', 'color_name', 'attributes',
+    ['id', 'product_id', 'sku_suffix', 'price_override', 'cost_override', 'stock_qty', 'barcode', 'color_name', 'nao_vende', 'attributes',
       'color', 'size', 'price', 'is_active', ...NOVOS].sort());
 });
 

@@ -133,6 +133,9 @@ const { productVisibilityWhere } = require('../utils/companyGroup');
 const { ehUnidadeServico } = require('./notaDoItem');
 // p-92 (08/11/2026, migration 428): item novo da troca guarda se saiu na promocao.
 const vendaNaPromocao = require('./vendaNaPromocao');
+// 17/12/2026 (Perfumaria fase 0, migration 515): o tester nao sai na troca e
+// o custo da linha nova e o da apresentacao.
+const apresentacoes = require('./apresentacoes');
 const { estrategiaDaTroca, prazoDeCancelamento } = require('./nfcePrazoCancelamento');
 const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/customerScope');
 // INC-2026-11-19-01: o item devolvido vale o que a cliente pagou (servidor).
@@ -820,11 +823,14 @@ async function adjustStock(client, returnedItems, newItems, currentCompanyId, tr
       // 02/11/2026: mesma regra de visibilidade do Estoque (bidirecional no
       // grupo). Antes a variante nao checava empresa nenhuma.
       const { rows: vr } = await client.query(
-        `SELECT p.company_id AS stock_company_id, pv.sku_suffix, p.unit
+        `SELECT p.company_id AS stock_company_id, pv.sku_suffix, p.unit, pv.nao_vende
            FROM product_variants pv JOIN products p ON p.id = pv.product_id
           WHERE pv.id=$1 AND pv.product_id=$2 AND ${productVisibilityWhere('$3', 'p.')}`,
         [item.variant_id, item.product_id, currentCompanyId]
       );
+      if (vr.length && apresentacoes.ehTester(vr[0])) {
+        throw new TrocaV2Error(409, apresentacoes.corpoNaoVende({ product_id: item.product_id, variant_id: item.variant_id }));
+      }
       if (vr.length) {
         stockLabel += vr[0].sku_suffix ? ` (${vr[0].sku_suffix})` : ' (variante)';
         stockCompanyId = vr[0].stock_company_id || currentCompanyId;
@@ -1212,13 +1218,19 @@ async function handle(req, res) {
       let costPrice = 0;
       let productName = item.product_name_snapshot || '';
       if (item.product_id) {
+        // 17/12/2026 (515): unit_cost = COALESCE(v.cost_override, p.cost_price).
         const { rows: pr } = await client.query(
-          `SELECT p.name, p.cost_price
+          `SELECT p.name, p.cost_price,
+                  (SELECT pv.cost_override FROM product_variants pv
+                    WHERE pv.id = $3::uuid AND pv.product_id = p.id) AS variante_cost_override
              FROM products p
             WHERE p.id = $1 AND ${productVisibilityWhere('$2', 'p.')}`,
-          [item.product_id, companyId]
+          [item.product_id, companyId, item.variant_id || null]
         );
-        if (pr.length) { productName = productName || pr[0].name; costPrice = parseFloat(pr[0].cost_price || 0); }
+        if (pr.length) {
+          productName = productName || pr[0].name;
+          costPrice = apresentacoes.custoDaLinha(pr[0].cost_price, pr[0].variante_cost_override);
+        }
       }
       await client.query(
         marca

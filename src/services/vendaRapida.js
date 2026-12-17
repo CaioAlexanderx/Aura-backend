@@ -201,7 +201,7 @@ async function lerProdutos(client, { companyId, items, employeeId, comPromocao, 
           FOR NO KEY UPDATE
      ),
      trava_v AS (
-       SELECT v.id, v.product_id, v.stock_qty, v.sku_suffix
+       SELECT v.id, v.product_id, v.stock_qty, v.sku_suffix, v.cost_override, v.nao_vende
               ${comPromocao ? ', v.price_override, v.promo_price, v.promo_starts_at, v.promo_ends_at' : ''}
          FROM product_variants v
         WHERE (v.id, v.product_id) IN (SELECT i.variant_id, i.product_id FROM itens i
@@ -215,7 +215,8 @@ async function lerProdutos(client, { companyId, items, employeeId, comPromocao, 
      SELECT i.ord, prod.name, prod.cost_price,
             COALESCE(tp.stock_qty, prod.stock_qty) AS stock_qty,
             prod.company_id AS stock_company_id, prod.unit,
-            tv.id AS variante_id, tv.stock_qty AS variante_stock_qty, tv.sku_suffix AS variante_sku_suffix
+            tv.id AS variante_id, tv.stock_qty AS variante_stock_qty, tv.sku_suffix AS variante_sku_suffix,
+            tv.cost_override AS variante_cost_override, tv.nao_vende AS variante_nao_vende
             ${comPromocao ? `, prod.price, prod.promo_price, prod.promo_starts_at, prod.promo_ends_at,
             tv.price_override AS variante_price_override, tv.promo_price AS variante_promo_price,
             tv.promo_starts_at AS variante_promo_starts_at, tv.promo_ends_at AS variante_promo_ends_at` : ''}
@@ -235,7 +236,12 @@ async function lerProdutos(client, { companyId, items, employeeId, comPromocao, 
     const alvo = porItem[idx];
     alvo.p = [{ name: r.name, cost_price: r.cost_price, stock_qty: r.stock_qty, stock_company_id: r.stock_company_id, unit: r.unit }];
     if (item.variant_id && r.variante_id) {
-      alvo.v = [{ stock_qty: r.variante_stock_qty, sku_suffix: r.variante_sku_suffix }];
+      // 17/12/2026 (Perfumaria fase 0, 515): custo proprio e tester da
+      // apresentacao, as mesmas colunas que o caminho de sempre le.
+      alvo.v = [{
+        stock_qty: r.variante_stock_qty, sku_suffix: r.variante_sku_suffix,
+        cost_override: r.variante_cost_override, nao_vende: r.variante_nao_vende,
+      }];
     }
     if (comPromocao) {
       // Mesma conta de vendaNaPromocao.marcarItens, com as linhas ja lidas.

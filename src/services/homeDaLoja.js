@@ -41,7 +41,8 @@ const colunas = (com) => `${COLUNAS}, ${com ? colunasPromo() : colunasPromoNulas
 
 /**
  * Saldo total da peça, na mesma regra de EM_ESTOQUE: com variante ativa,
- * a soma das variantes; sem, o saldo do próprio produto.
+ * a soma das variantes; sem, o saldo do próprio produto. 17/12/2026 (515):
+ * o tester (nao_vende) não entra na soma — ele não está à venda.
  */
 const ESTOQUE_TOTAL = `(
   CASE WHEN EXISTS (
@@ -49,7 +50,7 @@ const ESTOQUE_TOTAL = `(
      WHERE v.product_id = products.id AND v.is_active = true
   )
   THEN (SELECT COALESCE(SUM(v.stock_qty), 0) FROM product_variants v
-         WHERE v.product_id = products.id AND v.is_active = true)
+         WHERE v.product_id = products.id AND v.is_active = true AND v.nao_vende = false)
   ELSE products.stock_qty
   END
 )`;
