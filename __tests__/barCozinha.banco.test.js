@@ -16,7 +16,8 @@
 //   9. juntar leva o preparo para a destino (rodada nova, estado mantido)
 //  10. GET /mesas: pronto_para_levar, atrasado, pedidos_saindo; GET
 //      /comandas/:number com obs e preparo
-//  11. comanda fechada há mais de 10 min e cancelada saem da tela
+//  11. comanda paga fica até entregar (teto de 12 h desde o pedido);
+//      entregue sai depois de 10 min; cancelada sai na hora
 //  12. gate (Essencial 403, comanda desligada) e isolamento entre lojas
 //
 // Mesmo arranjo de salao.mesas.banco.test.js: tudo numa transação revertida
@@ -169,6 +170,11 @@ async function cartoes(base, setor) {
   const r = await request(app).get(`${base}/preparo${setor ? `?setor=${setor}` : ''}`);
   expect(r.status).toBe(200);
   return r.body.cartoes;
+}
+
+async function comandaStatus(id) {
+  const { rows } = await client.query('SELECT status FROM pdv_comandas WHERE id = $1', [id]);
+  return rows[0] && rows[0].status;
 }
 
 const doCartao = (c) => ({ comanda_id: c.comanda_id, rodada: c.rodada, setor: c.setor });
@@ -509,14 +515,33 @@ describe('Salão', () => {
     expect(itens.find((i) => i.name === 'Heineken long neck')).toMatchObject({ preparo: null });
   });
 
-  test('11. comanda fechada há mais de 10 min e comanda cancelada saem da tela', async () => {
-    // Cobrar a 24 inteira: fecha; o cartão fica 10 min.
+  test('11. comanda paga fica até entregar (teto de 12 h); entregue sai em 10 min; cancelada sai na hora', async () => {
+    const da24 = async () => (await cartoes(baseA)).find((c) => c.comanda_id === ids.c24);
+    // Cobrar a 24 inteira (paga no balcão) com a batata ainda na cozinha.
     const sale = uuid();
     await client.query(`INSERT INTO sales (id, company_id, total_amount) VALUES ($1, $2, 35)`, [sale, lojaA]);
     await hooks.afterSaleInsert(client, { companyId: lojaA, sale: { id: sale }, body: { comanda_id: ids.c24 } });
-    expect((await cartoes(baseA)).find((c) => c.comanda_id === ids.c24)).toBeTruthy();
+    expect((await comandaStatus(ids.c24))).toBe('closed');
+    expect(await da24()).toMatchObject({ status: 'novo', setor: 'cozinha', atrasado: true });
+    // Fechada há bem mais de 10 min e ainda não entregue: continua na lista.
+    await client.query(`UPDATE pdv_comandas SET closed_at = NOW() - INTERVAL '3 hours' WHERE id = $1`, [ids.c24]);
+    await client.query(`UPDATE pdv_comanda_preparo SET created_at = NOW() - INTERVAL '3 hours 5 minutes' WHERE comanda_id = $1`, [ids.c24]);
+    expect(await da24()).toMatchObject({ status: 'novo', minutos: 185 });
+    // Pedido de mais de 12 h numa comanda paga: sai (teto).
+    await client.query(`UPDATE pdv_comanda_preparo SET created_at = NOW() - INTERVAL '13 hours' WHERE comanda_id = $1`, [ids.c24]);
+    expect(await da24()).toBeUndefined();
+    await client.query(`UPDATE pdv_comanda_preparo SET created_at = NOW() - INTERVAL '25 minutes' WHERE comanda_id = $1`, [ids.c24]);
     await client.query(`UPDATE pdv_comandas SET closed_at = NOW() - INTERVAL '11 minutes' WHERE id = $1`, [ids.c24]);
-    expect((await cartoes(baseA)).find((c) => c.comanda_id === ids.c24)).toBeUndefined();
+    expect(await da24()).toBeTruthy();
+    // E no Salão conta como pedido saindo.
+    const saindo = (await request(app).get(`${baseA}/mesas`)).body.pedidos_saindo;
+    // Entregue: fica 10 min, como qualquer cartão; depois sai.
+    const e = await request(app).post(`${baseA}/preparo/entregue`).send({ comanda_id: ids.c24, rodada: 1, setor: 'cozinha' });
+    expect(e.body.cartao.status).toBe('entregue');
+    expect((await da24()).status).toBe('entregue');
+    expect((await request(app).get(`${baseA}/mesas`)).body.pedidos_saindo).toBe(saindo - 1);
+    await client.query(`UPDATE pdv_comanda_preparo SET entregue_em = NOW() - INTERVAL '11 minutes' WHERE comanda_id = $1`, [ids.c24]);
+    expect(await da24()).toBeUndefined();
 
     // Cancelar a 21: some na hora.
     expect((await request(app).post(`${baseA}/comandas/21/cancel`).send({ reason: 'Teste' })).status).toBe(200);

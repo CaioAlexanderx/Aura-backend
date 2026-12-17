@@ -23,9 +23,12 @@
 // mudar o atraso.
 //
 // O que entra na tela: cartões não entregues e os entregues nos últimos 10
-// min (para desfazer engano), de comanda aberta ou fechada há até 10 min.
+// min (para desfazer engano). Comanda aberta: sempre. Comanda FECHADA (paga
+// no balcão com o pedido ainda saindo): o cartão fica até ser entregue, com
+// teto de 12 h desde o pedido; entregue, vale os 10 min como qualquer outro
+// (regra de 17/12, no lugar dos "10 min depois de fechar" do contrato).
 // Comanda cancelada (inclusive a origem de uma juntada, cujo preparo vai
-// para a destino): fora.
+// para a destino): fora na hora.
 //
 // Sem a 513 (deploy antes da migration): o lançamento segue como na fase 1
 // e as rotas /preparo respondem 503 BAR_COZINHA_UNAVAILABLE. A sonda é a
@@ -40,8 +43,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SETORES = ['bar', 'cozinha'];
 const SETORES_DA_CATEGORIA = ['bar', 'cozinha', 'direto'];
 const ATRASO_MIN = Object.freeze({ bar: 10, cozinha: 20 });
-// Entregue (ou comanda fechada) há até isto ainda aparece na tela.
+// Entregue há até isto ainda aparece na tela (para desfazer engano).
 const JANELA_MIN = 10;
+// Comanda fechada: o cartão não entregue fica até isto desde o pedido.
+const TETO_FECHADA_H = 12;
 const MAX_OBS = 80;
 const MAX_CHAVES = 200;
 
@@ -324,9 +329,10 @@ async function carregarCartoes(q, companyId, opts = {}) {
        LEFT JOIN pdv_mesas m ON m.id = c.mesa_id
       WHERE p.company_id = $1${filtros.length ? ` AND ${filtros.join(' AND ')}` : ''}${janela ? `
         AND (c.status = 'open'
-             OR (c.status = 'closed' AND c.closed_at >= NOW() - INTERVAL '${JANELA_MIN} minutes'))` : ''}
+             OR (c.status = 'closed' AND c.closed_at >= NOW() - INTERVAL '${TETO_FECHADA_H} hours'))` : ''}
       GROUP BY p.comanda_id, p.rodada, p.setor, c.id, m.id${janela ? `
-     HAVING NOT bool_and(p.entregue_em IS NOT NULL)
+     HAVING (NOT bool_and(p.entregue_em IS NOT NULL)
+             AND (c.status = 'open' OR MIN(p.created_at) >= NOW() - INTERVAL '${TETO_FECHADA_H} hours'))
          OR MAX(p.entregue_em) >= NOW() - INTERVAL '${JANELA_MIN} minutes'` : ''}
       ORDER BY MIN(p.created_at) ASC, c.number ASC, p.rodada ASC, p.setor ASC
       LIMIT 500`,
@@ -364,7 +370,7 @@ function resumoDoSalao(cartoes) {
 }
 
 module.exports = {
-  ATRASO_MIN, JANELA_MIN, MAX_OBS, MAX_CHAVES, SETORES,
+  ATRASO_MIN, JANELA_MIN, TETO_FECHADA_H, MAX_OBS, MAX_CHAVES, SETORES,
   temBarCozinha, assertBarCozinha, obsDoItem, setorDaCategoria, chaveDoCartao, lerChave, lerCartao,
   setoresDosProdutos, criarPreparo, moverPreparoDaJuntada, preparoDoItem, carregarCartoes, semInterno,
   resumoDoSalao, _resetCache,

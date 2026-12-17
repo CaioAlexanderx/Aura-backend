@@ -14,7 +14,8 @@
 // Cartao = { chave, comanda_id, comanda_number, comanda_name, mesa:
 //   {numero, nome}|null, rodada, setor, status ('novo'|'pronto'|'entregue'),
 //   desde, minutos, atrasado, impresso, itens: [{ item_id, nome, quantidade,
-//   obs, pronto }] }. Regras do cartão, da janela e do atraso:
+//   obs, pronto }] }. Regras do cartão, da janela (entregue: 10 min;
+//   comanda paga: até entregar, teto de 12 h; cancelada: fora) e do atraso:
 //   services/barCozinha.js.
 //
 // - pronto: marca todos os itens do cartão prontos (idempotente: o que já
