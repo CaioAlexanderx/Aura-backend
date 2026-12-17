@@ -308,7 +308,7 @@ describe('couvert na venda de verdade', () => {
     }
     expect(velho.status).toBe(409);
     expect(velho.body.code).toBe('COUVERT_FORA_DA_VENDA');
-    expect(velho.body.error).toBe('Esta comanda tem couvert e este Caixa está desatualizado. Atualize o Caixa (ou recarregue a página) e cobre de novo.');
+    expect(velho.body.error).toBe('Esta comanda tem um couvert que não está nesta venda. Cancele a cobrança e cobre a comanda de novo. Se repetir, atualize o Caixa.');
     expect(await vendas()).toBe(antes);
     expect(await saldo(P.agua)).toBe(aguaAntes); // a baixa voltou junto
 

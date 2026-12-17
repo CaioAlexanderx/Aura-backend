@@ -538,7 +538,7 @@ describe('couvert cobrado uma vez só', () => {
       const tudo = await gancho({ comanda_id: c.id, items: [{ quantity: 1, unit_price: 50 }] });
       expect(tudo.erro).toMatchObject({
         statusCode: 409, code: 'COUVERT_FORA_DA_VENDA',
-        message: 'Esta comanda tem couvert e este Caixa está desatualizado. Atualize o Caixa (ou recarregue a página) e cobre de novo.',
+        message: 'Esta comanda tem um couvert que não está nesta venda. Cancele a cobrança e cobre a comanda de novo. Se repetir, atualize o Caixa.',
       });
       expect(warn).toHaveBeenCalledWith(expect.stringContaining(c.id));
       expect((await comandaNoBanco(lojaA, 40)).status).toBe('open');

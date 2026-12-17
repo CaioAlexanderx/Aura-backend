@@ -191,7 +191,7 @@ function vendaTemLinhaDeCouvert(body) {
 }
 
 const MSG_COUVERT_JA_COBRADO = 'O couvert desta comanda já foi cobrado.';
-const MSG_COUVERT_FORA_DA_VENDA = 'Esta comanda tem couvert e este Caixa está desatualizado. Atualize o Caixa (ou recarregue a página) e cobre de novo.';
+const MSG_COUVERT_FORA_DA_VENDA = 'Esta comanda tem um couvert que não está nesta venda. Cancele a cobrança e cobre a comanda de novo. Se repetir, atualize o Caixa.';
 
 /**
  * Quanto de cada produto/variacao esta pendente (nao cobrado, nao cancelado)
