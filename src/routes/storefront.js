@@ -36,6 +36,7 @@ const router              = require('express').Router();
 const db                  = require('../config/database');
 const notify              = require('../services/digitalOrderNotifications');
 const buildStorefrontPage = require('../templates/storefrontPage');
+const { noitesDaVitrine } = require('../services/noites');
 const { PAGINA_LOJA_NAO_ENCONTRADA } = require('../templates/lojaNaoEncontrada');
 const {
   buildStorefront, listVisibilityWhere,
@@ -370,7 +371,8 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     const { rows } = await db.query(
       `SELECT dcc.*, COALESCE(c.pdv_settings, '{}'::jsonb) AS company_pdv_settings,
               COALESCE(c.trade_name, c.legal_name) AS company_display_name,
-              c.segment AS company_segment
+              c.segment AS company_segment, c.plan::text AS company_plan,
+              to_jsonb(c)->'module_overrides' AS company_module_overrides
          FROM digital_channel_config dcc
          JOIN companies c ON c.id = dcc.company_id
         WHERE dcc.slug = $1 AND dcc.is_published = true`, [slug]);
@@ -455,6 +457,12 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     res.setHeader('Content-Security-Policy', csp);
     res.removeHeader('X-Frame-Options');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    // Agenda das noites (fase 3, migration 514): so com o modulo "noites", a
+    // comanda ligada e noite publicada; sem isso, a pagina de sempre.
+    const noitesNaPagina = await noitesDaVitrine(db, rows[0].company_id, rows[0].company_plan, rows[0].company_module_overrides, rows[0].company_pdv_settings);
+    if (noitesNaPagina.length) data.noites_da_agenda = noitesNaPagina;
+    // A troca de dominio das fotos vale para a pagina inteira, agenda junto,
+    // e para a copia guardada da home (fotosPeloDominioProprio.test.js).
     const html = fotosPeloDominioProprio(buildStorefrontPage(data, slug));
     if (ehHome) { lembrarPagina(slug, html, csp); res.setHeader('X-Aura-Cache', 'miss'); }
     res.send(html);

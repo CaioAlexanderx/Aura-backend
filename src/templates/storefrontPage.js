@@ -35,6 +35,8 @@ const personalizavelDaLoja = require('./storefront/parts/personalizavel');
 const quadroDaLoja = require('./storefront/parts/quadro');
 // p-183: o personalizado no checkout (so com tem_personalizavel).
 const pedidoPzDaLoja = require('./storefront/parts/pedido_personalizado');
+// Noites (fase 3, migration 514): a secao "Agenda" (so com noites).
+const agendaDaLoja = require('./storefront/parts/agenda');
 // tq-61: o numero do wa.me com o 55 — uma regra so (services/whatsappDaLoja.js).
 const { numeroDoWhatsapp } = require('../services/whatsappDaLoja');
 
@@ -46,7 +48,9 @@ const { enderecoDaApi } = require('../config/enderecoDaApi');
 function escHtml(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function escJs(s)   { return String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/[\n\r]/g,' '); }
 
-function buildStorefrontPage(data, slug) {
+// `opcoes.noites` ou `data.noites_da_agenda` (16/12/2026): as proximas noites publicas da loja
+// (services/noites.js#noitesDaVitrine). Sem noites, a pagina de sempre.
+function buildStorefrontPage(data, slug, opcoes = {}) {
   const site = data.site || {};
   const primary  = site.primary_color || '#7c3aed';
   const accent   = site.accent_color  || primary;
@@ -223,7 +227,12 @@ function buildStorefrontPage(data, slug) {
     promocao: data.tem_promocao === true || temPromocaoNoPayload(data),
     personalizavel: comPersonalizavel,
   });
-  const corpo = campanha ? campanhaDaLoja.aplicarNoCorpo(body, campanha) : body;
+  const corpoDaCampanha = campanha ? campanhaDaLoja.aplicarNoCorpo(body, campanha) : body;
+  // Agenda das noites: sem noite, nenhum HTML nem CSS novo (byte a byte).
+  const noitesDaAgenda = agendaDaLoja.noitesDaAgenda((opcoes && opcoes.noites) || (data && data.noites_da_agenda));
+  const corpo = noitesDaAgenda.length ? agendaDaLoja.aplicarNoCorpo(corpoDaCampanha, noitesDaAgenda) : corpoDaCampanha;
+  const cssDaAgenda = noitesDaAgenda.length ? `<style>${agendaDaLoja.CSS}</style>
+` : '';
   const cssDaCampanha = campanha ? `<style>${campanhaDaLoja.cssDe(campanha)}</style>\n` : '';
 
   const bodyClasses = [
@@ -282,7 +291,7 @@ ${logoUrl ? `<link rel="icon" href="${logoUrl}" type="image/png">` : ''}
 <style>
 ${css}
 </style>
-${cssDaCampanha}${cssDoPersonalizavel}</head>
+${cssDaCampanha}${cssDoPersonalizavel}${cssDaAgenda}</head>
 <body class="${bodyClasses}">
 
 ${corpo}

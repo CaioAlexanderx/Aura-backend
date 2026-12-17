@@ -90,6 +90,12 @@ const MODULE_PLAN_MAP = {
   // (services/salao.js, com modulo 'bar_cozinha'), lido do banco; sem ele o
   // lançamento da comanda não cria preparo.
   bar_cozinha:    'negocio',
+  // 17/12/2026 (Adegas e Bares, fase 3, migration 514) — Noites: agenda de
+  // musica ao vivo, cache, resultado da noite e couvert automatico na
+  // comanda. Chave propria (espelha o mod `noites` do app). O gate das
+  // rotas /noites, da agenda na loja on-line e do couvert automatico le
+  // plan + module_overrides do banco (services/noites.js#planoTemNoites).
+  noites:         'negocio',
 
   // 16/11/2026 (p-127) — Personalizados: a frente Studio dentro do shell
   // Negócio. As chaves espelham os mods do app (hooks/useVisibleModules.ts)

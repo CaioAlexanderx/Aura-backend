@@ -35,6 +35,11 @@
 // `pedidos_saindo` (cartoes nao entregues da loja, os mesmos da tela Bar e
 // cozinha). O ComandaResumo nao muda (o estado por comanda do balcao esta
 // em GET /preparo e em GET /comandas/:number). Os cartoes vem de services/barCozinha.js. Sem a 513: igual a fase 1.
+//
+// NOITES (514, fase 3, 17/12/2026): o GET ganha no topo `noite_agora`
+// ({ id, atracao, hora, couvert } ou null): a noite nao cancelada em curso
+// (2 h antes da hora -> data+1 06:00, Brasilia), com ou sem couvert, so
+// com o modulo "noites". E o selo "Ao vivo" da tela. services/noites.js.
 // ============================================================
 'use strict';
 
@@ -43,6 +48,7 @@ const db = require('../config/database');
 const salao = require('../services/salao');
 const { temItemVenda, temCancelamento, soValendo } = require('../services/comandaSaleHooks');
 const barCozinha = require('../services/barCozinha');
+const noitesSvc = require('../services/noites');
 
 const round2 = (n) => Math.round(n * 100) / 100;
 const { erro } = salao;
@@ -153,7 +159,11 @@ router.get('/', async function (req, res) {
     }
     balcao.sort((a, b) => a.number - b.number);
 
+    // 514: a noite de agora (selo "Ao vivo"); null sem noite, modulo ou 514.
+    const noiteAgora = await noitesSvc.noiteAgoraDoSalao(db, companyId);
+
     res.json({
+      noite_agora: noiteAgora,
       mesas: mesas.map((m) => {
         const cs = porMesa.get(m.id);
         const out = {

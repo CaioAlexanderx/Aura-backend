@@ -116,6 +116,10 @@ router.use('/mesas', require('./mesas'));
 // requirePlan no prefixo: o módulo "bar_cozinha" (Negócio ou superior) é
 // lido do banco dentro do router (services/barCozinha.js → salao.js).
 router.use('/preparo', require('./preparo'));
+// 16/12/2026 — Noites (Adegas e Bares fase 3, migration 514): agenda de musica
+// ao vivo, cache e resultado da noite. Gate dentro do router (plano Negocio+
+// e comanda_enabled, lidos do banco), na leitura e na escrita.
+router.use('/noites', require('./noites'));
 // 17/11/2026 — Pedido separado de venda (B1, migration 459): o Caixa guarda a
 // venda como pedido (digital_orders, origem 'balcao'). Sem requirePlan no
 // prefixo (Caixa e de todo plano); trava PEDIDO_LIBERADO dentro do router.
