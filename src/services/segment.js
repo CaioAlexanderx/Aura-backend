@@ -23,6 +23,9 @@
 //                ficaria presa em telas que o plano nao libera)
 //   adega        nada (29/10/2026, tq-50: adega e bar; sem modulo, plano ou menu
 //                novo; os primeiros passos sao os do varejo)
+//   perfumaria   nada (17/12/2026, Perfumaria fase 0: so a ficha de perfumaria
+//                no app — marca, apresentacao, custo e tester; sem modulo,
+//                plano ou menu novo; os primeiros passos sao os do varejo)
 //   outro        nada
 // Extras: so ['os'] -> os_enabled = true.
 //
@@ -51,14 +54,15 @@
 //     como esta.
 //
 // CNAEs conferidos na API oficial do IBGE (servicodados.ibge.gov.br/api/v2/
-// cnae/subclasses/<codigo>) em 05/10/2026 (5611204 e 4723700, em 29/10/2026). So entra codigo conferido.
+// cnae/subclasses/<codigo>) em 05/10/2026 (5611204 e 4723700, em 29/10/2026;
+// 4772500 -> perfumaria, em 17/12/2026). So entra codigo conferido.
 // ============================================================
 'use strict';
 
 const AppError = require('../errors/AppError');
 const { marcaDaAtivacao, sqlMarcaSeAusente } = require('./personalizadosAtivacao');
 
-const SEGMENTS = ['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'outro'];
+const SEGMENTS = ['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'outro'];
 const SEGMENT_SOURCES = ['cnae', 'landing', 'user', 'staff'];
 const ALLOWED_EXTRAS = ['os'];
 const DISABLEABLE = ['matcon', 'otica', 'os'];
@@ -116,13 +120,15 @@ const CNAE_SUBCLASS_SEGMENT = {
   // Adega e bar (sugestao so: a frente nao liga nada, os passos sao os do varejo)
   '5611204': 'adega',       // Bares e outros estabelecimentos especializados em servir bebidas, sem entretenimento
   '4723700': 'adega',       // Comercio varejista de bebidas
+  // Perfumaria (sugestao so: a frente nao liga flag; 17/12/2026). Os CNAEs de
+  // joia e relogio (4783-1) continuam no varejo.
+  '4772500': 'perfumaria',  // Comercio varejista de cosmeticos, produtos de perfumaria e de higiene pessoal
   // Varejo comum
   '4781400': 'varejo',      // Artigos do vestuario e acessorios
   '4782201': 'varejo',      // Calcados
   '4782202': 'varejo',      // Artigos de viagem
   '4783101': 'varejo',      // Artigos de joalheria
   '4783102': 'varejo',      // Artigos de relojoaria
-  '4772500': 'varejo',      // Cosmeticos, perfumaria e higiene pessoal
   '4763601': 'varejo',      // Brinquedos e artigos recreativos
   '4763602': 'varejo',      // Artigos esportivos
   '4761003': 'varejo',      // Artigos de papelaria

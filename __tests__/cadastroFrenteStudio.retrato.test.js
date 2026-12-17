@@ -95,7 +95,7 @@ describe('cadastro com a variavel desligada: igual ao retrato da main', () => {
 
   const retrato = JSON.parse(fs.readFileSync(RETRATO, 'utf8'));
 
-  test('o retrato cobre as 7 frentes, 3 origens, 2 planos e o extra', () => {
+  test('o retrato cobre as 8 frentes, 3 origens, 2 planos e o extra', () => {
     expect(Object.keys(retrato)).toHaveLength(SEGMENTS.length * 3 * 2 * 2);
     // A frente studio no Negocio cria a vertical (o caminho de hoje).
     const studio = retrato['negocio|studio|user|-'];
