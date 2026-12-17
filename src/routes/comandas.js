@@ -103,6 +103,19 @@
 //   - Juntar leva o preparo dos itens movidos para a destino (comanda e
 //     rodada novas; pronto/entregue/impresso e a hora do pedido ficam).
 //   Sem a 513 (sonda pdv_comanda_items.obs) tudo segue como na fase 1.
+//
+// NOITES (514, Adegas e Bares fase 3, passo 2, 17/12/2026):
+//   - COUVERT AUTOMATICO: o lancamento que CRIA a comanda, numa loja com o
+//     modulo "noites" (Negocio ou superior, lido do banco), dentro da janela
+//     de uma noite nao cancelada com couvert > 0 (data 12:00 -> data+1 06:00,
+//     Brasilia; duas noites: a de data mais recente), faz a comanda nascer
+//     com noite_id, couvert_unit = couvert da noite e couvert_pessoas =
+//     pessoas (sem pessoas, balcao: 1). Sem motivo e sem couvert_por: e o
+//     primeiro lancamento. Mudar depois segue a regra do PUT /couvert
+//     (motivo obrigatorio). Os tres campos so vao no INSERT, nunca no DO
+//     UPDATE: comanda que ja existe nao muda.
+//   Sem a 514 (sonda pdv_comandas.noite_id), sem a 512 ou sem o modulo, a
+//   criacao e a de antes. services/noites.js.
 // ============================================================
 'use strict';
 
@@ -112,6 +125,7 @@ const db = require('../config/database');
 const { temItemVenda, temCancelamento, temSalao, soValendo } = require('../services/comandaSaleHooks');
 const salao = require('../services/salao');
 const barCozinha = require('../services/barCozinha');
+const noitesSvc = require('../services/noites');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -161,6 +175,8 @@ async function assertComandaEnabled(companyId) {
     salao: salao.salaoNoPlano(rows[0].plan, rows[0].module_overrides),
     // bar_cozinha (513): o lancamento so cria preparo para quem tem o modulo.
     barCozinha: salao.salaoNoPlano(rows[0].plan, rows[0].module_overrides, 'bar_cozinha'),
+    // noites (514): couvert automatico na criacao so para quem tem o modulo.
+    noites: noitesSvc.planoTemNoites(rows[0].plan, rows[0].module_overrides),
   };
 }
 
@@ -574,6 +590,8 @@ router.post('/:number/items', async function (req, res) {
     // 513: obs no item e preparo para bar/cozinha.
     const comObs = await barCozinha.temBarCozinha(db);
     const criaPreparo = comObs && comSalao && config.barCozinha;
+    // 514: couvert automatico da noite (precisa das colunas da 512 tambem).
+    const comNoites = comSalao && config.noites && await noitesSvc.temNoites(db);
     const nome = comNome ? nomeDaComanda((req.body || {}).name) : null;
     // 512: mesa e pessoas, so com o modulo Salao (no Essencial, ignorados).
     // null/ausente = nao veio (fica o que estava; para ir ao balcao, PATCH).
@@ -653,6 +671,9 @@ router.post('/:number/items', async function (req, res) {
       );
       if (!m.length) throw erro(404, 'Mesa não encontrada nesta loja.', 'MESA_NOT_FOUND');
     }
+    // 514: a noite com couvert que cobre agora. So entra no INSERT (comanda
+    // criada aqui); a que ja existe nao muda.
+    const noiteDoCouvert = comNoites ? await noitesSvc.noiteDoCouvert(client, companyId) : null;
     // Abre ou reaproveita a aberta. O DO UPDATE trava a linha: dois caixas
     // lancando na mesma comanda ao mesmo tempo caem na MESMA comanda.
     const cols = ['company_id', 'number', 'opened_by'];
@@ -668,6 +689,10 @@ router.post('/:number/items', async function (req, res) {
       vals.push(mesaId, pessoas);
       // A mesa so entra na abertura (nao ha mesa_id no DO UPDATE).
       sets.push('pessoas = COALESCE(EXCLUDED.pessoas, pdv_comandas.pessoas)');
+    }
+    if (noiteDoCouvert) {
+      cols.push('noite_id', 'couvert_unit', 'couvert_pessoas');
+      vals.push(noiteDoCouvert.id, noiteDoCouvert.couvert, pessoas || 1);
     }
     const { rows } = await client.query(
       `INSERT INTO pdv_comandas (${cols.join(', ')})

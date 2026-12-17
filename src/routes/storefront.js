@@ -371,7 +371,8 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     const { rows } = await db.query(
       `SELECT dcc.*, COALESCE(c.pdv_settings, '{}'::jsonb) AS company_pdv_settings,
               COALESCE(c.trade_name, c.legal_name) AS company_display_name,
-              c.segment AS company_segment, c.plan AS company_plan
+              c.segment AS company_segment, c.plan::text AS company_plan,
+              to_jsonb(c)->'module_overrides' AS company_module_overrides
          FROM digital_channel_config dcc
          JOIN companies c ON c.id = dcc.company_id
         WHERE dcc.slug = $1 AND dcc.is_published = true`, [slug]);
@@ -458,7 +459,7 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     // Agenda das noites (fase 3, migration 514): so Negocio+ com noite
     // publicada; sem isso, nenhuma consulta e a pagina de sempre.
-    const noitesNaPagina = await noitesDaVitrine(db, rows[0].company_id, rows[0].company_plan);
+    const noitesNaPagina = await noitesDaVitrine(db, rows[0].company_id, rows[0].company_plan, rows[0].company_module_overrides);
     const html = fotosPeloDominioProprio(buildStorefrontPage(data, slug, noitesNaPagina.length ? { noites: noitesNaPagina } : undefined));
     if (ehHome) { lembrarPagina(slug, html, csp); res.setHeader('X-Aura-Cache', 'miss'); }
     res.send(html);

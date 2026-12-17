@@ -17,8 +17,9 @@
 //                                    consumo, pessoas, consumo_por_pessoa,
 //                                    taxa_servico} (ver services/noites.js)
 //
-// GATE (leitura e escrita): plano Negocio ou superior E comanda_enabled em
-// companies.pdv_settings, os dois lidos do BANCO (o JWT nunca revalida).
+// GATE (leitura e escrita): o modulo "noites" (plano Negocio ou superior, ou
+// override do ClientsAdmin) E comanda_enabled em companies.pdv_settings,
+// lidos do BANCO (o JWT nunca revalida).
 // Plano sem noites: 403 NOITES_PLANO. Comanda desligada: 403
 // COMANDA_DISABLED (mesmo codigo de routes/comandas.js).
 //
@@ -33,6 +34,7 @@
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const noites = require('../services/noites');
+const { COLUNAS_DO_PLANO } = require('../services/salao');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -61,12 +63,12 @@ function falhar(res, err, contexto) {
 
 async function assertNoitesLiberadas(companyId) {
   const { rows } = await db.query(
-    `SELECT plan, pdv_settings->>'comanda_enabled' AS comanda FROM companies WHERE id = $1`,
+    `SELECT ${COLUNAS_DO_PLANO}, pdv_settings->>'comanda_enabled' AS comanda FROM companies c WHERE id = $1`,
     [companyId]
   );
   if (!rows.length) throw erro(404, 'Empresa não encontrada');
   const plan = rows[0].plan || 'essencial';
-  if (!noites.planoTemNoites(plan)) {
+  if (!noites.planoTemNoites(plan, rows[0].module_overrides)) {
     throw erro(403, 'As noites fazem parte do plano Negócio.', 'NOITES_PLANO', {
       required_plans: noites.PLANOS_COM_NOITES, current_plan: plan,
     });

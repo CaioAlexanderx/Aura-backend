@@ -60,10 +60,10 @@ beforeAll(async () => {
   const { rows: [f] } = await client.query(
     `SELECT COUNT(*)::int AS n FROM pg_attribute
       WHERE attrelid = to_regclass('public.pdv_comandas')
-        AND attname IN ('pessoas', 'couvert_unit', 'couvert_pessoas', 'couvert_motivo')
+        AND attname IN ('pessoas', 'couvert_unit', 'couvert_pessoas', 'couvert_motivo', 'couvert_sale_id')
         AND NOT attisdropped`
   );
-  fase1JaNoBanco = f.n === 4;
+  fase1JaNoBanco = f.n === 5;
   const { rows: [h] } = await client.query(
     `SELECT to_char((NOW() AT TIME ZONE 'America/Sao_Paulo')::date, 'YYYY-MM-DD') AS d`
   );
@@ -82,8 +82,13 @@ beforeAll(async () => {
     [lojaA, lojaB, lojaEss, lojaSemCo, userId]
   );
   // A coluna slug existe em producao mas nao nas migrations do repositorio
-  // (o banco de teste nasce delas): criada aqui, dentro da transacao.
-  await client.query(`ALTER TABLE digital_channel_config ADD COLUMN IF NOT EXISTS slug TEXT`);
+  // (o banco de teste nasce delas): criada aqui, dentro da transacao. So se
+  // faltar: ALTER TABLE trava a tabela ate o fim da transacao.
+  const { rows: [sl] } = await client.query(
+    `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+       WHERE table_name = 'digital_channel_config' AND column_name = 'slug') AS ok`
+  );
+  if (!sl.ok) await client.query(`ALTER TABLE digital_channel_config ADD COLUMN slug TEXT`);
   await client.query(
     `INSERT INTO digital_channel_config (company_id, slug, is_published) VALUES ($1, $2, true), ($3, $4, true)`,
     [lojaA, slugA, lojaEss, slugEss]
@@ -347,6 +352,9 @@ describe('noites — resultado da noite', () => {
   const CONSUMO = (v) => ({ valor: v, nome: 'Chopp 300 ml' });
   const TAXA = (v) => ({ valor: v, nome: 'Taxa de serviço (10%)' });
   const COUVERT = (v, p) => ({ valor: v, nome: `Couvert artístico (${p} × R$ 15,00)` });
+  // O Caixa antigo pode mandar sem acento (comandaSaleHooks#ehLinhaDeCouvert aceita).
+  const COUVERT_SEM_ACENTO = (v, p) => ({ valor: v, nome: `Couvert artistico (${p} x R$ 15,00)` });
+  const vendas = {};
 
   beforeAll(async () => {
     noite = await criar(lojaA, { data: '2026-11-20', hora: '21:00', atracao: 'Trio Marambaia', couvert: 15, cache: 80 });
@@ -358,25 +366,28 @@ describe('noites — resultado da noite', () => {
     comandas.c4 = await comanda(lojaA, noite.id);       // fora da janela, mas da noite
     comandas.c5 = await comanda(lojaA, outraNoite.id);  // na janela, mas de outra noite
     comandas.c6 = await comanda(lojaA, noite.id);       // venda cancelada
+    comandas.c7 = await comanda(lojaA, noite.id);       // couvert ainda nao cobrado (parcial)
 
     // Dentro da janela
-    await venda(lojaA, '2026-11-20T23:00:00-03:00', [CONSUMO(100), TAXA(10), COUVERT(60, 4)], { comanda: comandas.c1 });
-    await venda(lojaA, '2026-11-21T01:30:00-03:00', [CONSUMO(50), TAXA(5), COUVERT(15, 1)], { comanda: comandas.c2 });
+    vendas.c1 = await venda(lojaA, '2026-11-20T23:00:00-03:00', [CONSUMO(100), TAXA(10), COUVERT(60, 4)], { comanda: comandas.c1 });
+    vendas.c2 = await venda(lojaA, '2026-11-21T01:30:00-03:00', [CONSUMO(50), TAXA(5), COUVERT_SEM_ACENTO(15, 1)], { comanda: comandas.c2 });
+    // Parte do consumo cobrada; o couvert da comanda ainda nao.
+    await venda(lojaA, '2026-11-21T02:00:00-03:00', [CONSUMO(10)], { comanda: comandas.c7 });
     await venda(lojaA, '2026-11-20T22:00:00-03:00', [CONSUMO(40)], { comanda: comandas.c3 });
     await venda(lojaA, '2026-11-20T12:00:00-03:00', [CONSUMO(30)]); // balcao, na abertura da janela
     // Fora da janela, mas de comanda da noite
-    await venda(lojaA, '2026-11-21T08:00:00-03:00', [CONSUMO(20), COUVERT(30, 2)], { comanda: comandas.c4 });
+    vendas.c4 = await venda(lojaA, '2026-11-21T08:00:00-03:00', [CONSUMO(20), COUVERT(30, 2)], { comanda: comandas.c4 });
     // Nao contam
     await venda(lojaA, '2026-11-20T23:30:00-03:00', [CONSUMO(100), COUVERT(15, 1)], { status: 'cancelled', comanda: comandas.c6 });
     await venda(lojaA, '2026-11-20T23:40:00-03:00', [CONSUMO(70), TAXA(7)], { type: 'troca' });
     await venda(lojaA, '2026-11-21T06:00:00-03:00', [CONSUMO(25)]); // fim da janela (exclusivo)
     await venda(lojaA, '2026-11-20T11:59:00-03:00', [CONSUMO(25), TAXA(2.5)]); // antes das 12:00
-    await venda(lojaA, '2026-11-20T23:50:00-03:00', [CONSUMO(45), COUVERT(10, 1)], { comanda: comandas.c5 });
+    vendas.c5 = await venda(lojaA, '2026-11-20T23:50:00-03:00', [CONSUMO(45), COUVERT(10, 1)], { comanda: comandas.c5 });
     await venda(lojaB, '2026-11-20T23:00:00-03:00', [CONSUMO(500), TAXA(50), COUVERT(90, 6)]);
   });
 
-  // Total contado: 170 + 70 + 40 + 30 + 50 = 360. 10% = 15. Couvert = 105.
-  const BASE = { couvert_cobrado: 105, cache: 80, saldo: 25, consumo: 240, taxa_servico: 15 };
+  // Total contado: 170 + 70 + 10 + 40 + 30 + 50 = 370. 10% = 15. Couvert = 105.
+  const BASE = { couvert_cobrado: 105, cache: 80, saldo: 25, consumo: 250, taxa_servico: 15 };
 
   test('sem as colunas da fase 1: couvert, consumo e 10% saem; pessoas e retirado 0', async () => {
     // Sem a 512 a sonda responde false (cache de 60 s) e o resultado nao
@@ -397,35 +408,43 @@ describe('noites — resultado da noite', () => {
   });
 
   test('com as colunas da fase 1: pessoas, couvert por pessoa, retirado com motivo e por pessoa', async () => {
-    // Criadas DENTRO da transacao do teste (revertidas no fim).
-    await client.query(
-      `ALTER TABLE pdv_comandas
-         ADD COLUMN IF NOT EXISTS pessoas int,
-         ADD COLUMN IF NOT EXISTS couvert_unit numeric(10,2),
-         ADD COLUMN IF NOT EXISTS couvert_pessoas int,
-         ADD COLUMN IF NOT EXISTS couvert_motivo varchar(200)`
-    );
+    // Sem a 512 no banco, criadas DENTRO da transacao do teste (revertidas no
+    // fim). Com ela, nada de ALTER: ele travaria pdv_comandas ate o fim da
+    // transacao e seguraria os outros testes de banco que rodam junto.
+    if (!fase1JaNoBanco) {
+      await client.query(
+        `ALTER TABLE pdv_comandas
+           ADD COLUMN IF NOT EXISTS pessoas int,
+           ADD COLUMN IF NOT EXISTS couvert_unit numeric(10,2),
+           ADD COLUMN IF NOT EXISTS couvert_pessoas int,
+           ADD COLUMN IF NOT EXISTS couvert_motivo varchar(200),
+           ADD COLUMN IF NOT EXISTS couvert_sale_id uuid`
+      );
+    }
     servico._resetCache();
-    const upd = (id, p, unit, cp, motivo) => client.query(
-      `UPDATE pdv_comandas SET pessoas = $2, couvert_unit = $3, couvert_pessoas = $4, couvert_motivo = $5 WHERE id = $1`,
-      [id, p, unit, cp, motivo]
+    // venda = a que cobrou o couvert (couvert_sale_id, gravado pelo gancho da venda).
+    const upd = (id, p, unit, cp, motivo, venda = null) => client.query(
+      `UPDATE pdv_comandas SET pessoas = $2, couvert_unit = $3, couvert_pessoas = $4, couvert_motivo = $5,
+              couvert_sale_id = $6 WHERE id = $1`,
+      [id, p, unit, cp, motivo, venda]
     );
-    await upd(comandas.c1, 4, 15, 4, null);
-    await upd(comandas.c2, 3, 15, 1, 'Dois aniversariantes');
+    await upd(comandas.c1, 4, 15, 4, null, vendas.c1);
+    await upd(comandas.c2, 3, 15, 1, 'Dois aniversariantes', vendas.c2);
     await upd(comandas.c3, 2, null, null, 'Músicos convidados'); // couvert tirado (512: unit e pessoas NULL)
-    await upd(comandas.c4, 2, 15, 2, null);
-    await upd(comandas.c5, 9, 10, 9, 'outra noite');
-    await upd(comandas.c6, 5, 15, 5, 'venda cancelada');
+    await upd(comandas.c4, 2, 15, 2, null, vendas.c4);
+    await upd(comandas.c5, 9, 10, 9, 'outra noite', vendas.c5);
+    await upd(comandas.c6, 5, 15, 5, 'venda cancelada'); // cancelar a venda limpa couvert_sale_id
+    await upd(comandas.c7, 2, 15, 2, null); // couvert ainda nao cobrado
 
     const r = await request(app).get(`${base(lojaA)}/${noite.id}/resultado`);
     expect(r.status).toBe(200);
     expect(r.body).toEqual({
       noite: expect.objectContaining({ id: noite.id, cache: 80, couvert: 15 }),
       ...BASE,
-      pessoas: 11,              // 4 + 3 + 2 + 2
-      pessoas_couvert: 7,       // 4 + 1 + 2 (c3 teve o couvert zerado)
+      pessoas: 13,              // 4 + 3 + 2 + 2 + 2
+      pessoas_couvert: 7,       // 4 + 1 + 2 (c3 zerado; c7 ainda nao pagou o couvert)
       couvert_retirado_pessoas: 4, // c2: 3 - 1; c3: zerado, todas as 2
-      consumo_por_pessoa: 21.82,   // 240 / 11
+      consumo_por_pessoa: 19.23,   // 250 / 13
     });
 
     // A outra noite: so a comanda dela, na janela dela nao ha venda.

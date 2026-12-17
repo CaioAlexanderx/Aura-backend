@@ -26,7 +26,7 @@ router.get('/:slug/noites', async (req, res) => {
   try {
     const slug = String(req.params.slug || '').toLowerCase().trim();
     const { rows } = await db.query(
-      `SELECT d.company_id, c.plan
+      `SELECT d.company_id, c.plan::text AS plan, to_jsonb(c)->'module_overrides' AS module_overrides
          FROM digital_channel_config d
          JOIN companies c ON c.id = d.company_id
         WHERE d.slug = $1 AND d.is_published = true`,
@@ -35,7 +35,7 @@ router.get('/:slug/noites', async (req, res) => {
     if (!rows.length) return res.status(404).json({ error: 'Loja nao encontrada' });
     // Cinco minutos de cache: a agenda muda quando a loja cadastra uma noite.
     res.setHeader('Cache-Control', 'public, max-age=300');
-    if (!noites.planoTemNoites(rows[0].plan)) return res.json({ noites: [] });
+    if (!noites.planoTemNoites(rows[0].plan, rows[0].module_overrides)) return res.json({ noites: [] });
     const lista = await noites.listarNoites(db, rows[0].company_id, { soPublicas: true });
     res.json({ noites: lista.map(noites.noitePublicaOut) });
   } catch (err) {

@@ -12,7 +12,13 @@
 //   comanda com noite_id desta noite (essa conta mesmo fora da janela). Venda
 //   na janela de uma comanda ligada a OUTRA noite fica com a noite dela.
 // - 10% da equipe: linhas sem produto "Taxa de servico (..." dessas vendas.
-// - Couvert cobrado: linhas sem produto "Couvert artistico..." dessas vendas.
+// - Couvert cobrado: linhas sem produto "Couvert artistico..." (com ou sem
+//   acento, como services/comandaSaleHooks.js#ehLinhaDeCouvert) dessas
+//   vendas. Com a fase 1 o couvert da comanda sai uma vez so, na venda que
+//   grava pdv_comandas.couvert_sale_id; cancelar essa venda limpa o campo.
+// - Pessoas com couvert: couvert_pessoas das comandas da noite cujo couvert
+//   foi pago numa venda da noite (couvert_sale_id), as mesmas pessoas da
+//   linha "Couvert artistico (N x R$ ...)".
 // - Consumo: total das vendas menos as linhas de 10% e de couvert.
 // - Comandas da noite: as que viraram essas vendas. Delas saem as pessoas, as
 //   pessoas com couvert e o couvert retirado (colunas da fase 1, migration
@@ -20,10 +26,18 @@
 //   pessoa nao sai (null). As colunas sao sondadas, com o "nao existe" em
 //   cache por 60 s (mesmo padrao de routes/comandas.js).
 // - Saldo do couvert = couvert cobrado - cache.
+//
+// COUVERT AUTOMATICO (passo 2, 17/12/2026): a comanda CRIADA dentro da janela
+// de uma noite nao cancelada com couvert > 0 nasce com noite_id e o couvert
+// da noite (routes/comandas.js, via noiteDoCouvert). Duas noites cobrindo o
+// mesmo momento: vale a de data mais recente.
 // ============================================================
 'use strict';
 
-const PLANOS_COM_NOITES = ['negocio', 'expansao', 'personalizado'];
+const { getVisibleModules } = require('./modules');
+
+// So para a mensagem do 403: quem decide e o modulo "noites" (modules.js).
+const PLANOS_COM_NOITES = ['negocio', 'expansao'];
 const MAX_ATRACAO = 80;
 const MAX_OBSERVACAO = 200;
 const MAX_VALOR = 99999999.99; // numeric(10,2)
@@ -33,8 +47,10 @@ const DIAS_DA_SEMANA = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
-function planoTemNoites(plan) {
-  return PLANOS_COM_NOITES.includes(String(plan || 'essencial'));
+// O modulo "noites" visivel para a empresa: plano Negocio ou superior, ou o
+// override do ClientsAdmin (companies.module_overrides), lidos do banco.
+function planoTemNoites(plan, overrides) {
+  return getVisibleModules(plan || 'essencial', overrides || {}).includes('noites');
 }
 
 // ─── Validacao ──────────────────────────────────────────────
@@ -235,8 +251,8 @@ const NOITES_NA_VITRINE = 6;
  * sem consultar o banco. Sem a 514 (ou qualquer falha): nenhuma, e a pagina
  * sai como antes.
  */
-async function noitesDaVitrine(q, companyId, plan) {
-  if (!companyId || !planoTemNoites(plan)) return [];
+async function noitesDaVitrine(q, companyId, plan, overrides) {
+  if (!companyId || !planoTemNoites(plan, overrides)) return [];
   try {
     const rows = await listarNoites(q, companyId, { soPublicas: true, limite: NOITES_NA_VITRINE });
     return rows.map(noitePublicaOut);
@@ -246,6 +262,94 @@ async function noitesDaVitrine(q, companyId, plan) {
     }
     return [];
   }
+}
+
+// ─── Noite de agora (Salao e couvert automatico) ────────────
+
+// Testes: um "agora" fixo no lugar do NOW() do banco. null = NOW().
+let _agora = null;
+function _fixarAgora(iso) { _agora = iso || null; }
+
+/**
+ * A noite nao cancelada cuja janela (data 12:00 -> data+1 06:00, Brasilia)
+ * cobre agora. Duas cobrindo: a de data mais recente (depois a hora mais
+ * tarde). `comCouvert` = so noite com couvert > 0. Linha crua ou null.
+ */
+async function noiteAgora(q, companyId, { comCouvert = false } = {}) {
+  const { rows } = await q.query(
+    `WITH agora AS (SELECT COALESCE($2::timestamptz, NOW()) AS t)
+     SELECT ${COLUNAS_DA_NOITE}
+       FROM pdv_noites n, agora a
+      WHERE n.company_id = $1
+        AND n.cancelada_em IS NULL
+        ${comCouvert ? 'AND n.couvert > 0' : ''}
+        AND n.data BETWEEN (a.t AT TIME ZONE 'America/Sao_Paulo')::date - 1
+                       AND (a.t AT TIME ZONE 'America/Sao_Paulo')::date
+        AND a.t >= (n.data + TIME '12:00') AT TIME ZONE 'America/Sao_Paulo'
+        AND a.t <  ((n.data + 1) + TIME '06:00') AT TIME ZONE 'America/Sao_Paulo'
+      ORDER BY n.data DESC, n.hora DESC, n.created_at DESC
+      LIMIT 1`,
+    [companyId, _agora]
+  );
+  return rows[0] || null;
+}
+
+/** A noite do couvert automatico: { id, couvert } ou null. */
+async function noiteDoCouvert(q, companyId) {
+  const n = await noiteAgora(q, companyId, { comCouvert: true });
+  return n ? { id: n.id, couvert: round2(n.couvert) } : null;
+}
+
+/** O selo "Ao vivo" do Salao: { id, atracao, hora, couvert } ou null. */
+function noiteAgoraOut(n) {
+  return n ? { id: n.id, atracao: n.atracao, hora: n.hora, couvert: round2(n.couvert) } : null;
+}
+
+/**
+ * `noite_agora` do GET /mesas (selo "Ao vivo" do Salao): a noite nao
+ * cancelada que cobre agora, com ou sem couvert, so para a loja com o modulo
+ * "noites". Sem a 514, sem o modulo ou com qualquer falha: null (o Salao
+ * nunca cai por causa da agenda).
+ */
+async function noiteAgoraDoSalao(q, companyId) {
+  try {
+    if (!(await temNoites(q))) return null;
+    const { rows } = await q.query(
+      `SELECT c.plan::text AS plan, to_jsonb(c)->'module_overrides' AS module_overrides
+         FROM companies c WHERE c.id = $1`,
+      [companyId]
+    );
+    if (!rows.length || !planoTemNoites(rows[0].plan, rows[0].module_overrides)) return null;
+    return noiteAgoraOut(await noiteAgora(q, companyId));
+  } catch (e) {
+    console.error('[noites] noite de agora no Salao:', e && e.message);
+    return null;
+  }
+}
+
+// ─── Sonda da 514 (pdv_comandas.noite_id) ───────────────────
+
+let _temNoites = null;
+let _noitesCheckedAt = 0;
+
+async function temNoites(q) {
+  if (_temNoites === true) return true;
+  const now = Date.now();
+  if (_temNoites === false && (now - _noitesCheckedAt) < 60000) return false;
+  try {
+    const r = await q.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM pg_attribute
+          WHERE attrelid = to_regclass('public.pdv_comandas')
+            AND attname = 'noite_id' AND NOT attisdropped
+       ) AS ok`
+    );
+    _temNoites = !!(r && r.rows && r.rows[0] && r.rows[0].ok);
+  } catch (e) {
+    _temNoites = false;
+  }
+  _noitesCheckedAt = now;
+  return _temNoites;
 }
 
 // ─── Sonda das colunas da fase 1 (migration 512) ────────────
@@ -261,10 +365,10 @@ async function temColunasDaFase1(q) {
     const r = await q.query(
       `SELECT COUNT(*)::int AS n FROM pg_attribute
         WHERE attrelid = to_regclass('public.pdv_comandas')
-          AND attname IN ('pessoas', 'couvert_unit', 'couvert_pessoas', 'couvert_motivo')
+          AND attname IN ('pessoas', 'couvert_unit', 'couvert_pessoas', 'couvert_motivo', 'couvert_sale_id')
           AND NOT attisdropped`
     );
-    _temFase1 = Number(r && r.rows && r.rows[0] && r.rows[0].n) === 4;
+    _temFase1 = Number(r && r.rows && r.rows[0] && r.rows[0].n) === 5;
   } catch (e) {
     _temFase1 = false;
   }
@@ -272,7 +376,7 @@ async function temColunasDaFase1(q) {
   return _temFase1;
 }
 
-function _resetCache() { _temFase1 = null; _fase1CheckedAt = 0; }
+function _resetCache() { _temFase1 = null; _fase1CheckedAt = 0; _temNoites = null; _noitesCheckedAt = 0; }
 // Testes: fixa a resposta da sonda (false = como antes da 512 no banco).
 function _fixarSonda(valor) { _temFase1 = !!valor; _fase1CheckedAt = Date.now(); }
 
@@ -315,7 +419,7 @@ async function resultadoDaNoite(q, companyId, noite) {
        (SELECT COALESCE(SUM(si.total_price), 0)
           FROM sale_items si JOIN vendas v ON v.id = si.sale_id
          WHERE si.product_id IS NULL
-           AND si.product_name_snapshot ILIKE 'Couvert artístico%') AS couvert`,
+           AND si.product_name_snapshot ILIKE 'Couvert art_stico%') AS couvert`,
     [companyId, noite.id]
   );
 
@@ -326,14 +430,15 @@ async function resultadoDaNoite(q, companyId, noite) {
     const { rows: [pc] } = await q.query(
       `WITH ${VENDAS_DA_NOITE},
        comandas AS (
-         SELECT c.pessoas, c.couvert_unit, c.couvert_pessoas, c.couvert_motivo
+         SELECT c.pessoas, c.couvert_unit, c.couvert_pessoas, c.couvert_motivo,
+                (c.couvert_sale_id IN (SELECT id FROM vendas)) AS couvert_pago
            FROM pdv_comandas c
           WHERE c.company_id = $1
             AND c.id IN (SELECT comanda_id FROM vendas WHERE comanda_id IS NOT NULL)
        )
        SELECT
          COALESCE(SUM(COALESCE(pessoas, 0)), 0)::int AS pessoas,
-         COALESCE(SUM(COALESCE(couvert_pessoas, 0)) FILTER (WHERE COALESCE(couvert_unit, 0) > 0), 0)::int AS pessoas_couvert,
+         COALESCE(SUM(COALESCE(couvert_pessoas, 0)) FILTER (WHERE COALESCE(couvert_unit, 0) > 0 AND couvert_pago), 0)::int AS pessoas_couvert,
          COALESCE(SUM(
            CASE WHEN COALESCE(couvert_unit, 0) = 0 THEN COALESCE(pessoas, 0)
                 ELSE GREATEST(COALESCE(pessoas, 0) - COALESCE(couvert_pessoas, 0), 0) END
@@ -383,6 +488,12 @@ module.exports = {
   listarNoites,
   temColunasDaFase1,
   resultadoDaNoite,
+  noiteAgora,
+  noiteDoCouvert,
+  noiteAgoraOut,
+  noiteAgoraDoSalao,
+  temNoites,
   _resetCache,
   _fixarSonda,
+  _fixarAgora,
 };
