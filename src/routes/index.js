@@ -182,6 +182,10 @@ router.use('/storefront', require('./studioStorefrontVisual'));
 // /storefront/:slug/studio/* sejam capturadas por studioStorefront e nao
 // caiam no catch-all GET /:slug do storefront principal.
 router.use('/storefront', require('./studioStorefront'));
+// 16/12/2026 — Noites (Adegas e Bares fase 3, migration 514): agenda publica
+// das proximas noites na loja on-line (GET /storefront/:slug/noites). Antes do
+// storefront.js; nunca expoe o cache.
+router.use('/storefront', require('./noitesPublic'));
 router.use('/storefront', require('./storefront'));
 router.use('/reports', require('./publicReports'));
 // E-mails (24/10/2026, público): descadastro do relatório semanal (tq-74,
