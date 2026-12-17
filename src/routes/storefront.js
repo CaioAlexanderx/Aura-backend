@@ -460,7 +460,10 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     // Agenda das noites (fase 3, migration 514): so com o modulo "noites", a
     // comanda ligada e noite publicada; sem isso, a pagina de sempre.
     const noitesNaPagina = await noitesDaVitrine(db, rows[0].company_id, rows[0].company_plan, rows[0].company_module_overrides, rows[0].company_pdv_settings);
-    const html = fotosPeloDominioProprio(buildStorefrontPage(data, slug, noitesNaPagina.length ? { noites: noitesNaPagina } : undefined));
+    if (noitesNaPagina.length) data.noites_da_agenda = noitesNaPagina;
+    // A troca de dominio das fotos vale para a pagina inteira, agenda junto,
+    // e para a copia guardada da home (fotosPeloDominioProprio.test.js).
+    const html = fotosPeloDominioProprio(buildStorefrontPage(data, slug));
     if (ehHome) { lembrarPagina(slug, html, csp); res.setHeader('X-Aura-Cache', 'miss'); }
     res.send(html);
   } catch (err) {
