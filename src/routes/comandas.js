@@ -80,6 +80,11 @@
 //     A repeticao pela Idempotency-Key nao insere nada, logo nao cria rodada.
 //   - As leituras trazem `mesa`, `pessoas`, `couvert` e, em cada item,
 //     `rodada` (os itens vem por rodada, depois pela ordem de lancamento).
+//     `couvert.pago` = uma venda ja cobrou o couvert (couvert_sale_id, ver
+//     services/comandaSaleHooks.js); ajustar ou juntar um couvert pago e 409
+//     COUVERT_JA_COBRADO. Cancelar a venda libera de novo.
+//   - O lancamento aceita `comanda_id` (409 COMANDA_MUDOU) e `abrir` (409
+//     COMANDA_JA_ABERTA): ver a rota.
 //   Sem a 512 nada disso aparece e tudo segue como antes.
 // ============================================================
 'use strict';
@@ -299,7 +304,7 @@ function salaoOut(c) {
 // (389) quando existe.
 function colunasDaComanda(comNome) {
   return `SELECT c.id, c.number, c.status, c.opened_at${comNome ? ', c.name' : ''},
-            c.mesa_id, c.pessoas, c.couvert_unit, c.couvert_pessoas, c.couvert_motivo,
+            c.mesa_id, c.pessoas, c.couvert_unit, c.couvert_pessoas, c.couvert_motivo, c.couvert_sale_id,
             m.numero AS mesa_numero, m.nome AS mesa_nome
        FROM pdv_comandas c LEFT JOIN pdv_mesas m ON m.id = c.mesa_id`;
 }
@@ -417,7 +422,7 @@ router.get('/', async function (req, res) {
               COALESCE(SUM(i.quantity * i.unit_price), 0) AS subtotal`;
     const { rows } = await db.query(
       `SELECT c.id, c.number, c.status, c.opened_at,${comNome ? ' c.name,' : ''}${comSalao
-        ? ` c.mesa_id, c.pessoas, c.couvert_unit, c.couvert_pessoas, c.couvert_motivo,
+        ? ` c.mesa_id, c.pessoas, c.couvert_unit, c.couvert_pessoas, c.couvert_motivo, c.couvert_sale_id,
               m.numero AS mesa_numero, m.nome AS mesa_nome,`
         : ''}
               ${agregados}
@@ -471,6 +476,18 @@ router.get('/:number', async function (req, res) {
 // `name` opcional: grava na abertura; com a comanda ja aberta, troca o nome
 // (sem nome, o que estava fica). Idempotency-Key opcional (511): ver o
 // cabecalho do arquivo.
+//
+// 512 (Salao), opcionais, para todo plano:
+//   - `comanda_id`: a comanda que o app tem na tela. Se a aberta com este
+//     numero nao for ela (foi cobrada, ou o numero foi aberto de novo), 409
+//     COMANDA_MUDOU e nada e gravado: a rodada nao cai na comanda de outra
+//     pessoa. O app manda em toda rodada de comanda que ja existe.
+//   - `abrir: true`: e para abrir uma comanda NOVA; ja existindo aberta com
+//     o numero, 409 COMANDA_JA_ABERTA.
+//   - `mesa_id` so vale na abertura: em comanda que ja existe e ignorado (a
+//     mesa so muda pelo PATCH, para nao mudar calada).
+// A repeticao pela Idempotency-Key e conferida antes: o reenvio de um envio
+// ja gravado responde a repeticao, mesmo que a comanda tenha fechado depois.
 
 /**
  * O envio desta chave ja foi gravado: responde o resultado dele (fora da
@@ -518,6 +535,7 @@ router.post('/:number/items', async function (req, res) {
     const nome = comNome ? nomeDaComanda((req.body || {}).name) : null;
     // 512: mesa e pessoas, so com o modulo Salao (no Essencial, ignorados).
     // null/ausente = nao veio (fica o que estava; para ir ao balcao, PATCH).
+    // A mesa so vale na abertura (ver abaixo).
     let mesaId = null;
     let pessoas = null;
     if (comSalao && config.salao) {
@@ -536,6 +554,16 @@ router.post('/:number/items', async function (req, res) {
     const key = comCancel ? chaveDoEnvio(req) : null;
     const hash = key ? hashDoEnvio(number, norm.items) : null;
     const repeticao = { companyId, key, number, hash, comNome, comVenda, comSalao };
+    // 512: a comanda que o app tem na tela, e o "abrir nova".
+    const corpo = req.body || {};
+    let comandaEsperada = null;
+    if (corpo.comanda_id !== undefined && corpo.comanda_id !== null && corpo.comanda_id !== '') {
+      if (!UUID_RE.test(String(corpo.comanda_id))) {
+        return res.status(400).json({ error: 'Comanda inválida. Abra a comanda de novo.', code: 'COMANDA_INVALID' });
+      }
+      comandaEsperada = String(corpo.comanda_id).toLowerCase();
+    }
+    const abrir = corpo.abrir === true;
 
     client = await db.connect();
     await client.query('BEGIN');
@@ -554,6 +582,25 @@ router.post('/:number/items', async function (req, res) {
         if (await responderRepeticao(res, repeticao)) return;
         throw erro(409, 'Este envio já foi lançado. Confira a comanda.', 'IDEMPOTENCY_KEY_REUSED');
       }
+    }
+    if (comandaEsperada || abrir || mesaId) {
+      // A aberta com este numero, travada ate o fim do envio (a venda que a
+      // cobraria espera este lancamento).
+      const { rows: ab } = await client.query(
+        `SELECT id FROM pdv_comandas
+          WHERE company_id = $1 AND number = $2 AND status = 'open'
+          FOR UPDATE`,
+        [companyId, number]
+      );
+      const aberta = ab.length ? String(ab[0].id).toLowerCase() : null;
+      if (comandaEsperada && aberta !== comandaEsperada) {
+        throw erro(409, `A comanda ${number} mudou: ela foi cobrada ou o número foi aberto de novo. Abra a comanda outra vez e confira antes de lançar.`, 'COMANDA_MUDOU');
+      }
+      if (abrir && aberta) {
+        throw erro(409, `Já existe a comanda ${number} aberta. Escolha outro número ou lance nela.`, 'COMANDA_JA_ABERTA');
+      }
+      // Comanda que ja existe: a mesa nao muda pelo lancamento.
+      if (aberta) mesaId = null;
     }
     if (mesaId) {
       // Mesa desta loja e ativa. FOR SHARE: tirar a mesa (DELETE /mesas)
@@ -577,7 +624,8 @@ router.post('/:number/items', async function (req, res) {
     if (comSalao) {
       cols.push('mesa_id', 'pessoas');
       vals.push(mesaId, pessoas);
-      sets.push('mesa_id = COALESCE(EXCLUDED.mesa_id, pdv_comandas.mesa_id)', 'pessoas = COALESCE(EXCLUDED.pessoas, pdv_comandas.pessoas)');
+      // A mesa so entra na abertura (nao ha mesa_id no DO UPDATE).
+      sets.push('pessoas = COALESCE(EXCLUDED.pessoas, pdv_comandas.pessoas)');
     }
     const { rows } = await client.query(
       `INSERT INTO pdv_comandas (${cols.join(', ')})
@@ -588,6 +636,10 @@ router.post('/:number/items', async function (req, res) {
       vals
     );
     const comandaId = rows[0].id;
+    // "Abrir nova" que perdeu a corrida para outro caixa: a comanda ja existia.
+    if (abrir && !rows[0].criada) {
+      throw erro(409, `Já existe a comanda ${number} aberta. Escolha outro número ou lance nela.`, 'COMANDA_JA_ABERTA');
+    }
     // 512: o envio inteiro e uma rodada nova. A linha da comanda ja esta
     // travada pelo upsert acima: o proximo envio espera e pega a seguinte.
     let rodada = null;
@@ -833,7 +885,7 @@ router.post('/:number/juntar', async function (req, res) {
       // As duas travadas, sempre na mesma ordem (pelo id): duas juntadas
       // cruzadas nao se travam uma na outra.
       const { rows } = await client.query(
-        `SELECT id, number, pessoas, couvert_unit, couvert_pessoas, couvert_motivo, couvert_por
+        `SELECT id, number, pessoas, couvert_unit, couvert_pessoas, couvert_motivo, couvert_por, couvert_sale_id
            FROM pdv_comandas
           WHERE company_id = $1 AND number = ANY($2::int[]) AND status = 'open'
           ORDER BY id
@@ -858,6 +910,10 @@ router.post('/:number/juntar', async function (req, res) {
       // Couvert.
       const unitO = Number(origem.couvert_unit) || 0;
       const unitD = Number(destino.couvert_unit) || 0;
+      // Couvert ja cobrado nao muda (somar pessoas mudaria o que foi pago).
+      if (unitO > 0 && (origem.couvert_sale_id || (unitD > 0 && destino.couvert_sale_id))) {
+        throw erro(409, 'O couvert desta comanda já foi cobrado.', 'COUVERT_JA_COBRADO');
+      }
       let couvert = null; // null = o da destino fica como esta
       if (unitO > 0 && unitD > 0) {
         if (round2(unitO) !== round2(unitD)) {
@@ -953,13 +1009,18 @@ router.put('/:number/couvert', async function (req, res) {
 
     const comanda = await emTransacao(async (client) => {
       const { rows } = await client.query(
-        `SELECT id, pessoas, couvert_unit, couvert_pessoas FROM pdv_comandas
+        `SELECT id, pessoas, couvert_unit, couvert_pessoas, couvert_sale_id FROM pdv_comandas
           WHERE company_id = $1 AND number = $2 AND status = 'open'
           FOR UPDATE`,
         [companyId, number]
       );
       if (!rows.length) throw erro(404, `Não há comanda ${number} aberta.`, 'COMANDA_NOT_FOUND');
       const c = rows[0];
+      // Ja cobrado numa venda em partes: nao se ajusta (cancelar a venda
+      // libera de novo).
+      if (c.couvert_sale_id && (Number(c.couvert_unit) || 0) > 0) {
+        throw erro(409, 'O couvert desta comanda já foi cobrado.', 'COUVERT_JA_COBRADO');
+      }
       if (unit > 0 && !pessoas) pessoas = c.pessoas == null ? null : Number(c.pessoas);
       if (unit > 0 && !pessoas) {
         throw erro(400, 'Informe quantas pessoas pagam o couvert.', 'COUVERT_PESSOAS_INVALIDAS');
