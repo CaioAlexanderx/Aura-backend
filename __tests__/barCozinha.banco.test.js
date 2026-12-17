@@ -7,13 +7,16 @@
 //      categoria e item avulso não; categoria sem setor herda da mãe; obs no
 //      item (até 80)
 //   3. repetição pela Idempotency-Key não duplica o preparo
-//   4. GET /preparo por setor, com minutos e atrasado (10 min bar, 20 cozinha)
+//   4. GET /preparo por setor, com minutos e atrasado (10 min bar, 20
+//      cozinha); pedido de mais de 12 h sai
 //   5. pronto / desfazer / entregue idempotentes; entregue some depois de 10 min
 //   6. impresso marca uma vez só entre dois pedidos
 //   7. item cancelado some do cartão
 //   8. cobrança parcial parte a linha e o preparo fica na original (quantidade
-//      do lançamento no cartão, obs copiada na parte cobrada)
-//   9. juntar leva o preparo para a destino (rodada nova, estado mantido)
+//      do lançamento no cartão, obs copiada na parte cobrada); pedir 4,
+//      cobrar 2 e cancelar o resto deixa o cartão com 2
+//   9. juntar: cada rodada da origem vira uma rodada na destino, com o
+//      preparo e o estado dela (o entregue não volta como novo)
 //  10. GET /mesas: pronto_para_levar, atrasado, pedidos_saindo; GET
 //      /comandas/:number com obs e preparo
 //  11. comanda paga fica até entregar (teto de 12 h desde o pedido);
@@ -306,6 +309,11 @@ describe('tela Bar e cozinha', () => {
       [ids.c20]
     );
     expect((await cartoes(baseA, 'cozinha'))[0]).toMatchObject({ minutos: 21, atrasado: true });
+
+    // Pedido de mais de 12 h sai da tela mesmo com a comanda aberta (teto).
+    await client.query(`UPDATE pdv_comanda_preparo SET created_at = NOW() - INTERVAL '13 hours' WHERE comanda_id = $1 AND setor = 'cozinha'`, [ids.c20]);
+    expect(await cartoes(baseA, 'cozinha')).toEqual([]);
+    await client.query(`UPDATE pdv_comanda_preparo SET created_at = NOW() - INTERVAL '21 minutes' WHERE comanda_id = $1 AND setor = 'cozinha'`, [ids.c20]);
   });
 
   test('5. pronto / desfazer / entregue idempotentes; entregue some depois de 10 min', async () => {
@@ -448,32 +456,69 @@ describe('tela Bar e cozinha', () => {
     const g = await request(app).get(`${baseA}/comandas/21`);
     expect(g.body.comanda.items).toHaveLength(1);
     expect(g.body.comanda.items[0]).toMatchObject({ quantity: 2, preparo: { setor: 'bar', status: 'novo' } });
+
+    // Pedir 4, cobrar 2, cancelar o resto: o cartão fica com os 2 cobrados.
+    const cx = await request(app).post(`${baseA}/comandas/21/items/${linha.id}/cancel`).send({ reason: 'Desistiu de 2' });
+    expect(cx.status).toBe(200);
+    const { rows: [p] } = await client.query('SELECT quantidade::float AS q FROM pdv_comanda_preparo WHERE item_id = $1', [linha.id]);
+    expect(p.q).toBe(2);
+    const card2 = (await cartoes(baseA, 'bar')).find((c) => c.comanda_id === ids.c21);
+    expect(card2.itens).toEqual([{ item_id: linha.id, nome: 'Caipirinha', quantidade: 2, obs: 'bem gelada', pronto: false }]);
+    // E marcar o cartão continua valendo.
+    expect((await request(app).post(`${baseA}/preparo/pronto`).send(doCartao(card2))).body.cartao.status).toBe('pronto');
+    await request(app).post(`${baseA}/preparo/desfazer`).send(doCartao(card2));
   });
 
-  test('9. juntar leva o preparo para a destino com rodada nova e o estado mantido', async () => {
+  test('9. juntar: cada rodada da origem vira uma rodada na destino, com o preparo e o estado dela', async () => {
     const d = await request(app).post(`${baseA}/comandas/22/items`).send({ items: [BATATA(1)], mesa_id: mesas.m2 });
     ids.c22 = d.body.comanda.id;
+    // Origem 23: rodada 1 (caipirinha) já entregue; rodada 2 (chope) nova.
     const o = await request(app).post(`${baseA}/comandas/23/items`).send({ items: [CAIPI(1), AGUA()] });
     ids.c23 = o.body.comanda.id;
-    await request(app).post(`${baseA}/preparo/pronto`).send({ comanda_id: ids.c23, rodada: 1, setor: 'bar' });
-    await request(app).post(`${baseA}/preparo/impresso`).send({ chaves: [`${ids.c23}:1:bar`] });
+    await request(app).post(`${baseA}/comandas/23/items`).send({ items: [item(P.chope, 'Chope', 2, 12, { obs: 'sem colarinho' })] });
+    await request(app).post(`${baseA}/preparo/entregue`).send({ comanda_id: ids.c23, rodada: 1, setor: 'bar' });
 
     const j = await request(app).post(`${baseA}/comandas/23/juntar`).send({ destino: 22 });
     expect(j.status).toBe(200);
-    const caipi = j.body.comanda.items.find((i) => i.name === 'Caipirinha');
-    expect(caipi).toMatchObject({ rodada: 2, preparo: { setor: 'bar', status: 'pronto' } });
+    // Destino tinha a rodada 1: a 1 da origem vira 2, a 2 vira 3.
+    const porNome = Object.fromEntries(j.body.comanda.items.map((i) => [i.name, i]));
+    expect(porNome.Caipirinha).toMatchObject({ rodada: 2, preparo: { setor: 'bar', status: 'entregue' } });
+    expect(porNome['Água']).toMatchObject({ rodada: 2, preparo: null });
+    expect(porNome.Chope).toMatchObject({ rodada: 3, obs: 'sem colarinho', preparo: { setor: 'bar', status: 'novo' } });
 
+    // A rodada do preparo bate com a do item, e o estado veio junto.
     const prep = await preparoDaComanda(ids.c22);
-    expect(prep.map((p) => [p.name, p.rodada, !!p.pronto_em, !!p.impresso_em])).toEqual([
+    expect(prep.map((p) => [p.name, p.rodada, !!p.pronto_em, !!p.entregue_em])).toEqual([
       ['Batata frita', 1, false, false],
       ['Caipirinha', 2, true, true],
+      ['Chope', 3, false, false],
     ]);
+    const { rows: desalinhados } = await client.query(
+      `SELECT 1 FROM pdv_comanda_preparo p JOIN pdv_comanda_items i ON i.id = p.item_id
+        WHERE p.comanda_id = $1 AND (i.comanda_id <> p.comanda_id OR i.rodada <> p.rodada)`,
+      [ids.c22]
+    );
+    expect(desalinhados).toEqual([]);
     expect(await preparoDaComanda(ids.c23)).toHaveLength(0);
-    const tela = await cartoes(baseA);
+
+    let tela = await cartoes(baseA);
     expect(tela.find((c) => c.comanda_id === ids.c23)).toBeUndefined();
-    expect(tela.find((c) => c.chave === `${ids.c22}:2:bar`)).toMatchObject({
-      status: 'pronto', impresso: true, mesa: { numero: 2, nome: 'Varanda' },
+    expect(tela.find((c) => c.chave === `${ids.c22}:2:bar`)).toMatchObject({ status: 'entregue' });
+    // A rodada 2 da origem aparece sozinha, nova, com a mesa da destino.
+    expect(tela.find((c) => c.chave === `${ids.c22}:3:bar`)).toMatchObject({
+      status: 'novo', mesa: { numero: 2, nome: 'Varanda' },
+      itens: [expect.objectContaining({ nome: 'Chope', quantidade: 2, obs: 'sem colarinho', pronto: false })],
     });
+    // O entregue não volta: depois de 10 min sai da tela.
+    await client.query(
+      `UPDATE pdv_comanda_preparo SET entregue_em = NOW() - INTERVAL '11 minutes' WHERE comanda_id = $1 AND rodada = 2`, [ids.c22]
+    );
+    tela = await cartoes(baseA);
+    expect(tela.find((c) => c.chave === `${ids.c22}:2:bar`)).toBeUndefined();
+    expect(tela.filter((c) => c.comanda_id === ids.c22).map((c) => c.chave).sort())
+      .toEqual([`${ids.c22}:1:cozinha`, `${ids.c22}:3:bar`].sort());
+    // Fica um cartão pronto na mesa 2 para o teste do Salão.
+    await request(app).post(`${baseA}/preparo/pronto`).send({ comanda_id: ids.c22, rodada: 3, setor: 'bar' });
   });
 });
 

@@ -66,6 +66,12 @@ CREATE INDEX IF NOT EXISTS idx_pdv_comanda_preparo_setor
 CREATE INDEX IF NOT EXISTS idx_pdv_comanda_preparo_cartao
   ON pdv_comanda_preparo (comanda_id, rodada);
 
+-- A tela Bar e cozinha (e o Salao) le a cada 15 s por aparelho so o preparo
+-- das ultimas 12 h da loja: este indice entrega esse pedaco sem ler o
+-- historico.
+CREATE INDEX IF NOT EXISTS idx_pdv_comanda_preparo_recentes
+  ON pdv_comanda_preparo (company_id, created_at);
+
 ALTER TABLE pdv_comanda_preparo ENABLE ROW LEVEL SECURITY;
 
 -- Por ULTIMO: e a coluna que o backend sonda para saber que a 513 rodou.

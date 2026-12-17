@@ -15,7 +15,7 @@
 //   {numero, nome}|null, rodada, setor, status ('novo'|'pronto'|'entregue'),
 //   desde, minutos, atrasado, impresso, itens: [{ item_id, nome, quantidade,
 //   obs, pronto }] }. Regras do cartão, da janela (entregue: 10 min;
-//   comanda paga: até entregar, teto de 12 h; cancelada: fora) e do atraso:
+//   pedido de até 12 h; comanda paga: até entregar; cancelada: fora) e do atraso:
 //   services/barCozinha.js.
 //
 // - pronto: marca todos os itens do cartão prontos (idempotente: o que já
@@ -82,10 +82,10 @@ async function emTransacao(fn) {
   }
 }
 
-// Filtro das linhas de um cartão (item valendo), alias p. $1..$4 =
-// company_id, comanda_id, rodada, setor.
-const DO_CARTAO = `p.company_id = $1 AND p.comanda_id = $2 AND p.rodada = $3 AND p.setor = $4
-        AND EXISTS (SELECT 1 FROM pdv_comanda_items i WHERE i.id = p.item_id AND i.cancelled_at IS NULL)`;
+// Filtro das linhas de um cartão, alias p. $1..$4 = company_id, comanda_id,
+// rodada, setor. O item cancelado já não tem preparo (ou tem só a parte
+// cobrada): ver o cancelamento em routes/comandas.js.
+const DO_CARTAO = `p.company_id = $1 AND p.comanda_id = $2 AND p.rodada = $3 AND p.setor = $4`;
 
 async function responderCartao(res, companyId, cartao) {
   const { cartoes } = await bc.carregarCartoes(db, companyId, { cartao });

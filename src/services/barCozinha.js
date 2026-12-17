@@ -16,17 +16,23 @@
 //
 // CARTÃO = comanda + rodada + setor. Status vem dos itens: 'novo' (algum sem
 // pronto), 'pronto' (todos prontos, algum não entregue), 'entregue' (todos).
-// Item cancelado (511) sai do cartão; cartão sem item valendo some.
+// Item cancelado (511) sai do cartão: o cancelamento tira do preparo a
+// quantidade cancelada e apaga o preparo que chega a zero (routes/
+// comandas.js). Pedir 4, cobrar 2 e cancelar o resto deixa 2 no cartão (o
+// que já foi cobrado continua saindo). Cartão sem preparo some.
 // Atraso: cartão 'novo' há mais de 10 min no bar ou 20 min na cozinha
 // (ATRASO_MIN, devolvido na resposta, sem configuração nesta fase). O
 // tempo é o do BANCO (NOW()), para o relógio de um aparelho errado não
 // mudar o atraso.
 //
 // O que entra na tela: cartões não entregues e os entregues nos últimos 10
-// min (para desfazer engano). Comanda aberta: sempre. Comanda FECHADA (paga
-// no balcão com o pedido ainda saindo): o cartão fica até ser entregue, com
-// teto de 12 h desde o pedido; entregue, vale os 10 min como qualquer outro
-// (regra de 17/12, no lugar dos "10 min depois de fechar" do contrato).
+// min (para desfazer engano), sempre de preparo criado nas últimas 12 h
+// (TETO_H). Comanda FECHADA (paga no balcão com o pedido ainda saindo): o
+// cartão fica até ser entregue, dentro do mesmo teto; entregue, vale os 10
+// min como qualquer outro (regra de 17/12, no lugar dos "10 min depois de
+// fechar" do contrato). O corte de 12 h vale também para comanda aberta e é
+// o que deixa a leitura de 15 em 15 s barata: o índice (company_id,
+// created_at) da 513 entrega só o preparo recente, sem ler o histórico.
 // Comanda cancelada (inclusive a origem de uma juntada, cujo preparo vai
 // para a destino): fora na hora.
 //
@@ -45,8 +51,8 @@ const SETORES_DA_CATEGORIA = ['bar', 'cozinha', 'direto'];
 const ATRASO_MIN = Object.freeze({ bar: 10, cozinha: 20 });
 // Entregue há até isto ainda aparece na tela (para desfazer engano).
 const JANELA_MIN = 10;
-// Comanda fechada: o cartão não entregue fica até isto desde o pedido.
-const TETO_FECHADA_H = 12;
+// Preparo mais velho que isto (desde o pedido) não aparece na tela.
+const TETO_H = 12;
 const MAX_OBS = 80;
 const MAX_CHAVES = 200;
 
@@ -324,15 +330,15 @@ async function carregarCartoes(q, companyId, opts = {}) {
               'obs', i.obs, 'pronto', p.pronto_em IS NOT NULL
             ) ORDER BY i.seq) AS itens
        FROM pdv_comanda_preparo p
-       JOIN pdv_comanda_items i ON i.id = p.item_id AND i.cancelled_at IS NULL
+       JOIN pdv_comanda_items i ON i.id = p.item_id
        JOIN pdv_comandas c ON c.id = p.comanda_id AND c.company_id = p.company_id
        LEFT JOIN pdv_mesas m ON m.id = c.mesa_id
       WHERE p.company_id = $1${filtros.length ? ` AND ${filtros.join(' AND ')}` : ''}${janela ? `
+        AND p.created_at >= NOW() - INTERVAL '${TETO_H} hours'
         AND (c.status = 'open'
-             OR (c.status = 'closed' AND c.closed_at >= NOW() - INTERVAL '${TETO_FECHADA_H} hours'))` : ''}
+             OR (c.status = 'closed' AND c.closed_at >= NOW() - INTERVAL '${TETO_H} hours'))` : ''}
       GROUP BY p.comanda_id, p.rodada, p.setor, c.id, m.id${janela ? `
-     HAVING (NOT bool_and(p.entregue_em IS NOT NULL)
-             AND (c.status = 'open' OR MIN(p.created_at) >= NOW() - INTERVAL '${TETO_FECHADA_H} hours'))
+     HAVING NOT bool_and(p.entregue_em IS NOT NULL)
          OR MAX(p.entregue_em) >= NOW() - INTERVAL '${JANELA_MIN} minutes'` : ''}
       ORDER BY MIN(p.created_at) ASC, c.number ASC, p.rodada ASC, p.setor ASC
       LIMIT 500`,
@@ -370,7 +376,7 @@ function resumoDoSalao(cartoes) {
 }
 
 module.exports = {
-  ATRASO_MIN, JANELA_MIN, TETO_FECHADA_H, MAX_OBS, MAX_CHAVES, SETORES,
+  ATRASO_MIN, JANELA_MIN, TETO_H, MAX_OBS, MAX_CHAVES, SETORES,
   temBarCozinha, assertBarCozinha, obsDoItem, setorDaCategoria, chaveDoCartao, lerChave, lerCartao,
   setoresDosProdutos, criarPreparo, moverPreparoDaJuntada, preparoDoItem, carregarCartoes, semInterno,
   resumoDoSalao, _resetCache,

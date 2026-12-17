@@ -777,7 +777,33 @@ async function cancelarItem(req, res) {
     const comVenda = await temItemVenda(db);
     const comCancel = await temCancelamento(db);
     const naoCobrado = comVenda ? ' AND i.sale_id IS NULL' : '';
-    const { rowCount } = comCancel
+    // 513: o preparo do item cancelado perde a quantidade cancelada (pedir
+    // 4, cobrar 2 e cancelar o resto deixa o cartao com 2: o que ja foi
+    // cobrado continua saindo). Chegou a zero: o preparo sai e, com ele, o
+    // item do cartao. Tudo num comando so (CTE), sem transacao a parte.
+    const comPreparo = comCancel && await barCozinha.temBarCozinha(db);
+    const { rowCount } = comPreparo
+      ? await db.query(
+          `WITH cancelado AS (
+             UPDATE pdv_comanda_items i
+                SET cancelled_at = NOW(), cancelled_by = $4, cancel_reason = $5
+               FROM pdv_comandas c
+              WHERE i.id = $1 AND i.comanda_id = c.id
+                AND c.company_id = $2 AND c.number = $3 AND c.status = 'open'${naoCobrado}
+                AND i.cancelled_at IS NULL
+             RETURNING i.id, i.quantity
+           ), sobra AS (
+             UPDATE pdv_comanda_preparo p SET quantidade = p.quantidade - x.quantity
+               FROM cancelado x
+              WHERE p.item_id = x.id AND p.quantidade - x.quantity > 0
+           ), zerado AS (
+             DELETE FROM pdv_comanda_preparo p USING cancelado x
+              WHERE p.item_id = x.id AND p.quantidade - x.quantity <= 0
+           )
+           SELECT id FROM cancelado`,
+          [req.params.iid, companyId, number, quemFez(req), motivoDoCancelamento((req.body || {}).reason)]
+        )
+      : comCancel
       ? await db.query(
           `UPDATE pdv_comanda_items i
               SET cancelled_at = NOW(), cancelled_by = $4, cancel_reason = $5
@@ -999,18 +1025,26 @@ router.post('/:number/juntar', async function (req, res) {
       const pD = destino.pessoas == null ? null : Number(destino.pessoas);
       const pessoas = pO == null && pD == null ? null : Math.min(99, (pO || 0) + (pD || 0));
 
-      // Itens pendentes da origem: uma rodada nova na destino.
-      const { rows: r } = await client.query(
-        'SELECT COALESCE(MAX(rodada), 0) + 1 AS proxima FROM pdv_comanda_items WHERE comanda_id = $1',
-        [destino.id]
-      );
+      // Itens pendentes da origem: CADA rodada da origem vira uma rodada
+      // propria na destino (maior da destino + 1, + 2, ..., na ordem
+      // original; rodada NULL, de antes da 512, vem primeiro). Revisao da
+      // fase 2 (17/12): juntar tudo numa rodada so misturava, no bar, o que
+      // ja tinha sido entregue com o que estava saindo.
+      const pendente = `${comVenda ? ' AND sale_id IS NULL' : ''}${soValendo(comCancel)}`;
       await client.query(
-        `UPDATE pdv_comanda_items SET comanda_id = $1, rodada = $3
-          WHERE comanda_id = $2${comVenda ? ' AND sale_id IS NULL' : ''}${soValendo(comCancel)}`,
-        [destino.id, origem.id, Number(r[0].proxima) || 1]
+        `WITH base AS (
+           SELECT COALESCE(MAX(rodada), 0) AS maior FROM pdv_comanda_items WHERE comanda_id = $1
+         ), mapa AS (
+           SELECT d.rodada, base.maior + DENSE_RANK() OVER (ORDER BY COALESCE(d.rodada, 0)) AS nova
+             FROM (SELECT DISTINCT rodada FROM pdv_comanda_items WHERE comanda_id = $2${pendente}) d, base
+         )
+         UPDATE pdv_comanda_items i SET comanda_id = $1, rodada = mapa.nova
+           FROM mapa
+          WHERE i.comanda_id = $2 AND i.rodada IS NOT DISTINCT FROM mapa.rodada${comVenda ? ' AND i.sale_id IS NULL' : ''}${soValendo(comCancel, 'i')}`,
+        [destino.id, origem.id]
       );
-      // 513: o preparo dos itens movidos vai junto (a origem fica cancelada
-      // e o cartao sumiria da tela do bar).
+      // 513: o preparo dos itens movidos vai junto, com a rodada nova do item
+      // (a origem fica cancelada e o cartao sumiria da tela do bar).
       if (comPreparo) await barCozinha.moverPreparoDaJuntada(client, { origemId: origem.id, destinoId: destino.id });
 
       await client.query(
