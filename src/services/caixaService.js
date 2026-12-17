@@ -539,7 +539,8 @@ async function calcularSinaisDoPedido(companyId, sessaoId, openedAt, until) {
 
 /**
  * Calcula metricas adicionais do dia (best-effort).
- * Retorna { sales_count, new_customers_count, total_vendas } com 0 em
+ * Retorna { sales_count, new_customers_count, total_vendas,
+ * total_taxa_servico } com 0 em
  * caso de erro.
  *
  * total_vendas = SUM(sales.total_amount) da janela, status <> 'cancelled'
@@ -559,7 +560,7 @@ async function calcularSinaisDoPedido(companyId, sessaoId, openedAt, until) {
  */
 async function calcularMetricas(companyId, sessaoId, openedAt, closedAt) {
   const until = closedAt || new Date();
-  const result = { sales_count: 0, new_customers_count: 0, total_vendas: 0 };
+  const result = { sales_count: 0, new_customers_count: 0, total_vendas: 0, total_taxa_servico: 0 };
 
   try {
     // 12/08/2026: era COALESCE(s.status,'active') = 'active', mas vendas
@@ -593,6 +594,34 @@ async function calcularMetricas(companyId, sessaoId, openedAt, closedAt) {
       [companyId, openedAt, until]
     );
     result.total_vendas = parseFloat(rows[0]?.total || 0);
+  } catch (err) {
+    // idem
+  }
+
+  // 16/12/2026 (Adegas e Bares, fase 0, item 1): o 10% da comanda já entra
+  // na venda como uma linha sem produto, "Taxa de serviço (10%)"
+  // (utils/comanda.ts do app). O fechamento só mostra quanto disso entrou no
+  // período, na mesma janela e com as mesmas exclusões de total_vendas
+  // (cancelada e troca fora). Já está DENTRO de total_vendas: é um detalhe
+  // dele, não uma soma a mais. Sem campo novo, sem migration.
+  try {
+    const { rows } = await pool.query(
+      // Apelido `taxa` (e não `si`): a consulta dos itens da troca é a que
+      // usa `FROM sale_items si`, e o teste da sessão sem troca confere que
+      // ela não roda.
+      `SELECT COALESCE(SUM(taxa.total_price), 0)::numeric(12,2) AS total
+       FROM sale_items taxa
+       JOIN sales s ON s.id = taxa.sale_id
+       WHERE s.company_id = $1
+         AND s.created_at >= $2
+         AND s.created_at < $3
+         AND COALESCE(s.status, 'completed') <> 'cancelled'
+         AND COALESCE(s.type, 'sale') <> 'troca'
+         AND taxa.product_id IS NULL
+         AND taxa.product_name_snapshot ILIKE 'Taxa de serviço (%'`,
+      [companyId, openedAt, until]
+    );
+    result.total_taxa_servico = parseFloat(rows[0]?.total || 0);
   } catch (err) {
     // idem
   }
@@ -1041,6 +1070,7 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
     sales_count: metricas.sales_count,
     new_customers_count: metricas.new_customers_count,
     total_vendas: metricas.total_vendas,
+    total_taxa_servico: metricas.total_taxa_servico,
     total_devolucoes: totais.devolucoes,
     total_sangrias: mov.sangrias,
     total_suprimentos: mov.suprimentos,
@@ -1277,6 +1307,7 @@ async function relatorioDaSessaoFechada(companyId, sessao) {
     sales_count: metricas.sales_count,
     new_customers_count: metricas.new_customers_count,
     total_vendas: metricas.total_vendas,
+    total_taxa_servico: metricas.total_taxa_servico,
     trocas: trocas.trocas,
     trocas_resumo: trocas.trocas_resumo,
     vendas_outras_datas: vendasOutrasDatas,
