@@ -46,6 +46,11 @@
 // venda: nao conta como pendente, nao recebe sale_id no "cobrar tudo", nao
 // segura a comanda aberta e, pedido pelo id, responde 409
 // COMANDA_ITEM_CANCELLED (a venda inteira volta).
+//
+// SALAO (512, Adegas e Bares fase 1, 16/12/2026): a linha cobrada em parte
+// nasce com a MESMA rodada da original (a conta da mesa agrupa por rodada).
+// Sem a 512 o INSERT e o de antes. temSalao() e a sonda da 512 para as rotas
+// da comanda e das mesas (pdv_comanda_items.rodada, a ultima coluna criada).
 // ============================================================
 'use strict';
 
@@ -128,6 +133,31 @@ async function temCancelamento(q) {
   return _temCancelamento;
 }
 
+// pdv_comanda_items.rodada (512) existe? A 512 traz junto as mesas, o
+// couvert e o merged_into: um "sim" aqui vale para tudo isso.
+let _temSalao = null;
+let _salaoCheckedAt = 0;
+
+async function temSalao(q) {
+  if (_temSalao === true) return true;
+  const now = Date.now();
+  if (_temSalao === false && (now - _salaoCheckedAt) < 60000) return false;
+  try {
+    const r = await q.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'pdv_comanda_items'
+            AND column_name = 'rodada'
+       ) AS salao`
+    );
+    _temSalao = !!(r && r.rows && r.rows[0] && r.rows[0].salao === true);
+  } catch (e) {
+    _temSalao = false;
+  }
+  _salaoCheckedAt = now;
+  return _temSalao;
+}
+
 /** Filtro SQL do item valendo (nao cancelado). '' sem a 511: SQL de antes. */
 function soValendo(comCancelamento, alias) {
   return comCancelamento ? ` AND ${alias ? alias + '.' : ''}cancelled_at IS NULL` : '';
@@ -137,6 +167,7 @@ function _resetCache() {
   _tabelaExiste = null; _tabelaCheckedAt = 0;
   _temItemVenda = null; _itemVendaCheckedAt = 0;
   _temCancelamento = null; _cancelamentoCheckedAt = 0;
+  _temSalao = null; _salaoCheckedAt = 0;
 }
 
 /**
@@ -211,6 +242,8 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
   }
   const comItemVenda = await temItemVenda(client);
   const valendo = soValendo(await temCancelamento(client));
+  // 512: a linha partida leva a rodada junto.
+  const rodada = (await temSalao(client)) ? ', rodada' : '';
 
   const { rows } = await client.query(
     `SELECT id, number, status FROM pdv_comandas
@@ -315,8 +348,8 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
     );
     await client.query(
       `INSERT INTO pdv_comanda_items
-         (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by, created_at, sale_id)
-       SELECT comanda_id, company_id, product_id, variant_id, name, unit, $1, unit_price, added_by, created_at, $2
+         (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by, created_at, sale_id${rodada})
+       SELECT comanda_id, company_id, product_id, variant_id, name, unit, $1, unit_price, added_by, created_at, $2${rodada}
          FROM pdv_comanda_items WHERE id = $3`,
       [p.quantity, sale.id, linha.id]
     );
@@ -390,5 +423,5 @@ async function afterSaleCancel(client, { companyId, saleId }) {
 }
 
 module.exports = {
-  afterSaleInsert, afterSaleCancel, tabelaExiste, temItemVenda, temCancelamento, soValendo, itensCobrados, _resetCache,
+  afterSaleInsert, afterSaleCancel, tabelaExiste, temItemVenda, temCancelamento, temSalao, soValendo, itensCobrados, _resetCache,
 };

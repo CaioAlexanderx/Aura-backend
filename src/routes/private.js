@@ -105,6 +105,12 @@ router.use('/matcon', require('./matconPurchases'));
 // e cobrado no fim. Gate por pdv_settings.comanda_enabled dentro do router,
 // so na escrita, sem requirePlan no prefixo (e do Caixa, plano Essencial).
 router.use('/comandas', require('./comandas'));
+// 16/12/2026 — Salão (Adegas e Bares fase 1, migration 512): mesas da loja.
+// Sem requirePlan no prefixo (o plano do JWT fica velho): o gate do módulo
+// "salao" (Negócio ou superior) é lido do banco dentro do router
+// (services/salao.js), junto com comanda_enabled na escrita. Os acréscimos
+// da comanda (PATCH, juntar, couvert) usam o mesmo gate em ./comandas.
+router.use('/mesas', require('./mesas'));
 // 17/11/2026 — Pedido separado de venda (B1, migration 459): o Caixa guarda a
 // venda como pedido (digital_orders, origem 'balcao'). Sem requirePlan no
 // prefixo (Caixa e de todo plano); trava PEDIDO_LIBERADO dentro do router.
