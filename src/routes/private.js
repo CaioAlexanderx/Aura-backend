@@ -111,6 +111,11 @@ router.use('/comandas', require('./comandas'));
 // (services/salao.js), junto com comanda_enabled na escrita. Os acréscimos
 // da comanda (PATCH, juntar, couvert) usam o mesmo gate em ./comandas.
 router.use('/mesas', require('./mesas'));
+// 17/12/2026 — Bar e cozinha (Adegas e Bares fase 2, migration 513): cartões
+// de preparo por rodada e setor, pronto/entregue e impressão por setor. Sem
+// requirePlan no prefixo: o módulo "bar_cozinha" (Negócio ou superior) é
+// lido do banco dentro do router (services/barCozinha.js → salao.js).
+router.use('/preparo', require('./preparo'));
 // 17/11/2026 — Pedido separado de venda (B1, migration 459): o Caixa guarda a
 // venda como pedido (digital_orders, origem 'balcao'). Sem requirePlan no
 // prefixo (Caixa e de todo plano); trava PEDIDO_LIBERADO dentro do router.

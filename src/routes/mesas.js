@@ -28,6 +28,13 @@
 //
 // Numero repetido entre as ativas: 409 MESA_NUMERO_EM_USO. Tirar mesa com
 // comanda aberta: 409 MESA_COM_COMANDA (transfira ou cobre antes).
+//
+// BAR E COZINHA (513, fase 2, 17/12/2026): com a 513 o GET ganha, por mesa,
+// `pronto_para_levar` (algum cartao pronto e nao entregue) e `atrasado`
+// ('bar'|'cozinha'|null: o setor do cartao mais atrasado), e no topo
+// `pedidos_saindo` (cartoes nao entregues da loja, os mesmos da tela Bar e
+// cozinha). O ComandaResumo nao muda (o estado por comanda do balcao esta
+// em GET /preparo e em GET /comandas/:number). Os cartoes vem de services/barCozinha.js. Sem a 513: igual a fase 1.
 // ============================================================
 'use strict';
 
@@ -35,6 +42,7 @@ const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const salao = require('../services/salao');
 const { temItemVenda, temCancelamento, soValendo } = require('../services/comandaSaleHooks');
+const barCozinha = require('../services/barCozinha');
 
 const round2 = (n) => Math.round(n * 100) / 100;
 const { erro } = salao;
@@ -79,6 +87,15 @@ function lerCampos(body, parcial) {
   return out;
 }
 
+// Das comandas da mesa, o setor do cartao mais atrasado (alem do limite).
+function maisAtrasado(estados) {
+  let melhor = null;
+  for (const e of estados) {
+    if (e && e.atrasado && (!melhor || e._excesso > melhor._excesso)) melhor = e;
+  }
+  return melhor ? melhor.atrasado : null;
+}
+
 // ─── GET /mesas ──────────────────────────────────────────────
 router.get('/', async function (req, res) {
   const companyId = req.params.id;
@@ -108,6 +125,11 @@ router.get('/', async function (req, res) {
       [companyId]
     );
 
+    // 513: estado do bar/cozinha por comanda.
+    const preparo = (await barCozinha.temBarCozinha(db))
+      ? barCozinha.resumoDoSalao((await barCozinha.carregarCartoes(db, companyId)).cartoes)
+      : null;
+
     const porMesa = new Map(mesas.map((m) => [m.id, []]));
     const balcao = [];
     for (const c of comandas) {
@@ -134,7 +156,7 @@ router.get('/', async function (req, res) {
     res.json({
       mesas: mesas.map((m) => {
         const cs = porMesa.get(m.id);
-        return {
+        const out = {
           ...salao.mesaOut(m),
           comandas: cs,
           pessoas: cs.reduce((s, c) => s + (c.pessoas || 0), 0),
@@ -142,8 +164,15 @@ router.get('/', async function (req, res) {
           total: round2(cs.reduce((s, c) => s + c.subtotal + (c.couvert_pago ? 0 : c.couvert_total), 0)),
           aberta_desde: cs.length ? cs[0].opened_at : null,
         };
+        if (preparo) {
+          const estados = cs.map((c) => preparo.porComanda.get(c.id));
+          out.pronto_para_levar = estados.some((e) => e && e.pronto_para_levar);
+          out.atrasado = maisAtrasado(estados);
+        }
+        return out;
       }),
       balcao,
+      ...(preparo ? { pedidos_saindo: preparo.pedidos_saindo } : {}),
     });
   } catch (err) {
     falhar(res, err, 'GET:lista');

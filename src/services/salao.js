@@ -38,16 +38,31 @@ function erro(status, message, code) {
   return e;
 }
 
+// Recusa de plano por módulo. bar_cozinha (513, fase 2) usa o mesmo gate.
+const SEM_MODULO = {
+  salao: {
+    code: 'PLANO_SEM_SALAO',
+    msg: 'Mesas, juntar comandas e couvert fazem parte do plano Negócio. A comanda do Caixa continua funcionando normalmente.',
+  },
+  bar_cozinha: {
+    code: 'PLANO_SEM_BAR_COZINHA',
+    msg: 'A tela Bar e cozinha faz parte do plano Negócio. A comanda do Caixa continua funcionando normalmente.',
+  },
+};
+
 /**
  * Libera as rotas do Salão. Lança 503/404/403 (erro com .status e .code).
  * @param {object} q - db (ou client)
  * @param {string} companyId
- * @param {{escrita?: boolean}} [opts] - escrita: exige comanda_enabled
+ * @param {{escrita?: boolean, modulo?: string}} [opts] - escrita: exige
+ *   comanda_enabled; modulo: a chave de modules.js que precisa estar
+ *   visível (padrão "salao"; a tela Bar e cozinha passa "bar_cozinha").
  */
 async function assertSalao(q, companyId, opts = {}) {
   if (!(await temSalao(q))) {
     throw erro(503, 'O Salão ainda não está disponível. Tente de novo em instantes.', 'SALAO_UNAVAILABLE');
   }
+  const modulo = opts.modulo || 'salao';
   const { rows } = await q.query(
     `SELECT ${COLUNAS_DO_PLANO}, pdv_settings->>'comanda_enabled' AS enabled
        FROM companies c WHERE id = $1`,
@@ -55,8 +70,9 @@ async function assertSalao(q, companyId, opts = {}) {
   );
   if (!rows.length) throw erro(404, 'Empresa não encontrada');
   const visiveis = getVisibleModules(rows[0].plan || 'essencial', rows[0].module_overrides || {});
-  if (!visiveis.includes('salao')) {
-    throw erro(403, 'Mesas, juntar comandas e couvert fazem parte do plano Negócio. A comanda do Caixa continua funcionando normalmente.', 'PLANO_SEM_SALAO');
+  if (!visiveis.includes(modulo)) {
+    const sem = SEM_MODULO[modulo] || SEM_MODULO.salao;
+    throw erro(403, sem.msg, sem.code);
   }
   if (opts.escrita && rows[0].enabled !== 'true') {
     throw erro(403, 'Ligue "Comandas" em Configurações › Caixa para usar comandas.', 'COMANDA_DISABLED');
@@ -64,8 +80,8 @@ async function assertSalao(q, companyId, opts = {}) {
 }
 
 /** O Salão está liberado para a empresa? (sem lançar; para o lançamento antigo). */
-function salaoNoPlano(plan, overrides) {
-  return getVisibleModules(plan || 'essencial', overrides || {}).includes('salao');
+function salaoNoPlano(plan, overrides, modulo = 'salao') {
+  return getVisibleModules(plan || 'essencial', overrides || {}).includes(modulo);
 }
 
 // "7", " 07 " → 7. Fora de 1..999 → null.

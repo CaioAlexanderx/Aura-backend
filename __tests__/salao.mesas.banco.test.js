@@ -374,10 +374,11 @@ describe('juntar', () => {
     // 3 + 2 pessoas; couvert de mesmo valor soma as pessoas (3 + 2).
     expect(d.pessoas).toBe(5);
     expect(d.couvert).toMatchObject({ unit: 15, pessoas: 5, total: 75 });
-    // Os 2 pendentes da 11 chegam como a rodada nova (6); o cancelado fica.
+    // Os 2 pendentes da 11 chegam cada um com a rodada da origem renumerada
+    // na destino (rodada 1 da 11 → 6, rodada 2 → 7); o cancelado fica.
     expect(d.items_count).toBe(destinoAntes.items_count + 2);
-    const novos = d.items.filter((i) => i.rodada === 6).map((i) => i.name).sort();
-    expect(novos).toEqual(['Copão Gin + Energético', 'Dose Whisky'].sort());
+    expect(d.items.filter((i) => i.rodada === 6).map((i) => i.name)).toEqual(['Dose Whisky']);
+    expect(d.items.filter((i) => i.rodada === 7).map((i) => i.name)).toEqual(['Copão Gin + Energético']);
     expect(d.subtotal).toBe(Math.round((destinoAntes.subtotal + 18.5 + 50) * 100) / 100);
 
     const origem = await comandaNoBanco(lojaA, 11, 'cancelled');
