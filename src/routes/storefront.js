@@ -36,6 +36,7 @@ const router              = require('express').Router();
 const db                  = require('../config/database');
 const notify              = require('../services/digitalOrderNotifications');
 const buildStorefrontPage = require('../templates/storefrontPage');
+const { noitesDaVitrine } = require('../services/noites');
 const { PAGINA_LOJA_NAO_ENCONTRADA } = require('../templates/lojaNaoEncontrada');
 const {
   buildStorefront, listVisibilityWhere,
@@ -370,7 +371,7 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     const { rows } = await db.query(
       `SELECT dcc.*, COALESCE(c.pdv_settings, '{}'::jsonb) AS company_pdv_settings,
               COALESCE(c.trade_name, c.legal_name) AS company_display_name,
-              c.segment AS company_segment
+              c.segment AS company_segment, c.plan AS company_plan
          FROM digital_channel_config dcc
          JOIN companies c ON c.id = dcc.company_id
         WHERE dcc.slug = $1 AND dcc.is_published = true`, [slug]);
@@ -455,7 +456,10 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     res.setHeader('Content-Security-Policy', csp);
     res.removeHeader('X-Frame-Options');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    const html = fotosPeloDominioProprio(buildStorefrontPage(data, slug));
+    // Agenda das noites (fase 3, migration 514): so Negocio+ com noite
+    // publicada; sem isso, nenhuma consulta e a pagina de sempre.
+    const noitesNaPagina = await noitesDaVitrine(db, rows[0].company_id, rows[0].company_plan);
+    const html = fotosPeloDominioProprio(buildStorefrontPage(data, slug, noitesNaPagina.length ? { noites: noitesNaPagina } : undefined));
     if (ehHome) { lembrarPagina(slug, html, csp); res.setHeader('X-Aura-Cache', 'miss'); }
     res.send(html);
   } catch (err) {

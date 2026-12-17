@@ -203,8 +203,10 @@ function textoDaAgenda(noites) {
 /**
  * Noites nao canceladas de `de` ate `ate` (inclusive). Sem `de`: hoje em
  * Brasilia. Sem `ate`: `de` + 60 dias. `soPublicas` = so publicar_na_loja.
+ * `limite`: no maximo tantas (padrao 1000).
  */
-async function listarNoites(q, companyId, { de = null, ate = null, soPublicas = false } = {}) {
+async function listarNoites(q, companyId, { de = null, ate = null, soPublicas = false, limite = 1000 } = {}) {
+  const max = Math.max(1, Math.min(1000, parseInt(limite, 10) || 1000));
   const { rows } = await q.query(
     `WITH p AS (
        SELECT COALESCE($2::date, (NOW() AT TIME ZONE 'America/Sao_Paulo')::date) AS de
@@ -217,10 +219,33 @@ async function listarNoites(q, companyId, { de = null, ate = null, soPublicas = 
         AND data <= COALESCE($3::date, p.de + ${DIAS_PADRAO})
         ${soPublicas ? 'AND publicar_na_loja = true' : ''}
       ORDER BY data ASC, hora ASC, created_at ASC
-      LIMIT 1000`,
+      LIMIT ${max}`,
     [companyId, de, ate]
   );
   return rows;
+}
+
+// ─── Agenda na pagina da loja on-line ───────────────────────
+
+const NOITES_NA_VITRINE = 6;
+
+/**
+ * As proximas noites (no maximo 6) que a pagina da loja on-line mostra, ja
+ * na forma publica (sem cache). Loja sem plano Negocio ou superior: nenhuma,
+ * sem consultar o banco. Sem a 514 (ou qualquer falha): nenhuma, e a pagina
+ * sai como antes.
+ */
+async function noitesDaVitrine(q, companyId, plan) {
+  if (!companyId || !planoTemNoites(plan)) return [];
+  try {
+    const rows = await listarNoites(q, companyId, { soPublicas: true, limite: NOITES_NA_VITRINE });
+    return rows.map(noitePublicaOut);
+  } catch (e) {
+    if (!(e && (e.code === '42P01' || e.code === '42703'))) {
+      console.error('[storefront] agenda das noites indisponivel:', e && e.message);
+    }
+    return [];
+  }
 }
 
 // ─── Sonda das colunas da fase 1 (migration 512) ────────────
@@ -349,6 +374,11 @@ module.exports = {
   noiteOut,
   noitePublicaOut,
   linhaDaAgenda,
+  diaDaSemana,
+  horaCurta,
+  reais,
+  NOITES_NA_VITRINE,
+  noitesDaVitrine,
   textoDaAgenda,
   listarNoites,
   temColunasDaFase1,
