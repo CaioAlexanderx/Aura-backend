@@ -51,6 +51,13 @@
 // nasce com a MESMA rodada da original (a conta da mesa agrupa por rodada).
 // Sem a 512 o INSERT e o de antes. temSalao() e a sonda da 512 para as rotas
 // da comanda e das mesas (pdv_comanda_items.rodada, a ultima coluna criada).
+//
+// BAR E COZINHA (513, Adegas e Bares fase 2, 17/12/2026): a linha cobrada em
+// parte leva tambem a observacao do item (`obs`), sondada como a rodada (sem
+// a 513 o INSERT e o de antes). O preparo (pdv_comanda_preparo, item_id
+// unico) fica na linha ORIGINAL, a que continua pendente: a parte cobrada
+// nasce sem preparo e o cartao do bar segue com a quantidade do lancamento
+// (congelada no preparo). Nada aqui mexe no preparo.
 // ============================================================
 'use strict';
 
@@ -242,8 +249,12 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
   }
   const comItemVenda = await temItemVenda(client);
   const valendo = soValendo(await temCancelamento(client));
-  // 512: a linha partida leva a rodada junto.
-  const rodada = (await temSalao(client)) ? ', rodada' : '';
+  // 512: a linha partida leva a rodada junto; 513: e a observacao. Sondadas
+  // antes de qualquer escrita (um 42703 abortaria a transacao da venda).
+  // barCozinha e carregado aqui dentro: salao.js (que ele usa) importa este
+  // arquivo, e no topo seria um require circular.
+  const { temBarCozinha } = require('./barCozinha');
+  const copiadas = `${(await temSalao(client)) ? ', rodada' : ''}${(await temBarCozinha(client)) ? ', obs' : ''}`;
 
   const { rows } = await client.query(
     `SELECT id, number, status FROM pdv_comandas
@@ -348,8 +359,8 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
     );
     await client.query(
       `INSERT INTO pdv_comanda_items
-         (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by, created_at, sale_id${rodada})
-       SELECT comanda_id, company_id, product_id, variant_id, name, unit, $1, unit_price, added_by, created_at, $2${rodada}
+         (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by, created_at, sale_id${copiadas})
+       SELECT comanda_id, company_id, product_id, variant_id, name, unit, $1, unit_price, added_by, created_at, $2${copiadas}
          FROM pdv_comanda_items WHERE id = $3`,
       [p.quantity, sale.id, linha.id]
     );
