@@ -11,7 +11,9 @@
 //                                    linha, para colar no WhatsApp)
 // POST   /noites                     → 201 {noite}
 // PATCH  /noites/:noiteId            → {noite}
-// DELETE /noites/:noiteId            → {ok, noite} (cancela: grava cancelada_em)
+// DELETE /noites/:noiteId            → {ok, noite, comandas_sem_couvert} (cancela:
+//                                    grava cancelada_em e tira o couvert
+//                                    automatico das comandas abertas dela)
 // GET    /noites/:noiteId/resultado  → {noite, couvert_cobrado, pessoas_couvert,
 //                                    couvert_retirado_pessoas, cache, saldo,
 //                                    consumo, pessoas, consumo_por_pessoa,
@@ -21,7 +23,8 @@
 // override do ClientsAdmin) E comanda_enabled em companies.pdv_settings,
 // lidos do BANCO (o JWT nunca revalida).
 // Plano sem noites: 403 NOITES_PLANO. Comanda desligada: 403
-// COMANDA_DISABLED (mesmo codigo de routes/comandas.js).
+// COMANDA_DISABLED (mesmo codigo de routes/comandas.js), menos no DELETE.
+// Com a comanda desligada a agenda publica (endpoint e vitrine) some.
 //
 // Sem a 514 (deploy antes da migration): a lista e a agenda saem vazias e o
 // resto responde 503 NOITES_UNAVAILABLE.
@@ -35,6 +38,7 @@ const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const noites = require('../services/noites');
 const { COLUNAS_DO_PLANO } = require('../services/salao');
+const { temSalao } = require('../services/comandaSaleHooks');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -61,7 +65,9 @@ function falhar(res, err, contexto) {
   return res.status(500).json({ error: 'Não deu para concluir agora. Tente de novo em instantes.' });
 }
 
-async function assertNoitesLiberadas(companyId) {
+// `exigeComanda: false` so no DELETE: com a comanda desligada a loja ainda
+// precisa tirar a noite da agenda (revisao do PR #1258).
+async function assertNoitesLiberadas(companyId, { exigeComanda = true } = {}) {
   const { rows } = await db.query(
     `SELECT ${COLUNAS_DO_PLANO}, pdv_settings->>'comanda_enabled' AS comanda FROM companies c WHERE id = $1`,
     [companyId]
@@ -73,7 +79,7 @@ async function assertNoitesLiberadas(companyId) {
       required_plans: noites.PLANOS_COM_NOITES, current_plan: plan,
     });
   }
-  if (rows[0].comanda !== 'true') {
+  if (exigeComanda && rows[0].comanda !== 'true') {
     throw erro(403, 'Ligue "Comandas" em Configurações › Caixa para usar as noites.', 'COMANDA_DISABLED');
   }
 }
@@ -194,21 +200,38 @@ router.patch('/:noiteId', async function (req, res) {
 
 // ─── DELETE /noites/:noiteId ─────────────────────────────────
 // Cancela (a linha fica, com cancelada_em). Cancelar de novo devolve a mesma.
+// Na MESMA transacao, as comandas abertas ligadas a noite com o couvert
+// automatico intacto (nao pago, sem ajuste manual) perdem o couvert e a
+// noite: `comandas_sem_couvert` diz quantas. As ajustadas a mao ficam.
+// Funciona com a comanda desligada (so o modulo e exigido).
 router.delete('/:noiteId', async function (req, res) {
   const companyId = req.params.id;
+  let client = null;
   try {
-    await assertNoitesLiberadas(companyId);
+    await assertNoitesLiberadas(companyId, { exigeComanda: false });
     if (!UUID_RE.test(String(req.params.noiteId))) return naoAchou(res);
-    const { rows } = await db.query(
+    // Sondada antes do BEGIN: um 42703 dentro da transacao a abortaria.
+    const comSalao = await temSalao(db);
+    client = await db.connect();
+    await client.query('BEGIN');
+    const { rows } = await client.query(
       `UPDATE pdv_noites SET cancelada_em = COALESCE(cancelada_em, NOW())
         WHERE id = $1 AND company_id = $2
         RETURNING ${noites.COLUNAS_DA_NOITE}`,
       [req.params.noiteId, companyId]
     );
-    if (!rows.length) return naoAchou(res);
-    res.json({ ok: true, noite: noites.noiteOut(rows[0]) });
+    if (!rows.length) {
+      await client.query('ROLLBACK');
+      return naoAchou(res);
+    }
+    const limpas = await noites.tirarCouvertAutomatico(client, companyId, rows[0].id, comSalao);
+    await client.query('COMMIT');
+    res.json({ ok: true, noite: noites.noiteOut(rows[0]), comandas_sem_couvert: limpas });
   } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
     falhar(res, err, 'DELETE');
+  } finally {
+    if (client) client.release();
   }
 });
 

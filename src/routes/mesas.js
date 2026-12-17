@@ -37,8 +37,8 @@
 // em GET /preparo e em GET /comandas/:number). Os cartoes vem de services/barCozinha.js. Sem a 513: igual a fase 1.
 //
 // NOITES (514, fase 3, 17/12/2026): o GET ganha no topo `noite_agora`
-// ({ id, atracao, hora, couvert } ou null): a noite nao cancelada cuja janela
-// (data 12:00 -> data+1 06:00, Brasilia) cobre agora, com ou sem couvert, so
+// ({ id, atracao, hora, couvert } ou null): a noite nao cancelada em curso
+// (2 h antes da hora -> data+1 06:00, Brasilia), com ou sem couvert, so
 // com o modulo "noites". E o selo "Ao vivo" da tela. services/noites.js.
 // ============================================================
 'use strict';

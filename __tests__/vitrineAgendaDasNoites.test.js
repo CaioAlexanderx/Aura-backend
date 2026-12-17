@@ -96,9 +96,13 @@ afterEach(() => {
   expect(naoRespondidas).toEqual([]);
 });
 
-function lojaComPlano(plan) {
+function lojaComPlano(plan, comandaEnabled = true) {
   const loja = cenarios.loja_simples();
-  loja.config = { ...loja.config, company_plan: plan };
+  loja.config = {
+    ...loja.config,
+    company_plan: plan,
+    company_pdv_settings: { ...(loja.config.company_pdv_settings || {}), comanda_enabled: comandaEnabled },
+  };
   return loja;
 }
 
@@ -127,6 +131,12 @@ describe('sem noite, a pagina de antes, byte a byte', () => {
 
   test('loja Essencial: nem consulta as noites', async () => {
     const html = await home(lojaComPlano('essencial'), [NOITE('2026-11-20', '21:00', 'Trio', 15)]);
+    expect(consultasDasNoites).toHaveLength(0);
+    expect({ bytes: Buffer.byteLength(html), sha256: sha(html) }).toEqual(ANTES);
+  });
+
+  test('comanda desligada: nem consulta as noites, a pagina sai igual', async () => {
+    const html = await home(lojaComPlano('negocio', false), [NOITE('2026-11-20', '21:00', 'Trio', 15)]);
     expect(consultasDasNoites).toHaveLength(0);
     expect({ bytes: Buffer.byteLength(html), sha256: sha(html) }).toEqual(ANTES);
   });

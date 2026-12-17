@@ -107,13 +107,17 @@
 // NOITES (514, Adegas e Bares fase 3, passo 2, 17/12/2026):
 //   - COUVERT AUTOMATICO: o lancamento que CRIA a comanda, numa loja com o
 //     modulo "noites" (Negocio ou superior, lido do banco), dentro da janela
-//     de uma noite nao cancelada com couvert > 0 (data 12:00 -> data+1 06:00,
-//     Brasilia; duas noites: a de data mais recente), faz a comanda nascer
+//     de uma noite nao cancelada com couvert > 0 (2 h antes da hora ->
+//     data+1 06:00, Brasilia; duas noites: a de inicio efetivo mais recente
+//     que ja comecou), faz a comanda nascer
 //     com noite_id, couvert_unit = couvert da noite e couvert_pessoas =
 //     pessoas (sem pessoas, balcao: 1). Sem motivo e sem couvert_por: e o
 //     primeiro lancamento. Mudar depois segue a regra do PUT /couvert
 //     (motivo obrigatorio). Os tres campos so vao no INSERT, nunca no DO
 //     UPDATE: comanda que ja existe nao muda.
+//   - PATCH com `pessoas`: o couvert automatico intacto acompanha.
+//   - Cancelar a noite (routes/noites.js) tira o couvert automatico intacto
+//     das comandas abertas dela.
 //   Sem a 514 (sonda pdv_comandas.noite_id), sem a 512 ou sem o modulo, a
 //   criacao e a de antes. services/noites.js.
 // ============================================================
@@ -922,6 +926,9 @@ async function assertMesaDaLoja(client, companyId, mesaId) {
 // ─── PATCH /comandas/:number ─────────────────────────────────
 // "Transferir de mesa": { mesa_id?: uuid|null, pessoas?: int, name?: string }.
 // So muda o que veio. mesa_id null = a comanda vai para o balcao.
+// 514: com o couvert automatico da noite intacto (noite_id, sem
+// couvert_motivo e sem couvert_sale_id), mudar `pessoas` muda tambem
+// couvert_pessoas. Fora disso o couvert nao muda (PUT /couvert, com motivo).
 router.patch('/:number', async function (req, res) {
   const companyId = req.params.id;
   try {
@@ -945,13 +952,23 @@ router.patch('/:number', async function (req, res) {
     if (comNome && Object.prototype.hasOwnProperty.call(body, 'name')) mudar.name = nomeDaComanda(body.name);
     const comVenda = await temItemVenda(db);
     const comCancel = await temCancelamento(db);
+    // 514: o couvert automatico da noite (noite_id, sem motivo e nao pago)
+    // acompanha as pessoas. Ajustado a mao ou ja cobrado: nao muda.
+    const couvertAcompanha = Number.isInteger(mudar.pessoas) && await noitesSvc.temNoites(db);
 
     const comanda = await emTransacao(async (client) => {
       if (mudar.mesa_id) await assertMesaDaLoja(client, companyId, mudar.mesa_id);
       const chaves = Object.keys(mudar);
+      const sets = chaves.map((k, i) => `${k} = $${i + 3}`);
+      if (couvertAcompanha) {
+        sets.push(`couvert_pessoas = CASE
+            WHEN noite_id IS NOT NULL AND couvert_motivo IS NULL AND couvert_sale_id IS NULL
+                 AND COALESCE(couvert_unit, 0) > 0
+            THEN $${chaves.indexOf('pessoas') + 3}::int ELSE couvert_pessoas END`);
+      }
       const { rows } = await client.query(
         chaves.length
-          ? `UPDATE pdv_comandas SET ${chaves.map((k, i) => `${k} = $${i + 3}`).join(', ')}, updated_at = NOW()
+          ? `UPDATE pdv_comandas SET ${sets.join(', ')}, updated_at = NOW()
               WHERE company_id = $1 AND number = $2 AND status = 'open'
               RETURNING id`
           : `SELECT id FROM pdv_comandas WHERE company_id = $1 AND number = $2 AND status = 'open'`,

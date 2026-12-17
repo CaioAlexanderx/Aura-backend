@@ -53,6 +53,18 @@ beforeAll(async () => {
 
   const db = require('../src/config/database');
   db.query.mockImplementation((sql, params) => client.query(sql, params));
+  // O DELETE abre transacao: BEGIN/COMMIT/ROLLBACK viram SAVEPOINT.
+  let sp = 0;
+  db.connect.mockImplementation(async () => ({
+    query: (sql, params) => {
+      const s = typeof sql === 'string' ? sql.trim().toUpperCase() : '';
+      if (s === 'BEGIN')    { sp += 1; return client.query(`SAVEPOINT rota_${sp}`); }
+      if (s === 'COMMIT')   { return client.query(`RELEASE SAVEPOINT rota_${sp}`); }
+      if (s === 'ROLLBACK') { return client.query(`ROLLBACK TO SAVEPOINT rota_${sp}`); }
+      return client.query(sql, params);
+    },
+    release: () => {},
+  }));
 
   servico = require('../src/services/noites');
   servico._resetCache();
@@ -132,12 +144,23 @@ describe('noites — gate', () => {
     expect((await request(app).get(`${base(lojaEss)}/agenda-texto`)).status).toBe(403);
   });
 
-  test('Negocio com a comanda desligada: 403 COMANDA_DISABLED', async () => {
+  test('Negocio com a comanda desligada: 403 COMANDA_DISABLED, menos para cancelar a noite', async () => {
     const g = await request(app).get(base(lojaSemCo));
     expect(g.status).toBe(403);
     expect(g.body.code).toBe('COMANDA_DISABLED');
     const p = await request(app).post(base(lojaSemCo)).send({ data: '2026-12-18', hora: '21:00', atracao: 'Trio' });
     expect(p.status).toBe(403);
+    // Noite cadastrada quando a comanda estava ligada: a loja ainda consegue tirar da agenda.
+    const { rows: [n] } = await client.query(
+      `INSERT INTO pdv_noites (company_id, data, hora, atracao, couvert) VALUES ($1, '2026-12-18', '21:00', 'Trio', 15) RETURNING id`,
+      [lojaSemCo]
+    );
+    const d = await request(app).delete(`${base(lojaSemCo)}/${n.id}`);
+    expect(d.status).toBe(200);
+    expect(d.body).toMatchObject({ ok: true, comandas_sem_couvert: 0 });
+    expect(d.body.noite.cancelada_em).toBeTruthy();
+    // O PATCH continua pedindo a comanda ligada.
+    expect((await request(app).patch(`${base(lojaSemCo)}/${n.id}`).send({ couvert: 1 })).status).toBe(403);
   });
 
   test('o plano vem do banco: subir a loja para Negocio libera na hora', async () => {
@@ -289,6 +312,17 @@ describe('noites — listagem e agenda', () => {
     expect(JSON.stringify(r.body)).not.toMatch(/cache|observacao|"id"/);
     expect(r.body.noites.find((n) => n.atracao === 'Trio Marambaia'))
       .toEqual({ data: mais(hoje, 2), hora: '21:00', atracao: 'Trio Marambaia', couvert: 15 });
+
+    // comanda desligada: a agenda publica some (lista vazia)
+    await client.query(
+      `UPDATE companies SET pdv_settings = pdv_settings || '{"comanda_enabled": false}'::jsonb WHERE id = $1`, [lojaA]
+    );
+    const desligada = await request(app).get(`/storefront/${slugA}/noites`);
+    expect(desligada.status).toBe(200);
+    expect(desligada.body.noites).toEqual([]);
+    await client.query(
+      `UPDATE companies SET pdv_settings = pdv_settings || '{"comanda_enabled": true}'::jsonb WHERE id = $1`, [lojaA]
+    );
 
     // loja sem plano Negocio: lista vazia; slug que nao existe: 404
     await client.query(

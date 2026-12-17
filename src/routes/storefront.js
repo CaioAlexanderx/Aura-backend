@@ -457,9 +457,9 @@ async function servirPaginaDaLoja(req, res, produtoId, { somenteStudio = false, 
     res.setHeader('Content-Security-Policy', csp);
     res.removeHeader('X-Frame-Options');
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    // Agenda das noites (fase 3, migration 514): so Negocio+ com noite
-    // publicada; sem isso, nenhuma consulta e a pagina de sempre.
-    const noitesNaPagina = await noitesDaVitrine(db, rows[0].company_id, rows[0].company_plan, rows[0].company_module_overrides);
+    // Agenda das noites (fase 3, migration 514): so com o modulo "noites", a
+    // comanda ligada e noite publicada; sem isso, a pagina de sempre.
+    const noitesNaPagina = await noitesDaVitrine(db, rows[0].company_id, rows[0].company_plan, rows[0].company_module_overrides, rows[0].company_pdv_settings);
     const html = fotosPeloDominioProprio(buildStorefrontPage(data, slug, noitesNaPagina.length ? { noites: noitesNaPagina } : undefined));
     if (ehHome) { lembrarPagina(slug, html, csp); res.setHeader('X-Aura-Cache', 'miss'); }
     res.send(html);

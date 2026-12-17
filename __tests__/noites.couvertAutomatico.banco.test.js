@@ -16,6 +16,15 @@
 //   7. loja Essencial nao ganha couvert
 //   8. mudar o couvert automatico depois pede motivo (regra da fase 1)
 //   9. GET /mesas: noite_agora no topo (com ou sem couvert), null fora
+//  revisao do PR #1258:
+//  10. a janela do couvert e do "Ao vivo" comeca 2 h antes da hora da noite
+//      (comanda do almoco num dia de show nao tem couvert); duas noites no
+//      mesmo dia: a em curso (inicio efetivo mais recente que ja comecou)
+//  11. cancelar a noite tira o couvert automatico intacto das comandas
+//      abertas dela (comandas_sem_couvert); ajustada a mao, paga ou fechada
+//      ficam
+//  12. PATCH com pessoas: o couvert automatico intacto acompanha; ajustado
+//      a mao ou sem noite, nao
 //
 // Requer a 512 e a 514 no banco de teste. O "agora" e fixado por
 // services/noites.js#_fixarAgora (o NOW() da transacao do teste e um so).
@@ -90,6 +99,7 @@ beforeAll(async () => {
   app.use((req, res, next) => { req.user = { id: donoId }; req.companyRole = 'owner'; next(); });
   app.use('/companies/:id/comandas', require('../src/routes/comandas'));
   app.use('/companies/:id/mesas', require('../src/routes/mesas'));
+  app.use('/companies/:id/noites', require('../src/routes/noites'));
 });
 
 afterAll(async () => {
@@ -154,7 +164,7 @@ describe('couvert automatico na criacao da comanda', () => {
   });
 
   test('comanda que ja existe nao muda', async () => {
-    // Aberta antes da janela: sem couvert...
+    // Aberta no almoco do dia do show: sem couvert...
     noites._fixarAgora(ANTES);
     const a = await lancar(baseA, 103, { pessoas: 2 });
     expect(a.body.comanda.couvert).toBeNull();
@@ -244,5 +254,103 @@ describe('noite_agora no GET /mesas', () => {
     expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora).toBeNull();
     noites._fixarAgora('2026-11-23T21:00:00-03:00');
     expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora).toBeNull();
+  });
+});
+
+describe('revisao do PR #1258', () => {
+  test('a janela comeca 2 h antes da hora da noite (couvert e "Ao vivo")', async () => {
+    // Trio Marambaia: sexta 20/11 as 21:00. 18:59 ainda nao; 19:00 ja.
+    noites._fixarAgora('2026-11-20T18:59:00-03:00');
+    const cedo = await lancar(baseA, 201, { pessoas: 2 });
+    expect(cedo.body.comanda.couvert).toBeNull();
+    expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora).toBeNull();
+    // Meio-dia do dia do show (dentro da janela antiga): tambem nao.
+    noites._fixarAgora('2026-11-20T12:30:00-03:00');
+    expect((await lancar(baseA, 202, { pessoas: 2 })).body.comanda.couvert).toBeNull();
+
+    noites._fixarAgora('2026-11-20T19:00:00-03:00');
+    const na = await lancar(baseA, 203, { pessoas: 2 });
+    expect(na.body.comanda.couvert).toMatchObject({ unit: 15, pessoas: 2 });
+    expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora).toMatchObject({ id: trio, atracao: 'Trio Marambaia' });
+  });
+
+  test('duas noites no mesmo dia: vale a em curso', async () => {
+    const tarde = await noite(lojaA, '2026-12-05', '18:00', 'Tarde Acústica', 10);
+    const noiteGrande = await noite(lojaA, '2026-12-05', '22:00', 'Show da Noite', 20);
+    // 19:30: a das 18:00 ja comecou (16:00); a das 22:00 so as 20:00.
+    noites._fixarAgora('2026-12-05T19:30:00-03:00');
+    const a = await lancar(baseA, 204, { pessoas: 2 });
+    expect(a.body.comanda.couvert).toMatchObject({ unit: 10 });
+    expect((await linha(a.body.comanda.id)).noite_id).toBe(tarde);
+    expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora.id).toBe(tarde);
+    // 20:30: as duas comecaram; vale a de inicio mais recente.
+    noites._fixarAgora('2026-12-05T20:30:00-03:00');
+    const b = await lancar(baseA, 205, { pessoas: 2 });
+    expect(b.body.comanda.couvert).toMatchObject({ unit: 20 });
+    expect((await linha(b.body.comanda.id)).noite_id).toBe(noiteGrande);
+    expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora.id).toBe(noiteGrande);
+  });
+
+  test('cancelar a noite tira o couvert automatico intacto; ajustada, paga e fechada ficam', async () => {
+    const n = await noite(lojaA, '2026-12-11', '21:00', 'Show Cancelado Depois', 18);
+    noites._fixarAgora('2026-12-11T22:00:00-03:00');
+    const intacta = (await lancar(baseA, 301, { pessoas: 3 })).body.comanda.id;
+    const ajustada = (await lancar(baseA, 302, { pessoas: 3 })).body.comanda.id;
+    const ajuste = await request(app).put(`${baseA}/comandas/302/couvert`).send({ unit: 18, pessoas: 2, motivo: 'Um músico da casa' });
+    expect(ajuste.status).toBe(200);
+    const paga = (await lancar(baseA, 303, { pessoas: 2 })).body.comanda.id;
+    const { rows: [v] } = await client.query(
+      `INSERT INTO sales (company_id, total_amount, comanda_id) VALUES ($1, 36, $2) RETURNING id`, [lojaA, paga]
+    );
+    await client.query('UPDATE pdv_comandas SET couvert_sale_id = $1 WHERE id = $2', [v.id, paga]);
+    const fechada = (await lancar(baseA, 304, { pessoas: 2 })).body.comanda.id;
+    await client.query(`UPDATE pdv_comandas SET status = 'closed', closed_at = NOW() WHERE id = $1`, [fechada]);
+
+    const d = await request(app).delete(`${baseA}/noites/${n}`);
+    expect(d.status).toBe(200);
+    expect(d.body).toMatchObject({ ok: true, comandas_sem_couvert: 1 });
+
+    expect(await linha(intacta)).toMatchObject({ noite_id: null, couvert_unit: null, couvert_pessoas: null, pessoas: 3 });
+    expect(await linha(ajustada)).toMatchObject({ noite_id: n, couvert_pessoas: 2, couvert_motivo: 'Um músico da casa' });
+    expect(await linha(paga)).toMatchObject({ noite_id: n, couvert_pessoas: 2 });
+    expect(await linha(fechada)).toMatchObject({ noite_id: n, couvert_pessoas: 2 });
+    const g = await request(app).get(`${baseA}/comandas/301`);
+    expect(g.body.comanda.couvert).toBeNull();
+
+    // Cancelar de novo: nada mais a limpar.
+    expect((await request(app).delete(`${baseA}/noites/${n}`)).body.comandas_sem_couvert).toBe(0);
+  });
+
+  test('PATCH com pessoas: o couvert automatico intacto acompanha; o resto nao', async () => {
+    await noite(lojaA, '2026-12-12', '21:00', 'Sábado Ao Vivo', 15);
+    noites._fixarAgora('2026-12-12T22:00:00-03:00');
+    await lancar(baseA, 401, { pessoas: 4 });
+    const p1 = await request(app).patch(`${baseA}/comandas/401`).send({ pessoas: 6 });
+    expect(p1.status).toBe(200);
+    expect(p1.body.comanda.pessoas).toBe(6);
+    expect(p1.body.comanda.couvert).toMatchObject({ unit: 15, pessoas: 6, total: 90 });
+
+    // Ajustada a mao (com motivo): as pessoas mudam, o couvert nao.
+    await lancar(baseA, 402, { pessoas: 4 });
+    await request(app).put(`${baseA}/comandas/402/couvert`).send({ unit: 15, pessoas: 3, motivo: 'Uma criança' });
+    const p2 = await request(app).patch(`${baseA}/comandas/402`).send({ pessoas: 5 });
+    expect(p2.body.comanda.pessoas).toBe(5);
+    expect(p2.body.comanda.couvert).toMatchObject({ pessoas: 3 });
+
+    // Couvert ja pago: nao muda.
+    const idPago = (await lancar(baseA, 404, { pessoas: 2 })).body.comanda.id;
+    const { rows: [v] } = await client.query(
+      `INSERT INTO sales (company_id, total_amount, comanda_id) VALUES ($1, 30, $2) RETURNING id`, [lojaA, idPago]
+    );
+    await client.query('UPDATE pdv_comandas SET couvert_sale_id = $1 WHERE id = $2', [v.id, idPago]);
+    await request(app).patch(`${baseA}/comandas/404`).send({ pessoas: 4 });
+    expect(await linha(idPago)).toMatchObject({ pessoas: 4, couvert_pessoas: 2 });
+
+    // Sem noite (couvert lancado a mao, primeiro lancamento sem motivo): nao muda.
+    noites._fixarAgora(DEPOIS);
+    await lancar(baseA, 403, { pessoas: 2 });
+    await request(app).put(`${baseA}/comandas/403/couvert`).send({ unit: 10, pessoas: 2 });
+    const p3 = await request(app).patch(`${baseA}/comandas/403`).send({ pessoas: 7 });
+    expect(p3.body.comanda.couvert).toMatchObject({ unit: 10, pessoas: 2 });
   });
 });

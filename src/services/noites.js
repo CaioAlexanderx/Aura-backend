@@ -27,10 +27,12 @@
 //   cache por 60 s (mesmo padrao de routes/comandas.js).
 // - Saldo do couvert = couvert cobrado - cache.
 //
-// COUVERT AUTOMATICO (passo 2, 17/12/2026): a comanda CRIADA dentro da janela
-// de uma noite nao cancelada com couvert > 0 nasce com noite_id e o couvert
-// da noite (routes/comandas.js, via noiteDoCouvert). Duas noites cobrindo o
-// mesmo momento: vale a de data mais recente.
+// COUVERT AUTOMATICO (passo 2, 17/12/2026): a comanda CRIADA com uma noite
+// em curso (nao cancelada, couvert > 0, de 2 h antes da hora ate data+1
+// 06:00) nasce com noite_id e o couvert da noite (routes/comandas.js, via
+// noiteDoCouvert). Duas noites: a de inicio efetivo mais recente que ja
+// comecou. Cancelar a noite tira o couvert automatico intacto das comandas
+// abertas (tirarCouvertAutomatico).
 // ============================================================
 'use strict';
 
@@ -245,14 +247,22 @@ async function listarNoites(q, companyId, { de = null, ate = null, soPublicas = 
 
 const NOITES_NA_VITRINE = 6;
 
+// A agenda publica (endpoint e pagina da loja) so aparece com a comanda
+// ligada (pdv_settings.comanda_enabled, revisao do PR #1258): sem comanda nao
+// ha couvert nem noite no Caixa, e a loja nao deveria anunciar.
+function comandaLigada(pdvSettings) {
+  const v = pdvSettings && typeof pdvSettings === 'object' ? pdvSettings.comanda_enabled : pdvSettings;
+  return v === true || v === 'true';
+}
+
 /**
  * As proximas noites (no maximo 6) que a pagina da loja on-line mostra, ja
- * na forma publica (sem cache). Loja sem plano Negocio ou superior: nenhuma,
- * sem consultar o banco. Sem a 514 (ou qualquer falha): nenhuma, e a pagina
- * sai como antes.
+ * na forma publica (sem cache). Loja sem o modulo "noites" ou com a comanda
+ * desligada: nenhuma, sem consultar o banco. Sem a 514 (ou qualquer falha):
+ * nenhuma, e a pagina sai como antes.
  */
-async function noitesDaVitrine(q, companyId, plan, overrides) {
-  if (!companyId || !planoTemNoites(plan, overrides)) return [];
+async function noitesDaVitrine(q, companyId, plan, overrides, pdvSettings) {
+  if (!companyId || !planoTemNoites(plan, overrides) || !comandaLigada(pdvSettings)) return [];
   try {
     const rows = await listarNoites(q, companyId, { soPublicas: true, limite: NOITES_NA_VITRINE });
     return rows.map(noitePublicaOut);
@@ -266,28 +276,41 @@ async function noitesDaVitrine(q, companyId, plan, overrides) {
 
 // ─── Noite de agora (Salao e couvert automatico) ────────────
 
+// O couvert automatico e o "Ao vivo" comecam 2 h antes da hora da noite.
+const HORAS_ANTES_DA_NOITE = 2;
+
 // Testes: um "agora" fixo no lugar do NOW() do banco. null = NOW().
 let _agora = null;
 function _fixarAgora(iso) { _agora = iso || null; }
 
 /**
- * A noite nao cancelada cuja janela (data 12:00 -> data+1 06:00, Brasilia)
- * cobre agora. Duas cobrindo: a de data mais recente (depois a hora mais
- * tarde). `comCouvert` = so noite com couvert > 0. Linha crua ou null.
+ * A noite em curso: nao cancelada, de 2 h antes da `hora` ate `data + 1` as
+ * 06:00 (Brasilia). Vale para o couvert automatico e para o "Ao vivo" do
+ * Salao (decisao de produto, revisao do PR #1258): a comanda aberta no almoco
+ * de um dia de show as 21h nasce sem couvert. Duas noites cobrindo: a de
+ * inicio efetivo mais recente que ja comecou. `comCouvert` = so noite com
+ * couvert > 0. Linha crua ou null.
+ *
+ * A janela do RESULTADO da noite (12:00 -> 06:00) e outra e nao muda.
  */
 async function noiteAgora(q, companyId, { comCouvert = false } = {}) {
   const { rows } = await q.query(
-    `WITH agora AS (SELECT COALESCE($2::timestamptz, NOW()) AS t)
+    `WITH agora AS (SELECT COALESCE($2::timestamptz, NOW()) AS t),
+     candidatas AS (
+       SELECT n.*,
+              ((n.data + n.hora) AT TIME ZONE 'America/Sao_Paulo') - INTERVAL '${HORAS_ANTES_DA_NOITE} hours' AS inicio,
+              ((n.data + 1) + TIME '06:00') AT TIME ZONE 'America/Sao_Paulo' AS fim
+         FROM pdv_noites n, agora a
+        WHERE n.company_id = $1
+          AND n.cancelada_em IS NULL
+          ${comCouvert ? 'AND n.couvert > 0' : ''}
+          AND n.data BETWEEN (a.t AT TIME ZONE 'America/Sao_Paulo')::date - 1
+                         AND (a.t AT TIME ZONE 'America/Sao_Paulo')::date + 1
+     )
      SELECT ${COLUNAS_DA_NOITE}
-       FROM pdv_noites n, agora a
-      WHERE n.company_id = $1
-        AND n.cancelada_em IS NULL
-        ${comCouvert ? 'AND n.couvert > 0' : ''}
-        AND n.data BETWEEN (a.t AT TIME ZONE 'America/Sao_Paulo')::date - 1
-                       AND (a.t AT TIME ZONE 'America/Sao_Paulo')::date
-        AND a.t >= (n.data + TIME '12:00') AT TIME ZONE 'America/Sao_Paulo'
-        AND a.t <  ((n.data + 1) + TIME '06:00') AT TIME ZONE 'America/Sao_Paulo'
-      ORDER BY n.data DESC, n.hora DESC, n.created_at DESC
+       FROM candidatas, agora a
+      WHERE a.t >= inicio AND a.t < fim
+      ORDER BY inicio DESC, created_at DESC
       LIMIT 1`,
     [companyId, _agora]
   );
@@ -325,6 +348,25 @@ async function noiteAgoraDoSalao(q, companyId) {
     console.error('[noites] noite de agora no Salao:', e && e.message);
     return null;
   }
+}
+
+/**
+ * Ao cancelar a noite (mesma transacao): tira o couvert automatico das
+ * comandas ABERTAS ligadas a ela, com o couvert nao pago (couvert_sale_id
+ * nulo) e sem ajuste manual (couvert_motivo e couvert_por nulos). As
+ * ajustadas a mao ficam como estao. Devolve quantas foram limpas. Sem a 512
+ * (as colunas do couvert): 0.
+ */
+async function tirarCouvertAutomatico(q, companyId, noiteId, comSalao) {
+  if (!comSalao) return 0;
+  const r = await q.query(
+    `UPDATE pdv_comandas
+        SET noite_id = NULL, couvert_unit = NULL, couvert_pessoas = NULL, updated_at = NOW()
+      WHERE company_id = $1 AND noite_id = $2 AND status = 'open'
+        AND couvert_sale_id IS NULL AND couvert_motivo IS NULL AND couvert_por IS NULL`,
+    [companyId, noiteId]
+  );
+  return r.rowCount || 0;
 }
 
 // ─── Sonda da 514 (pdv_comandas.noite_id) ───────────────────
@@ -492,6 +534,9 @@ module.exports = {
   noiteDoCouvert,
   noiteAgoraOut,
   noiteAgoraDoSalao,
+  tirarCouvertAutomatico,
+  comandaLigada,
+  HORAS_ANTES_DA_NOITE,
   temNoites,
   _resetCache,
   _fixarSonda,
