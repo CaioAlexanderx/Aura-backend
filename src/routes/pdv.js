@@ -526,14 +526,23 @@ async function handleSale(req, res, opts = {}) {
     // de promocao no sale_items).
     const produtosVisiveis = new Set();
     // 16/12/2026 (Salao, Adegas e Bares fase 1): venda que cobra uma comanda
-    // NUNCA da 409 por estoque — o consumo ja aconteceu, recusar a cobranca
-    // so deixaria a conta aberta. A baixa fica negativa e a resposta leva
-    // `avisos_estoque` ({product_id, nome, faltou}) para o app avisar. A
-    // comanda invalida (de outra loja, fechada) continua revertendo a venda
-    // inteira no gancho (comandaSaleHooks). Sem comanda_id nada muda.
+    // nao da 409 por estoque no que JA FOI CONSUMIDO — recusar a cobranca so
+    // deixaria a conta aberta. A isencao vale ate a quantidade pendente
+    // daquele produto/variacao na comanda (comandaSaleHooks.
+    // pendentesPorProduto, so os itens cobrados quando vem comanda_item_ids);
+    // o que o carrinho levar alem disso segue a regra de sempre (o excedente
+    // precisa de saldo, ou da chave "vender sem estoque"). A baixa pode ficar
+    // negativa e a resposta leva `avisos_estoque` ({product_id, variant_id,
+    // nome, faltou}) para o app avisar. Vale nos dois caminhos (o laco abaixo
+    // e o mesmo). A comanda invalida (de outra loja, fechada) continua
+    // revertendo a venda inteira no gancho. Sem comanda_id nada muda.
     const vendaDeComanda = !!(req.body && req.body.comanda_id);
     // chave produto:variacao → { product_id, variant_id, nome, saldo, qtd }
     const consumoDaComanda = vendaDeComanda ? new Map() : null;
+    // chave produto:variacao → quantidade pendente na comanda (a isencao)
+    const isencaoDaComanda = consumoDaComanda && !sale_date && !offline
+      ? await comandaSaleHooks.pendentesPorProduto(client, { companyId: req.params.id, body: req.body })
+      : null;
     // p-141: todos os produtos e variacoes da venda numa consulta (com a
     // promocao De/Por e a vendedora junto). null = algum id foge do formato
     // comum e a venda le item a item, como sempre. As regras abaixo (ordem
@@ -597,14 +606,21 @@ async function handleSale(req, res, opts = {}) {
               stockLabel = p[0].name + (v[0].sku_suffix ? ` (${v[0].sku_suffix})` : ' (variante)');
             }
           }
-          if (consumoDaComanda && !sale_date && !offline && !semBaixaDeEstoque) {
-            // A mesma garrafa pode vir em duas linhas: o aviso olha a soma.
+          // Venda de comanda: so o que passa da quantidade pendente na
+          // comanda (somando as linhas do mesmo produto) precisa de saldo.
+          // Sem comanda: exatamente a conta de sempre (stockAvailable < qty).
+          let precisaDeSaldo = qty;
+          let isento = false;
+          if (isencaoDaComanda && !semBaixaDeEstoque) {
             const chave = `${item.product_id}:${item.variant_id || ''}`;
             const c = consumoDaComanda.get(chave)
               || { product_id: item.product_id, variant_id: item.variant_id || null, nome: stockLabel, saldo: stockAvailable, qtd: 0 };
             c.qtd += Number.isFinite(qty) ? qty : 0;
             consumoDaComanda.set(chave, c);
-          } else if (!sale_date && !offline && !semBaixaDeEstoque && stockAvailable < qty) {
+            precisaDeSaldo = Math.round((c.qtd - (isencaoDaComanda.get(chave) || 0)) * 1000) / 1000;
+            isento = precisaDeSaldo <= 0;
+          }
+          if (!sale_date && !offline && !semBaixaDeEstoque && !isento && stockAvailable < precisaDeSaldo) {
             if (semEstoqueLiberado === undefined) {
               // p-143: com o pdv_settings ja lido na abertura, nao rele.
               semEstoqueLiberado = contexto

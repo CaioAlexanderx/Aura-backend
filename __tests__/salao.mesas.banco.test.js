@@ -17,6 +17,15 @@
 //   8. gate: Essencial recebe 403 nas rotas novas e segue com as antigas
 //      (mesa_id/pessoas ignorados); comanda desligada = 403 na escrita
 //   9. a parte cobrada de uma linha leva a rodada junto (comandaSaleHooks)
+//  2b. a mesa só entra na abertura; abrir: true (409 COMANDA_JA_ABERTA);
+//      comanda_id que mudou (409 COMANDA_MUDOU, sem gravar nem reabrir); a
+//      repetição pela chave vale mesmo depois de a comanda fechar
+//  couvert cobrado uma vez só (ganchos da venda):
+//   1. a linha "Couvert artístico..." marca o couvert pago; de novo = 409
+//      COUVERT_JA_COBRADO; ajustar ou juntar com couvert pago = 409; a mesa
+//      não soma couvert pago; cancelar a venda libera
+//   6. fechar a comanda com couvert sem a linha = 409 COUVERT_FORA_DA_VENDA
+//      (console.warn com o id); parcial sem a linha passa; com a linha fecha
 //
 // Mesmo arranjo de caixa.comandas.banco.test.js: tudo numa transação
 // revertida no afterAll; BEGIN/COMMIT/ROLLBACK das rotas viram SAVEPOINT.
@@ -183,16 +192,69 @@ describe('comanda com mesa, rodadas e transferir', () => {
     const r3 = await request(app).post(`${baseA}/comandas/10/items`).send({ items: [DOSE], pessoas: 4 });
     expect(r3.body.comanda.pessoas).toBe(4);
 
-    // Mesa de outra loja / inexistente / desativada: 404 e nada lançado.
-    const antes = (await request(app).get(`${baseA}/comandas/10`)).body.comanda.items_count;
+    // Abrir com mesa de outra loja / inexistente: 404 e nada aberto.
     const bMesa = await request(app).post(`${baseB}/mesas`).send({ numero: 1 });
     mesas.b1 = bMesa.body.mesa.id;
-    const fora = await request(app).post(`${baseA}/comandas/10/items`).send({ items: [AGUA], mesa_id: mesas.b1 });
+    const fora = await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], mesa_id: mesas.b1 });
     expect(fora.status).toBe(404);
     expect(fora.body.code).toBe('MESA_NOT_FOUND');
-    expect((await request(app).post(`${baseA}/comandas/10/items`).send({ items: [AGUA], mesa_id: 'nao-e-uuid' })).status).toBe(404);
+    expect(await comandaNoBanco(lojaA, 30)).toBeUndefined();
+    expect((await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], mesa_id: uuid() })).body.code).toBe('MESA_NOT_FOUND');
+    expect((await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], mesa_id: 'nao-e-uuid' })).status).toBe(404);
+    const antes = (await request(app).get(`${baseA}/comandas/10`)).body.comanda.items_count;
     expect((await request(app).post(`${baseA}/comandas/10/items`).send({ items: [AGUA], pessoas: 0 })).body.code).toBe('PESSOAS_INVALIDAS');
     expect((await request(app).get(`${baseA}/comandas/10`)).body.comanda.items_count).toBe(antes);
+  });
+
+  test('2b. a mesa só entra na abertura; abrir: true; comanda_id que mudou', async () => {
+    // Comanda 30 aberta na mesa 2; um lançamento com outra mesa NÃO muda a
+    // mesa (nem com uma mesa de outra loja: é ignorado).
+    const a = await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], mesa_id: mesas.m2, abrir: true });
+    expect(a.status).toBe(201);
+    expect(a.body.comanda.mesa).toMatchObject({ id: mesas.m2 });
+    const id30 = a.body.comanda.id;
+    const b = await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], mesa_id: mesas.m3 });
+    expect(b.status).toBe(201);
+    expect(b.body.comanda.mesa).toMatchObject({ id: mesas.m2 });
+    expect((await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], mesa_id: mesas.b1 })).body.comanda.mesa)
+      .toMatchObject({ id: mesas.m2 });
+
+    // abrir: true com o número já aberto: 409 e nada lançado.
+    const n30 = (await request(app).get(`${baseA}/comandas/30`)).body.comanda.items_count;
+    const ja = await request(app).post(`${baseA}/comandas/30/items`).send({ items: [DOSE], abrir: true });
+    expect(ja.status).toBe(409);
+    expect(ja.body.code).toBe('COMANDA_JA_ABERTA');
+    expect((await request(app).get(`${baseA}/comandas/30`)).body.comanda.items_count).toBe(n30);
+
+    // comanda_id certo: lança; o de outra comanda: 409 COMANDA_MUDOU, nada lançado.
+    const id10 = (await request(app).get(`${baseA}/comandas/10`)).body.comanda.id;
+    expect((await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], comanda_id: id30 })).status).toBe(201);
+    const outra = await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], comanda_id: id10 });
+    expect(outra.status).toBe(409);
+    expect(outra.body.code).toBe('COMANDA_MUDOU');
+    expect((await request(app).get(`${baseA}/comandas/30`)).body.comanda.items_count).toBe(n30 + 1);
+    expect((await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], comanda_id: 'x' })).body.code).toBe('COMANDA_INVALID');
+
+    // Envio com chave que entrou; a comanda fecha; o reenvio da MESMA chave
+    // responde a repetição (não COMANDA_MUDOU); um envio novo para a comanda
+    // que fechou é 409 e não reabre o número.
+    const k = uuid();
+    const env = await request(app).post(`${baseA}/comandas/30/items`).set('Idempotency-Key', k).send({ items: [COPAO], comanda_id: id30 });
+    expect(env.status).toBe(201);
+    expect((await request(app).post(`${baseA}/comandas/30/cancel`).send({ reason: 'Teste' })).status).toBe(200);
+    const rep = await request(app).post(`${baseA}/comandas/30/items`).set('Idempotency-Key', k).send({ items: [COPAO], comanda_id: id30 });
+    expect(rep.status).toBe(200);
+    expect(rep.body.repeated).toBe(true);
+    const fechou = await request(app).post(`${baseA}/comandas/30/items`).send({ items: [AGUA], comanda_id: id30 });
+    expect(fechou.status).toBe(409);
+    expect(fechou.body.code).toBe('COMANDA_MUDOU');
+    expect(await comandaNoBanco(lojaA, 30)).toBeUndefined();
+
+    // abrir: true num número livre abre normalmente.
+    const nova = await request(app).post(`${baseA}/comandas/31/items`).send({ items: [AGUA], abrir: true });
+    expect(nova.status).toBe(201);
+    expect(nova.body.opened).toBe(true);
+    await request(app).post(`${baseA}/comandas/31/cancel`);
   });
 
   test('3. rodada: cada envio é uma rodada; a repetição pela chave não cria rodada', async () => {
@@ -255,7 +317,7 @@ describe('couvert', () => {
   test('6. primeiro sem motivo; mudar sem motivo = 400; com motivo grava o autor; tirar', async () => {
     const p = await request(app).put(`${baseA}/comandas/10/couvert`).send({ unit: 15, pessoas: 3 });
     expect(p.status).toBe(200);
-    expect(p.body.comanda.couvert).toEqual({ unit: 15, pessoas: 3, total: 45, motivo: null });
+    expect(p.body.comanda.couvert).toEqual({ unit: 15, pessoas: 3, total: 45, motivo: null, pago: false });
     expect((await comandaNoBanco(lojaA, 10)).couvert_por).toBe(donoId);
 
     // O mesmo couvert de novo não é mudança.
@@ -268,7 +330,7 @@ describe('couvert', () => {
     quem = garcomId;
     const com = await request(app).put(`${baseA}/comandas/10/couvert`).send({ unit: 15, pessoas: 2, motivo: 'Uma pessoa chegou depois do show' });
     expect(com.status).toBe(200);
-    expect(com.body.comanda.couvert).toEqual({ unit: 15, pessoas: 2, total: 30, motivo: 'Uma pessoa chegou depois do show' });
+    expect(com.body.comanda.couvert).toEqual({ unit: 15, pessoas: 2, total: 30, motivo: 'Uma pessoa chegou depois do show', pago: false });
     const c = await comandaNoBanco(lojaA, 10);
     expect(c.couvert_por).toBe(garcomId);
     expect(c.couvert_motivo).toBe('Uma pessoa chegou depois do show');
@@ -373,7 +435,8 @@ describe('GET /mesas', () => {
     expect(m1.comandas).toHaveLength(1);
     expect(m1.comandas[0]).toEqual({
       id: c10.id, number: 10, name: 'João', pessoas: 5, subtotal: c10.subtotal,
-      items_count: c10.items_count, opened_at: c10.opened_at, couvert_total: 75,
+      items_count: c10.items_count, opened_at: c10.opened_at,
+      couvert: { ...c10.couvert, total: 75, pago: false }, couvert_total: 75, couvert_pago: false,
     });
     expect(m1).toMatchObject({ id: mesas.m1, nome: 'Varanda', lugares: 4, pessoas: 5, aberta_desde: c10.opened_at });
     expect(m1.total).toBe(Math.round((c10.subtotal + 75) * 100) / 100);
@@ -393,6 +456,111 @@ describe('GET /mesas', () => {
     expect(rb.body.balcao.map((c) => c.number)).toEqual([50]);
     const idsA = new Set([...r.body.mesas.flatMap((m) => m.comandas), ...r.body.balcao].map((c) => c.id));
     for (const c of [...rb.body.mesas.flatMap((m) => m.comandas), ...rb.body.balcao]) expect(idsA.has(c.id)).toBe(false);
+  });
+});
+
+const LINHA_COUVERT = (txt) => ({ product_name_snapshot: txt, quantity: 1, unit_price: 20 });
+
+async function novaVenda(total = 1) {
+  const id = uuid();
+  await client.query(`INSERT INTO sales (id, company_id, total_amount) VALUES ($1, $2, $3)`, [id, lojaA, total]);
+  return { id };
+}
+
+// O gancho dentro de um SAVEPOINT: o que ele recusa volta, como a venda.
+async function gancho(body) {
+  const venda = await novaVenda();
+  await client.query('SAVEPOINT gancho');
+  try {
+    const r = await hooks.afterSaleInsert(client, { companyId: lojaA, sale: venda, body });
+    await client.query('RELEASE SAVEPOINT gancho');
+    return { venda, r };
+  } catch (e) {
+    await client.query('ROLLBACK TO SAVEPOINT gancho');
+    return { venda, erro: e };
+  }
+}
+
+describe('couvert cobrado uma vez só', () => {
+  test('1. a venda com a linha do couvert marca pago; de novo = 409; ajustar = 409; cancelar a venda libera', async () => {
+    const a = await request(app).post(`${baseA}/comandas/40/items`)
+      .send({ items: [COPAO, DOSE], mesa_id: mesas.m2, pessoas: 2, abrir: true });
+    const comanda = a.body.comanda;
+    await request(app).put(`${baseA}/comandas/40/couvert`).send({ unit: 10, pessoas: 2 });
+
+    // Cobra o copão + o couvert (a comanda segue aberta com a dose).
+    const v1 = await gancho({
+      comanda_id: comanda.id, comanda_item_ids: [comanda.items[0].id],
+      items: [{ quantity: 2, unit_price: 25 }, LINHA_COUVERT('Couvert artístico (2 × R$ 10,00)')],
+    });
+    expect(v1.erro).toBeUndefined();
+    expect(v1.r.comanda_open).toBe(true);
+    expect((await comandaNoBanco(lojaA, 40)).couvert_sale_id).toBe(v1.venda.id);
+    const g = await request(app).get(`${baseA}/comandas/40`);
+    expect(g.body.comanda.couvert).toMatchObject({ unit: 10, pessoas: 2, total: 20, pago: true });
+
+    // Na grade: a mesa 2 soma só o consumo (o couvert já foi pago).
+    const m = (await request(app).get(`${baseA}/mesas`)).body.mesas.find((x) => x.id === mesas.m2);
+    expect(m.comandas[0]).toMatchObject({
+      number: 40, couvert: { unit: 10, pessoas: 2, total: 20, motivo: null, pago: true }, couvert_total: 20, couvert_pago: true,
+    });
+    expect(m.total).toBe(18.5);
+
+    // Ajustar o couvert pago: 409.
+    const aj = await request(app).put(`${baseA}/comandas/40/couvert`).send({ unit: 10, pessoas: 3, motivo: 'Chegou mais um' });
+    expect(aj.status).toBe(409);
+    expect(aj.body).toEqual({ error: 'O couvert desta comanda já foi cobrado.', code: 'COUVERT_JA_COBRADO' });
+
+    // Juntar outra comanda com couvert nesta: 409 (somaria pessoas no couvert pago).
+    await request(app).post(`${baseA}/comandas/42/items`).send({ items: [AGUA] });
+    await request(app).put(`${baseA}/comandas/42/couvert`).send({ unit: 10, pessoas: 1 });
+    expect((await request(app).post(`${baseA}/comandas/42/juntar`).send({ destino: 40 })).body.code).toBe('COUVERT_JA_COBRADO');
+
+    // O garçom lança uma rodada; a próxima cobrança traz o couvert de novo: 409, nada muda.
+    await request(app).post(`${baseA}/comandas/40/items`).send({ items: [AGUA], comanda_id: comanda.id });
+    const v2 = await gancho({ comanda_id: comanda.id, items: [LINHA_COUVERT('couvert artistico (2 x R$ 10,00)')] });
+    expect(v2.erro).toMatchObject({ statusCode: 409, code: 'COUVERT_JA_COBRADO', message: 'O couvert desta comanda já foi cobrado.' });
+    expect((await comandaNoBanco(lojaA, 40)).couvert_sale_id).toBe(v1.venda.id);
+
+    // Cancelar a primeira venda libera o couvert (e devolve o copão).
+    await hooks.afterSaleCancel(client, { companyId: lojaA, saleId: v1.venda.id });
+    expect((await comandaNoBanco(lojaA, 40)).couvert_sale_id).toBeNull();
+    const g2 = await request(app).get(`${baseA}/comandas/40`);
+    expect(g2.body.comanda.couvert.pago).toBe(false);
+    expect((await request(app).put(`${baseA}/comandas/40/couvert`).send({ unit: 10, pessoas: 3, motivo: 'Chegou mais um' })).status).toBe(200);
+  });
+
+  test('6. fechar a comanda com couvert sem a linha (Caixa antigo): 409; parcial sem a linha passa; com a linha fecha', async () => {
+    const c = (await request(app).get(`${baseA}/comandas/40`)).body.comanda;
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      // Cobrar tudo sem a linha: 409 e a comanda fica como estava.
+      const tudo = await gancho({ comanda_id: c.id, items: [{ quantity: 1, unit_price: 50 }] });
+      expect(tudo.erro).toMatchObject({
+        statusCode: 409, code: 'COUVERT_FORA_DA_VENDA',
+        message: 'Esta comanda tem couvert e este Caixa está desatualizado. Atualize o Caixa (ou recarregue a página) e cobre de novo.',
+      });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(c.id));
+      expect((await comandaNoBanco(lojaA, 40)).status).toBe('open');
+
+      // Os itens todos pelo id, sem a linha: também fecharia: 409.
+      const todos = await gancho({ comanda_id: c.id, comanda_item_ids: c.items.map((i) => i.id), items: [] });
+      expect(todos.erro).toMatchObject({ code: 'COUVERT_FORA_DA_VENDA' });
+
+      // Parcial sem a linha (sobra item): passa, o couvert segue por cobrar.
+      const parte = await gancho({ comanda_id: c.id, comanda_item_ids: [c.items[0].id], items: [] });
+      expect(parte.erro).toBeUndefined();
+      expect(parte.r.comanda_open).toBe(true);
+      expect((await comandaNoBanco(lojaA, 40)).couvert_sale_id).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
+
+    // Com a linha: fecha e marca o couvert.
+    const fim = await gancho({ comanda_id: c.id, items: [LINHA_COUVERT('Couvert artístico (3 × R$ 10,00)')] });
+    expect(fim.erro).toBeUndefined();
+    const fechada = await comandaNoBanco(lojaA, 40, 'closed');
+    expect(fechada).toMatchObject({ couvert_sale_id: fim.venda.id, sale_id: fim.venda.id });
   });
 });
 

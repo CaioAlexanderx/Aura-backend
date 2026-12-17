@@ -123,7 +123,10 @@ function mesaOut(m) {
   };
 }
 
-/** {unit, pessoas, total, motivo} ou null (sem couvert). */
+/**
+ * {unit, pessoas, total, motivo, pago} ou null (sem couvert). pago = uma
+ * venda ja cobrou o couvert (couvert_sale_id; services/comandaSaleHooks.js).
+ */
 function couvertOut(c) {
   const unit = c.couvert_unit == null ? 0 : Number(c.couvert_unit);
   if (!(unit > 0)) return null;
@@ -133,6 +136,7 @@ function couvertOut(c) {
     pessoas,
     total: round2(unit * pessoas),
     motivo: c.couvert_motivo || null,
+    pago: !!c.couvert_sale_id,
   };
 }
 

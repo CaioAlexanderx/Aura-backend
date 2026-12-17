@@ -9,8 +9,15 @@
 //   2. o mesmo pelo caminho de sempre (PDV_VENDA_CAMINHO=fila)
 //   3. com estoque sobrando: a resposta não traz avisos_estoque
 //   4. venda SEM comanda continua com 409 de estoque e não grava nada
-//   5. comanda de outra loja continua revertendo a venda inteira (o estoque
-//      não serve de atalho para vender sem conferir)
+//   5. comanda de outra loja não isenta nada e continua revertendo a venda
+//      inteira (o comanda_id não serve de atalho para vender sem estoque)
+//   6. a isenção vale só até a quantidade pendente na comanda; o excedente
+//      segue a regra de sempre (nos dois caminhos)
+//   7. com comanda_item_ids, só os itens cobrados isentam
+//   8. couvert: sem a linha, a venda que fecharia a comanda é 409
+//      COUVERT_FORA_DA_VENDA (nada gravado); com a linha fecha e marca o
+//      couvert pago; cancelar a venda (DELETE /pdv/sale) reabre com o
+//      couvert por cobrar
 //
 // Precisa de COMMIT de verdade (a venda abre a própria transação), como o
 // caixa.comandas.cancelamentoVenda: fixtures com uuid próprio, apagadas no
@@ -196,16 +203,131 @@ describe('venda de comanda sem trava de estoque', () => {
     expect(await saldo(P.gin)).toBe(-3);
   });
 
-  test('5. comanda de outra loja: a venda volta inteira (404), estoque intacto', async () => {
-    const o = await request(app).post(`/companies/${outra}/comandas/5/items`).send({ items: [AGUA_SOLTA] });
+  test('5. comanda de outra loja: não isenta nada e a venda volta inteira', async () => {
+    const o = await request(app).post(`/companies/${outra}/comandas/5/items`)
+      .send({ items: [{ product_id: P.gin, name: 'Gin da casa', quantity: 1, unit_price: 25 }] });
     const antes = await vendas();
-    const v = await request(app).post(`${base}/pdv/sale`).send({
+    // Sem saldo: a comanda de outra loja não dá isenção (409 de estoque).
+    const semSaldo = await request(app).post(`${base}/pdv/sale`).send({
       items: [{ product_id: P.gin, quantity: 1, unit_price: 25 }], payment_method: 'pix', comanda_id: o.body.comanda.id,
+    });
+    expect(semSaldo.status).toBe(409);
+    expect(semSaldo.body.error).toMatch(/Estoque insuficiente/);
+    // Com saldo: o gancho recusa a comanda (404).
+    const v = await request(app).post(`${base}/pdv/sale`).send({
+      items: [{ product_id: P.agua, quantity: 1, unit_price: 5 }], payment_method: 'pix', comanda_id: o.body.comanda.id,
     });
     expect(v.status).toBe(404);
     expect(v.body.code).toBe('COMANDA_NOT_FOUND');
     expect(await vendas()).toBe(antes);
     expect(await saldo(P.gin)).toBe(-3);
+  });
+});
+
+describe('isenção só até o que está na comanda', () => {
+  test('6. o que passa da quantidade pendente segue a regra de estoque (nos dois caminhos)', async () => {
+    for (const caminho of ['rapido', 'fila']) {
+      if (caminho === 'fila') process.env.PDV_VENDA_CAMINHO = 'fila';
+      try {
+        await pool.query(`UPDATE products SET stock_qty = 0 WHERE id = $1`, [P.gin]);
+        const numero = caminho === 'fila' ? 31 : 30;
+        const a = await request(app).post(`${base}/comandas/${numero}/items`).send({ items: [
+          { product_id: P.gin, name: 'Gin da casa', quantity: 1, unit_price: 25 },
+        ] });
+        const comanda = a.body.comanda;
+        const antes = await vendas();
+        // 2 no carrinho, 1 na comanda, saldo 0: o excedente (1) não tem saldo.
+        const demais = await request(app).post(`${base}/pdv/sale`).send({
+          items: [{ product_id: P.gin, quantity: 1, unit_price: 25 }, { product_id: P.gin, quantity: 1, unit_price: 25 }],
+          payment_method: 'pix', comanda_id: comanda.id,
+        });
+        expect(demais.status).toBe(409);
+        expect(demais.body).toMatchObject({ product_id: P.gin });
+        expect(await vendas()).toBe(antes);
+        expect(await saldo(P.gin)).toBe(0);
+
+        // Só o que está na comanda: passa, saldo -1, com aviso.
+        const certo = await request(app).post(`${base}/pdv/sale`)
+          .send({ items: carrinhoDa(comanda), payment_method: 'pix', comanda_id: comanda.id });
+        expect(certo.status).toBe(201);
+        expect(certo.body.avisos_estoque).toEqual([{ product_id: P.gin, variant_id: null, nome: 'Gin da casa', faltou: 1 }]);
+        expect(await saldo(P.gin)).toBe(-1);
+      } finally {
+        delete process.env.PDV_VENDA_CAMINHO;
+      }
+    }
+  });
+
+  test('7. com comanda_item_ids, só os itens cobrados isentam; o excedente com saldo passa', async () => {
+    await pool.query(`UPDATE products SET stock_qty = 0 WHERE id = $1`, [P.gin]);
+    const a = await request(app).post(`${base}/comandas/32/items`).send({ items: [
+      { product_id: P.gin, name: 'Gin da casa', quantity: 1, unit_price: 25 },
+      { product_id: P.gin, name: 'Gin da casa', quantity: 1, unit_price: 25 },
+    ] });
+    const [g1, g2] = a.body.comanda.items;
+    // Cobra só o primeiro, mas o carrinho leva 2: 409 (o segundo não isenta).
+    const dois = await request(app).post(`${base}/pdv/sale`).send({
+      items: [{ product_id: P.gin, quantity: 2, unit_price: 25 }],
+      payment_method: 'pix', comanda_id: a.body.comanda.id, comanda_item_ids: [g1.id],
+    });
+    expect(dois.status).toBe(409);
+    // Com saldo para o excedente (1): passa.
+    await pool.query(`UPDATE products SET stock_qty = 1 WHERE id = $1`, [P.gin]);
+    const ok = await request(app).post(`${base}/pdv/sale`).send({
+      items: [{ product_id: P.gin, quantity: 2, unit_price: 25 }],
+      payment_method: 'pix', comanda_id: a.body.comanda.id, comanda_item_ids: [g1.id],
+    });
+    expect(ok.status).toBe(201);
+    expect(await saldo(P.gin)).toBe(-1);
+    // O segundo gin segue pendente e a comanda aberta.
+    const { rows } = await pool.query(
+      `SELECT i.sale_id, c.status FROM pdv_comanda_items i JOIN pdv_comandas c ON c.id = i.comanda_id WHERE i.id = $1`, [g2.id]
+    );
+    expect(rows[0]).toEqual({ sale_id: null, status: 'open' });
+  });
+});
+
+describe('couvert na venda de verdade', () => {
+  test('8. sem a linha do couvert a comanda não fecha (Caixa antigo); com a linha fecha e marca pago; cancelar libera', async () => {
+    const a = await request(app).post(`${base}/comandas/40/items`).send({ items: [
+      { product_id: P.agua, name: 'Água sem gás', quantity: 2, unit_price: 5 },
+    ], pessoas: 2 });
+    const cv = await request(app).put(`${base}/comandas/40/couvert`).send({ unit: 15 });
+    expect(cv.body.comanda.couvert).toMatchObject({ unit: 15, pessoas: 2, total: 30, pago: false });
+    const comanda = a.body.comanda;
+    const antes = await vendas();
+    const aguaAntes = await saldo(P.agua);
+
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    let velho;
+    try {
+      velho = await request(app).post(`${base}/pdv/sale`)
+        .send({ items: carrinhoDa(comanda), payment_method: 'pix', comanda_id: comanda.id });
+    } finally {
+      warn.mockRestore();
+    }
+    expect(velho.status).toBe(409);
+    expect(velho.body.code).toBe('COUVERT_FORA_DA_VENDA');
+    expect(velho.body.error).toBe('Esta comanda tem couvert e este Caixa está desatualizado. Atualize o Caixa (ou recarregue a página) e cobre de novo.');
+    expect(await vendas()).toBe(antes);
+    expect(await saldo(P.agua)).toBe(aguaAntes); // a baixa voltou junto
+
+    const novo = await request(app).post(`${base}/pdv/sale`).send({
+      items: [...carrinhoDa(comanda), { quantity: 1, unit_price: 30, product_name_snapshot: 'Couvert artístico (2 × R$ 15,00)' }],
+      payment_method: 'pix', comanda_id: comanda.id,
+    });
+    expect(novo.status).toBe(201);
+    const saleId = (novo.body.sale || novo.body).id;
+    const { rows: [c] } = await pool.query(`SELECT status, couvert_sale_id FROM pdv_comandas WHERE id = $1`, [comanda.id]);
+    expect(c).toEqual({ status: 'closed', couvert_sale_id: saleId });
+
+    // Cancelar a venda reabre a comanda com o couvert por cobrar.
+    const del = await request(app).delete(`${base}/pdv/sale/${saleId}`);
+    expect(del.status).toBe(200);
+    const { rows: [d] } = await pool.query(`SELECT status, couvert_sale_id FROM pdv_comandas WHERE id = $1`, [comanda.id]);
+    expect(d).toEqual({ status: 'open', couvert_sale_id: null });
+    const g = await request(app).get(`${base}/comandas/40`);
+    expect(g.body.comanda.couvert).toMatchObject({ total: 30, pago: false });
   });
 });
 

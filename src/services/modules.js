@@ -81,6 +81,9 @@ const MODULE_PLAN_MAP = {
   // couvert da comanda só quando "salao" está visível (o override por
   // empresa do ClientsAdmin vale). As rotas antigas da comanda não mudam.
   salao:          'negocio',
+  // Garçom no celular (rodada em montagem): chave própria do app, mesmo
+  // plano. Sem ela o override por empresa do ClientsAdmin voltava 400.
+  'salao.rodada': 'negocio',
   // 17/12/2026 (Adegas e Bares, fase 2, migration 513) — Bar e cozinha:
   // cartões por rodada e setor, pronto/entregue, impressão por setor. Chave
   // própria (espelha o mod `bar_cozinha` do app). Mesmo gate do Salão

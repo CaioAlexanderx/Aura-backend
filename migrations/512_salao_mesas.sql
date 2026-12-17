@@ -17,6 +17,9 @@
 --     existia exige motivo (couvert_motivo) e grava quem mudou
 --     (couvert_por). Nao e produto nem estoque: na cobranca o app poe uma
 --     linha sem produto no carrinho, como a do 10%.
+--     couvert_sale_id = a venda que cobrou o couvert (o gancho da venda
+--     reconhece a linha "Couvert artistico..."). Com ele preenchido o
+--     couvert nao e cobrado de novo nem ajustado; cancelar a venda zera.
 --
 -- (d) JUNTAR COMANDA. A origem fica 'cancelled' com merged_into = a comanda
 --     que recebeu os itens (o motivo e o autor vao no cancel_reason e no
@@ -68,7 +71,8 @@ ALTER TABLE pdv_comandas
   ADD COLUMN IF NOT EXISTS couvert_pessoas  INTEGER NULL CHECK (couvert_pessoas BETWEEN 1 AND 999),
   ADD COLUMN IF NOT EXISTS couvert_motivo   VARCHAR(200) NULL,
   ADD COLUMN IF NOT EXISTS couvert_por      UUID NULL REFERENCES users(id) ON DELETE SET NULL,
-  ADD COLUMN IF NOT EXISTS merged_into      UUID NULL REFERENCES pdv_comandas(id) ON DELETE SET NULL;
+  ADD COLUMN IF NOT EXISTS merged_into      UUID NULL REFERENCES pdv_comandas(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS couvert_sale_id  UUID NULL REFERENCES sales(id) ON DELETE SET NULL;
 
 COMMENT ON COLUMN pdv_comandas.mesa_id IS
   'Mesa da comanda (512). NULL = balcao.';
@@ -84,6 +88,8 @@ COMMENT ON COLUMN pdv_comandas.couvert_por IS
   'Quem lancou ou mudou o couvert por ultimo (512).';
 COMMENT ON COLUMN pdv_comandas.merged_into IS
   'Comanda que recebeu os itens desta ao juntar (512). Esta fica cancelled.';
+COMMENT ON COLUMN pdv_comandas.couvert_sale_id IS
+  'Venda que cobrou o couvert (512). NULL = couvert ainda nao cobrado. Cancelar a venda zera.';
 
 -- A grade do salao le as abertas por mesa.
 CREATE INDEX IF NOT EXISTS idx_pdv_comandas_mesa_aberta

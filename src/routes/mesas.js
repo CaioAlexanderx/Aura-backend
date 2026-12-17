@@ -13,11 +13,14 @@
 //          total, aberta_desde }. Mesa sem comanda aberta = livre (comandas
 //          vazia, pessoas 0, total 0, aberta_desde null).
 // ComandaResumo = { id, number, name, pessoas, subtotal, items_count,
-//                   opened_at, couvert_total }.
+//                   opened_at, couvert, couvert_total, couvert_pago }.
+// `couvert` e o MESMO objeto das leituras da comanda ({ unit, pessoas,
+// total, motivo, pago } ou null): e o que o app deve ler. couvert_total e
+// couvert_pago ficam por compatibilidade (o app tambem aceita couvert_pago).
 // subtotal e items_count sao o PENDENTE (sem item cobrado, 392, nem
 // cancelado, 511), igual a lista de comandas. `total` da mesa = soma de
-// subtotal + couvert_total das comandas dela (o 10% e opcional e decidido na
-// hora de cobrar: fica com o app).
+// subtotal + couvert_total das comandas dela, sem o couvert ja pago (o 10% e
+// opcional e decidido na hora de cobrar: fica com o app).
 //
 // GATE (services/salao.js): modulo "salao" (plano Negocio ou superior, lido
 // do banco). Na escrita, tambem comanda_enabled. Tudo pelo company_id da
@@ -110,7 +113,7 @@ router.get('/', async function (req, res) {
     );
     const { rows: comandas } = await db.query(
       `SELECT c.id, c.number, c.name, c.pessoas, c.opened_at, c.mesa_id,
-              c.couvert_unit, c.couvert_pessoas,
+              c.couvert_unit, c.couvert_pessoas, c.couvert_motivo, c.couvert_sale_id,
               COUNT(i.id) FILTER (WHERE ${pendente})::int AS items_count,
               COALESCE(SUM(i.quantity * i.unit_price) FILTER (WHERE ${pendente}), 0) AS subtotal
          FROM pdv_comandas c
@@ -138,7 +141,10 @@ router.get('/', async function (req, res) {
         subtotal: round2(Number(c.subtotal) || 0),
         items_count: Number(c.items_count) || 0,
         opened_at: c.opened_at,
+        couvert: salao.couvertOut(c),
         couvert_total: salao.couvertTotal(c),
+        // O couvert ja foi cobrado (uma venda em partes levou a linha).
+        couvert_pago: !!c.couvert_sale_id,
       };
       // Comanda numa mesa que nao esta mais ativa (nao deveria acontecer: o
       // DELETE barra) aparece no balcao, para nao sumir da tela.
@@ -154,7 +160,8 @@ router.get('/', async function (req, res) {
           ...salao.mesaOut(m),
           comandas: cs,
           pessoas: cs.reduce((s, c) => s + (c.pessoas || 0), 0),
-          total: round2(cs.reduce((s, c) => s + c.subtotal + c.couvert_total, 0)),
+          // So o couvert que falta cobrar entra no total da mesa.
+          total: round2(cs.reduce((s, c) => s + c.subtotal + (c.couvert_pago ? 0 : c.couvert_total), 0)),
           aberta_desde: cs.length ? cs[0].opened_at : null,
         };
         if (preparo) {
