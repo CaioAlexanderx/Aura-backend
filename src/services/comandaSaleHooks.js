@@ -46,6 +46,25 @@
 // venda: nao conta como pendente, nao recebe sale_id no "cobrar tudo", nao
 // segura a comanda aberta e, pedido pelo id, responde 409
 // COMANDA_ITEM_CANCELLED (a venda inteira volta).
+//
+// SALAO (512, Adegas e Bares fase 1, 16/12/2026): a linha cobrada em parte
+// nasce com a MESMA rodada da original (a conta da mesa agrupa por rodada).
+// Sem a 512 o INSERT e o de antes. temSalao() e a sonda da 512 para as rotas
+// da comanda e das mesas (pdv_comanda_items.rodada, a ultima coluna criada).
+//
+// COUVERT COBRADO UMA VEZ SO (512): o Caixa cobra o couvert como uma linha
+// sem produto "Couvert artístico (4 × R$ 15,00)". Com essa linha na venda e
+// couvert na comanda, a venda grava pdv_comandas.couvert_sale_id. Couvert ja
+// cobrado e a linha de novo: 409 COUVERT_JA_COBRADO (a venda inteira volta;
+// o garcom pode ter lancado uma rodada no meio e a comanda seguiu aberta).
+// Venda que FECHA a comanda com couvert nao cobrado e sem a linha: 409
+// COUVERT_FORA_DA_VENDA (so o Caixa antigo, que nao conhece o couvert, cai
+// aqui; o novo sempre manda a linha). Cancelar a venda zera o
+// couvert_sale_id que aponta para ela.
+//
+// ISENCAO DE ESTOQUE (512): pendentesPorProduto() diz quanto de cada
+// produto/variacao esta pendente na comanda; a venda (routes/pdv.js) so
+// deixa passar sem estoque ate essa quantidade.
 // ============================================================
 'use strict';
 
@@ -128,15 +147,96 @@ async function temCancelamento(q) {
   return _temCancelamento;
 }
 
+// pdv_comanda_items.rodada (512) existe? A 512 traz junto as mesas, o
+// couvert e o merged_into: um "sim" aqui vale para tudo isso.
+let _temSalao = null;
+let _salaoCheckedAt = 0;
+
+async function temSalao(q) {
+  if (_temSalao === true) return true;
+  const now = Date.now();
+  if (_temSalao === false && (now - _salaoCheckedAt) < 60000) return false;
+  try {
+    const r = await q.query(
+      `SELECT EXISTS (
+         SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'pdv_comanda_items'
+            AND column_name = 'rodada'
+       ) AS salao`
+    );
+    _temSalao = !!(r && r.rows && r.rows[0] && r.rows[0].salao === true);
+  } catch (e) {
+    _temSalao = false;
+  }
+  _salaoCheckedAt = now;
+  return _temSalao;
+}
+
 /** Filtro SQL do item valendo (nao cancelado). '' sem a 511: SQL de antes. */
 function soValendo(comCancelamento, alias) {
   return comCancelamento ? ` AND ${alias ? alias + '.' : ''}cancelled_at IS NULL` : '';
+}
+
+// A linha do couvert que o Caixa poe no carrinho: sem produto, nome
+// comecando por "Couvert artístico" (com ou sem acento, qualquer caixa).
+function ehLinhaDeCouvert(item) {
+  if (!item || item.product_id) return false;
+  const nome = String(item.product_name_snapshot || item.name || '')
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
+  return nome.startsWith('couvert artistico');
+}
+
+function vendaTemLinhaDeCouvert(body) {
+  return !!(body && Array.isArray(body.items) && body.items.some(ehLinhaDeCouvert));
+}
+
+const MSG_COUVERT_JA_COBRADO = 'O couvert desta comanda já foi cobrado.';
+const MSG_COUVERT_FORA_DA_VENDA = 'Esta comanda tem um couvert que não está nesta venda. Cancele a cobrança e cobre a comanda de novo. Se repetir, atualize o Caixa.';
+
+/**
+ * Quanto de cada produto/variacao esta pendente (nao cobrado, nao cancelado)
+ * na comanda ABERTA `body.comanda_id` desta loja. Com comanda_item_ids, so
+ * esses itens (e a quantidade de comanda_item_qty, quando vier).
+ * @returns {Promise<Map<string, number>>} chave "product_id:variant_id" ('' sem
+ *   variacao). Vazio quando nao ha comanda, ela nao e desta loja ou nao esta
+ *   aberta (o gancho da venda recusa esses casos depois).
+ */
+async function pendentesPorProduto(client, { companyId, body }) {
+  const out = new Map();
+  const comandaId = body && body.comanda_id ? String(body.comanda_id) : null;
+  if (!comandaId || !UUID_RE.test(comandaId)) return out;
+  if (!(await tabelaExiste(client))) return out;
+  let pedidos = null;
+  try { pedidos = itensCobrados(body); } catch (_) { return out; }
+  const comItemVenda = await temItemVenda(client);
+  const valendo = soValendo(await temCancelamento(client), 'i');
+  const { rows } = await client.query(
+    `SELECT i.id, i.product_id, i.variant_id, i.quantity
+       FROM pdv_comanda_items i
+       JOIN pdv_comandas c ON c.id = i.comanda_id
+      WHERE c.id = $1 AND c.company_id = $2 AND c.status = 'open'
+        AND i.product_id IS NOT NULL${comItemVenda ? ' AND i.sale_id IS NULL' : ''}${valendo}`,
+    [comandaId, companyId]
+  );
+  const pedidoPorId = pedidos ? new Map(pedidos.map((p) => [p.id, p])) : null;
+  for (const r of rows) {
+    let qtd = Number(r.quantity) || 0;
+    if (pedidoPorId) {
+      const p = pedidoPorId.get(String(r.id).toLowerCase());
+      if (!p) continue;
+      if (p.quantity != null) qtd = Math.min(qtd, p.quantity);
+    }
+    const chave = `${r.product_id}:${r.variant_id || ''}`;
+    out.set(chave, round3((out.get(chave) || 0) + qtd));
+  }
+  return out;
 }
 
 function _resetCache() {
   _tabelaExiste = null; _tabelaCheckedAt = 0;
   _temItemVenda = null; _itemVendaCheckedAt = 0;
   _temCancelamento = null; _cancelamentoCheckedAt = 0;
+  _temSalao = null; _salaoCheckedAt = 0;
 }
 
 /**
@@ -211,6 +311,9 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
   }
   const comItemVenda = await temItemVenda(client);
   const valendo = soValendo(await temCancelamento(client));
+  // 512: a linha partida leva a rodada junto.
+  const comSalao = await temSalao(client);
+  const rodada = comSalao ? ', rodada' : '';
 
   const { rows } = await client.query(
     `SELECT id, number, status FROM pdv_comandas
@@ -228,6 +331,30 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
   if (!Number.isFinite(pct) || pct < 0 || pct > 100) pct = 0;
   const resposta = { comanda_id: comanda.id, comanda_number: Number(comanda.number) };
 
+  // ── Couvert (512) ─────────────────────────────────────────────
+  // A linha da comanda ja esta travada (FOR UPDATE acima).
+  const comLinhaDeCouvert = vendaTemLinhaDeCouvert(body);
+  let couvertPendente = false;
+  if (comSalao) {
+    const { rows: cv } = await client.query(
+      'SELECT couvert_unit, couvert_sale_id FROM pdv_comandas WHERE id = $1',
+      [comanda.id]
+    );
+    const temCouvert = (Number(cv[0] && cv[0].couvert_unit) || 0) > 0;
+    const pago = !!(cv[0] && cv[0].couvert_sale_id);
+    if (temCouvert && comLinhaDeCouvert) {
+      if (pago) throw erro(409, 'COUVERT_JA_COBRADO', MSG_COUVERT_JA_COBRADO);
+      await client.query('UPDATE pdv_comandas SET couvert_sale_id = $1 WHERE id = $2', [sale.id, comanda.id]);
+    }
+    couvertPendente = temCouvert && !pago && !comLinhaDeCouvert;
+  }
+  // Antes de FECHAR a comanda: o couvert nao pode ficar para tras.
+  const exigirCouvert = () => {
+    if (!couvertPendente) return;
+    console.warn(`[comandaSaleHooks] venda fecharia a comanda ${comanda.id} sem cobrar o couvert (Caixa desatualizado?)`);
+    throw erro(409, 'COUVERT_FORA_DA_VENDA', MSG_COUVERT_FORA_DA_VENDA);
+  };
+
   // ── Sem a 392: so a comanda inteira ───────────────────────────
   if (!comItemVenda) {
     if (pedidos) {
@@ -243,6 +370,7 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
         throw erro(409, 'COMANDA_PARCIAL_UNAVAILABLE', 'Cobrar só parte da comanda ainda não está disponível. Cobre a comanda inteira ou tente de novo em instantes.');
       }
     }
+    exigirCouvert();
     await fecharComanda(client, { comandaId: comanda.id, saleId: sale.id, pct });
     await ligarVenda(client, { comandaId: comanda.id, saleId: sale.id, companyId });
     return resposta;
@@ -262,6 +390,7 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
   if (!pedidos) {
     // Tudo o que esta pendente vai nesta venda (comportamento de antes). O
     // cancelado (511) fica de fora.
+    exigirCouvert();
     await client.query(
       'UPDATE pdv_comanda_items SET sale_id = $1 WHERE comanda_id = $2 AND sale_id IS NULL' + valendo,
       [sale.id, comanda.id]
@@ -315,14 +444,15 @@ async function afterSaleInsert(client, { companyId, sale, body }) {
     );
     await client.query(
       `INSERT INTO pdv_comanda_items
-         (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by, created_at, sale_id)
-       SELECT comanda_id, company_id, product_id, variant_id, name, unit, $1, unit_price, added_by, created_at, $2
+         (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by, created_at, sale_id${rodada})
+       SELECT comanda_id, company_id, product_id, variant_id, name, unit, $1, unit_price, added_by, created_at, $2${rodada}
          FROM pdv_comanda_items WHERE id = $3`,
       [p.quantity, sale.id, linha.id]
     );
   }
 
   if (restam <= 0) {
+    exigirCouvert();
     await fecharComanda(client, { comandaId: comanda.id, saleId: sale.id, pct });
   }
   await ligarVenda(client, { comandaId: comanda.id, saleId: sale.id, companyId });
@@ -337,6 +467,14 @@ async function afterSaleCancel(client, { companyId, saleId }) {
   if (!saleId) return vazio;
   if (!(await tabelaExiste(client))) return vazio;
   const comItemVenda = await temItemVenda(client);
+
+  // 512: o couvert que esta venda cobrou volta a ficar por cobrar.
+  if (await temSalao(client)) {
+    await client.query(
+      'UPDATE pdv_comandas SET couvert_sale_id = NULL WHERE couvert_sale_id = $1 AND company_id = $2',
+      [saleId, companyId]
+    );
+  }
 
   // A comanda que esta venda fechou (368) e as que tem itens cobrados por
   // ela (392, cobranca parcial — a comanda pode estar aberta ainda).
@@ -390,5 +528,6 @@ async function afterSaleCancel(client, { companyId, saleId }) {
 }
 
 module.exports = {
-  afterSaleInsert, afterSaleCancel, tabelaExiste, temItemVenda, temCancelamento, soValendo, itensCobrados, _resetCache,
+  afterSaleInsert, afterSaleCancel, tabelaExiste, temItemVenda, temCancelamento, temSalao, soValendo, itensCobrados,
+  pendentesPorProduto, ehLinhaDeCouvert, vendaTemLinhaDeCouvert, _resetCache,
 };

@@ -74,6 +74,16 @@ const MODULE_PLAN_MAP = {
   clientes:       'negocio',
   canal:          'negocio',
   whatsapp:       'negocio',
+  // 16/12/2026 (Adegas e Bares, fase 1, migration 512) — Salão: mesas,
+  // rodadas, juntar comanda e couvert. Chave própria (espelha o mod `salao`
+  // do app). Aqui o plano mínimo É o gate de rota: services/salao.js lê
+  // plan + module_overrides do banco e libera /mesas, o PATCH, o juntar e o
+  // couvert da comanda só quando "salao" está visível (o override por
+  // empresa do ClientsAdmin vale). As rotas antigas da comanda não mudam.
+  salao:          'negocio',
+  // Garçom no celular (rodada em montagem): chave própria do app, mesmo
+  // plano. Sem ela o override por empresa do ClientsAdmin voltava 400.
+  'salao.rodada': 'negocio',
 
   // 16/11/2026 (p-127) — Personalizados: a frente Studio dentro do shell
   // Negócio. As chaves espelham os mods do app (hooks/useVisibleModules.ts)
