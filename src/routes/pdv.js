@@ -525,6 +525,24 @@ async function handleSale(req, res, opts = {}) {
     // p-92: produtos ja validados para a empresa (so eles ganham a marcacao
     // de promocao no sale_items).
     const produtosVisiveis = new Set();
+    // 16/12/2026 (Salao, Adegas e Bares fase 1): venda que cobra uma comanda
+    // nao da 409 por estoque no que JA FOI CONSUMIDO — recusar a cobranca so
+    // deixaria a conta aberta. A isencao vale ate a quantidade pendente
+    // daquele produto/variacao na comanda (comandaSaleHooks.
+    // pendentesPorProduto, so os itens cobrados quando vem comanda_item_ids);
+    // o que o carrinho levar alem disso segue a regra de sempre (o excedente
+    // precisa de saldo, ou da chave "vender sem estoque"). A baixa pode ficar
+    // negativa e a resposta leva `avisos_estoque` ({product_id, variant_id,
+    // nome, faltou}) para o app avisar. Vale nos dois caminhos (o laco abaixo
+    // e o mesmo). A comanda invalida (de outra loja, fechada) continua
+    // revertendo a venda inteira no gancho. Sem comanda_id nada muda.
+    const vendaDeComanda = !!(req.body && req.body.comanda_id);
+    // chave produto:variacao → { product_id, variant_id, nome, saldo, qtd }
+    const consumoDaComanda = vendaDeComanda ? new Map() : null;
+    // chave produto:variacao → quantidade pendente na comanda (a isencao)
+    const isencaoDaComanda = consumoDaComanda && !sale_date && !offline
+      ? await comandaSaleHooks.pendentesPorProduto(client, { companyId: req.params.id, body: req.body })
+      : null;
     // p-141: todos os produtos e variacoes da venda numa consulta (com a
     // promocao De/Por e a vendedora junto). null = algum id foge do formato
     // comum e a venda le item a item, como sempre. As regras abaixo (ordem
@@ -588,7 +606,21 @@ async function handleSale(req, res, opts = {}) {
               stockLabel = p[0].name + (v[0].sku_suffix ? ` (${v[0].sku_suffix})` : ' (variante)');
             }
           }
-          if (!sale_date && !offline && !semBaixaDeEstoque && stockAvailable < qty) {
+          // Venda de comanda: so o que passa da quantidade pendente na
+          // comanda (somando as linhas do mesmo produto) precisa de saldo.
+          // Sem comanda: exatamente a conta de sempre (stockAvailable < qty).
+          let precisaDeSaldo = qty;
+          let isento = false;
+          if (isencaoDaComanda && !semBaixaDeEstoque) {
+            const chave = `${item.product_id}:${item.variant_id || ''}`;
+            const c = consumoDaComanda.get(chave)
+              || { product_id: item.product_id, variant_id: item.variant_id || null, nome: stockLabel, saldo: stockAvailable, qtd: 0 };
+            c.qtd += Number.isFinite(qty) ? qty : 0;
+            consumoDaComanda.set(chave, c);
+            precisaDeSaldo = Math.round((c.qtd - (isencaoDaComanda.get(chave) || 0)) * 1000) / 1000;
+            isento = precisaDeSaldo <= 0;
+          }
+          if (!sale_date && !offline && !semBaixaDeEstoque && !isento && stockAvailable < precisaDeSaldo) {
             if (semEstoqueLiberado === undefined) {
               // p-143: com o pdv_settings ja lido na abertura, nao rele.
               semEstoqueLiberado = contexto
@@ -608,6 +640,22 @@ async function handleSale(req, res, opts = {}) {
       }
       productNames.push(productName);
       enrichedItems.push({ ...item, product_name_snapshot: productName, cost_price: costPrice, item_discount: itemDiscount, line_total: lineTotal, stock_company_id: stockCompanyId, sem_baixa_de_estoque: semBaixaDeEstoque });
+    }
+    // Salao: o que a baixa desta venda de comanda deixa negativo. `faltou` =
+    // o que saiu alem do saldo positivo que havia.
+    const avisosEstoque = [];
+    if (consumoDaComanda) {
+      for (const c of consumoDaComanda.values()) {
+        const saldo = Number.isFinite(c.saldo) ? c.saldo : 0;
+        if (saldo - c.qtd < 0) {
+          avisosEstoque.push({
+            product_id: c.product_id,
+            variant_id: c.variant_id,
+            nome: c.nome,
+            faltou: Math.round((c.qtd - Math.max(saldo, 0)) * 1000) / 1000,
+          });
+        }
+      }
     }
     timing.etapa('itens_validacao');
     // Cupom e desconto manual SOMAM. O PDV mostra `subtotal - manual - cupom`
@@ -1275,6 +1323,9 @@ async function handleSale(req, res, opts = {}) {
       } : {}),
       // B5a: so aparece quando a venda concluiu um pedido do balcao.
       ...(pedidoResult ? { pedido: pedidoResult } : {}),
+      // Salao (16/12/2026): so aparece na venda de comanda que deixou saldo
+      // negativo (a venda passou mesmo assim).
+      ...(avisosEstoque.length ? { avisos_estoque: avisosEstoque } : {}),
     };
     // tq-15: a repeticao da mesma chave devolve este mesmo corpo.
     if (idemKey) vendaIdempotente.guardarResposta({ companyId: req.params.id, saleId: sale.id, corpo });

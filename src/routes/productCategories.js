@@ -13,10 +13,21 @@
 // trigger trg_sync_legacy_category (a partir de product_category_links) e
 // trg_sync_legacy_category_rename (a partir de product_categories.name).
 // slug/path/depth tambem nunca sao calculados aqui -- sao dos triggers.
+//
+// SETOR DE PREPARO (513, Bar e cozinha, 17/12/2026): a lista (GET /) e a
+// arvore devolvem `preparo_setor` ('bar' | 'cozinha' | 'direto' | null =
+// herda da mae; nenhuma = direto). O PATCH aceita `preparo_setor` (null ou
+// '' volta a herdar; outro valor = 400 PREPARO_SETOR_INVALIDO). Sem a 513 a
+// lista devolve null e o PATCH ignora o campo. PUT /:catId/preparo-setor
+// { preparo_setor } faz o mesmo so com esse campo (o app tenta ele quando o
+// PATCH responde 400); sem a 513, 503 BAR_COZINHA_UNAVAILABLE. Sem gate de plano aqui: o
+// campo so tem efeito no lancamento da comanda de quem tem o modulo
+// bar_cozinha (routes/comandas.js).
 // ============================================================
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const categoryTree = require('../services/categoryTree');
+const { temBarCozinha, setorDaCategoria } = require('../services/barCozinha');
 
 function normalizeType(t) {
   const v = String(t || '').toLowerCase().trim();
@@ -59,7 +70,8 @@ router.get('/', async (req, res) => {
       `SELECT c.id, c.company_id, c.name, c.slug, c.path, c.depth, c.parent_id,
               c.color, c.sort_order, c.type, c.image_url, c.banner_url,
               c.is_visible_storefront, c.seo_title, c.seo_description,
-              c.created_at, c.updated_at, ${countExpr} AS product_count
+              c.created_at, c.updated_at, ${countExpr} AS product_count,
+              to_jsonb(c)->>'preparo_setor' AS preparo_setor
          FROM product_categories c
         WHERE ${filters.join(' AND ')}
         ORDER BY c.sort_order ASC, c.name ASC`,
@@ -145,6 +157,23 @@ router.patch('/:catId', async (req, res) => {
     updates.push(`${dbCol} = $${idx++}`);
     values.push(val);
   }
+  // 513: setor de preparo (Bar e cozinha). Sem a coluna, ignorado.
+  let comSetor = false;
+  if (req.body.preparo_setor !== undefined) {
+    const setor = setorDaCategoria(req.body.preparo_setor);
+    if (setor === undefined) {
+      return res.status(400).json({ error: 'Escolha o preparo: bar, cozinha ou direto.', code: 'PREPARO_SETOR_INVALIDO' });
+    }
+    try {
+      comSetor = await temBarCozinha(db);
+    } catch (e) {
+      comSetor = false;
+    }
+    if (comSetor) {
+      updates.push(`preparo_setor = $${idx++}`);
+      values.push(setor);
+    }
+  }
   if (!updates.length) return res.status(400).json({ error: 'Nenhum campo para atualizar' });
   updates.push('updated_at = NOW()');
   values.push(catId, cid);
@@ -155,7 +184,7 @@ router.patch('/:catId', async (req, res) => {
         WHERE id = $${idx++} AND company_id = $${idx++}
         RETURNING id, company_id, name, slug, path, depth, color, sort_order, type,
                   parent_id, image_url, banner_url, is_visible_storefront,
-                  seo_title, seo_description, updated_at`,
+                  seo_title, seo_description, updated_at${comSetor ? ', preparo_setor' : ''}`,
       values
     );
     if (!rows.length) return res.status(404).json({ error: 'Categoria nao encontrada' });
@@ -189,6 +218,34 @@ router.patch('/:catId', async (req, res) => {
       return res.status(mapped.status).json(mapped.body);
     }
     console.error('[productCategories] update error:', err.message);
+    res.status(500).json({ error: 'Erro ao atualizar categoria' });
+  }
+});
+
+// ── PUT /:catId/preparo-setor -- so o setor de preparo (513) ---------------
+router.put('/:catId/preparo-setor', async (req, res) => {
+  const { id: cid, catId } = req.params;
+  if (!categoryTree.isUuid(String(catId))) return res.status(404).json({ error: 'Categoria nao encontrada' });
+  const setor = setorDaCategoria((req.body || {}).preparo_setor);
+  if (setor === undefined) {
+    return res.status(400).json({ error: 'Escolha o preparo: bar, cozinha ou direto.', code: 'PREPARO_SETOR_INVALIDO' });
+  }
+  try {
+    if (!(await temBarCozinha(db))) {
+      return res.status(503).json({ error: 'O preparo por categoria ainda nao esta disponivel. Tente de novo em instantes.', code: 'BAR_COZINHA_UNAVAILABLE' });
+    }
+    const { rows } = await db.query(
+      `UPDATE product_categories SET preparo_setor = $1, updated_at = NOW()
+        WHERE id = $2 AND company_id = $3
+        RETURNING id, company_id, name, slug, path, depth, color, sort_order, type,
+                  parent_id, image_url, banner_url, is_visible_storefront,
+                  seo_title, seo_description, updated_at, preparo_setor`,
+      [setor, catId, cid]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Categoria nao encontrada' });
+    res.json(rows[0]);
+  } catch (err) {
+    console.error('[productCategories] preparo-setor error:', err.message);
     res.status(500).json({ error: 'Erro ao atualizar categoria' });
   }
 });

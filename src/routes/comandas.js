@@ -62,13 +62,56 @@
 //
 // Sem a 511 (deploy antes da migration): DELETE apaga como antes, o motivo e
 // ignorado e o envio segue sem idempotencia.
+//
+// SALAO (512, Adegas e Bares fase 1, 16/12/2026):
+// PATCH  /comandas/:number               → {comanda} (mesa_id, pessoas, name:
+//                                          "transferir de mesa"; mesa_id null
+//                                          = vai para o balcao)
+// POST   /comandas/:number/juntar        → {comanda} (a de destino)
+// PUT    /comandas/:number/couvert       → {comanda}
+//   As tres sao do modulo "salao" (plano Negocio ou superior, lido do banco)
+//   e exigem comanda_enabled: services/salao.js.
+//   - O lancamento aceita `mesa_id` e `pessoas` (na abertura; num lancamento
+//     seguinte, atualizam). So vale para quem tem o Salao: no Essencial os
+//     dois campos sao ignorados e o lancamento segue igual a hoje.
+//   - RODADA: cada envio que insere itens grava rodada = maior rodada da
+//     comanda + 1 em todos os itens dele (a linha da comanda esta travada
+//     pelo upsert, entao dois envios simultaneos nao pegam a mesma rodada).
+//     A repeticao pela Idempotency-Key nao insere nada, logo nao cria rodada.
+//   - As leituras trazem `mesa`, `pessoas`, `couvert` e, em cada item,
+//     `rodada` (os itens vem por rodada, depois pela ordem de lancamento).
+//     `couvert.pago` = uma venda ja cobrou o couvert (couvert_sale_id, ver
+//     services/comandaSaleHooks.js); ajustar ou juntar um couvert pago e 409
+//     COUVERT_JA_COBRADO. Cancelar a venda libera de novo.
+//   - O lancamento aceita `comanda_id` (409 COMANDA_MUDOU) e `abrir` (409
+//     COMANDA_JA_ABERTA): ver a rota.
+//   Sem a 512 nada disso aparece e tudo segue como antes.
+//
+// BAR E COZINHA (513, Adegas e Bares fase 2, 17/12/2026):
+//   - Cada item do lancamento aceita `obs` ("1 sem acucar", ate 80, nao
+//     muda preco). Vale para todo plano (e dado do item); so entra no hash
+//     do envio quando veio, para a repeticao de um envio feito antes do
+//     deploy continuar batendo.
+//   - Com o modulo "bar_cozinha" (Negocio ou superior, lido do banco) e a
+//     512, o item cujo produto esta numa categoria 'bar'/'cozinha' ganha a
+//     linha de preparo (services/barCozinha.js) na MESMA transacao e com a
+//     MESMA rodada. A repeticao pela Idempotency-Key nao insere nada, logo
+//     nao cria preparo.
+//   - As leituras da comanda trazem em cada item `obs` e `preparo`
+//     ({setor, status: 'novo'|'pronto'|'entregue'} ou null). Item cancelado:
+//     preparo null (o cartao some da tela).
+//   - Juntar leva o preparo dos itens movidos para a destino (comanda e
+//     rodada novas; pronto/entregue/impresso e a hora do pedido ficam).
+//   Sem a 513 (sonda pdv_comanda_items.obs) tudo segue como na fase 1.
 // ============================================================
 'use strict';
 
 const crypto = require('crypto');
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
-const { temItemVenda, temCancelamento, soValendo } = require('../services/comandaSaleHooks');
+const { temItemVenda, temCancelamento, temSalao, soValendo } = require('../services/comandaSaleHooks');
+const salao = require('../services/salao');
+const barCozinha = require('../services/barCozinha');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -103,15 +146,22 @@ function falhar(res, err, contexto) {
 async function assertComandaEnabled(companyId) {
   const { rows } = await db.query(
     `SELECT pdv_settings->>'comanda_enabled' AS enabled,
-            pdv_settings->>'comanda_cancel_manager_only' AS so_gerente
-       FROM companies WHERE id = $1`,
+            pdv_settings->>'comanda_cancel_manager_only' AS so_gerente,
+            ${salao.COLUNAS_DO_PLANO}
+       FROM companies c WHERE id = $1`,
     [companyId]
   );
   if (!rows.length) throw erro(404, 'Empresa não encontrada');
   if (rows[0].enabled !== 'true') {
     throw erro(403, 'Ligue "Comandas" em Configurações › Caixa para usar comandas.', 'COMANDA_DISABLED');
   }
-  return { soGerente: rows[0].so_gerente === 'true' };
+  // salao (512): mesa e pessoas no lancamento so para quem tem o modulo.
+  return {
+    soGerente: rows[0].so_gerente === 'true',
+    salao: salao.salaoNoPlano(rows[0].plan, rows[0].module_overrides),
+    // bar_cozinha (513): o lancamento so cria preparo para quem tem o modulo.
+    barCozinha: salao.salaoNoPlano(rows[0].plan, rows[0].module_overrides, 'bar_cozinha'),
+  };
 }
 
 // "So gerente cancela" (pdv_settings.comanda_cancel_manager_only, 511).
@@ -224,11 +274,15 @@ function normalizarItens(raw) {
     const pid = it.product_id ? String(it.product_id) : null;
     const vid = it.variant_id ? String(it.variant_id) : null;
     const unit = it.unit == null ? null : String(it.unit).trim().slice(0, 12) || null;
-    items.push({
+    const item = {
       product_id: pid && UUID_RE.test(pid) ? pid : null,
       variant_id: vid && UUID_RE.test(vid) ? vid : null,
       name, unit, quantity, unit_price: unitPrice,
-    });
+    };
+    // 513: so quando veio (o hash do envio sem obs fica o de antes).
+    const obs = barCozinha.obsDoItem(it.obs);
+    if (obs) item.obs = obs;
+    items.push(item);
   }
   return { items };
 }
@@ -246,6 +300,10 @@ function itemOut(r) {
     unit_price: unitPrice,
     total: round2(quantity * unitPrice),
     created_at: r.created_at,
+    // 512: so vem quando a coluna existe (a leitura so pede com ela).
+    ...('rodada' in r ? { rodada: r.rodada == null ? null : Number(r.rodada) } : {}),
+    // 513: idem.
+    ...('obs' in r ? { obs: r.obs || null, preparo: barCozinha.preparoDoItem(r) } : {}),
   };
 }
 
@@ -258,9 +316,29 @@ function canceladoOut(r) {
   };
 }
 
+// Campos do Salao (512) na comanda: mesa, pessoas e couvert. `c` vem do
+// SELECT de colunasDaComanda() ou da lista.
+function salaoOut(c) {
+  return {
+    mesa: c.mesa_id ? { id: c.mesa_id, numero: Number(c.mesa_numero), nome: c.mesa_nome || null } : null,
+    pessoas: c.pessoas == null ? null : Number(c.pessoas),
+    couvert: salao.couvertOut(c),
+  };
+}
+
+// SELECT ... FROM da comanda com o Salao (512): alias c, mesa em m. O nome
+// (389) quando existe.
+function colunasDaComanda(comNome) {
+  return `SELECT c.id, c.number, c.status, c.opened_at${comNome ? ', c.name' : ''},
+            c.mesa_id, c.pessoas, c.couvert_unit, c.couvert_pessoas, c.couvert_motivo, c.couvert_sale_id,
+            m.numero AS mesa_numero, m.nome AS mesa_nome
+       FROM pdv_comandas c LEFT JOIN pdv_mesas m ON m.id = c.mesa_id`;
+}
+
 // `pago` so com a 392: {count, subtotal} dos itens ja cobrados.
 // `cancelados` so com a 511 (lista; vazia quando nao ha).
-function comandaOut(c, itens, pago, cancelados) {
+// `comSalao` (512): mesa, pessoas e couvert.
+function comandaOut(c, itens, pago, cancelados, comSalao) {
   const items = (itens || []).map(itemOut);
   const out = {
     id: c.id,
@@ -277,43 +355,68 @@ function comandaOut(c, itens, pago, cancelados) {
     out.paid_subtotal = round2(Number(pago.subtotal) || 0);
   }
   if (cancelados) out.cancelled_items = cancelados.map(canceladoOut);
+  if (comSalao) Object.assign(out, salaoOut(c));
   return out;
 }
 
-async function carregarAberta(q, companyId, number, comNome, comVenda, comCancel) {
+async function carregarAberta(q, companyId, number, comNome, comVenda, comCancel, comSalao) {
+  // Sem a 512, o SQL de antes.
   const { rows } = await q.query(
-    `SELECT id, number, status, opened_at${comNome ? ', name' : ''} FROM pdv_comandas
-      WHERE company_id = $1 AND number = $2 AND status = 'open'`,
+    comSalao
+      ? `${colunasDaComanda(comNome)}
+          WHERE c.company_id = $1 AND c.number = $2 AND c.status = 'open'`
+      : `SELECT id, number, status, opened_at${comNome ? ', name' : ''} FROM pdv_comandas
+          WHERE company_id = $1 AND number = $2 AND status = 'open'`,
     [companyId, number]
   );
   if (!rows.length) return null;
-  return montarComanda(q, rows[0], comVenda, comCancel);
+  return montarComanda(q, rows[0], comVenda, comCancel, comSalao);
 }
 
 // A comanda pelo id, aberta ou nao (resposta do reenvio: o primeiro envio
 // pode ter sido cobrado nesse meio tempo e o numero reaberto por outra).
-async function carregarPorId(q, companyId, comandaId, comNome, comVenda, comCancel) {
+async function carregarPorId(q, companyId, comandaId, comNome, comVenda, comCancel, comSalao) {
   const { rows } = await q.query(
-    `SELECT id, number, status, opened_at${comNome ? ', name' : ''} FROM pdv_comandas
-      WHERE company_id = $1 AND id = $2`,
+    comSalao
+      ? `${colunasDaComanda(comNome)}
+          WHERE c.company_id = $1 AND c.id = $2`
+      : `SELECT id, number, status, opened_at${comNome ? ', name' : ''} FROM pdv_comandas
+          WHERE company_id = $1 AND id = $2`,
     [companyId, comandaId]
   );
   if (!rows.length) return null;
-  return montarComanda(q, rows[0], comVenda, comCancel);
+  return montarComanda(q, rows[0], comVenda, comCancel, comSalao);
 }
 
-async function montarComanda(q, c, comVenda, comCancel) {
-  const { rows: itens } = await q.query(
-    `SELECT id, product_id, variant_id, name, unit, quantity, unit_price, created_at
-       FROM pdv_comanda_items
-      WHERE comanda_id = $1${comVenda ? ' AND sale_id IS NULL' : ''}${soValendo(comCancel)}
-      ORDER BY seq ASC`,
-    [c.id]
-  );
+async function montarComanda(q, c, comVenda, comCancel, comSalao) {
+  // 512: os itens vem por rodada (a juntada chega como a rodada mais nova),
+  // depois pela ordem de lancamento. Item de antes da 512 (rodada NULL) vem
+  // primeiro.
+  const ordem = comSalao ? 'COALESCE(rodada, 0) ASC, seq ASC' : 'seq ASC';
+  // 513: obs e o estado do preparo de cada item. Sem a 513, o SQL de antes.
+  const comPreparo = await barCozinha.temBarCozinha(q);
+  const { rows: itens } = comPreparo
+    ? await q.query(
+        `SELECT i.id, i.product_id, i.variant_id, i.name, i.unit, i.quantity, i.unit_price, i.created_at${comSalao ? ', i.rodada' : ''},
+                i.obs, p.setor AS preparo_setor, p.pronto_em AS preparo_pronto_em, p.entregue_em AS preparo_entregue_em
+           FROM pdv_comanda_items i
+           LEFT JOIN pdv_comanda_preparo p ON p.item_id = i.id
+          WHERE i.comanda_id = $1${comVenda ? ' AND i.sale_id IS NULL' : ''}${soValendo(comCancel, 'i')}
+          ORDER BY ${comSalao ? 'COALESCE(i.rodada, 0) ASC, i.seq ASC' : 'i.seq ASC'}`,
+        [c.id]
+      )
+    : await q.query(
+        `SELECT id, product_id, variant_id, name, unit, quantity, unit_price, created_at${comSalao ? ', rodada' : ''}
+           FROM pdv_comanda_items
+          WHERE comanda_id = $1${comVenda ? ' AND sale_id IS NULL' : ''}${soValendo(comCancel)}
+          ORDER BY ${ordem}`,
+        [c.id]
+      );
   let cancelados = null;
   if (comCancel) {
+    // Cancelado: sem preparo (o cartao saiu da tela).
     const { rows: cc } = await q.query(
-      `SELECT i.id, i.product_id, i.variant_id, i.name, i.unit, i.quantity, i.unit_price, i.created_at,
+      `SELECT i.id, i.product_id, i.variant_id, i.name, i.unit, i.quantity, i.unit_price, i.created_at${comSalao ? ', i.rodada' : ''}${comPreparo ? ', i.obs' : ''},
               i.cancelled_at, i.cancel_reason, u.full_name AS cancelled_by_name
          FROM pdv_comanda_items i
          LEFT JOIN users u ON u.id = i.cancelled_by
@@ -333,7 +436,7 @@ async function montarComanda(q, c, comVenda, comCancel) {
     );
     pago = p[0] || { count: 0, subtotal: 0 };
   }
-  return comandaOut(c, itens, pago, cancelados);
+  return comandaOut(c, itens, pago, cancelados, comSalao);
 }
 
 // ─── GET /comandas ───────────────────────────────────────────
@@ -343,6 +446,8 @@ router.get('/', async function (req, res) {
     const comVenda = await temItemVenda(db);
     // 511: item cancelado nao conta (nem no pendente, nem no ja cobrado).
     const valendo = soValendo(await temCancelamento(db), 'i');
+    // 512: mesa, pessoas e couvert de cada comanda.
+    const comSalao = await temSalao(db);
     // 392: o total e so o pendente; o ja cobrado vem a parte.
     const agregados = comVenda
       ? `COUNT(i.id) FILTER (WHERE i.sale_id IS NULL${valendo})::int AS items_count,
@@ -355,12 +460,16 @@ router.get('/', async function (req, res) {
         : `COUNT(i.id)::int AS items_count,
               COALESCE(SUM(i.quantity * i.unit_price), 0) AS subtotal`;
     const { rows } = await db.query(
-      `SELECT c.id, c.number, c.status, c.opened_at,${comNome ? ' c.name,' : ''}
+      `SELECT c.id, c.number, c.status, c.opened_at,${comNome ? ' c.name,' : ''}${comSalao
+        ? ` c.mesa_id, c.pessoas, c.couvert_unit, c.couvert_pessoas, c.couvert_motivo, c.couvert_sale_id,
+              m.numero AS mesa_numero, m.nome AS mesa_nome,`
+        : ''}
               ${agregados}
          FROM pdv_comandas c
-         LEFT JOIN pdv_comanda_items i ON i.comanda_id = c.id
+         LEFT JOIN pdv_comanda_items i ON i.comanda_id = c.id${comSalao ? `
+         LEFT JOIN pdv_mesas m ON m.id = c.mesa_id` : ''}
         WHERE c.company_id = $1 AND c.status = 'open'
-        GROUP BY c.id
+        GROUP BY c.id${comSalao ? ', m.id' : ''}
         ORDER BY c.number ASC
         LIMIT 500`,
       [req.params.id]
@@ -378,6 +487,7 @@ router.get('/', async function (req, res) {
           parcial: (Number(r.paid_count) || 0) > 0,
           paid_subtotal: round2(Number(r.paid_subtotal) || 0),
         } : {}),
+        ...(comSalao ? salaoOut(r) : {}),
       })),
     });
   } catch (err) {
@@ -392,7 +502,7 @@ router.get('/:number', async function (req, res) {
   try {
     const number = numeroDaComanda(req.params.number);
     if (!number) return res.status(400).json({ error: 'Informe o número da comanda (1 a 9999).', code: 'COMANDA_NUMBER_INVALID' });
-    const comanda = await carregarAberta(db, req.params.id, number, await temColunaNome(db), await temItemVenda(db), await temCancelamento(db));
+    const comanda = await carregarAberta(db, req.params.id, number, await temColunaNome(db), await temItemVenda(db), await temCancelamento(db), await temSalao(db));
     if (!comanda) return res.status(404).json({ error: `Não há comanda ${number} aberta.`, code: 'COMANDA_NOT_FOUND' });
     res.json({ comanda });
   } catch (err) {
@@ -405,13 +515,25 @@ router.get('/:number', async function (req, res) {
 // `name` opcional: grava na abertura; com a comanda ja aberta, troca o nome
 // (sem nome, o que estava fica). Idempotency-Key opcional (511): ver o
 // cabecalho do arquivo.
+//
+// 512 (Salao), opcionais, para todo plano:
+//   - `comanda_id`: a comanda que o app tem na tela. Se a aberta com este
+//     numero nao for ela (foi cobrada, ou o numero foi aberto de novo), 409
+//     COMANDA_MUDOU e nada e gravado: a rodada nao cai na comanda de outra
+//     pessoa. O app manda em toda rodada de comanda que ja existe.
+//   - `abrir: true`: e para abrir uma comanda NOVA; ja existindo aberta com
+//     o numero, 409 COMANDA_JA_ABERTA.
+//   - `mesa_id` so vale na abertura: em comanda que ja existe e ignorado (a
+//     mesa so muda pelo PATCH, para nao mudar calada).
+// A repeticao pela Idempotency-Key e conferida antes: o reenvio de um envio
+// ja gravado responde a repeticao, mesmo que a comanda tenha fechado depois.
 
 /**
  * O envio desta chave ja foi gravado: responde o resultado dele (fora da
  * transacao, que ja voltou). false = a chave nao tem envio (nao deveria
  * acontecer depois de um conflito).
  */
-async function responderRepeticao(res, { companyId, key, number, hash, comNome, comVenda }) {
+async function responderRepeticao(res, { companyId, key, number, hash, comNome, comVenda, comSalao }) {
   const { rows } = await db.query(
     `SELECT e.comanda_id, e.conteudo_hash, e.opened, COALESCE(array_length(e.item_ids, 1), 0) AS added, c.number
        FROM pdv_comanda_envios e
@@ -429,7 +551,7 @@ async function responderRepeticao(res, { companyId, key, number, hash, comNome, 
     });
     return true;
   }
-  const comanda = await carregarPorId(db, companyId, e.comanda_id, comNome, comVenda, true);
+  const comanda = await carregarPorId(db, companyId, e.comanda_id, comNome, comVenda, true, comSalao);
   res.status(200).json({ comanda, opened: !!e.opened, added: Number(e.added) || 0, repeated: true });
   return true;
 }
@@ -438,7 +560,7 @@ router.post('/:number/items', async function (req, res) {
   const companyId = req.params.id;
   let client = null;
   try {
-    await assertComandaEnabled(companyId);
+    const config = await assertComandaEnabled(companyId);
     const number = numeroDaComanda(req.params.number);
     if (!number) return res.status(400).json({ error: 'Informe o número da comanda (1 a 9999).', code: 'COMANDA_NUMBER_INVALID' });
     const norm = normalizarItens((req.body || {}).items);
@@ -448,11 +570,42 @@ router.post('/:number/items', async function (req, res) {
     const comNome = await temColunaNome(db);
     const comVenda = await temItemVenda(db);
     const comCancel = await temCancelamento(db);
+    const comSalao = await temSalao(db);
+    // 513: obs no item e preparo para bar/cozinha.
+    const comObs = await barCozinha.temBarCozinha(db);
+    const criaPreparo = comObs && comSalao && config.barCozinha;
     const nome = comNome ? nomeDaComanda((req.body || {}).name) : null;
+    // 512: mesa e pessoas, so com o modulo Salao (no Essencial, ignorados).
+    // null/ausente = nao veio (fica o que estava; para ir ao balcao, PATCH).
+    // A mesa so vale na abertura (ver abaixo).
+    let mesaId = null;
+    let pessoas = null;
+    if (comSalao && config.salao) {
+      const body = req.body || {};
+      if (body.mesa_id !== undefined && body.mesa_id !== null && body.mesa_id !== '') {
+        if (!salao.UUID_RE.test(String(body.mesa_id))) {
+          return res.status(404).json({ error: 'Mesa não encontrada nesta loja.', code: 'MESA_NOT_FOUND' });
+        }
+        mesaId = String(body.mesa_id);
+      }
+      const p = salao.inteiroEntre(body.pessoas, 1, 99);
+      if (Number.isNaN(p)) return res.status(400).json({ error: 'Informe de 1 a 99 pessoas.', code: 'PESSOAS_INVALIDAS' });
+      if (p) pessoas = p;
+    }
     // Sem a 511 nao ha onde guardar a chave: segue como antes.
     const key = comCancel ? chaveDoEnvio(req) : null;
     const hash = key ? hashDoEnvio(number, norm.items) : null;
-    const repeticao = { companyId, key, number, hash, comNome, comVenda };
+    const repeticao = { companyId, key, number, hash, comNome, comVenda, comSalao };
+    // 512: a comanda que o app tem na tela, e o "abrir nova".
+    const corpo = req.body || {};
+    let comandaEsperada = null;
+    if (corpo.comanda_id !== undefined && corpo.comanda_id !== null && corpo.comanda_id !== '') {
+      if (!UUID_RE.test(String(corpo.comanda_id))) {
+        return res.status(400).json({ error: 'Comanda inválida. Abra a comanda de novo.', code: 'COMANDA_INVALID' });
+      }
+      comandaEsperada = String(corpo.comanda_id).toLowerCase();
+    }
+    const abrir = corpo.abrir === true;
 
     client = await db.connect();
     await client.query('BEGIN');
@@ -472,36 +625,108 @@ router.post('/:number/items', async function (req, res) {
         throw erro(409, 'Este envio já foi lançado. Confira a comanda.', 'IDEMPOTENCY_KEY_REUSED');
       }
     }
+    if (comandaEsperada || abrir || mesaId) {
+      // A aberta com este numero, travada ate o fim do envio (a venda que a
+      // cobraria espera este lancamento).
+      const { rows: ab } = await client.query(
+        `SELECT id FROM pdv_comandas
+          WHERE company_id = $1 AND number = $2 AND status = 'open'
+          FOR UPDATE`,
+        [companyId, number]
+      );
+      const aberta = ab.length ? String(ab[0].id).toLowerCase() : null;
+      if (comandaEsperada && aberta !== comandaEsperada) {
+        throw erro(409, `A comanda ${number} mudou: ela foi cobrada ou o número foi aberto de novo. Abra a comanda outra vez e confira antes de lançar.`, 'COMANDA_MUDOU');
+      }
+      if (abrir && aberta) {
+        throw erro(409, `Já existe a comanda ${number} aberta. Escolha outro número ou lance nela.`, 'COMANDA_JA_ABERTA');
+      }
+      // Comanda que ja existe: a mesa nao muda pelo lancamento.
+      if (aberta) mesaId = null;
+    }
+    if (mesaId) {
+      // Mesa desta loja e ativa. FOR SHARE: tirar a mesa (DELETE /mesas)
+      // espera este lancamento e entao enxerga a comanda nela.
+      const { rows: m } = await client.query(
+        'SELECT id FROM pdv_mesas WHERE id = $1 AND company_id = $2 AND ativa FOR SHARE',
+        [mesaId, companyId]
+      );
+      if (!m.length) throw erro(404, 'Mesa não encontrada nesta loja.', 'MESA_NOT_FOUND');
+    }
     // Abre ou reaproveita a aberta. O DO UPDATE trava a linha: dois caixas
     // lancando na mesma comanda ao mesmo tempo caem na MESMA comanda.
-    const { rows } = comNome
-      ? await client.query(
-          `INSERT INTO pdv_comandas (company_id, number, opened_by, name)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (company_id, number) WHERE status = 'open'
-           DO UPDATE SET updated_at = NOW(), name = COALESCE(EXCLUDED.name, pdv_comandas.name)
-           RETURNING id, (xmax = 0) AS criada`,
-          [companyId, number, userId, nome]
-        )
-      : await client.query(
-          `INSERT INTO pdv_comandas (company_id, number, opened_by)
-           VALUES ($1, $2, $3)
-           ON CONFLICT (company_id, number) WHERE status = 'open'
-           DO UPDATE SET updated_at = NOW()
-           RETURNING id, (xmax = 0) AS criada`,
-          [companyId, number, userId]
-        );
+    const cols = ['company_id', 'number', 'opened_by'];
+    const vals = [companyId, number, userId];
+    const sets = ['updated_at = NOW()'];
+    if (comNome) {
+      cols.push('name');
+      vals.push(nome);
+      sets.push('name = COALESCE(EXCLUDED.name, pdv_comandas.name)');
+    }
+    if (comSalao) {
+      cols.push('mesa_id', 'pessoas');
+      vals.push(mesaId, pessoas);
+      // A mesa so entra na abertura (nao ha mesa_id no DO UPDATE).
+      sets.push('pessoas = COALESCE(EXCLUDED.pessoas, pdv_comandas.pessoas)');
+    }
+    const { rows } = await client.query(
+      `INSERT INTO pdv_comandas (${cols.join(', ')})
+       VALUES (${vals.map((_, i) => `$${i + 1}`).join(', ')})
+       ON CONFLICT (company_id, number) WHERE status = 'open'
+       DO UPDATE SET ${sets.join(', ')}
+       RETURNING id, (xmax = 0) AS criada`,
+      vals
+    );
     const comandaId = rows[0].id;
-    const itemIds = [];
-    for (const it of norm.items) {
-      const { rows: ins } = await client.query(
-        `INSERT INTO pdv_comanda_items
-           (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         RETURNING id`,
-        [comandaId, companyId, it.product_id, it.variant_id, it.name, it.unit, it.quantity, it.unit_price, userId]
+    // "Abrir nova" que perdeu a corrida para outro caixa: a comanda ja existia.
+    if (abrir && !rows[0].criada) {
+      throw erro(409, `Já existe a comanda ${number} aberta. Escolha outro número ou lance nela.`, 'COMANDA_JA_ABERTA');
+    }
+    // 512: o envio inteiro e uma rodada nova. A linha da comanda ja esta
+    // travada pelo upsert acima: o proximo envio espera e pega a seguinte.
+    let rodada = null;
+    if (comSalao) {
+      const { rows: r } = await client.query(
+        'SELECT COALESCE(MAX(rodada), 0) + 1 AS proxima FROM pdv_comanda_items WHERE comanda_id = $1',
+        [comandaId]
       );
-      if (ins && ins[0]) itemIds.push(ins[0].id);
+      rodada = Number(r[0].proxima) || 1;
+    }
+    const itemIds = [];
+    const inseridos = [];
+    for (const it of norm.items) {
+      const { rows: ins } = comSalao && comObs
+        ? await client.query(
+            `INSERT INTO pdv_comanda_items
+               (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by, rodada, obs)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             RETURNING id`,
+            [comandaId, companyId, it.product_id, it.variant_id, it.name, it.unit, it.quantity, it.unit_price, userId, rodada, it.obs || null]
+          )
+        : comSalao
+        ? await client.query(
+            `INSERT INTO pdv_comanda_items
+               (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by, rodada)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             RETURNING id`,
+            [comandaId, companyId, it.product_id, it.variant_id, it.name, it.unit, it.quantity, it.unit_price, userId, rodada]
+          )
+        : await client.query(
+            `INSERT INTO pdv_comanda_items
+               (comanda_id, company_id, product_id, variant_id, name, unit, quantity, unit_price, added_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             RETURNING id`,
+            [comandaId, companyId, it.product_id, it.variant_id, it.name, it.unit, it.quantity, it.unit_price, userId]
+          );
+      if (ins && ins[0]) {
+        itemIds.push(ins[0].id);
+        inseridos.push({ id: ins[0].id, product_id: it.product_id, quantity: it.quantity });
+      }
+    }
+    // 513: o que vai para bar/cozinha ganha o preparo, nesta transacao e
+    // nesta rodada.
+    if (criaPreparo && rodada) {
+      await barCozinha.criarPreparo(client, { companyId, comandaId, rodada, itens: inseridos });
     }
     if (key) {
       // A PK (company_id, idempotency_key) e a garantia final: se outro envio
@@ -521,7 +746,7 @@ router.post('/:number/items', async function (req, res) {
         throw erro(409, 'Este envio já foi lançado. Confira a comanda.', 'IDEMPOTENCY_KEY_REUSED');
       }
     }
-    const comanda = await carregarAberta(client, companyId, number, comNome, comVenda, comCancel);
+    const comanda = await carregarAberta(client, companyId, number, comNome, comVenda, comCancel, comSalao);
     await client.query('COMMIT');
     client.release();
     client = null;
@@ -552,7 +777,33 @@ async function cancelarItem(req, res) {
     const comVenda = await temItemVenda(db);
     const comCancel = await temCancelamento(db);
     const naoCobrado = comVenda ? ' AND i.sale_id IS NULL' : '';
-    const { rowCount } = comCancel
+    // 513: o preparo do item cancelado perde a quantidade cancelada (pedir
+    // 4, cobrar 2 e cancelar o resto deixa o cartao com 2: o que ja foi
+    // cobrado continua saindo). Chegou a zero: o preparo sai e, com ele, o
+    // item do cartao. Tudo num comando so (CTE), sem transacao a parte.
+    const comPreparo = comCancel && await barCozinha.temBarCozinha(db);
+    const { rowCount } = comPreparo
+      ? await db.query(
+          `WITH cancelado AS (
+             UPDATE pdv_comanda_items i
+                SET cancelled_at = NOW(), cancelled_by = $4, cancel_reason = $5
+               FROM pdv_comandas c
+              WHERE i.id = $1 AND i.comanda_id = c.id
+                AND c.company_id = $2 AND c.number = $3 AND c.status = 'open'${naoCobrado}
+                AND i.cancelled_at IS NULL
+             RETURNING i.id, i.quantity
+           ), sobra AS (
+             UPDATE pdv_comanda_preparo p SET quantidade = p.quantidade - x.quantity
+               FROM cancelado x
+              WHERE p.item_id = x.id AND p.quantidade - x.quantity > 0
+           ), zerado AS (
+             DELETE FROM pdv_comanda_preparo p USING cancelado x
+              WHERE p.item_id = x.id AND p.quantidade - x.quantity <= 0
+           )
+           SELECT id FROM cancelado`,
+          [req.params.iid, companyId, number, quemFez(req), motivoDoCancelamento((req.body || {}).reason)]
+        )
+      : comCancel
       ? await db.query(
           `UPDATE pdv_comanda_items i
               SET cancelled_at = NOW(), cancelled_by = $4, cancel_reason = $5
@@ -570,7 +821,7 @@ async function cancelarItem(req, res) {
           [req.params.iid, companyId, number]
         );
     if (!rowCount) return res.status(404).json({ error: 'Item não encontrado nesta comanda.' });
-    const comanda = await carregarAberta(db, companyId, number, await temColunaNome(db), comVenda, comCancel);
+    const comanda = await carregarAberta(db, companyId, number, await temColunaNome(db), comVenda, comCancel, await temSalao(db));
     res.json({ comanda });
   } catch (err) {
     falhar(res, err, 'cancelar:item');
@@ -610,6 +861,293 @@ router.post('/:number/cancel', async function (req, res) {
     res.json({ ok: true, number });
   } catch (err) {
     falhar(res, err, 'POST:cancel');
+  }
+});
+
+// ═══ SALAO (512) ═════════════════════════════════════════════
+// As tres rotas abaixo sao do modulo "salao" (services/salao.js): plano
+// Negocio ou superior lido do banco + comanda_enabled. Sem a 512: 503.
+
+const MSG_NUMERO = 'Informe o número da comanda (1 a 9999).';
+
+/** Roda fn(client) numa transacao; devolve o que fn devolver. */
+async function emTransacao(fn) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await fn(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function assertMesaDaLoja(client, companyId, mesaId) {
+  const { rows } = await client.query(
+    'SELECT id FROM pdv_mesas WHERE id = $1 AND company_id = $2 AND ativa FOR SHARE',
+    [mesaId, companyId]
+  );
+  if (!rows.length) throw erro(404, 'Mesa não encontrada nesta loja.', 'MESA_NOT_FOUND');
+}
+
+// ─── PATCH /comandas/:number ─────────────────────────────────
+// "Transferir de mesa": { mesa_id?: uuid|null, pessoas?: int, name?: string }.
+// So muda o que veio. mesa_id null = a comanda vai para o balcao.
+router.patch('/:number', async function (req, res) {
+  const companyId = req.params.id;
+  try {
+    await salao.assertSalao(db, companyId, { escrita: true });
+    const number = numeroDaComanda(req.params.number);
+    if (!number) return res.status(400).json({ error: MSG_NUMERO, code: 'COMANDA_NUMBER_INVALID' });
+    const body = req.body || {};
+    const mudar = {};
+    if (Object.prototype.hasOwnProperty.call(body, 'mesa_id')) {
+      if (body.mesa_id === null || body.mesa_id === '') mudar.mesa_id = null;
+      else if (!UUID_RE.test(String(body.mesa_id))) {
+        return res.status(404).json({ error: 'Mesa não encontrada nesta loja.', code: 'MESA_NOT_FOUND' });
+      } else mudar.mesa_id = String(body.mesa_id);
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'pessoas')) {
+      const p = salao.inteiroEntre(body.pessoas, 1, 99);
+      if (Number.isNaN(p)) return res.status(400).json({ error: 'Informe de 1 a 99 pessoas.', code: 'PESSOAS_INVALIDAS' });
+      mudar.pessoas = p;
+    }
+    const comNome = await temColunaNome(db);
+    if (comNome && Object.prototype.hasOwnProperty.call(body, 'name')) mudar.name = nomeDaComanda(body.name);
+    const comVenda = await temItemVenda(db);
+    const comCancel = await temCancelamento(db);
+
+    const comanda = await emTransacao(async (client) => {
+      if (mudar.mesa_id) await assertMesaDaLoja(client, companyId, mudar.mesa_id);
+      const chaves = Object.keys(mudar);
+      const { rows } = await client.query(
+        chaves.length
+          ? `UPDATE pdv_comandas SET ${chaves.map((k, i) => `${k} = $${i + 3}`).join(', ')}, updated_at = NOW()
+              WHERE company_id = $1 AND number = $2 AND status = 'open'
+              RETURNING id`
+          : `SELECT id FROM pdv_comandas WHERE company_id = $1 AND number = $2 AND status = 'open'`,
+        [companyId, number, ...chaves.map((k) => mudar[k])]
+      );
+      if (!rows.length) throw erro(404, `Não há comanda ${number} aberta.`, 'COMANDA_NOT_FOUND');
+      return carregarAberta(client, companyId, number, comNome, comVenda, comCancel, true);
+    });
+    res.json({ comanda });
+  } catch (err) {
+    falhar(res, err, 'PATCH:comanda');
+  }
+});
+
+// ─── POST /comandas/:number/juntar ───────────────────────────
+// { destino: number }. Os itens PENDENTES da origem (:number) vao para a
+// destino como uma rodada nova; as pessoas somam; o couvert da destino fica
+// e, quando as duas tem couvert com o mesmo valor, as pessoas do couvert
+// somam (valores diferentes: 409 COUVERT_DIFERENTE; so a origem com couvert:
+// a destino passa a ter o da origem, para o couvert nao sumir da conta). A
+// origem fica cancelada com merged_into = destino, motivo "Juntada a comanda
+// N" e o autor. Origem com item ja cobrado: 409 COMANDA_PARCIAL (cobrar em
+// partes e depois juntar confundiria a venda). Itens cancelados ficam na
+// origem, como historico.
+router.post('/:number/juntar', async function (req, res) {
+  const companyId = req.params.id;
+  try {
+    await salao.assertSalao(db, companyId, { escrita: true });
+    const origemN = numeroDaComanda(req.params.number);
+    const destinoN = numeroDaComanda((req.body || {}).destino);
+    if (!origemN || !destinoN) return res.status(400).json({ error: MSG_NUMERO, code: 'COMANDA_NUMBER_INVALID' });
+    if (origemN === destinoN) {
+      return res.status(400).json({ error: 'Escolha outra comanda para juntar.', code: 'JUNTAR_MESMA_COMANDA' });
+    }
+    const userId = quemFez(req);
+    const comNome = await temColunaNome(db);
+    const comVenda = await temItemVenda(db);
+    const comCancel = await temCancelamento(db);
+    const comPreparo = await barCozinha.temBarCozinha(db);
+
+    const comanda = await emTransacao(async (client) => {
+      // As duas travadas, sempre na mesma ordem (pelo id): duas juntadas
+      // cruzadas nao se travam uma na outra.
+      const { rows } = await client.query(
+        `SELECT id, number, pessoas, couvert_unit, couvert_pessoas, couvert_motivo, couvert_por, couvert_sale_id
+           FROM pdv_comandas
+          WHERE company_id = $1 AND number = ANY($2::int[]) AND status = 'open'
+          ORDER BY id
+          FOR UPDATE`,
+        [companyId, [origemN, destinoN]]
+      );
+      const origem = rows.find((r) => Number(r.number) === origemN);
+      const destino = rows.find((r) => Number(r.number) === destinoN);
+      if (!origem) throw erro(404, `Não há comanda ${origemN} aberta.`, 'COMANDA_NOT_FOUND');
+      if (!destino) throw erro(404, `Não há comanda ${destinoN} aberta.`, 'COMANDA_NOT_FOUND');
+
+      if (comVenda) {
+        const { rows: cobrado } = await client.query(
+          'SELECT 1 FROM pdv_comanda_items WHERE comanda_id = $1 AND sale_id IS NOT NULL LIMIT 1',
+          [origem.id]
+        );
+        if (cobrado.length) {
+          throw erro(409, `A comanda ${origemN} já foi cobrada em parte. Cobre o que falta nela antes de juntar.`, 'COMANDA_PARCIAL');
+        }
+      }
+
+      // Couvert.
+      const unitO = Number(origem.couvert_unit) || 0;
+      const unitD = Number(destino.couvert_unit) || 0;
+      // Couvert ja cobrado nao muda (somar pessoas mudaria o que foi pago).
+      if (unitO > 0 && (origem.couvert_sale_id || (unitD > 0 && destino.couvert_sale_id))) {
+        throw erro(409, 'O couvert desta comanda já foi cobrado.', 'COUVERT_JA_COBRADO');
+      }
+      let couvert = null; // null = o da destino fica como esta
+      if (unitO > 0 && unitD > 0) {
+        if (round2(unitO) !== round2(unitD)) {
+          throw erro(409, `As comandas ${origemN} e ${destinoN} têm couvert com valores diferentes. Ajuste o couvert de uma delas antes de juntar.`, 'COUVERT_DIFERENTE');
+        }
+        couvert = {
+          unit: unitD,
+          pessoas: Math.min(999, (Number(destino.couvert_pessoas) || 0) + (Number(origem.couvert_pessoas) || 0)) || null,
+          motivo: destino.couvert_motivo || null,
+          por: destino.couvert_por || null,
+        };
+      } else if (unitO > 0) {
+        couvert = {
+          unit: unitO,
+          pessoas: Number(origem.couvert_pessoas) || null,
+          motivo: origem.couvert_motivo || null,
+          por: origem.couvert_por || null,
+        };
+      }
+
+      // Pessoas: soma (nenhuma das duas informou = continua sem).
+      const pO = origem.pessoas == null ? null : Number(origem.pessoas);
+      const pD = destino.pessoas == null ? null : Number(destino.pessoas);
+      const pessoas = pO == null && pD == null ? null : Math.min(99, (pO || 0) + (pD || 0));
+
+      // Itens pendentes da origem: CADA rodada da origem vira uma rodada
+      // propria na destino (maior da destino + 1, + 2, ..., na ordem
+      // original; rodada NULL, de antes da 512, vem primeiro). Revisao da
+      // fase 2 (17/12): juntar tudo numa rodada so misturava, no bar, o que
+      // ja tinha sido entregue com o que estava saindo.
+      const pendente = `${comVenda ? ' AND sale_id IS NULL' : ''}${soValendo(comCancel)}`;
+      await client.query(
+        `WITH base AS (
+           SELECT COALESCE(MAX(rodada), 0) AS maior FROM pdv_comanda_items WHERE comanda_id = $1
+         ), mapa AS (
+           SELECT d.rodada, base.maior + DENSE_RANK() OVER (ORDER BY COALESCE(d.rodada, 0)) AS nova
+             FROM (SELECT DISTINCT rodada FROM pdv_comanda_items WHERE comanda_id = $2${pendente}) d, base
+         )
+         UPDATE pdv_comanda_items i SET comanda_id = $1, rodada = mapa.nova
+           FROM mapa
+          WHERE i.comanda_id = $2 AND i.rodada IS NOT DISTINCT FROM mapa.rodada${comVenda ? ' AND i.sale_id IS NULL' : ''}${soValendo(comCancel, 'i')}`,
+        [destino.id, origem.id]
+      );
+      // 513: o preparo dos itens movidos vai junto, com a rodada nova do item
+      // (a origem fica cancelada e o cartao sumiria da tela do bar).
+      if (comPreparo) await barCozinha.moverPreparoDaJuntada(client, { origemId: origem.id, destinoId: destino.id });
+
+      await client.query(
+        couvert
+          ? `UPDATE pdv_comandas
+                SET pessoas = $2, couvert_unit = $3, couvert_pessoas = $4, couvert_motivo = $5, couvert_por = $6, updated_at = NOW()
+              WHERE id = $1`
+          : 'UPDATE pdv_comandas SET pessoas = $2, updated_at = NOW() WHERE id = $1',
+        couvert
+          ? [destino.id, pessoas, couvert.unit, couvert.pessoas, couvert.motivo, couvert.por]
+          : [destino.id, pessoas]
+      );
+      const motivo = `Juntada à comanda ${destinoN}`;
+      await client.query(
+        comCancel
+          ? `UPDATE pdv_comandas
+                SET status = 'cancelled', closed_at = NOW(), merged_into = $2, cancel_reason = $3, cancelled_by = $4
+              WHERE id = $1`
+          : `UPDATE pdv_comandas SET status = 'cancelled', closed_at = NOW(), merged_into = $2 WHERE id = $1`,
+        comCancel ? [origem.id, destino.id, motivo, userId] : [origem.id, destino.id]
+      );
+      return carregarAberta(client, companyId, destinoN, comNome, comVenda, comCancel, true);
+    });
+    res.json({ comanda });
+  } catch (err) {
+    falhar(res, err, 'POST:juntar');
+  }
+});
+
+// ─── PUT /comandas/:number/couvert ───────────────────────────
+// { unit, pessoas, motivo? }. unit 0 ou null tira o couvert. O primeiro
+// lancamento nao pede motivo; mudar (ou tirar) um couvert que ja existia
+// pede (400 COUVERT_SEM_MOTIVO). Mandar o mesmo couvert de novo nao e
+// mudanca. Grava quem lancou/mudou (couvert_por). Sem `pessoas`, vale o
+// numero de pessoas da comanda.
+router.put('/:number/couvert', async function (req, res) {
+  const companyId = req.params.id;
+  try {
+    await salao.assertSalao(db, companyId, { escrita: true });
+    const number = numeroDaComanda(req.params.number);
+    if (!number) return res.status(400).json({ error: MSG_NUMERO, code: 'COMANDA_NUMBER_INVALID' });
+    const body = req.body || {};
+    let unit = 0;
+    if (body.unit !== undefined && body.unit !== null && body.unit !== '') {
+      unit = round2(Number(body.unit));
+      if (!Number.isFinite(unit) || unit < 0 || unit > 99999) {
+        return res.status(400).json({ error: 'Valor do couvert inválido.', code: 'COUVERT_INVALIDO' });
+      }
+    }
+    let pessoas = salao.inteiroEntre(body.pessoas, 1, 999);
+    if (Number.isNaN(pessoas)) {
+      return res.status(400).json({ error: 'Informe quantas pessoas pagam o couvert.', code: 'COUVERT_PESSOAS_INVALIDAS' });
+    }
+    const motivo = motivoDoCancelamento(body.motivo);
+    const userId = quemFez(req);
+    const comNome = await temColunaNome(db);
+    const comVenda = await temItemVenda(db);
+    const comCancel = await temCancelamento(db);
+
+    const comanda = await emTransacao(async (client) => {
+      const { rows } = await client.query(
+        `SELECT id, pessoas, couvert_unit, couvert_pessoas, couvert_sale_id FROM pdv_comandas
+          WHERE company_id = $1 AND number = $2 AND status = 'open'
+          FOR UPDATE`,
+        [companyId, number]
+      );
+      if (!rows.length) throw erro(404, `Não há comanda ${number} aberta.`, 'COMANDA_NOT_FOUND');
+      const c = rows[0];
+      // Ja cobrado numa venda em partes: nao se ajusta (cancelar a venda
+      // libera de novo).
+      if (c.couvert_sale_id && (Number(c.couvert_unit) || 0) > 0) {
+        throw erro(409, 'O couvert desta comanda já foi cobrado.', 'COUVERT_JA_COBRADO');
+      }
+      if (unit > 0 && !pessoas) pessoas = c.pessoas == null ? null : Number(c.pessoas);
+      if (unit > 0 && !pessoas) {
+        throw erro(400, 'Informe quantas pessoas pagam o couvert.', 'COUVERT_PESSOAS_INVALIDAS');
+      }
+      const antes = Number(c.couvert_unit) || 0;
+      const existia = antes > 0;
+      const igual = existia
+        ? unit > 0 && round2(antes) === unit && Number(c.couvert_pessoas) === pessoas
+        : !(unit > 0);
+      if (!igual) {
+        if (existia && !motivo) {
+          throw erro(400, 'Conte o motivo para mudar o couvert.', 'COUVERT_SEM_MOTIVO');
+        }
+        await client.query(
+          unit > 0
+            ? `UPDATE pdv_comandas
+                  SET couvert_unit = $2, couvert_pessoas = $3, couvert_motivo = $4, couvert_por = $5, updated_at = NOW()
+                WHERE id = $1`
+            // Tirar: valor e pessoas saem; motivo e autor ficam (por que tirou).
+            : `UPDATE pdv_comandas
+                  SET couvert_unit = NULL, couvert_pessoas = NULL, couvert_motivo = $2, couvert_por = $3, updated_at = NOW()
+                WHERE id = $1`,
+          unit > 0 ? [c.id, unit, pessoas, motivo, userId] : [c.id, motivo, userId]
+        );
+      }
+      return carregarAberta(client, companyId, number, comNome, comVenda, comCancel, true);
+    });
+    res.json({ comanda });
+  } catch (err) {
+    falhar(res, err, 'PUT:couvert');
   }
 });
 

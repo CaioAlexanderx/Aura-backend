@@ -61,6 +61,9 @@ function shapeCategoryNode(row) {
     is_visible_storefront: row.is_visible_storefront,
     seo_title: row.seo_title,
     seo_description: row.seo_description,
+    // 513 (Bar e cozinha): 'bar' | 'cozinha' | 'direto' | null (herda). Sem a
+    // coluna (deploy antes da migration) vem null.
+    preparo_setor: row.preparo_setor == null ? null : row.preparo_setor,
     product_count: row.product_count,
     product_count_total: parseInt(row.product_count_total, 10) || 0,
     children: [],
