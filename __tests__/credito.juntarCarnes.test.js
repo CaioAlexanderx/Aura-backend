@@ -224,7 +224,7 @@ function fakeDb(state, { colunasDaMigration = true, clienteExiste = true } = {})
     // Por último de propósito: a regra de atraso embute a view como subconsulta
     // dentro das consultas de parcela, que precisam casar antes.
     if (/cb\.company_id <> \$2/i.test(s)) return ok([]); // group_open (outras lojas)
-    if (/FROM customer_credit_balances/i.test(s)) {
+    if (/FROM customer_credit_(?:balances|conta)/i.test(s)) {
       const debitado = state.txs.filter(t => t.type === 'debit').reduce((a, t) => a + parseFloat(t.amount), 0);
       return ok([{ balance: saldo().toFixed(2), total_debited: debitado.toFixed(2), total_paid: (debitado - saldo()).toFixed(2) }]);
     }

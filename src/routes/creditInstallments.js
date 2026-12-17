@@ -74,6 +74,7 @@ const SP_DATE = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
 const overdueRule = require('../services/credit/overdue');
 // 16/09/2026: cliente de outra loja do mesmo dono tambem vale (utils/customerScope.js).
 const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/customerScope');
+const { CONTA_VIEW } = require('../services/credit/conta');
 
 const nz = (v) => (v === undefined || v === null || v === '') ? null : v;
 
@@ -250,13 +251,19 @@ router.get('/customers/:cid/profile', async (req, res) => {
 
     // 08/10/2026: saldo do razao para a condicao 5 da regra de atraso (parcela
     // orfa nao e atraso). null = sem linha na view = nunca deveu.
+    //
+    // 28/11/2026: a mesma linha traz a CONTA do cliente (customer_credit_conta,
+    // services/credit/conta.js). O limite do Caixa passa a sair dela; a
+    // condicao 5 continua no razao (ledger_balance), igual a regua.
     let ledgerBalance = 0;
+    let contaBalance = null;
     try {
       const bal = await client.query(
-        `SELECT balance FROM customer_credit_balances WHERE company_id = $1 AND customer_id = $2`,
+        `SELECT balance, ledger_balance FROM ${CONTA_VIEW} WHERE company_id = $1 AND customer_id = $2`,
         [companyId, customerId]
       );
-      ledgerBalance = bal.rows[0] ? (parseFloat(bal.rows[0].balance) || 0) : 0;
+      ledgerBalance = bal.rows[0] ? (parseFloat(bal.rows[0].ledger_balance) || 0) : 0;
+      contaBalance  = bal.rows[0] ? (parseFloat(bal.rows[0].balance) || 0) : 0;
     } catch (e) {
       if (e.code !== '42P01' && e.code !== '42703') throw e;
       ledgerBalance = null; // sem a view nao ha como saber: segue so pelas parcelas
@@ -265,11 +272,16 @@ router.get('/customers/:cid/profile', async (req, res) => {
     // Hub F1.4: score_label e available_limit
     const creditScore = parseInt(profile.credit_score) || 500;
     const creditLimit = Number(profile.credit_limit || 0);
-    const creditUsed  = Number(profile.credit_used  || 0);
+    // Limite em uso = a conta do cliente (o credit_used gravado e so cache e
+    // pode estar velho: nem todo caminho de escrita o atualiza).
+    const creditUsed  = contaBalance === null
+      ? Number(profile.credit_used || 0)
+      : Math.max(0, Math.round(contaBalance * 100) / 100);
     const availableLimit = Math.max(creditLimit - creditUsed, 0);
 
     res.json({
       ...profile,
+      credit_used:     creditUsed,
       score_label:     creditLedger.scoreLabel(creditScore),
       // Hub F1.4.1: aviso nao-impeditivo. null = sem aviso.
       score_warning:   creditLedger.scoreWarning(creditScore, config),
@@ -1111,7 +1123,7 @@ router.get('/dashboard', async (req, res) => {
       const p = await pool.query(
         `SELECT COALESCE(SUM(balance) FILTER (WHERE balance > 0), 0) AS portfolio_open_amount,
                 COUNT(*) FILTER (WHERE balance > 0)                  AS customers_with_balance
-           FROM customer_credit_balances
+           FROM ${CONTA_VIEW}
           WHERE company_id = $1`,
         [companyId]
       );

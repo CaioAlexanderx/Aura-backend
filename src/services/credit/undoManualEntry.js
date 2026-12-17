@@ -30,6 +30,7 @@
 //      409 RESCHEDULE_ADJUSTMENT (07/10/2026).
 // ============================================================
 'use strict';
+const { CONTA_VIEW } = require('./conta');
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -231,7 +232,7 @@ async function undoManualEntry(client, { companyId, transactionId }) {
   }
 
   const { rows: bal } = await client.query(
-    `SELECT balance FROM customer_credit_balances
+    `SELECT balance FROM ${CONTA_VIEW}
       WHERE customer_id = $1 AND company_id = $2`,
     [tx.customer_id, companyId]
   );

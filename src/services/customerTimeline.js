@@ -39,6 +39,7 @@ const { decodeCursor, encodeCursor } = require('../utils/timelineCursor');
 const { hasSaleNumberColumn, saleNumberSelect } = require('../utils/saleNumber');
 const { phoneMatchCandidates } = require('../utils/phone');
 const { creditHistoryEventType, creditHistorySignedAmount } = require('./credit/historyEventType');
+const { CONTA_VIEW } = require('./credit/conta');
 
 const TIMELINE_TYPES = ['compra', 'troca', 'cancelamento', 'crediario', 'cupom', 'mensagem', 'avaliacao', 'nota'];
 const PREMIUM_TYPES = ['mensagem', 'crediario'];
@@ -717,7 +718,7 @@ async function buildSummary({ companyIds, customer }) {
       const { rows } = await db.query(
         `-- tl:resumo-crediario
          SELECT COALESCE(SUM(balance), 0) AS balance
-           FROM customer_credit_balances
+           FROM ${CONTA_VIEW}
           WHERE company_id = ANY($1) AND customer_id = $2`,
         [premiumCompanyIds, customer.id]
       );

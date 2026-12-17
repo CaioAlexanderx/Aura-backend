@@ -28,6 +28,7 @@
 'use strict';
 
 const { undoPayment } = require('./undoPayment');
+const { CONTA_VIEW } = require('./conta');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -159,7 +160,7 @@ async function editPayment(client, {
   });
 
   const { rows: bal } = await client.query(
-    `SELECT customer_id, balance FROM customer_credit_balances
+    `SELECT customer_id, balance FROM ${CONTA_VIEW}
       WHERE company_id = $1 AND customer_id = ANY($2::uuid[])`,
     [companyId, [original.customer_id, next.customerId]]
   );

@@ -10,6 +10,7 @@ const { scoreLabel, scoreWarning, _recalculateScore } = require('./score');
 const { computeUnifyPlan } = require('./unify');
 const carneAuto = require('./carneAuto');
 const { returnReleasedCoverage } = require('./releasedCoverage');
+const { CONTA_VIEW } = require('./conta');
 const { shrinkMergedCarne } = require('./shrinkMergedCarne');
 
 const SP_DATE_NOW = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
@@ -154,7 +155,7 @@ async function _updateCreditUsed(client, companyId, customerId) {
       `UPDATE customer_credit_profiles
          SET credit_used = COALESCE((
            SELECT GREATEST(0, balance)
-           FROM customer_credit_balances
+           FROM ${CONTA_VIEW}
            WHERE company_id = $1 AND customer_id = $2
          ), 0),
          updated_at = NOW()
@@ -558,7 +559,7 @@ async function applyPayment(client, {
   // transacao existente), sem nenhuma escrita.
   if (!isNewPayment) {
     const { rows: balRows } = await client.query(
-      `SELECT balance FROM customer_credit_balances
+      `SELECT balance FROM ${CONTA_VIEW}
        WHERE customer_id = $1 AND company_id = $2`,
       [customerId, companyId]
     );
@@ -1029,7 +1030,7 @@ async function applyPayment(client, {
   await _updateCreditUsed(client, companyId, customerId);
 
   const { rows: balRows } = await client.query(
-    `SELECT balance FROM customer_credit_balances
+    `SELECT balance FROM ${CONTA_VIEW}
      WHERE customer_id = $1 AND company_id = $2`,
     [customerId, companyId]
   );
@@ -1222,7 +1223,7 @@ async function getCustomerCreditPreview(companyId, customerId) {
     const [balRes, profileRes, instRes, configRes, overdueRes] = await Promise.all([
       pool.query(
         `SELECT COALESCE(balance, 0) AS balance
-         FROM customer_credit_balances
+         FROM ${CONTA_VIEW}
          WHERE company_id = $1 AND customer_id = $2`,
         [companyId, customerId]
       ),
@@ -1286,7 +1287,8 @@ async function getCustomerCreditPreview(companyId, customerId) {
       score_label:             scoreLabel(score),
       score_warning:           scoreWarning(score, config),
       credit_limit:            limit,
-      credit_used:             parseFloat(profile.credit_used) || balance,
+      // 28/11/2026: em uso = a conta (o credit_used gravado e cache).
+      credit_used:             Math.max(0, balance),
       over_limit,
       status:                  profile.status || 'active',
       blocked_reason:          profile.blocked_reason || null,

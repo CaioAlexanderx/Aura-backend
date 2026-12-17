@@ -54,6 +54,7 @@ const carneSummary = require('./carneSummary');
 const carneAuto = require('./carneAuto');
 const ledger = require('./ledger');
 const pool = require('../../config/database');
+const { CONTA_VIEW } = require('./conta');
 
 /** Marcador do grupo sem carnê na entrada (o mesmo das rotas vizinhas). */
 const GENERAL_MARKER = 'general';
@@ -583,7 +584,7 @@ async function applyMerge(client, {
     await ledger._updateCreditUsed(client, companyId, customerId);
   });
   const { rows: balRows } = await client.query(
-    `SELECT balance FROM customer_credit_balances WHERE customer_id = $1 AND company_id = $2`,
+    `SELECT balance FROM ${CONTA_VIEW} WHERE customer_id = $1 AND company_id = $2`,
     [customerId, companyId]
   );
 

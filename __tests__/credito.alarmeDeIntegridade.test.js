@@ -73,3 +73,42 @@ describe('summarizeByCompany', () => {
     expect(lojas).toEqual([{ company_id: 'a', company_name: 'A', customers: 2, hidden: 1, gap: 0.3 }]);
   });
 });
+
+// 28/11/2026: razão x carnê x conta (services/credit/integrity.js).
+describe('triggerCreditContaCheck', () => {
+  const { triggerCreditContaCheck } = require('../src/jobs/creditIntegrityJob');
+  const div = (company, customer, ledger, balance, open) => ({
+    company_id: company, company_name: 'Loja ' + company, customer_id: customer,
+    ledger_balance: String(ledger), balance: String(balance), open_installments: String(open),
+    ajuste: String(balance - ledger), parcelas_acima: String(open - balance),
+  });
+
+  test('sem divergência: silêncio', async () => {
+    const log = jest.fn();
+    const r = await triggerCreditContaCheck({ db: { query: async () => ({ rows: [] }) }, log });
+    expect(r).toEqual({ customers: 0, companies: 0, ajuste: 0, parcelas_acima: 0 });
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  test('um resumo, uma linha por loja e uma por cliente', async () => {
+    const log = jest.fn();
+    const db = { query: async () => ({ rows: [
+      div('a', '1', 500, 650, 650),        // razão atrás dos carnês
+      div('a', '2', 200, 200, 300),  // parcelas acima da conta
+      div('b', '3', 0, 1000, 1000),
+    ] }) };
+    const r = await triggerCreditContaCheck({ db, log });
+    expect(r).toEqual({ customers: 3, companies: 2, ajuste: 1150, parcelas_acima: 100 });
+    expect(log).toHaveBeenCalledTimes(6); // resumo, 2 lojas e 3 clientes, um a um
+    expect(log.mock.calls[0][0]).toContain('[creditConta] 3 cliente(s) em 2 loja(s)');
+    expect(log.mock.calls[1][0]).toContain('Loja b');
+    expect(log.mock.calls[2][0]).toContain('razao abaixo em 1 cliente(s) R$150.00; parcelas acima em 1 cliente(s) R$100.00');
+    expect(log.mock.calls[4][0]).toContain('cliente 2 loja a: razao R$200.00, conta R$200.00, parcelas R$300.00');
+  });
+
+  test('schema parcial não vira erro', async () => {
+    const log = jest.fn();
+    const db = { query: async () => { const e = new Error('x'); e.code = '42P01'; throw e; } };
+    expect(await triggerCreditContaCheck({ db, log })).toBeNull();
+  });
+});

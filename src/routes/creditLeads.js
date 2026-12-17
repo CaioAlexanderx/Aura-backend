@@ -54,6 +54,7 @@
 // ============================================================
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
+const { CONTA_VIEW } = require('../services/credit/conta');
 
 // Tolerancia de centavos: saldo "zerado" inclui credito a favor do cliente.
 const ZERO = 0.005;
@@ -180,7 +181,7 @@ router.get('/leads', async (req, res) => {
               cb.balance, cb.total_debited, cb.total_paid,
               cb.last_activity_at,
               EXTRACT(day FROM NOW() - cb.last_activity_at)::int AS days_since_activity
-         FROM customer_credit_balances cb
+         FROM ${CONTA_VIEW} cb
          JOIN customers c ON c.id = cb.customer_id
         WHERE ${conditions.join(' AND ')}
         ORDER BY cb.last_activity_at DESC NULLS LAST
@@ -209,7 +210,7 @@ router.get('/leads', async (req, res) => {
         const { rows: cnt } = await db.query(
           `SELECT COUNT(*) FILTER (WHERE NOT ${CONTACT_EXISTS}) AS pending,
                   COUNT(*) FILTER (WHERE ${CONTACT_EXISTS})     AS contacted
-             FROM customer_credit_balances cb
+             FROM ${CONTA_VIEW} cb
              JOIN customers c ON c.id = cb.customer_id
             WHERE ${countConds.join(' AND ')}`,
           countParams
@@ -284,7 +285,7 @@ router.get('/leads', async (req, res) => {
       try {
         const { rows: oe } = await db.query(
           `SELECT DISTINCT cb.customer_id
-             FROM customer_credit_balances cb
+             FROM ${CONTA_VIEW} cb
             WHERE cb.customer_id = ANY($2::uuid[])
               AND cb.balance > ${ZERO}
               AND cb.company_id <> $1
@@ -415,7 +416,7 @@ async function loadLead(companyId, customerId) {
     `SELECT c.id, c.name, c.phone, c.marketing_opt_out,
             cb.balance, cb.total_debited
        FROM customers c
-       LEFT JOIN customer_credit_balances cb
+       LEFT JOIN ${CONTA_VIEW} cb
               ON cb.customer_id = c.id AND cb.company_id = c.company_id
       WHERE c.id = $1 AND c.company_id = $2 AND c.is_active = true`,
     [customerId, companyId]

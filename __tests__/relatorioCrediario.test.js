@@ -34,7 +34,7 @@ const RESPOSTAS = (o = {}) => [
   // As consultas de parcelas também citam a view (condição 5): vêm antes.
   [/AS parcelas_vencidas/, [{ vencido: o.vencido != null ? String(o.vencido) : '1240', parcelas_vencidas: 5, a_vencer: '980', parcelas_a_vencer: 6 }]],
   [/AS mais_antigo/, [{ clientes: 3 }]],
-  [/FROM customer_credit_balances\s+WHERE company_id = \$1/, [{ saldo: o.saldo != null ? String(o.saldo) : '6480', clientes: 22 }]],
+  [/FROM customer_credit_(?:balances|conta)\s+WHERE company_id = \$1/, [{ saldo: o.saldo != null ? String(o.saldo) : '6480', clientes: 22 }]],
   [/FROM credit_plan_configs/, [{ late_grace_days: 3, late_charges_enabled: false }]],
   [/COUNT\(DISTINCT t\.sale_id\)/, [{ vendas: 9, valor: '1150' }]],
 ];
