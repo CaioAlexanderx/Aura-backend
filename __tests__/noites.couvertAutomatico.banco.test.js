@@ -24,7 +24,10 @@
 //      abertas dela (comandas_sem_couvert); ajustada a mao, paga ou fechada
 //      ficam
 //  12. PATCH com pessoas: o couvert automatico intacto acompanha; ajustado
-//      a mao ou sem noite, nao
+//      a mao (motivo ou autor), pago ou sem noite, nao
+//  segunda revisao:
+//  13. show de madrugada (hora < 06:00) e da madrugada seguinte: sexta 0h30
+//      vale de sexta 22h30 a sabado 06h, nunca no almoco de sexta
 //
 // Requer a 512 e a 514 no banco de teste. O "agora" e fixado por
 // services/noites.js#_fixarAgora (o NOW() da transacao do teste e um so).
@@ -352,5 +355,53 @@ describe('revisao do PR #1258', () => {
     await request(app).put(`${baseA}/comandas/403/couvert`).send({ unit: 10, pessoas: 2 });
     const p3 = await request(app).patch(`${baseA}/comandas/403`).send({ pessoas: 7 });
     expect(p3.body.comanda.couvert).toMatchObject({ unit: 10, pessoas: 2 });
+  });
+
+  test('couvert com autor (couvert_por) nao acompanha as pessoas', async () => {
+    await noite(lojaA, '2026-12-13', '21:00', 'Domingo Ao Vivo', 15);
+    noites._fixarAgora('2026-12-13T22:00:00-03:00');
+    const id = (await lancar(baseA, 405, { pessoas: 4 })).body.comanda.id;
+    // Ajuste que gravou o autor sem motivo.
+    await client.query('UPDATE pdv_comandas SET couvert_por = $1 WHERE id = $2', [donoId, id]);
+    const p = await request(app).patch(`${baseA}/comandas/405`).send({ pessoas: 7 });
+    expect(p.status).toBe(200);
+    expect(p.body.comanda.pessoas).toBe(7);
+    expect(await linha(id)).toMatchObject({ couvert_pessoas: 4, pessoas: 7 });
+  });
+
+  test('show de madrugada: a noite e da data em que comecou', async () => {
+    // Cadastrado na sexta 18/12 as 0h30 = sabado 19/12 0h30. Vale de sexta 22h30 a sabado 06h.
+    const madrugada = await noite(lojaA, '2026-12-18', '00:30', 'After da Sexta', 12);
+    noites._fixarAgora('2026-12-18T12:00:00-03:00');
+    expect((await lancar(baseA, 501, { pessoas: 2 })).body.comanda.couvert).toBeNull();
+    expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora).toBeNull();
+
+    noites._fixarAgora('2026-12-18T22:40:00-03:00');
+    const a = await lancar(baseA, 502, { pessoas: 2 });
+    expect(a.body.comanda.couvert).toMatchObject({ unit: 12, pessoas: 2 });
+    expect((await linha(a.body.comanda.id)).noite_id).toBe(madrugada);
+    expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora)
+      .toEqual({ id: madrugada, atracao: 'After da Sexta', hora: '00:30', couvert: 12 });
+
+    noites._fixarAgora('2026-12-19T05:50:00-03:00');
+    expect((await lancar(baseA, 503, { pessoas: 2 })).body.comanda.couvert).toMatchObject({ unit: 12 });
+
+    noites._fixarAgora('2026-12-19T12:00:00-03:00');
+    expect((await lancar(baseA, 504, { pessoas: 2 })).body.comanda.couvert).toBeNull();
+    expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora).toBeNull();
+  });
+
+  test('show as 05h30: vale so de 03h30 as 06h da madrugada seguinte', async () => {
+    // Cadastrado no sabado 19/12 as 05h30 = domingo 20/12 05h30.
+    await noite(lojaA, '2026-12-19', '05:30', 'Saideira', 9);
+    noites._fixarAgora('2026-12-19T23:00:00-03:00');
+    expect((await lancar(baseA, 505, { pessoas: 2 })).body.comanda.couvert).toBeNull();
+    noites._fixarAgora('2026-12-20T03:20:00-03:00');
+    expect((await lancar(baseA, 506, { pessoas: 2 })).body.comanda.couvert).toBeNull();
+    noites._fixarAgora('2026-12-20T04:00:00-03:00');
+    expect((await lancar(baseA, 507, { pessoas: 2 })).body.comanda.couvert).toMatchObject({ unit: 9 });
+    expect((await request(app).get(`${baseA}/mesas`)).body.noite_agora).toMatchObject({ atracao: 'Saideira', hora: '05:30' });
+    noites._fixarAgora('2026-12-20T06:00:00-03:00');
+    expect((await lancar(baseA, 508, { pessoas: 2 })).body.comanda.couvert).toBeNull();
   });
 });

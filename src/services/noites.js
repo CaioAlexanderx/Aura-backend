@@ -284,8 +284,11 @@ let _agora = null;
 function _fixarAgora(iso) { _agora = iso || null; }
 
 /**
- * A noite em curso: nao cancelada, de 2 h antes da `hora` ate `data + 1` as
- * 06:00 (Brasilia). Vale para o couvert automatico e para o "Ao vivo" do
+ * A noite em curso: nao cancelada, de 2 h antes do show ate `data + 1` as
+ * 06:00 (Brasilia). A noite pertence a `data` em que comecou: com `hora`
+ * antes das 06:00 o show e na madrugada seguinte (`data + 1` a `hora`;
+ * sexta 0h30 = sabado 0h30, vale de sexta 22h30 a sabado 06h). Sem isso um
+ * show as 0h30 comecaria a contar na vespera e cobraria o dia inteiro. Vale para o couvert automatico e para o "Ao vivo" do
  * Salao (decisao de produto, revisao do PR #1258): a comanda aberta no almoco
  * de um dia de show as 21h nasce sem couvert. Duas noites cobrindo: a de
  * inicio efetivo mais recente que ja comecou. `comCouvert` = so noite com
@@ -298,7 +301,8 @@ async function noiteAgora(q, companyId, { comCouvert = false } = {}) {
     `WITH agora AS (SELECT COALESCE($2::timestamptz, NOW()) AS t),
      candidatas AS (
        SELECT n.*,
-              ((n.data + n.hora) AT TIME ZONE 'America/Sao_Paulo') - INTERVAL '${HORAS_ANTES_DA_NOITE} hours' AS inicio,
+              ((CASE WHEN n.hora < TIME '06:00' THEN n.data + 1 ELSE n.data END + n.hora)
+                 AT TIME ZONE 'America/Sao_Paulo') - INTERVAL '${HORAS_ANTES_DA_NOITE} hours' AS inicio,
               ((n.data + 1) + TIME '06:00') AT TIME ZONE 'America/Sao_Paulo' AS fim
          FROM pdv_noites n, agora a
         WHERE n.company_id = $1

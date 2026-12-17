@@ -927,7 +927,7 @@ async function assertMesaDaLoja(client, companyId, mesaId) {
 // "Transferir de mesa": { mesa_id?: uuid|null, pessoas?: int, name?: string }.
 // So muda o que veio. mesa_id null = a comanda vai para o balcao.
 // 514: com o couvert automatico da noite intacto (noite_id, sem
-// couvert_motivo e sem couvert_sale_id), mudar `pessoas` muda tambem
+// couvert_motivo, sem couvert_por e sem couvert_sale_id), mudar `pessoas` muda tambem
 // couvert_pessoas. Fora disso o couvert nao muda (PUT /couvert, com motivo).
 router.patch('/:number', async function (req, res) {
   const companyId = req.params.id;
@@ -952,8 +952,8 @@ router.patch('/:number', async function (req, res) {
     if (comNome && Object.prototype.hasOwnProperty.call(body, 'name')) mudar.name = nomeDaComanda(body.name);
     const comVenda = await temItemVenda(db);
     const comCancel = await temCancelamento(db);
-    // 514: o couvert automatico da noite (noite_id, sem motivo e nao pago)
-    // acompanha as pessoas. Ajustado a mao ou ja cobrado: nao muda.
+    // 514: o couvert automatico da noite (noite_id, sem motivo, sem autor e
+    // nao pago) acompanha as pessoas. Ajustado a mao ou ja cobrado: nao muda.
     const couvertAcompanha = Number.isInteger(mudar.pessoas) && await noitesSvc.temNoites(db);
 
     const comanda = await emTransacao(async (client) => {
@@ -962,7 +962,8 @@ router.patch('/:number', async function (req, res) {
       const sets = chaves.map((k, i) => `${k} = $${i + 3}`);
       if (couvertAcompanha) {
         sets.push(`couvert_pessoas = CASE
-            WHEN noite_id IS NOT NULL AND couvert_motivo IS NULL AND couvert_sale_id IS NULL
+            WHEN noite_id IS NOT NULL AND couvert_motivo IS NULL AND couvert_por IS NULL
+                 AND couvert_sale_id IS NULL
                  AND COALESCE(couvert_unit, 0) > 0
             THEN $${chaves.indexOf('pessoas') + 3}::int ELSE couvert_pessoas END`);
       }
