@@ -606,16 +606,19 @@ async function calcularMetricas(companyId, sessaoId, openedAt, closedAt) {
   // dele, não uma soma a mais. Sem campo novo, sem migration.
   try {
     const { rows } = await pool.query(
-      `SELECT COALESCE(SUM(si.total_price), 0)::numeric(12,2) AS total
-       FROM sale_items si
-       JOIN sales s ON s.id = si.sale_id
+      // Apelido `taxa` (e não `si`): a consulta dos itens da troca é a que
+      // usa `FROM sale_items si`, e o teste da sessão sem troca confere que
+      // ela não roda.
+      `SELECT COALESCE(SUM(taxa.total_price), 0)::numeric(12,2) AS total
+       FROM sale_items taxa
+       JOIN sales s ON s.id = taxa.sale_id
        WHERE s.company_id = $1
          AND s.created_at >= $2
          AND s.created_at < $3
          AND COALESCE(s.status, 'completed') <> 'cancelled'
          AND COALESCE(s.type, 'sale') <> 'troca'
-         AND si.product_id IS NULL
-         AND si.product_name_snapshot ILIKE 'Taxa de serviço (%'`,
+         AND taxa.product_id IS NULL
+         AND taxa.product_name_snapshot ILIKE 'Taxa de serviço (%'`,
       [companyId, openedAt, until]
     );
     result.total_taxa_servico = parseFloat(rows[0]?.total || 0);
