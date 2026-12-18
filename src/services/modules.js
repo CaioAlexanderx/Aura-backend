@@ -96,6 +96,12 @@ const MODULE_PLAN_MAP = {
   // rotas /noites, da agenda na loja on-line e do couvert automatico le
   // plan + module_overrides do banco (services/noites.js#planoTemNoites).
   noites:         'negocio',
+  // 18/12/2026 (Perfumaria fase 6, sem migration) — Painel da perfumaria:
+  // marcas, margem, mais vendidos, parados, validade/testers e kits. Chave
+  // própria (espelha o mod `painel_perfumaria` do app). O gate de
+  // /companies/:id/perfumaria/painel lê plan + module_overrides do banco e
+  // exige a frente perfumaria, salvo override true por empresa no ClientsAdmin.
+  painel_perfumaria: 'negocio',
 
   // 16/11/2026 (p-127) — Personalizados: a frente Studio dentro do shell
   // Negócio. As chaves espelham os mods do app (hooks/useVisibleModules.ts)
