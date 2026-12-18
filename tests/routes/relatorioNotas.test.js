@@ -103,6 +103,7 @@ describe('GET /resumo', () => {
         rejeitada: { quantidade: 0, valor: 0 }, pendente: { quantidade: 1, valor: 7 },
       },
       sem_xml: 1,
+      limite_pdf: 5000,
     });
   });
 
@@ -157,13 +158,14 @@ describe('GET / (arquivo)', () => {
     expect(res.body.slice(0, 5).toString()).toBe('%PDF-');
   });
 
-  test('XML: zip com o nfeProc da nota', async () => {
+  test('XML: zip com o nfeProc da nota (NFC-e sem protNFe guardado: protocolo remontado, avisado no LEIA-ME)', async () => {
     const res = await get('?de=2026-12-01&ate=2026-12-31&formato=xml&tipos=nfce');
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toBe('application/zip');
     expect(res.headers['content-disposition']).toBe('attachment; filename="relatorio-notas-2026-12-01_a_2026-12-31-xml.zip"');
     const arquivos = lerZip(res.body);
-    expect(arquivos.map((a) => a.nome)).toEqual([`nfce/NFCe-1-10-${CH65}.xml`]);
+    expect(arquivos.map((a) => a.nome)).toEqual([`nfce/NFCe-1-10-${CH65}.xml`, 'LEIA-ME.txt']);
+    expect(arquivos[1].conteudo.toString()).toContain('verAplic AURA');
     expect(arquivos[0].conteudo.toString()).toContain('<nProt>135260000000001</nProt>');
     expect(consultas(/FROM nfse( n|\s+WHERE)/)).toHaveLength(0);
   });
@@ -173,6 +175,36 @@ describe('GET / (arquivo)', () => {
     const res = await get('?de=2026-12-01&ate=2026-12-31&formato=xml');
     expect(res.status).toBe(422);
     expect(json(res).code).toBe('SEM_XML');
+  });
+
+  test('PDF acima de 5.000 notas: 422 RELATORIO_GRANDE; o /resumo ainda conta e avisa o limite', async () => {
+    const muitas = Array.from({ length: 5001 }, (_, i) => linha({ id: `e${i}` }));
+    banco({ emissoes: muitas });
+    const pdf = await get('?de=2026-01-01&ate=2026-12-31&formato=pdf&tipos=nfce');
+    expect(pdf.status).toBe(422);
+    expect(json(pdf)).toEqual({ error: 'Período com muitas notas. Escolha um período menor.', code: 'RELATORIO_GRANDE' });
+    // a consulta do PDF já pede só até o teto + 1
+    const [, params] = consultas(/FROM nfce_emissions e/)[0];
+    expect(params[7]).toBe(5001);
+
+    const resumo = await get('/resumo?de=2026-01-01&ate=2026-12-31&tipos=nfce');
+    expect(resumo.status).toBe(200);
+    expect(json(resumo)).toMatchObject({ total: { quantidade: 5001 }, limite_pdf: 5000 });
+  });
+
+  test('PDF com exatamente 5.000 notas sai', async () => {
+    banco({ emissoes: Array.from({ length: 5000 }, (_, i) => linha({ id: `e${i}` })) });
+    const res = await get('?de=2026-01-01&ate=2026-12-31&formato=pdf&tipos=nfce');
+    expect(res.status).toBe(200);
+    expect(res.body.slice(0, 5).toString()).toBe('%PDF-');
+  }, 60000);
+
+  test('ZIP acima de 3.000 notas: 422 RELATORIO_GRANDE, sem ler XML', async () => {
+    banco({ emissoes: Array.from({ length: 3001 }, (_, i) => linha({ id: `e${i}` })) });
+    const res = await get('?de=2026-01-01&ate=2026-12-31&formato=xml&tipos=nfce');
+    expect(res.status).toBe(422);
+    expect(json(res).code).toBe('RELATORIO_GRANDE');
+    expect(consultas(/WHERE company_id = \$1 AND id = ANY/)).toHaveLength(0);
   });
 
   test('formato desconhecido: 400 FORMATO_INVALIDO', async () => {

@@ -25,6 +25,7 @@
 //     por_tipo[t].quantidade contam todas as notas do filtro, e
 //     por_status[g].valor é a soma do próprio grupo;
 //   - período de no máximo 366 dias (400 PERIODO_INVALIDO) e 10.000 notas
+//     (5.000 no PDF e 3.000 no ZIP; ver LIMITE_PDF)
 //     (422 RELATORIO_GRANDE). GET nunca grava.
 // ============================================================
 'use strict';
@@ -35,6 +36,13 @@ const TIPOS = ['nfce', 'nfe', 'nfse'];
 const GRUPOS = ['autorizada', 'cancelada', 'rejeitada', 'pendente'];
 const FORMATOS = ['pdf', 'xml'];
 const LIMITE_NOTAS = 10000;
+// 18/12/2026 (revisão do be#1268): teto do PDF, medido em processo com notas
+// fictícias (NFS-e + NFC-e, com destinatários): 5.000 notas = 0,9 s e pico de
+// RSS de 276 MB (+215 MB); 10.000 = 1,7 s e 359 MB (+296 MB). O tempo cabe
+// folgado nos ~20 s da requisição; quem pesa é a memória do processo da API
+// (pdfkit com bufferPages guarda as ~250 páginas até o rodapé "Página X de Y").
+// O /resumo continua contando até LIMITE_NOTAS e devolve limite_pdf.
+const LIMITE_PDF = 5000;
 const MAX_DIAS = 366;
 const MODULO = 'nfe'; // a tela Notas fiscais (services/modules.js)
 
@@ -290,6 +298,8 @@ function resumir(notas, f) {
     por_status: Object.fromEntries(GRUPOS.map((g) => [g, { quantidade: porStatus[g].q, valor: r(porStatus[g].v) }])),
     // notas sem XML autorizado guardado (vão para o LEIA-ME do zip)
     sem_xml: semXml,
+    // acima disto o PDF responde 422 RELATORIO_GRANDE (o app desliga a opção)
+    limite_pdf: LIMITE_PDF,
   };
 }
 
@@ -365,7 +375,7 @@ function nomeDoArquivo(f, ext) {
 }
 
 module.exports = {
-  TIPOS, GRUPOS, STATUS_GRUPOS, LIMITE_NOTAS, MAX_DIAS, MSG,
+  TIPOS, GRUPOS, STATUS_GRUPOS, LIMITE_NOTAS, LIMITE_PDF, MAX_DIAS, MSG,
   ROTULO_TIPO, ROTULO_GRUPO, ROTULO_GRUPO_PLURAL,
   RelatorioErro, normalizarStatus, lerFiltros, buscarNotas, resumir, temXml,
   carregarEmpresa, formatarDoc, emBrasilia, dataBr, brl, nomeDoArquivo,

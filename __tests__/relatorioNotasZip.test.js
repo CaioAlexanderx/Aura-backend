@@ -110,6 +110,44 @@ describe('gerarZip', () => {
     for (const [, params] of db.query.mock.calls) expect(params[0]).toBe(CID);
   });
 
+  test('NFC-e com o protocolo remontado: LEIA-ME sempre, com o aviso exato', async () => {
+    banco({ emissoes: [
+      { id: 'e1', xml_signed: nfeAssinada(CH65, 'X'), protocolo: '135260000000009', authorized_at: '2026-12-05T15:00:00Z', metadata: null },
+    ] });
+    const zip = await gerarZip(db, { companyId: CID, notas: [nota({ id: 'e1' })], filtros: F, empresa: EMPRESA, agora: AGORA });
+    const arq = porNome(lerZip(zip.buffer));
+    expect(arq[`nfce/NFCe-1-10-${CH65}.xml`]).toContain('<verAplic>AURA</verAplic>');
+    const leia = arq['LEIA-ME.txt'];
+    expect(leia).toBeDefined();
+    expect(leia).toContain('NFC-e e NF-e: o protocolo de autorização foi remontado com o número e a data guardados na Aura (verAplic AURA), porque a SEFAZ não devolveu o arquivo do protocolo para guardarmos. A nota e a assinatura são as originais.');
+    expect(leia).toContain('1 nota no filtro: 1 com XML neste arquivo e 0 sem XML.');
+    expect(leia).not.toContain('NOTAS SEM XML');
+    expect(zip).toMatchObject({ remontados: 1, sem_xml: 0 });
+  });
+
+  test('protocolo remontado e notas sem XML: o aviso e a lista no mesmo LEIA-ME', async () => {
+    banco({ emissoes: [
+      { id: 'e1', xml_signed: nfeAssinada(CH65, 'X'), protocolo: '135260000000009', authorized_at: '2026-12-05T15:00:00Z', metadata: null },
+    ] });
+    const zip = await gerarZip(db, { companyId: CID, notas: [nota({ id: 'e1' }), nota({ id: 'e2', numero: '11', status: 'rejeitada' })], filtros: F, empresa: EMPRESA, agora: AGORA });
+    const leia = porNome(lerZip(zip.buffer))['LEIA-ME.txt'];
+    expect(leia).toContain(MSG_ZIP.remontado);
+    expect(leia).toContain('NOTAS SEM XML');
+    expect(leia).toContain('NFC-e nº 11');
+  });
+
+  test('só protNFe guardado (NF-e 55) e NFS-e: sem LEIA-ME', async () => {
+    banco({
+      emissoes: [{ id: 'e1', xml_signed: nfeAssinada(CH55, 'X'), protocolo: '135260000000001', authorized_at: '2026-12-05T15:00:00Z', metadata: { nfe55_venda: { prot_xml: protNFe(CH55) } } }],
+      nfse: [{ id: 's1', status: 'autorizada', provider: 'nacional', xml_nfse: XML_NFSE, xml_dps: null }],
+    });
+    const notas = [nota({ id: 'e1', tipo: 'nfe', chave: CH55 }), nota({ id: 's1', tipo: 'nfse', numero: '5', chave: CH_NFSE })];
+    const zip = await gerarZip(db, { companyId: CID, notas, filtros: F, empresa: EMPRESA, agora: AGORA });
+    const nomes = lerZip(zip.buffer).map((a) => a.nome);
+    expect(nomes).toEqual([`nfe/NFe-1-10-${CH55}.xml`, `nfse/NFSe-5-${CH_NFSE}.xml`]);
+    expect(zip).toMatchObject({ remontados: 0, sem_xml: 0 });
+  });
+
   test('NFS-e: xml_nfse como está gravado + evento de cancelamento; nunca a nota de outro emissor', async () => {
     banco({
       nfse: [

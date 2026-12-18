@@ -2,7 +2,7 @@
 // AURA. — Relatório de notas fiscais (18/12/2026)
 // Mounted at: /companies/:id/notas/relatorio
 //
-//   GET /resumo?de&ate&tipos&status  → { periodo, total, por_tipo, por_status, sem_xml }
+//   GET /resumo?de&ate&tipos&status  → { periodo, total, por_tipo, por_status, sem_xml, limite_pdf }
 //   GET /?de&ate&tipos&status&formato=pdf|xml
 //       pdf → application/pdf, relatorio-notas-<de>_a_<ate>.pdf
 //       xml → application/zip, relatorio-notas-<de>_a_<ate>-xml.zip
@@ -21,7 +21,7 @@ const router = express.Router({ mergeParams: true });
 const db = require('../config/database');
 const rel = require('../services/relatorioNotas');
 const { gerarPdf, carregarLogo } = require('../services/relatorioNotasPdf');
-const { gerarZip } = require('../services/relatorioNotasZip');
+const { gerarZip, LIMITE_ZIP } = require('../services/relatorioNotasZip');
 
 const MSG_FALHA = 'Não foi possível gerar o relatório agora. Tente de novo em instantes.';
 
@@ -52,7 +52,10 @@ router.get('/', async (req, res) => {
   try {
     const filtros = rel.lerFiltros(req.query, { exigirFormato: true });
     const empresa = await rel.carregarEmpresa(db, req.params.id);
-    const notas = await rel.buscarNotas(db, req.params.id, filtros);
+    // cada formato lê só até o próprio teto (PDF 5.000, ZIP 3.000): acima
+    // dele, 422 RELATORIO_GRANDE com a mesma mensagem, sem montar nada
+    const limite = filtros.formato === 'xml' ? LIMITE_ZIP : rel.LIMITE_PDF;
+    const notas = await rel.buscarNotas(db, req.params.id, filtros, { limite });
     res.set('Cache-Control', 'no-store');
 
     if (filtros.formato === 'xml') {

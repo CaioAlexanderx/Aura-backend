@@ -218,6 +218,7 @@ describe('resumir', () => {
     expect(Object.keys(r.por_tipo)).toEqual(['nfce', 'nfe', 'nfse']);
     expect(Object.keys(r.por_status)).toEqual(['autorizada', 'cancelada', 'rejeitada', 'pendente']);
     expect(r.sem_xml).toBe(0);
+    expect(r.limite_pdf).toBe(rel.LIMITE_PDF);
   });
 });
 
