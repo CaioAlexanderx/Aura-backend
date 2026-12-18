@@ -3,9 +3,12 @@
 
 const b = require('./_base');
 
+// 18/12/2026 (Joias fase 0): adega, perfumaria e joias com rotulo (antes saia
+// a chave crua, "adega").
 const ROTULO = {
   varejo: 'Varejo', matcon: 'Matcon', otica: 'Ótica', assistencia: 'Assistência',
-  studio: 'Studio', outro: 'Outro', karate: 'Karatê', sem_frente: 'Sem frente',
+  studio: 'Studio', adega: 'Adega', perfumaria: 'Perfumaria', joias: 'Joias',
+  outro: 'Outro', karate: 'Karatê', sem_frente: 'Sem frente',
 };
 
 // A frente escolhida no cadastro (companies.segment) manda. As contas

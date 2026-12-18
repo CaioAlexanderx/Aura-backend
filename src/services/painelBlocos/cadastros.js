@@ -3,7 +3,12 @@
 
 const b = require('./_base');
 
-const FRENTE = { varejo: 'Varejo', matcon: 'Matcon', otica: 'Ótica', assistencia: 'Assistência', studio: 'Studio', outro: 'Outro' };
+// 18/12/2026 (Joias fase 0): adega, perfumaria e joias tinham caido em
+// "Sem frente" (a frente existe, so faltava o rotulo).
+const FRENTE = {
+  varejo: 'Varejo', matcon: 'Matcon', otica: 'Ótica', assistencia: 'Assistência', studio: 'Studio',
+  adega: 'Adega', perfumaria: 'Perfumaria', joias: 'Joias', outro: 'Outro',
+};
 
 // O código COMECAR é o do cadastro pelo site: routes/auth.js o trata como
 // cadastro self-service, e quem se cadastra assim fica com access_code_used =
