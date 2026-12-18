@@ -35,6 +35,8 @@ router.use('/me', require('./meAggregates'));
 router.use('/me', require('./meEstoquePorLoja'));
 // 18/12/2026 (Perfumaria fase 1, migration 516): Validades de todas as lojas (GET /me/validades).
 router.use('/me', require('./validades').meRouter);
+// 18/12/2026 (Mecanica e Autopecas fase 2): indice das pecas por veiculo de todas as lojas (GET /me/aplicacoes/indice).
+router.use('/me', require('./aplicacoes').meRouter);
 // 17/11/2026 (p-186): Personalizados na visao consolidada (GET /me/studio/orders|quotes).
 router.use('/me', require('./meStudio'));
 // 17/11/2026 (B3, p-61c): pedidos guardados no Caixa de todas as lojas (GET /me/pedidos).
