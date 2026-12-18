@@ -75,7 +75,7 @@ describe('suggestSegmentFromCnae', () => {
   });
 
   test('lista de frentes', () => {
-    expect(SEGMENTS).toEqual(['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'outro']);
+    expect(SEGMENTS).toEqual(['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'mecanica', 'outro']);
   });
 });
 
@@ -95,8 +95,8 @@ describe('applySegment', () => {
     expect(out.flags[flag]).toBe(true);
   });
 
-  test('varejo, adega, perfumaria e outro nao ligam nada', async () => {
-    for (const segment of ['varejo', 'adega', 'perfumaria', 'outro']) {
+  test('varejo, adega, perfumaria, mecanica e outro nao ligam nada', async () => {
+    for (const segment of ['varejo', 'adega', 'perfumaria', 'mecanica', 'outro']) {
       const db = fakeSegmentDb({ companies: { [C]: {} } });
       const out = await applySegment(db.client, C, { segment });
       expect(db.state.companies[C].pdv_settings).toEqual({});

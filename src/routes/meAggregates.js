@@ -77,6 +77,7 @@ const { nomeDaLoja } = require('../utils/nomeDaLoja');
 const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
 const lucroDasVendas = require('../services/lucroDasVendas');
 const { podeVerCusto } = require('../middleware/estoqueSoConsulta');
+const veiculos = require('../services/veiculos');
 
 // 09/11/2026: address_reference e da migration 433. Sem ela, a lista
 // consolidada segue sem o ponto de referencia (mesmo contrato do
@@ -602,6 +603,36 @@ router.get('/transactions', async (req, res) => {
   } catch (err) {
     console.error('[meAggregates] /transactions error:', err.message, err.stack);
     res.status(500).json({ error: 'Erro ao listar lancamentos consolidados' });
+  }
+});
+
+// ──────────────────────────────────────────────────────────
+// GET /me/veiculos — Mecanica fase 1 (migration 521)
+// A lista da garagem sobre as lojas que o usuario acessa, com a loja do
+// cadastro. Mesma linha do GET /companies/:id/veiculos: SEM RENAVAM e
+// chassi (services/veiculos.COLUNAS_DA_LINHA). So leitura.
+// ──────────────────────────────────────────────────────────
+router.get('/veiculos', async (req, res) => {
+  try {
+    const companies = await getUserCompanies(req.user.id);
+    if (!companies.length) return res.json({ veiculos: [], company_count: 0 });
+    const nomes = new Map(companies.map((c) => [c.id, nomeDaLoja(c, 'Empresa')]));
+    const lista = await veiculos.listar(db, {
+      lojasSql: '(SELECT unnest($1::uuid[]))',
+      lojasParams: [companies.map((c) => c.id)],
+      q: req.query.q,
+      customerId: req.query.customer_id,
+      limit: req.query.limit,
+    });
+    return res.json({
+      veiculos: lista.map((v) => ({ ...v, loja: nomes.get(v.company_id) || null })),
+      company_count: companies.length,
+    });
+  } catch (err) {
+    // So o codigo: a mensagem do banco pode trazer a placa.
+    console.error('[meAggregates] /veiculos erro:', (err && err.code) || 'sem_codigo');
+    if (err && err.code === '42P01') return res.json({ veiculos: [], company_count: 0 });
+    return res.status(500).json({ error: veiculos.MSG.ERRO_LEITURA, code: 'VEICULO_ERRO' });
   }
 });
 

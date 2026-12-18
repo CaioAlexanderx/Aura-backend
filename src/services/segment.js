@@ -62,7 +62,11 @@
 const AppError = require('../errors/AppError');
 const { marcaDaAtivacao, sqlMarcaSeAusente } = require('./personalizadosAtivacao');
 
-const SEGMENTS = ['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'outro'];
+// 18/12/2026 (Mecanica fase 1, migration 521): 'mecanica' = oficina e loja
+// de autopecas, uma frente so. Nao liga flag propria: o que e so de oficina
+// vem do extra "Ordem de Servico" (os_enabled), sugerido pelo CNAE de oficina
+// (extrasSugeridosDoCnae). O CHECK da 521 ja aceita 'joias' (520).
+const SEGMENTS = ['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'mecanica', 'outro'];
 const SEGMENT_SOURCES = ['cnae', 'landing', 'user', 'staff'];
 const ALLOWED_EXTRAS = ['os'];
 const DISABLEABLE = ['matcon', 'otica', 'os'];
@@ -123,6 +127,27 @@ const CNAE_SUBCLASS_SEGMENT = {
   // Perfumaria (sugestao so: a frente nao liga flag; 17/12/2026). Os CNAEs de
   // joia e relogio (4783-1) continuam no varejo.
   '4772500': 'perfumaria',  // Comercio varejista de cosmeticos, produtos de perfumaria e de higiene pessoal
+  // Mecanica e Autopecas (18/12/2026, conferidos na API do IBGE). Oficinas
+  // (4520-0 e 4543-9) trazem o extra OS sugerido (CNAE_EXTRAS_SUGERIDOS);
+  // lojas de pecas, nao. Fora: 4530706 (representante comercial) e
+  // 4541201/203/204 (venda de motos).
+  '4520001': 'mecanica',    // Manutencao e reparacao mecanica de veiculos automotores
+  '4520002': 'mecanica',    // Lanternagem ou funilaria e pintura de veiculos automotores
+  '4520003': 'mecanica',    // Manutencao e reparacao eletrica de veiculos automotores
+  '4520004': 'mecanica',    // Alinhamento e balanceamento de veiculos automotores
+  '4520005': 'mecanica',    // Lavagem, lubrificacao e polimento de veiculos automotores
+  '4520006': 'mecanica',    // Borracharia para veiculos automotores
+  '4520007': 'mecanica',    // Instalacao, manutencao e reparacao de acessorios para veiculos automotores
+  '4520008': 'mecanica',    // Capotaria
+  '4543900': 'mecanica',    // Manutencao e reparacao de motocicletas e motonetas
+  '4530701': 'mecanica',    // Atacado de pecas e acessorios novos para veiculos automotores
+  '4530702': 'mecanica',    // Atacado de pneumaticos e camaras-de-ar
+  '4530703': 'mecanica',    // Varejo de pecas e acessorios novos para veiculos automotores
+  '4530704': 'mecanica',    // Varejo de pecas e acessorios usados para veiculos automotores
+  '4530705': 'mecanica',    // Varejo de pneumaticos e camaras-de-ar
+  '4541202': 'mecanica',    // Atacado de pecas e acessorios para motocicletas e motonetas
+  '4541206': 'mecanica',    // Varejo de pecas e acessorios novos para motocicletas e motonetas
+  '4541207': 'mecanica',    // Varejo de pecas e acessorios usados para motocicletas e motonetas
   // Varejo comum
   '4781400': 'varejo',      // Artigos do vestuario e acessorios
   '4782201': 'varejo',      // Calcados
@@ -163,6 +188,28 @@ function suggestSegmentFromCnae(cnaePrincipal, cnaesSecundarios) {
   if (fromPrincipal) return fromPrincipal;
   const secs = Array.isArray(cnaesSecundarios) ? cnaesSecundarios.map(segmentOfCnae).filter(Boolean) : [];
   return secs.find((s) => s !== 'varejo') || (secs.includes('varejo') ? 'varejo' : null);
+}
+
+// Extras que o cadastro pre-marca pelo CNAE (a loja confirma). So oficina.
+const CNAE_EXTRAS_SUGERIDOS = {
+  '4520001': ['os'], '4520002': ['os'], '4520003': ['os'], '4520004': ['os'],
+  '4520005': ['os'], '4520006': ['os'], '4520007': ['os'], '4520008': ['os'],
+  '4543900': ['os'],
+};
+
+// Extras sugeridos pelo CNAE que decidiu a frente: o principal quando ele e
+// reconhecido; senao, o primeiro secundario da frente sugerida. [] = nenhum.
+function extrasSugeridosDoCnae(cnaePrincipal, cnaesSecundarios) {
+  const segmento = suggestSegmentFromCnae(cnaePrincipal, cnaesSecundarios);
+  if (!segmento) return [];
+  const principal = normalizeCnae(cnaePrincipal);
+  if (principal && CNAE_SUBCLASS_SEGMENT[principal]) return [...(CNAE_EXTRAS_SUGERIDOS[principal] || [])];
+  const secs = Array.isArray(cnaesSecundarios) ? cnaesSecundarios.map(normalizeCnae).filter(Boolean) : [];
+  const extras = new Set();
+  for (const c of secs) {
+    if (CNAE_SUBCLASS_SEGMENT[c] === segmento) (CNAE_EXTRAS_SUGERIDOS[c] || []).forEach((e) => extras.add(e));
+  }
+  return [...extras];
 }
 
 function isValidSegment(s) { return typeof s === 'string' && SEGMENTS.includes(s); }
@@ -361,6 +408,8 @@ module.exports = {
   CNAE_SUBCLASS_SEGMENT,
   normalizeCnae,
   suggestSegmentFromCnae,
+  CNAE_EXTRAS_SUGERIDOS,
+  extrasSugeridosDoCnae,
   isValidSegment,
   canHaveStudio,
   studioPlanError,

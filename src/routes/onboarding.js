@@ -11,7 +11,7 @@ const db      = require('../config/database');
 const { normalizarTelefone } = require('../utils/telefone');
 const { requireAuth } = require('../middleware/auth');
 const { lookupCNPJ, validateCNPJ, sanitizeCNPJ } = require('../services/cnpj');
-const { suggestSegmentFromCnae, normalizeCnae } = require('../services/segment');
+const { suggestSegmentFromCnae, extrasSugeridosDoCnae, normalizeCnae } = require('../services/segment');
 const regimeLog = require('../services/regimeLog');
 
 let redis = null;
@@ -67,6 +67,8 @@ router.post('/cnpj-lookup', async (req, res) => {
       cnae_codigo: normalizeCnae(principal),
       cnae_descricao: (principal && typeof principal === 'object' ? principal.description : '') || '',
       suggested_segment: suggestSegmentFromCnae(principal, data.cnaes_secundarios),
+      // 18/12/2026 (Mecanica fase 1): extras que o cadastro pre-marca (oficina -> ['os']).
+      extras_sugeridos: extrasSugeridosDoCnae(principal, data.cnaes_secundarios),
     });
   } catch (e) {
     // 503: nenhuma fonte da Receita respondeu (INC-2026-10-19-03)
