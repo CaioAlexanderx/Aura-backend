@@ -90,6 +90,15 @@ describe('CORS global aceita X-Aura-App', () => {
     const lista = Array.from(m[1].matchAll(/'([^']+)'/g)).map((x) => x[1]);
     expect(lista).toEqual(expect.arrayContaining(['Content-Type', 'Authorization', 'X-Request-ID', 'X-Idempotency-Key', 'Idempotency-Key', 'X-Aura-App']));
   });
+
+  // 18/12/2026 (relatório de notas): o app lê o nome do arquivo baixado.
+  test('exposedHeaders mostra Content-Disposition, sem tirar os X-RateLimit', () => {
+    const app = ler('src', 'app.js');
+    const m = app.match(/exposedHeaders:\s*\[([^\]]+)\]/);
+    expect(m).not.toBeNull();
+    const lista = Array.from(m[1].matchAll(/'([^']+)'/g)).map((x) => x[1]);
+    expect(lista).toEqual(expect.arrayContaining(['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset', 'Content-Disposition']));
+  });
 });
 
 describe('login grava app_mode', () => {

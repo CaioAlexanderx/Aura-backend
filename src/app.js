@@ -162,7 +162,9 @@ app.use(cors({
   // X-Aura-Device e X-Aura-Contract (12/12/2026, ap-23b): os outros dois
   // cabecalhos do contrato de sync (docs/CONTRACT_SYNC_OFFLINE.md secao 1).
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID', 'X-Idempotency-Key', 'Idempotency-Key', 'X-Aura-App', 'X-Aura-Device', 'X-Aura-Contract'],
-  exposedHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset'],
+  // Content-Disposition (18/12/2026, relatório de notas): sem ele o navegador
+  // esconde do app o nome do arquivo baixado (relatorio-notas-...).
+  exposedHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset', 'Content-Disposition'],
   maxAge:         600,
 }));
 
