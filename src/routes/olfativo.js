@@ -9,6 +9,8 @@
 //   PUT /produtos/:pid     grava a ficha inteira (tudo vazio apaga)
 //   GET /clientes/:cid     { preferencias, levou }
 //   PUT /clientes/:cid     grava as preferencias inteiras (tudo vazio apaga)
+//   GET /recomendar        "Parecido com" / "Pode gostar" e "Combina com a
+//                          compra" do Caixa (fase 5; gate de plano proprio)
 //
 // Acesso:
 //   - ficha do produto: ler = quem ve o Estoque (inclusive "so consulta",
@@ -19,7 +21,8 @@
 //     clientes (o Caixa grava no balcao).
 //
 // Sem requirePlan (Essencial). A frente perfumaria e gate de tela no app; a
-// API responde para qualquer loja.
+// API responde para qualquer loja. Excecao: GET /recomendar (fase 5) e do
+// Negocio e da frente perfumaria, lidos do banco dentro da rota.
 // ============================================================
 'use strict';
 
@@ -27,6 +30,8 @@ const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const olfativo = require('../services/olfativo');
 const { podeMexer } = require('../services/transferenciaDeEstoque');
+const recomendador = require('../services/recomendador');
+const { getVisibleModules } = require('../services/modules');
 
 function responderErro(res, err) {
   if (err instanceof olfativo.ErroOlfativo) return res.status(err.status).json(err.body);
@@ -88,6 +93,76 @@ router.put('/produtos/:pid', async (req, res) => {
     return res.json({ ficha: gravada });
   } catch (err) {
     return responderErro(res, err);
+  }
+});
+
+// ─── recomendador (Perfumaria fase 5, sem migration) ─────────
+// GET /recomendar?produtos=<id,id>&cliente=<id>
+//   { base, parecidos: [{ product_id, nome, pontos, motivo }],
+//     junto: [{ product_id, nome, vezes, motivo }] }
+// Sem preco e sem custo: o app mostra o preco do cadastro. Regra em
+// services/recomendador.js. GET so le.
+// GATE (lido do BANCO; o plano do JWT fica velho): modulo
+// `recomendador_perfumaria` visivel (Negocio ou override) -> senao 403
+// PLANO_SEM_RECOMENDADOR; frente perfumaria ou override true -> senao 403
+// RECOMENDADOR_SO_PERFUMARIA.
+const MODULO_RECOMENDADOR = 'recomendador_perfumaria';
+const TRANSITORIO = { error: 'Instabilidade momentânea de conexão. Tente novamente.', code: 'DB_CONN_TRANSIENT' };
+const consultar = (sql, params) => (typeof db.queryRetry === 'function' ? db.queryRetry(sql, params) : db.query(sql, params));
+const transitorio = (err) => !!(err && typeof db.isTransientConnError === 'function' && db.isTransientConnError(err));
+
+function lerObjeto(raw) {
+  if (raw && typeof raw === 'object') return raw;
+  if (typeof raw === 'string') {
+    try { const o = JSON.parse(raw); return o && typeof o === 'object' ? o : {}; } catch (_) { return {}; }
+  }
+  return {};
+}
+
+router.get('/recomendar', async (req, res) => {
+  const companyId = req.params.id;
+  try {
+    const { rows } = await consultar(
+      `SELECT c.plan::text AS plan, to_jsonb(c)->'module_overrides' AS module_overrides, c.segment
+         FROM companies c WHERE c.id = $1`,
+      [companyId]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'Empresa não encontrada' });
+    const overrides = lerObjeto(rows[0].module_overrides);
+    if (!getVisibleModules(rows[0].plan || 'essencial', overrides).includes(MODULO_RECOMENDADOR)) {
+      return res.status(403).json({
+        error: 'O "Pode gostar" do Caixa faz parte do plano Negócio.',
+        code: 'PLANO_SEM_RECOMENDADOR',
+      });
+    }
+    const naFrente = overrides[MODULO_RECOMENDADOR] === true || rows[0].segment === 'perfumaria';
+    if (!naFrente) {
+      return res.status(403).json({
+        error: 'O "Pode gostar" do Caixa é da frente Perfumaria.',
+        code: 'RECOMENDADOR_SO_PERFUMARIA',
+      });
+    }
+
+    const carrinho = recomendador.lerCarrinho(req.query.produtos);
+    const clienteId = req.query.cliente ? String(req.query.cliente) : null;
+    if (!carrinho.length && !clienteId) {
+      res.set('Cache-Control', 'no-store');
+      return res.json({ base: null, parecidos: [], junto: [] });
+    }
+    const cliente = clienteId
+      ? await olfativo.abrirPreferencias(db, { companyId, customerId: clienteId })
+      : null;
+    const out = await recomendador.recomendarDoBanco(consultar, { companyId, carrinho, cliente });
+    res.set('Cache-Control', 'no-store');
+    return res.json(out);
+  } catch (err) {
+    if (err instanceof olfativo.ErroOlfativo) return res.status(err.status).json(err.body);
+    if (err && err.code === '42P01') {
+      return res.status(503).json({ error: 'Esta função ainda está sendo instalada. Tente de novo em alguns minutos.', code: 'OLFATIVO_INDISPONIVEL' });
+    }
+    if (transitorio(err)) return res.status(503).json(TRANSITORIO);
+    console.error('[olfativo/recomendar] erro:', err && err.message);
+    return res.status(500).json({ error: 'Não deu para montar as sugestões agora.', code: 'RECOMENDADOR_ERRO' });
   }
 });
 

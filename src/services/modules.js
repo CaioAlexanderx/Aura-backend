@@ -102,6 +102,12 @@ const MODULE_PLAN_MAP = {
   // /companies/:id/perfumaria/painel lê plan + module_overrides do banco e
   // exige a frente perfumaria, salvo override true por empresa no ClientsAdmin.
   painel_perfumaria: 'negocio',
+  // 18/12/2026 (Perfumaria fase 5, sem migration) — Recomendador no Caixa:
+  // "Parecido com" / "Pode gostar" e "Combina com a compra". Chave própria
+  // (não herda a do painel). Não é tela nem item de menu: o gate de
+  // GET /companies/:id/olfativo/recomendar lê plan + module_overrides do
+  // banco e exige a frente perfumaria, salvo override true por empresa.
+  recomendador_perfumaria: 'negocio',
 
   // 16/11/2026 (p-127) — Personalizados: a frente Studio dentro do shell
   // Negócio. As chaves espelham os mods do app (hooks/useVisibleModules.ts)
