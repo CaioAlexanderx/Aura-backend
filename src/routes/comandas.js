@@ -133,6 +133,9 @@ const noitesSvc = require('../services/noites');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
 // 17/12/2026 (Perfumaria fase 0, migration 515): tester nao entra na comanda.
 const apresentacoes = require('../services/apresentacoes');
+// 18/12/2026 (Perfumaria fase 1, migration 516): produto vencido no modo
+// 'trava' nao entra na comanda (409 PRODUTO_VENCIDO).
+const lotes = require('../services/lotes');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ITEMS_PER_CALL = 100;
@@ -167,6 +170,9 @@ async function assertComandaEnabled(companyId) {
   const { rows } = await db.query(
     `SELECT pdv_settings->>'comanda_enabled' AS enabled,
             pdv_settings->>'comanda_cancel_manager_only' AS so_gerente,
+            pdv_settings->>'vencido_no_caixa' AS vencido_no_caixa,
+            pdv_settings->'lote_validade' AS lote_validade,
+            c.segment AS segment,
             ${salao.COLUNAS_DO_PLANO}
        FROM companies c WHERE id = $1`,
     [companyId]
@@ -183,6 +189,11 @@ async function assertComandaEnabled(companyId) {
     barCozinha: salao.salaoNoPlano(rows[0].plan, rows[0].module_overrides, 'bar_cozinha'),
     // noites (514): couvert automatico na criacao so para quem tem o modulo.
     noites: noitesSvc.planoTemNoites(rows[0].plan, rows[0].module_overrides),
+    // 516: o que a trava do vencido precisa (lotes.decisaoDaTrava), sem reler.
+    lote: {
+      pdvSettings: { vencido_no_caixa: rows[0].vencido_no_caixa, lote_validade: rows[0].lote_validade },
+      segment: rows[0].segment === undefined ? null : rows[0].segment,
+    },
   };
 }
 
@@ -602,6 +613,16 @@ router.post('/:number/items', async function (req, res) {
         }));
       }
     }
+    // 18/12/2026 (516): produto vencido no modo 'trava' (o que entra na
+    // comanda e cobrado depois). A loja que nao escolheu 'trava' nao vai ao
+    // banco. Leitura antes do BEGIN.
+    const vencido = await lotes.checarVencidoNaVenda(db, {
+      companyId,
+      itens: norm.items.map((it) => ({ product_id: it.product_id, variant_id: it.variant_id, quantidade: it.quantity })),
+      pdvSettings: config.lote.pdvSettings,
+      segment: config.lote.segment,
+    });
+    if (vencido) return res.status(409).json(vencido);
     const userId = quemFez(req);
     // Sondado ANTES do BEGIN: um 42703 dentro da transacao a abortaria.
     const comNome = await temColunaNome(db);

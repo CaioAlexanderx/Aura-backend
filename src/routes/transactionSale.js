@@ -38,6 +38,9 @@ const { refundCreditSale } = require('../services/credit/refund');
 const { precoEfetivoDoProduto, precoEfetivoDaVariante, colunasPromo } = require('../services/precoEfetivo');
 // 17/12/2026 (Perfumaria fase 0, migration 515): o tester nao entra na venda.
 const apresentacoes = require('../services/apresentacoes');
+// 18/12/2026 (Perfumaria fase 1, migration 516): produto vencido (409
+// PRODUTO_VENCIDO) so no modo 'trava'.
+const lotes = require('../services/lotes');
 
 /**
  * Promocao do produto (e da variante) para o item sem unit_price. Fora da
@@ -358,6 +361,19 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
 
     if (!effectivePrice || effectivePrice < 0) {
       throw new AppError('unit_price invalido', 400);
+    }
+
+    // 516: produto vencido no modo 'trava'. Esta rota nao le pdv_settings:
+    // uma leitura de companies decide; stock_lots so e lido com a trava
+    // ligada (servico nao tem estoque nem lote: nao consulta).
+    if (!servico) {
+      const vencido = await lotes.checarVencidoNaVenda(client, {
+        companyId, itens: [{ product_id, variant_id: variant_id || null, quantidade: qty }],
+      });
+      if (vencido) {
+        await client.query('ROLLBACK');
+        return res.status(409).json(vencido);
+      }
     }
 
     const itemTotal = parseFloat((qty * effectivePrice).toFixed(2));

@@ -33,6 +33,8 @@ router.use('/me', productLinksUserRouter);
 router.use('/me', require('./meAggregates'));
 // 10/11/2026: estoque por loja na visao consolidada (GET /me/estoque/por-loja).
 router.use('/me', require('./meEstoquePorLoja'));
+// 18/12/2026 (Perfumaria fase 1, migration 516): Validades de todas as lojas (GET /me/validades).
+router.use('/me', require('./validades').meRouter);
 // 17/11/2026 (p-186): Personalizados na visao consolidada (GET /me/studio/orders|quotes).
 router.use('/me', require('./meStudio'));
 // 17/11/2026 (B3, p-61c): pedidos guardados no Caixa de todas as lojas (GET /me/pedidos).

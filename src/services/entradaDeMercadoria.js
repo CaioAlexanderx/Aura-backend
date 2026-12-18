@@ -16,6 +16,8 @@
 
 const { companyGroupWhere, productVisibilityWhere } = require('../utils/companyGroup');
 const { onlyDigits, isValidCnpj } = require('../utils/cnpj');
+// 18/12/2026 (Perfumaria fase 1, migration 516): lote e validade por item.
+const lotes = require('./lotes');
 
 const round = (n, casas) => {
   const f = 10 ** casas;
@@ -50,6 +52,9 @@ function custoMedioPonderado({ estoqueAntes, custoAtual, quantidade, custoUnitar
 /**
  * Normaliza o corpo do POST de entrada. Devolve { erro } ou
  * { itens: [{ variant_id|null, quantidade }], total, custoUnitario, ... }.
+ * 516: o item ganha `lote` e `validade` (AAAA-MM-DD) SO quando veio um dos
+ * dois (na grade, por linha; sem grade, no corpo). Sem os dois, o item e o
+ * de sempre.
  */
 function lerEntrada(body) {
   const b = body || {};
@@ -60,7 +65,9 @@ function lerEntrada(body) {
       const q = numeroPositivo(it && it.quantity);
       if (!q) continue;
       if (!it.variant_id) return { erro: 'Cada item da grade precisa da variante' };
-      itens.push({ variant_id: String(it.variant_id), quantidade: q });
+      const lv = lotes.lerLoteEValidade(it);
+      if (lv && lv.erro) return { erro: lv.erro };
+      itens.push({ variant_id: String(it.variant_id), quantidade: q, ...(lv || {}) });
     }
     if (!itens.length) return { erro: 'Informe a quantidade que chegou' };
     const ids = itens.map((i) => i.variant_id);
@@ -68,7 +75,9 @@ function lerEntrada(body) {
   } else {
     const q = numeroPositivo(b.quantity);
     if (!q) return { erro: 'Informe a quantidade que chegou' };
-    itens = [{ variant_id: null, quantidade: q }];
+    const lv = lotes.lerLoteEValidade(b);
+    if (lv && lv.erro) return { erro: lv.erro };
+    itens = [{ variant_id: null, quantidade: q, ...(lv || {}) }];
   }
   const total = round(itens.reduce((s, i) => s + i.quantidade, 0), 3);
   const nota = b.invoice_number ? String(b.invoice_number).trim().slice(0, 40) : null;
@@ -238,9 +247,20 @@ function calcularEntrada({ produto, variantes, entrada }) {
  * @param fornecedor { id, name, cnpj, phone } ou null
  * @returns { estoqueAntes, custoAntes, custoDepois }
  */
+/** O item da entrada traz lote ou validade (516)? */
+function temLote(it) {
+  return !!(it && (it.lote || it.validade));
+}
+
 async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, fornecedor }) {
   const pid = produto.id;
   const { temGrade, estoqueAntes, custoAntes, custoDepois } = calcularEntrada({ produto, variantes, entrada });
+
+  // 516: com lote, acerta os lotes do produto ANTES de somar o saldo (o
+  // excesso que a venda deixou sai dos lotes, nao da entrada nova). Sem
+  // lote, nenhuma ida a mais ao banco.
+  const comLote = entrada.itens.some(temLote);
+  if (comLote) await lotes.acertarLotes(client, { productIds: [pid] });
 
   // 1. estoque
   if (temGrade) {
@@ -297,16 +317,25 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
     await espelharPrincipal(client, pid);
   }
 
-  // 5. movimentos
+  // 5. movimentos (516: o item com lote devolve o id do movimento e cria o lote)
+  const novosLotes = [];
   for (const it of entrada.itens) {
-    await client.query(
+    const mov = await client.query(
       `INSERT INTO stock_movements
          (product_id, company_id, type, quantity, reference_type, notes, supplier_id, unit_cost, variant_id)
-       VALUES ($1, $2, 'in', $3, 'entrada', $4, $5, $6, $7)`,
+       VALUES ($1, $2, 'in', $3, 'entrada', $4, $5, $6, $7)${temLote(it) ? ' RETURNING id' : ''}`,
       [pid, cid, it.quantidade, entrada.nota ? `NF ${entrada.nota}` : null,
         fornecedor ? fornecedor.id : null, entrada.custoUnitario, it.variant_id]
     );
+    if (temLote(it)) {
+      novosLotes.push({
+        company_id: produto.company_id, product_id: pid, variant_id: it.variant_id || null,
+        lote: it.lote || null, validade: it.validade || null, quantidade: it.quantidade,
+        stock_movement_id: mov && mov.rows && mov.rows[0] ? mov.rows[0].id : null,
+      });
+    }
   }
+  if (novosLotes.length) await lotes.criarLotes(client, novosLotes);
 
   return { estoqueAntes, custoAntes, custoDepois };
 }
@@ -314,5 +343,5 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
 module.exports = {
   custoMedioPonderado, lerEntrada, lerListaDeFornecedores, numeroPositivo, round,
   falhaDeSchema, produtoVisivel, travarVariantes, conferirGrade, achaOuCriaFornecedor,
-  espelharPrincipal, calcularEntrada, darEntradaNoProduto,
+  espelharPrincipal, calcularEntrada, darEntradaNoProduto, temLote,
 };
