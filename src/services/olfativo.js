@@ -17,8 +17,9 @@
 // livre curto: a loja preenche com botoes prontos (decisao 4 do mockup:
 // nada copiado de site de perfume).
 //
-// O PUT troca a ficha inteira (campo ausente = vazio). Tudo vazio apaga a
-// linha. Nenhuma consulta daqui roda na venda, no catalogo ou no
+// O PUT troca a ficha inteira (campo ausente = vazio). Precisa de ao menos
+// um campo conhecido no corpo: um corpo vazio (sem Content-Type, retry mal
+// montado) nunca apaga nada. Apagar tudo so com { limpar: true }. Nenhuma consulta daqui roda na venda, no catalogo ou no
 // pdv-settings: so as rotas de /olfativo leem estas tabelas.
 // ============================================================
 'use strict';
@@ -51,9 +52,17 @@ function chaveDaNota(s) {
   return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 }
 
+/**
+ * Texto livre para gravar: tira caractere de controle (NUL derruba o
+ * Postgres com 22021) e junta os espacos.
+ */
+function limparTexto(raw) {
+  return String(raw == null ? '' : raw).replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 /** "  cedro   do atlas " -> "Cedro do atlas". null se vazia. */
 function normalizarNota(raw) {
-  const s = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+  const s = limparTexto(raw);
   if (!s) return null;
   return s.charAt(0).toLocaleUpperCase('pt-BR') + s.slice(1);
 }
@@ -88,7 +97,8 @@ function lerNotas(raw, rotulo, max) {
 /** Uma escolha de lista fixa. Vazio = null. */
 function lerEscolha(raw, lista, rotulo) {
   if (raw === undefined || raw === null || raw === '') return null;
-  const v = String(raw).trim().toLowerCase();
+  const v = limparTexto(raw).toLowerCase();
+  if (!v) return null;
   if (!lista.includes(v)) throw invalido(`${rotulo}: escolha uma das opções.`);
   return v;
 }
@@ -103,9 +113,41 @@ function lerEscolhas(raw, lista, rotulo) {
   return lista.filter((x) => marcadas.has(x));
 }
 
+const CHAVES_FICHA = ['familia', 'notas_saida', 'notas_coracao', 'notas_fundo', 'fixacao', 'projecao', 'ocasioes', 'classificacao'];
+const CHAVES_PREF = ['gosta_familias', 'evita_familias', 'gosta_notas', 'evita_notas', 'tamanho_ml', 'observacao'];
+
+const TEXTO_SEM_CAMPO = 'Nada para gravar: mande ao menos um campo, ou limpar: true para apagar tudo.';
+const TEXTO_LIMPAR_SOZINHO = 'Para apagar tudo, mande só limpar: true, sem outros campos.';
+const TEXTO_TUDO_EM_BRANCO = 'Tudo em branco apagaria o que está gravado. Para apagar, mande limpar: true.';
+
+function comoCorpo(body) {
+  return body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+}
+
+/**
+ * Regra comum dos dois PUTs. true = o corpo pede para apagar tudo
+ * ({ limpar: true }, sozinho). Sem nenhuma chave conhecida: 400.
+ */
+function pedeLimpar(b, chaves) {
+  const temCampo = chaves.some((k) => b[k] !== undefined);
+  if (b.limpar === true) {
+    if (temCampo) throw invalido(TEXTO_LIMPAR_SOZINHO);
+    return true;
+  }
+  if (!temCampo) throw invalido(TEXTO_SEM_CAMPO);
+  return false;
+}
+
 /** Corpo do PUT da ficha do produto -> ficha normalizada (lanca 400). */
 function lerFicha(body) {
-  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const b = comoCorpo(body);
+  if (pedeLimpar(b, CHAVES_FICHA)) return lerFichaDosCampos({});
+  const ficha = lerFichaDosCampos(b);
+  if (fichaVazia(ficha)) throw invalido(TEXTO_TUDO_EM_BRANCO);
+  return ficha;
+}
+
+function lerFichaDosCampos(b) {
   return {
     familia: lerEscolha(b.familia, FAMILIAS, 'Família'),
     notas_saida: lerNotas(b.notas_saida, 'Saída', MAX_NOTAS_POR_CAMADA),
@@ -124,16 +166,37 @@ function fichaVazia(f) {
     && f.ocasioes.length === 0;
 }
 
+const TEXTO_TAMANHO = 'Tamanho preferido: um número de 1 a 1000 ml.';
+
+/** 100, "100", "100 ml". Em branco = null. Nada de "1e2", "0x10" ou [100]. */
 function lerTamanho(raw) {
-  if (raw === undefined || raw === null || raw === '') return null;
-  const n = typeof raw === 'number' ? raw : Number(String(raw).replace(/\s*ml$/i, '').trim());
-  if (!Number.isInteger(n) || n < 1 || n > 1000) throw invalido('Tamanho preferido: um número de 1 a 1000 ml.');
+  if (raw === undefined || raw === null) return null;
+  let n;
+  if (typeof raw === 'number') {
+    n = raw;
+  } else if (typeof raw === 'string') {
+    const t = limparTexto(raw);
+    if (!t) return null;
+    const m = /^(\d{1,4})\s*(ml)?$/i.exec(t);
+    if (!m) throw invalido(TEXTO_TAMANHO);
+    n = Number(m[1]);
+  } else {
+    throw invalido(TEXTO_TAMANHO);
+  }
+  if (!Number.isInteger(n) || n < 1 || n > 1000) throw invalido(TEXTO_TAMANHO);
   return n;
 }
 
 /** Corpo do PUT das preferencias do cliente -> preferencias normalizadas (lanca 400). */
 function lerPreferencias(body) {
-  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const b = comoCorpo(body);
+  if (pedeLimpar(b, CHAVES_PREF)) return lerPreferenciasDosCampos({});
+  const prefs = lerPreferenciasDosCampos(b);
+  if (preferenciasVazias(prefs)) throw invalido(TEXTO_TUDO_EM_BRANCO);
+  return prefs;
+}
+
+function lerPreferenciasDosCampos(b) {
   const gostaF = lerEscolhas(b.gosta_familias, FAMILIAS, 'Gosta de');
   const evitaF = lerEscolhas(b.evita_familias, FAMILIAS, 'Não gosta de');
   if (gostaF.some((f) => evitaF.includes(f))) {
@@ -145,8 +208,8 @@ function lerPreferencias(body) {
   if (evitaN.some((n) => chavesGosta.has(chaveDaNota(n)))) {
     throw invalido('Uma nota não pode estar nas que gosta e nas que não gosta ao mesmo tempo.');
   }
-  let observacao = b.observacao === undefined || b.observacao === null ? '' : String(b.observacao);
-  observacao = observacao.replace(/\s+/g, ' ').trim();
+  if (b.observacao != null && typeof b.observacao === 'object') throw invalido('Observação: mande um texto.');
+  const observacao = limparTexto(b.observacao);
   if (observacao.length > MAX_OBSERVACAO) throw invalido(`Observação: no máximo ${MAX_OBSERVACAO} letras.`);
   return {
     gosta_familias: gostaF,
@@ -322,7 +385,7 @@ async function gravarPreferencias(db, { companyId, customerId, preferencias, use
 module.exports = {
   FAMILIAS, FIXACOES, PROJECOES, OCASIOES, CLASSIFICACOES,
   MAX_NOTA, MAX_NOTAS_POR_CAMADA, MAX_NOTAS_DO_CLIENTE, MAX_OBSERVACAO,
-  ErroOlfativo,
-  chaveDaNota, normalizarNota, lerFicha, fichaVazia, lerPreferencias, preferenciasVazias,
+  ErroOlfativo, TEXTO_SEM_CAMPO, TEXTO_LIMPAR_SOZINHO, TEXTO_TUDO_EM_BRANCO,
+  chaveDaNota, limparTexto, normalizarNota, lerFicha, fichaVazia, lerPreferencias, preferenciasVazias,
   listarFichas, abrirFicha, gravarFicha, abrirPreferencias, gravarPreferencias, quantoLevou,
 };

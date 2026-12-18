@@ -48,14 +48,42 @@ describe('lerFicha', () => {
     });
     expect(o.fichaVazia(f)).toBe(false);
   });
-  test('ausente = vazio; vazia de verdade', () => {
-    const f = o.lerFicha({});
+  test('corpo sem campo conhecido nunca apaga: 400', () => {
+    for (const corpo of [{}, null, undefined, [], 'x', { qualquer: 1 }, { limpar: 'true' }, { limpar: 1 }]) {
+      const e = erroDe(() => o.lerFicha(corpo));
+      expect(e.status).toBe(400);
+      expect(e.body).toEqual({ error: o.TEXTO_SEM_CAMPO, code: 'OLFATIVO_INVALIDO' });
+    }
+    expect(o.TEXTO_SEM_CAMPO).toBe('Nada para gravar: mande ao menos um campo, ou limpar: true para apagar tudo.');
+  });
+  test('apagar tudo so com limpar: true, sozinho', () => {
+    const f = o.lerFicha({ limpar: true });
     expect(f).toEqual({
       familia: null, notas_saida: [], notas_coracao: [], notas_fundo: [],
       fixacao: null, projecao: null, ocasioes: [], classificacao: null,
     });
     expect(o.fichaVazia(f)).toBe(true);
-    expect(o.fichaVazia(o.lerFicha(null))).toBe(true);
+    expect(erroDe(() => o.lerFicha({ limpar: true, familia: 'floral' })).body.error).toBe(o.TEXTO_LIMPAR_SOZINHO);
+    expect(erroDe(() => o.lerFicha({ limpar: true, familia: '' })).body.error).toBe(o.TEXTO_LIMPAR_SOZINHO);
+    expect(o.TEXTO_LIMPAR_SOZINHO).toBe('Para apagar tudo, mande só limpar: true, sem outros campos.');
+  });
+  test('campos todos em branco sem limpar: 400 (nao apaga)', () => {
+    const e = erroDe(() => o.lerFicha({ familia: '', notas_saida: [] }));
+    expect(e.body).toEqual({ error: o.TEXTO_TUDO_EM_BRANCO, code: 'OLFATIVO_INVALIDO' });
+    expect(o.TEXTO_TUDO_EM_BRANCO).toBe('Tudo em branco apagaria o que está gravado. Para apagar, mande limpar: true.');
+  });
+  test('campo ausente = vazio (o PUT troca a ficha inteira)', () => {
+    expect(o.lerFicha({ familia: 'floral' })).toEqual({
+      familia: 'floral', notas_saida: [], notas_coracao: [], notas_fundo: [],
+      fixacao: null, projecao: null, ocasioes: [], classificacao: null,
+    });
+  });
+  test('caractere de controle sai antes de gravar (NUL dava 500)', () => {
+    const f = o.lerFicha({ familia: ' floral\u0000', notas_saida: ['Ber\u0000gamota', 'Cedro\n\tdo   atlas', '\u0007', '\u007f'] });
+    expect(f.familia).toBe('floral');
+    expect(f.notas_saida).toEqual(['Ber gamota', 'Cedro do atlas']);
+    expect(o.limparTexto('a\u0000\u001f\u007fb')).toBe('a b');
+    expect(o.limparTexto(null)).toBe('');
   });
   test('nota repetida (acento e maiuscula) entra uma vez', () => {
     expect(o.lerFicha({ notas_fundo: ['Âmbar', 'ambar', 'AMBAR', ' '] }).notas_fundo).toEqual(['Âmbar']);
@@ -88,11 +116,29 @@ describe('lerPreferencias', () => {
     });
     expect(o.preferenciasVazias(p)).toBe(false);
   });
-  test('vazio', () => {
-    const p = o.lerPreferencias({ observacao: '   ', tamanho_ml: '' });
+  test('em branco vira null (observacao e tamanho)', () => {
+    const p = o.lerPreferencias({ gosta_familias: ['floral'], observacao: '   ', tamanho_ml: '  ' });
     expect(p.observacao).toBeNull();
     expect(p.tamanho_ml).toBeNull();
+    expect(o.lerPreferencias({ gosta_familias: ['floral'], tamanho_ml: '' }).tamanho_ml).toBeNull();
+  });
+  test('corpo vazio: 400; tudo em branco sem limpar: 400; limpar: true apaga', () => {
+    for (const corpo of [{}, null, { limpar: false }]) {
+      expect(erroDe(() => o.lerPreferencias(corpo)).body).toEqual({ error: o.TEXTO_SEM_CAMPO, code: 'OLFATIVO_INVALIDO' });
+    }
+    expect(erroDe(() => o.lerPreferencias({ observacao: '   ', tamanho_ml: '' })).body.error).toBe(o.TEXTO_TUDO_EM_BRANCO);
+    expect(erroDe(() => o.lerPreferencias({ limpar: true, observacao: '' })).body.error).toBe(o.TEXTO_LIMPAR_SOZINHO);
+    const p = o.lerPreferencias({ limpar: true });
     expect(o.preferenciasVazias(p)).toBe(true);
+  });
+  test('caractere de controle sai das notas, listas e observacao', () => {
+    const p = o.lerPreferencias({
+      gosta_familias: ['floral\u0000'], gosta_notas: 'Rosa\u0000, Ce\u001bdro', observacao: 'Presente\u0000 do\r\n pai',
+    });
+    expect(p.gosta_familias).toEqual(['floral']);
+    expect(p.gosta_notas).toEqual(['Rosa', 'Ce dro']);
+    expect(p.observacao).toBe('Presente do pai');
+    expect(erroDe(() => o.lerPreferencias({ observacao: { a: 1 } })).body.error).toBe('Observação: mande um texto.');
   });
   test('a mesma familia ou nota nos dois lados: 400', () => {
     expect(erroDe(() => o.lerPreferencias({ gosta_familias: ['floral'], evita_familias: ['floral'] })).body.error)
@@ -100,11 +146,16 @@ describe('lerPreferencias', () => {
     expect(erroDe(() => o.lerPreferencias({ gosta_notas: ['Âmbar'], evita_notas: ['ambar'] })).status).toBe(400);
   });
   test('tamanho fora de 1..1000 ou quebrado: 400', () => {
-    for (const t of [0, 1001, 2.5, 'muito']) {
+    for (const t of [0, 1001, 2.5, 'muito', '1e2', '0x10', [100], { ml: 100 }, true, '100.5', '-5', 'ml', NaN, Infinity]) {
       expect(erroDe(() => o.lerPreferencias({ tamanho_ml: t })).body.error).toBe('Tamanho preferido: um número de 1 a 1000 ml.');
     }
   });
   test('observacao com mais de 200 letras: 400', () => {
     expect(erroDe(() => o.lerPreferencias({ observacao: 'a'.repeat(201) })).status).toBe(400);
+  });
+  test('tamanho aceito: numero, texto, "100 ml", "100ML"', () => {
+    for (const t of [100, '100', ' 100 ml ', '100ML']) {
+      expect(o.lerPreferencias({ tamanho_ml: t }).tamanho_ml).toBe(100);
+    }
   });
 });

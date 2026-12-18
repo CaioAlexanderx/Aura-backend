@@ -2,13 +2,14 @@
 // AURA. — Mapa olfativo e preferencias (Perfumaria fase 4, migration 518)
 // — Postgres real
 //
-//   1. ficha do produto: PUT/GET, troca inteira, tudo vazio apaga, 400 fora
+//   1. ficha do produto: PUT/GET, troca inteira, so limpar: true apaga
+//      (corpo vazio e tudo em branco = 400, nada apagado), NUL nao da 500, 400 fora
 //      da lista; produto compartilhado do grupo (visivel) grava na dona;
 //      produto de outro dono e id quebrado = 404
 //   2. lista do Caixa: so produtos ativos que a loja ve
 //   3. acesso: "estoque so consulta" le e nao grava (403); membro sem a
 //      chave estoque nao grava; membro comum grava
-//   4. preferencias do cliente: PUT/GET, tudo vazio apaga, cliente de outra
+//   4. preferencias do cliente: PUT/GET, so limpar: true apaga, cliente de outra
 //      loja do mesmo dono vale, de outro dono 404
 //   5. "ja levou": soma por familia, sem cancelada e sem troca, lojas do dono
 //
@@ -180,9 +181,31 @@ describe('1. ficha do produto', () => {
     expect(r.body.ficha.notas_coracao).toEqual([]);
   });
 
-  test('tudo vazio apaga a linha', async () => {
+  test('PUT {} (e tudo em branco) responde 400 e nao apaga nada', async () => {
     await request(app).put(`${base}/produtos/${P.brisa}`).send({ familia: 'citrico' });
-    const r = await request(app).put(`${base}/produtos/${P.brisa}`).send({ familia: '', notas_saida: [] });
+    const vazio = await request(app).put(`${base}/produtos/${P.brisa}`).send({});
+    expect(vazio.status).toBe(400);
+    expect(vazio.body).toEqual({
+      error: 'Nada para gravar: mande ao menos um campo, ou limpar: true para apagar tudo.', code: 'OLFATIVO_INVALIDO',
+    });
+    // sem Content-Type: o corpo chega vazio
+    const semTipo = await request(app).put(`${base}/produtos/${P.brisa}`);
+    expect(semTipo.status).toBe(400);
+    const branco = await request(app).put(`${base}/produtos/${P.brisa}`).send({ familia: '', notas_saida: [] });
+    expect(branco.status).toBe(400);
+    expect(branco.body.error).toBe('Tudo em branco apagaria o que está gravado. Para apagar, mande limpar: true.');
+    expect((await um('SELECT familia FROM product_olfativo WHERE product_id = $1', [P.brisa])).familia).toBe('citrico');
+  });
+
+  test('NUL e outros caracteres de controle: grava limpo, sem 500', async () => {
+    const r = await request(app).put(`${base}/produtos/${P.brisa}`).send({ familia: 'citrico', notas_saida: ['Li\u0000mão', 'Ver\u0007bena'] });
+    expect(r.status).toBe(200);
+    expect(r.body.ficha.notas_saida).toEqual(['Li mão', 'Ver bena']);
+  });
+
+  test('limpar: true apaga a linha', async () => {
+    await request(app).put(`${base}/produtos/${P.brisa}`).send({ familia: 'citrico' });
+    const r = await request(app).put(`${base}/produtos/${P.brisa}`).send({ limpar: true });
     expect(r.status).toBe(200);
     expect(r.body).toEqual({ ficha: null });
     expect(await um('SELECT count(*)::int AS n FROM product_olfativo WHERE product_id = $1', [P.brisa])).toEqual({ n: 0 });
@@ -276,14 +299,26 @@ describe('4. preferencias do cliente', () => {
   });
 
   test('cliente cadastrado na filial (mesmo dono) vale na matriz; grava com a loja do cadastro', async () => {
-    const r = await request(app).put(`${base}/clientes/${C.daFilial}`).send({ gosta_familias: ['floral'], tamanho_ml: '50' });
+    // NUL na nota e na observacao (dava 500, Postgres 22021): grava limpo.
+    const r = await request(app).put(`${base}/clientes/${C.daFilial}`)
+      .send({ gosta_familias: ['floral'], gosta_notas: ['Ro\u0000sa'], tamanho_ml: '50', observacao: 'Pre\u0000sente\u0007' });
     expect(r.status).toBe(200);
     expect(r.body.preferencias.tamanho_ml).toBe(50);
+    expect(r.body.preferencias.gosta_notas).toEqual(['Ro sa']);
+    expect(r.body.preferencias.observacao).toBe('Pre sente');
     expect((await um('SELECT company_id FROM customer_preferencias_olfativas WHERE customer_id = $1', [C.daFilial])).company_id).toBe(filial);
   });
 
-  test('tudo vazio apaga; sem preferencias = null', async () => {
-    const r = await request(app).put(`${base}/clientes/${C.daFilial}`).send({});
+  test('PUT {} responde 400 e nao apaga; limpar: true apaga; sem preferencias = null', async () => {
+    const vazio = await request(app).put(`${base}/clientes/${C.daFilial}`).send({});
+    expect(vazio.status).toBe(400);
+    expect(vazio.body.code).toBe('OLFATIVO_INVALIDO');
+    expect(vazio.body.error).toBe('Nada para gravar: mande ao menos um campo, ou limpar: true para apagar tudo.');
+    expect((await um('SELECT tamanho_ml FROM customer_preferencias_olfativas WHERE customer_id = $1', [C.daFilial])).tamanho_ml).toBe(50);
+    const branco = await request(app).put(`${base}/clientes/${C.daFilial}`).send({ observacao: ' ', tamanho_ml: '' });
+    expect(branco.status).toBe(400);
+    const r = await request(app).put(`${base}/clientes/${C.daFilial}`).send({ limpar: true });
+    expect(r.status).toBe(200);
     expect(r.body).toEqual({ preferencias: null });
     const g = await request(app).get(`${base}/clientes/${C.daFilial}`);
     expect(g.body).toEqual({ preferencias: null, levou: [] });
