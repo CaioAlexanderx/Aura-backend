@@ -71,6 +71,16 @@ describe('gerarPdf', () => {
     expect(paginas(buf)).toBeGreaterThan(5);
   });
 
+  test('assinatura da Aura no cabeçalho e no rodapé de toda página, com link para o site', async () => {
+    const lista = notas(400);
+    const buf = await gerarPdf({ empresa: EMPRESA, filtros: F, notas: lista, resumo: rel.resumir(lista, F), logo: null, agora: AGORA, compress: false });
+    const n = paginas(buf);
+    const bruto = buf.toString('latin1');
+    const links = (bruto.match(/https:\/\/www\.getaura\.com\.br/g) || []).length;
+    // cabeçalho (1) + rodapé de cada página (n)
+    expect(links).toBe(n + 1);
+  });
+
   test('empresa só com CPF, sem endereço e sem inscrições', async () => {
     const lista = notas(2);
     const buf = await gerarPdf({
