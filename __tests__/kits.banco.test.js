@@ -424,6 +424,42 @@ describe('7. item somado a venda e removido (Financeiro)', () => {
   });
 });
 
+describe('7b. troca', () => {
+  test('devolve 1 de 2 kits e leva outro: entra a parte de 1 kit, sai a do novo', async () => {
+    const v = await vender([linhaKitA(2)]);
+    expect(v.status).toBe(201);
+    const saleId = v.body.sale.id;
+    const item = await um('SELECT id FROM sale_items WHERE sale_id = $1', [saleId]);
+    const antes = await saldos();
+    const r = await request(app).post(`${base}/pdv/troca`).send({
+      original_sale_ids: [saleId],
+      returned_items: [{
+        original_sale_id: saleId, original_sale_item_id: item.id,
+        product_id: kitA, quantity: 1, unit_price: 169, product_name_snapshot: 'Kit Dia das Mães',
+      }],
+      new_items: [{ product_id: kitA, quantity: 1, unit_price: 169, product_name_snapshot: 'Kit Dia das Mães' }],
+    });
+    if (![200, 201].includes(r.status)) throw new Error(JSON.stringify(r.body));
+    expect(await saldos()).toEqual(antes);
+    expect(await saldo(kitA)).toBe(0);
+    const voltou = (await q(`SELECT product_id, quantity::float AS q FROM stock_movements
+                              WHERE reference_id = $1 AND type = 'in' AND reference_type = 'troca'`, [saleId])).rows;
+    expect(voltou).toHaveLength(5);
+    expect(voltou.every((m) => m.q === 1)).toBe(true);
+    const troca = await um(`SELECT id FROM sales WHERE exchange_of_sale_id = $1 AND type = 'troca'`, [saleId]);
+    const saiu = Number((await um(`SELECT count(*) AS n FROM stock_movements WHERE reference_id = $1 AND kit_product_id = $2 AND type = 'out'`,
+      [troca.id, kitA])).n);
+    expect(saiu).toBe(5);
+    expect(Number((await um('SELECT unit_cost FROM sale_items WHERE sale_id = $1', [troca.id])).unit_cost)).toBe(93.5);
+    expect(Number((await um('SELECT count(*) AS n FROM sale_item_kit_components WHERE sale_id = $1', [troca.id])).n)).toBe(5);
+    // Na venda original fica com a cliente 1 kit: 1 de cada componente.
+    const { rows: liquido } = await q(`SELECT product_id, SUM(CASE WHEN type = 'out' THEN quantity ELSE -quantity END)::float AS n
+                                         FROM stock_movements WHERE reference_id = $1 AND kit_product_id = $2 GROUP BY product_id`, [saleId, kitA]);
+    expect(liquido).toHaveLength(5);
+    expect(liquido.every((x) => x.n === 1)).toBe(true);
+  });
+});
+
 describe('8. kit pronto', () => {
   test('criar, montar, desmontar e os 409', async () => {
     const r = await request(app).post(`${base}/kits`).send({
@@ -522,6 +558,32 @@ describe('9. venda offline sincronizada', () => {
     const n = Number((await um(`SELECT count(*) AS n FROM stock_movements WHERE reference_id = $1 AND kit_product_id = $2`, [saleId, kitA])).n);
     expect(n).toBe(5);
     expect(Number((await um('SELECT unit_cost FROM sale_items WHERE sale_id = $1', [saleId])).unit_cost)).toBe(93.5);
+  });
+});
+
+describe('9b. pedido da loja on-line', () => {
+  test('confirmar tira os componentes do kit na hora; cancelar devolve', async () => {
+    await q('ALTER TABLE digital_order_items ADD COLUMN IF NOT EXISTS variant_id UUID');
+    const orderId = uuid();
+    await q(`INSERT INTO digital_orders (id, company_id, order_number, customer_name, customer_phone, subtotal, total, status, payment_method)
+             VALUES ($1, $2, 9001, 'Cliente Fixture', '11999990000', 338, 338, 'confirmed', 'pix')`, [orderId, loja]);
+    await q(`INSERT INTO digital_order_items (order_id, product_id, variant_id, product_name, unit_price, quantity, subtotal)
+             VALUES ($1, $2, NULL, 'Kit Dia das Mães', 169, 2, 338)`, [orderId, kitA]);
+    const { baixarEstoqueDoPedido } = require('../src/services/digitalOrderConfirmation');
+    const { devolverEstoqueDoPedido } = require('../src/services/devolucaoDoEstoqueDoPedido');
+    const db = require('../src/config/database');
+    const conn = await db.connect();
+    const antes = await saldos();
+    const order = await um('SELECT * FROM digital_orders WHERE id = $1', [orderId]);
+    const r = await baixarEstoqueDoPedido(conn, order);
+    expect(r.baixou).toBe(true);
+    const depois = await saldos();
+    for (const k of ['perfume', 'locao', 'sabonete', 'necessaire', 'caixa']) expect(depois[k]).toBe(antes[k] - 2);
+    expect(await saldo(kitA)).toBe(0);
+    await q(`UPDATE digital_orders SET status = 'cancelled', cancelled_at = NOW(), cancel_kind = 'cancelado_pela_loja' WHERE id = $1`, [orderId]);
+    expect(await devolverEstoqueDoPedido(orderId, { client: conn })).toEqual({ devolvido: true, itens: 1 });
+    expect(await saldos()).toEqual(antes);
+    expect(await saldo(kitA)).toBe(0);
   });
 });
 

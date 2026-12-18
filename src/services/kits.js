@@ -185,13 +185,9 @@ function lerQuantidadeDeKits(body) {
  * products (alias.id = o kit). Sem componentes = 0; saldo negativo = 0.
  */
 function sqlDaParaMontar(alias) {
-  return `(SELECT GREATEST(0, COALESCE(MIN(FLOOR(
-             COALESCE(CASE WHEN ki.variant_id IS NULL THEN kp.stock_qty ELSE kv.stock_qty END, 0)
-             / ki.quantidade + 0.000000001)), 0))
-      FROM product_kit_items ki
-      JOIN products kp ON kp.id = ki.product_id
-      LEFT JOIN product_variants kv ON kv.id = ki.variant_id
-     WHERE ki.kit_product_id = ${alias}.id)`;
+  // Funcao da migration 517: sem FROM/WHERE no meio da lista de colunas do
+  // catalogo (as consultas do catalogo continuam com a mesma "cabeca").
+  return `kit_da_para_montar(${alias}.id)`;
 }
 
 /** Estoque que o catalogo mostra: o "da para montar" no kit na_hora, o saldo nos demais. */
@@ -406,14 +402,20 @@ async function baixarComponentes(client, {
  * kit nunca teve saldo baixado).
  */
 async function devolverComponentes(client, {
-  referenceId, kitProductId = null, fracao = 1, referenceType = 'sale_cancel', prefixo = 'Cancelamento - ',
+  referenceId, kitProductId = null, fracao = 1, quantidadeDeKits = null,
+  referenceType = 'sale_cancel', prefixo = 'Cancelamento - ',
 }) {
   if (!referenceId) return new Set();
   const f = Math.min(Math.max(num(fracao), 0), 1);
+  // Com quantidadeDeKits (troca): o que sai por kit = o que saiu na venda /
+  // kits vendidos nela (sale_items), vezes os kits que voltam, nunca mais
+  // que o que ainda falta devolver.
+  const porKits = quantidadeDeKits === null || quantidadeDeKits === undefined ? null : Math.max(0, num(quantidadeDeKits));
   const { rows } = await client.query(
     `WITH mov AS (
        SELECT m.product_id, m.variant_id, m.company_id, m.kit_product_id,
-              SUM(CASE WHEN m.type = 'out' THEN m.quantity ELSE -m.quantity END) AS saldo
+              SUM(CASE WHEN m.type = 'out' THEN m.quantity ELSE -m.quantity END) AS saldo,
+              SUM(CASE WHEN m.type = 'out' THEN m.quantity ELSE 0 END) AS saiu
          FROM stock_movements m
         WHERE m.reference_id = $1 AND m.kit_product_id IS NOT NULL
           AND m.type IN ('out', 'in')
@@ -421,9 +423,17 @@ async function devolverComponentes(client, {
           AND ($2::uuid IS NULL OR m.kit_product_id = $2::uuid)
         GROUP BY m.product_id, m.variant_id, m.company_id, m.kit_product_id
      ),
+     conta AS (
+       SELECT mov.*,
+              CASE WHEN $6::numeric IS NULL THEN ROUND(mov.saldo * $3::numeric, 3)
+                   ELSE LEAST(mov.saldo, ROUND(mov.saiu * $6::numeric / NULLIF((
+                     SELECT SUM(si.quantity) FROM sale_items si
+                      WHERE si.sale_id = $1::uuid AND si.product_id = mov.kit_product_id), 0), 3))
+              END AS q
+         FROM mov
+     ),
      volta AS (
-       SELECT mov.*, ROUND(mov.saldo * $3::numeric, 3) AS q FROM mov
-        WHERE ROUND(mov.saldo * $3::numeric, 3) > 0
+       SELECT * FROM conta WHERE q > 0
      ),
      volta_v AS (
        UPDATE product_variants v
@@ -447,7 +457,7 @@ async function devolverComponentes(client, {
          FROM volta LEFT JOIN products k ON k.id = volta.kit_product_id
      )
      SELECT DISTINCT kit_product_id FROM mov`,
-    [referenceId, kitProductId, f, referenceType, prefixo || '']
+    [referenceId, kitProductId, f, referenceType, prefixo || '', porKits]
   );
   return new Set(rows.map((r) => String(r.kit_product_id)));
 }

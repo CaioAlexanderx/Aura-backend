@@ -86,7 +86,8 @@ const EM_ESTOQUE = `(
     SELECT 1 FROM product_variants v
      WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0 AND v.nao_vende = false
   )
-  ELSE ${ESTOQUE_DO_CATALOGO} > 0
+  ELSE products.stock_qty > 0
+    OR (products.kit_modo = 'na_hora' AND ${require('./kits').sqlDaParaMontar('products')} > 0)
   END
 )`;
 

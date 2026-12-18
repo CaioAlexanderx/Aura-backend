@@ -31,6 +31,11 @@
 --    depois. Componente a R$ 0,00 (embalagem) fica com valor 0 e nao vira
 --    linha na nota.
 --
+-- 5. funcao kit_da_para_montar(kit uuid): quantos kits da para montar com
+--    o saldo dos componentes (o "estoque" que o catalogo, o bipe e a
+--    vitrine mostram no kit 'na_hora'). Funcao de leitura (STABLE), nao
+--    gatilho: o SELECT do catalogo chama so na linha de kit 'na_hora'.
+--
 -- NENHUM gatilho em products ou product_variants (regra da 502): a baixa
 -- dos componentes e um UPDATE de stock_qty comum, que o gatilho unico de
 -- saldo (trg_sync_saldo_*) ja registra.
@@ -44,6 +49,7 @@
 -- Caminho de volta (so depois de reverter o PR do backend e SE nenhum kit
 -- tiver sido criado — senao os kits viram produtos comuns sem componentes):
 --   SELECT count(*) FROM products WHERE kit_modo IS NOT NULL;  -- tem de dar 0
+--   DROP FUNCTION IF EXISTS kit_da_para_montar(uuid);
 --   DROP TABLE IF EXISTS sale_item_kit_components;  -- perde a divisao fiscal das vendas de kit
 --   DROP TABLE IF EXISTS product_kit_items;
 --   ALTER TABLE products DROP CONSTRAINT IF EXISTS chk_products_kit_modo;
@@ -116,3 +122,17 @@ COMMENT ON TABLE sale_item_kit_components IS
   'Kit aberto na venda (517): por componente, quantidade (ja vezes os kits da linha), preco sozinho, valor (vProd), desconto (vDesc) e custo unitario. Soma de valor - desconto = sale_items.total_price da linha do kit. A NFC-e abre o kit por aqui.';
 
 ALTER TABLE sale_item_kit_components ENABLE ROW LEVEL SECURITY;
+
+-- 5. Quantos kits da para montar (0 sem componentes; saldo negativo = 0).
+CREATE OR REPLACE FUNCTION kit_da_para_montar(p_kit UUID)
+RETURNS NUMERIC
+LANGUAGE sql STABLE
+AS $$
+  SELECT GREATEST(0, COALESCE(MIN(FLOOR(
+           COALESCE(CASE WHEN ki.variant_id IS NULL THEN kp.stock_qty ELSE kv.stock_qty END, 0)
+           / ki.quantidade + 0.000000001)), 0))
+    FROM product_kit_items ki
+    JOIN products kp ON kp.id = ki.product_id
+    LEFT JOIN product_variants kv ON kv.id = ki.variant_id
+   WHERE ki.kit_product_id = p_kit
+$$;

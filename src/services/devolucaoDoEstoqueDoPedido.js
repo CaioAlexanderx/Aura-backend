@@ -34,6 +34,7 @@
 'use strict';
 
 const db = require('../config/database');
+const kits = require('./kits');
 
 const REFERENCIA = 'digital_order_cancel';
 
@@ -102,7 +103,15 @@ async function devolverEstoqueDoPedido(orderId, { client, db: banco } = {}) {
 
     const nota = `Cancelamento do pedido #${pedido.order_number ?? ''} da loja online`.trim();
     let devolvidos = 0;
+    // 18/12/2026 (Perfumaria fase 2, 517): kit montado na hora volta como
+    // os componentes que sairam na baixa (stock_movements.kit_product_id).
+    const kitsDevolvidos = itens.some((i) => !i.variant_id && i.product_id)
+      ? await kits.devolverComponentes(c, {
+        referenceId: orderId, referenceType: REFERENCIA, prefixo: 'Cancelamento do pedido - ',
+      })
+      : new Set();
     for (const item of itens) {
+      if (!item.variant_id && item.product_id && kitsDevolvidos.has(String(item.product_id))) { devolvidos++; continue; }
       const qtd = Number(item.quantity) - (jaVoltouNaTroca.get(String(item.id)) || 0);
       if (!Number.isFinite(qtd) || qtd <= 0) continue;
 

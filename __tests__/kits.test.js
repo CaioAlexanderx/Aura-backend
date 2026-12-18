@@ -159,4 +159,31 @@ describe('kitNaNota', () => {
     expect(await abrirKitsNaNota(vazio, { companyId: P(8), saleId: null, itens })).toBeNull();
     expect(vazio.query).toHaveBeenCalledTimes(1);
   });
+
+  test('MEI: cada componente sai com o proprio NCM/CEST/codigo, CFOP 5102, vDesc e infAdProd; sem o codigo do kit', () => {
+    const { resolveItemTax } = require('../src/services/sefazSp/taxEngine');
+    const { buildDetXml } = require('../src/services/sefazSp/xmlBuilder');
+    const cadastro = { [P(1)]: { ncm: '33030010', cest: '2003700' }, [P(2)]: { ncm: '33049910' } };
+    // Mesmo mapa do /emit (routes/nfce.js): a linha aberta nao traz NCM nem
+    // CFOP; vem tudo do cadastro do componente e do motor (CRT 4 = MEI).
+    const itens = linhasDoKit(grupo, 0).map((i) => {
+      const tax = resolveItemTax({ taxProfile: null, crt: 4, icmsStPaid: false });
+      return {
+        code: i.product_id, name: i.product_name, ncm: cadastro[i.product_id].ncm, cest: cadastro[i.product_id].cest,
+        cfop: i.cfop || tax.cfop, unit: i.unit || 'UN', quantity: i.quantity, price: i.unit_price,
+        discount: i.discount || 0, barcode: i.barcode, infAdProd: i.infAdProd,
+        csosn: tax.csosn, orig: tax.orig, pisCst: tax.pisCst, cofinsCst: tax.cofinsCst,
+      };
+    });
+    const xml = buildDetXml(itens, { crt: 4, tpAmb: 1 });
+    expect(xml.match(/<det /g)).toHaveLength(2);
+    expect(xml.match(/<CFOP>5102<\/CFOP>/g)).toHaveLength(2);
+    expect(xml).toContain('<NCM>33030010</NCM><CEST>2003700</CEST>');
+    expect(xml).toContain('<NCM>33049910</NCM>');
+    expect(xml).toContain('<cEAN>7890000000011</cEAN>');
+    expect(xml).toContain('<vDesc>12.60</vDesc>');
+    expect(xml).toContain('<vDesc>4.44</vDesc>');
+    expect(xml.match(/<infAdProd>Kit Dia das Mães<\/infAdProd>/g)).toHaveLength(2);
+    expect(xml).not.toContain(`<cProd>${P(9)}</cProd>`);
+  });
 });

@@ -44,6 +44,7 @@ const { emitForDigitalOrder } = require('./nfceEmissionService');
 const lojaEvents = require('./lojaEvents');
 const { FORMA_NO_FINANCEIRO } = require('./pagarNaEntrega');
 const tirarDaFila = require('./tirarDaFila');
+const kits = require('./kits');
 
 function normalizePhone(phone) {
   return String(phone || '').replace(/\D/g, '');
@@ -64,6 +65,21 @@ async function registrarMovimentoDaBaixa(client, order, item, productId) {
     [productId, item.quantity, item.variant_id || null, order.id,
       `Baixa do pedido ${order.order_number || ''}`.trim()]
   );
+}
+
+/**
+ * 18/12/2026 (Perfumaria fase 2, 517): o produto que a baixa nao achou pode
+ * ser um kit montado na hora (o UPDATE pula esses): sai como componentes.
+ * So roda quando o UPDATE nao devolveu linha; pedido sem kit nao consulta nada.
+ */
+async function baixarKitNaHora(client, order, item) {
+  const { rows } = await client.query(
+    `SELECT id, name FROM products WHERE id = $1 AND kit_modo = 'na_hora'`, [item.product_id]);
+  if (!rows || !rows[0]) return;
+  await kits.baixarComponentes(client, {
+    linhas: [{ kitProductId: rows[0].id, kitNome: rows[0].name, quantidade: Number(item.quantity) }],
+    referenceId: order.id, referenceType: 'digital_order',
+  });
 }
 
 /**
@@ -104,11 +120,12 @@ async function baixarEstoqueDoPedido(client, order, items) {
         `UPDATE products
             SET stock_qty = stock_qty - $1,
                 updated_at = NOW()
-          WHERE id = $2
+          WHERE id = $2 AND kit_modo IS DISTINCT FROM 'na_hora'
       RETURNING id, name, stock_qty, stock_min`,
         [item.quantity, item.product_id]
       );
       const p = after[0];
+      if (!p) await baixarKitNaHora(client, order, item);
       if (p) await registrarMovimentoDaBaixa(client, order, item, item.product_id);
       if (p && Number(p.stock_min) > 0 &&
           Number(p.stock_qty) <= Number(p.stock_min) &&
