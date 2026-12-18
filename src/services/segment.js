@@ -162,14 +162,24 @@ function segmentOfCnae(raw) {
   return code ? (CNAE_SUBCLASS_SEGMENT[code] || null) : null;
 }
 
-// O CNAE principal decide (inclusive 'varejo'). So quando ele nao e
-// reconhecido, os secundarios contam: primeiro uma frente especifica
-// (na ordem em que vieram), depois 'varejo'. Nada reconhecido -> null.
+// O CNAE principal decide (inclusive 'varejo' e 'joias'). So quando ele nao
+// e reconhecido, os secundarios contam: primeiro uma frente especifica (na
+// ordem em que vieram), depois 'joias', depois 'varejo'. Nada reconhecido ->
+// null.
+//
+// 18/12/2026 (Joias fase 0, revisao do be#1270): 'joias' nos secundarios fica
+// atras das outras frentes especificas. Relojoaria (4783102) e bijuteria
+// (4789001) aparecem como CNAE secundario em otica, assistencia e loja de
+// presentes; sem isto, a otica que lista relojoaria antes da otica viraria
+// 'joias'. Joalheria no principal continua 'joias'.
+const SECUNDARIOS_POR_ULTIMO = ['joias', 'varejo'];
 function suggestSegmentFromCnae(cnaePrincipal, cnaesSecundarios) {
   const fromPrincipal = segmentOfCnae(cnaePrincipal);
   if (fromPrincipal) return fromPrincipal;
   const secs = Array.isArray(cnaesSecundarios) ? cnaesSecundarios.map(segmentOfCnae).filter(Boolean) : [];
-  return secs.find((s) => s !== 'varejo') || (secs.includes('varejo') ? 'varejo' : null);
+  return secs.find((s) => !SECUNDARIOS_POR_ULTIMO.includes(s))
+    || SECUNDARIOS_POR_ULTIMO.find((s) => secs.includes(s))
+    || null;
 }
 
 function isValidSegment(s) { return typeof s === 'string' && SEGMENTS.includes(s); }
