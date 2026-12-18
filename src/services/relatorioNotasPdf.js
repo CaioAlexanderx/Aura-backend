@@ -14,8 +14,9 @@
 //     página, linhas zebradas, nota não autorizada com fundo tingido,
 //     status em pílula, chave de acesso inteira numa linha monoespaçada;
 //     ao fim, "Total autorizado · N notas";
-//   - rodapé em toda página: razão social · relatório · período, e
-//     "Página X de Y".
+//   - "Documento emitido pela Aura - www.getaura.com.br" pequeno no canto
+//     do cabeçalho e, em toda página, acima de "Página X de Y";
+//   - rodapé em toda página: nome da loja · relatório · período.
 // A logo é baixada com tempo-limite de 5 s e convertida para PNG (sharp);
 // qualquer falha cai nas iniciais: o PDF sai sempre.
 // ============================================================
@@ -246,6 +247,9 @@ function cabecalho(doc, { empresa, filtros, logo, agora }) {
     doc.text(t(endereco), xTexto, y, { width: larguraTexto, height: 20, ellipsis: true });
     y += Math.min(20, doc.heightOfString(t(endereco), { width: larguraTexto })) + 2;
   }
+
+  // assinatura da Aura no cantinho, acima do bloco da direita
+  assinaturaAura(doc, xDireita, M - 14, larguraDireita);
 
   // bloco da direita
   doc.font('Helvetica').fontSize(6.5).fillColor(COR.cinza);
@@ -639,10 +643,21 @@ function secao(doc, y, tipo, notas, ctx) {
   return y + 34;
 }
 
+const ASSINATURA = 'Documento emitido pela Aura - www.getaura.com.br';
+const SITE_AURA = 'https://www.getaura.com.br';
+
+// "Documento emitido pela Aura - www.getaura.com.br": pequena, cinza clara,
+// alinhada à direita, com link para o site.
+function assinaturaAura(doc, x, y, largura) {
+  doc.font('Helvetica').fontSize(5.8).fillColor(COR.cinza).fillOpacity(0.8);
+  doc.text(t(ASSINATURA), x, y, { width: largura, align: 'right', lineBreak: false, link: SITE_AURA });
+  doc.fillOpacity(1);
+}
+
 function rodapes(doc, { empresa, filtros }) {
   const faixa = doc.bufferedPageRange();
   const nome = String(nomeDaLoja(empresa) || '').trim();
-  const esquerda = [nome, 'Relatório de notas fiscais', nomeDoPeriodo(filtros.de, filtros.ate), 'Gerado pela Aura · getaura.com.br']
+  const esquerda = [nome, 'Relatório de notas fiscais', nomeDoPeriodo(filtros.de, filtros.ate)]
     .filter(Boolean).join(' · ');
   for (let i = 0; i < faixa.count; i++) {
     doc.switchToPage(faixa.start + i);
@@ -651,6 +666,8 @@ function rodapes(doc, { empresa, filtros }) {
     const y = A4.h - 28;
     doc.font('Helvetica').fontSize(6.3).fillColor(COR.cinza);
     linha(doc, caber(doc, esquerda, W - 80), M, y);
+    assinaturaAura(doc, M + W - 200, y - 9, 200);
+    doc.font('Helvetica').fontSize(6.3).fillColor(COR.cinza);
     doc.text(`Página ${i + 1} de ${faixa.count}`, M + W - 80, y, { width: 80, align: 'right', lineBreak: false });
     doc.page.margins.bottom = margemAntiga;
   }
