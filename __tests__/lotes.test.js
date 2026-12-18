@@ -218,3 +218,35 @@ describe('textos', () => {
     expect(() => lotes.lerBaixa({ quantidade: 1, motivo: 'outro', observacao: 'x'.repeat(201) })).toThrow(/200/);
   });
 });
+
+describe('itensDoCaixa — a leitura extra dos kits nao derruba o aviso', () => {
+  function clienteFalso(erroDosKits) {
+    return {
+      query: jest.fn(async (sql) => {
+        if (/product_kit_items/.test(sql)) throw erroDosKits;
+        if (/e\.validade < \$2::date/.test(sql)) {
+          return { rows: [{ product_id: 'p1', variant_id: null, saldo: 5, id: 'l1', lote: 'L1', quantidade: 5, validade: '2026-01-01' }] };
+        }
+        return { rows: [], rowCount: 0 };
+      }),
+    };
+  }
+
+  test('erro qualquer na consulta dos kits: devolve os itens sem kit, sem 500', async () => {
+    const spy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const erro = Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+    const itens = await lotes.itensDoCaixa(clienteFalso(erro), { companyId: 'c1', hoje: HOJE });
+    expect(itens.length).toBeGreaterThan(0);
+    expect(itens.some((i) => i.kit)).toBe(false);
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  test('tabela da 517 ausente: segue sem kits e sem aviso no log', async () => {
+    const spy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const itens = await lotes.itensDoCaixa(clienteFalso(Object.assign(new Error('x'), { code: '42P01' })), { companyId: 'c1', hoje: HOJE });
+    expect(itens.some((i) => i.kit)).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+});

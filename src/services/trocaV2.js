@@ -1231,6 +1231,9 @@ async function handle(req, res) {
       ? await vendaNaPromocao.marcarItens((sql, params) => client.query(sql, params), new_items, { companyId })
       : null;
     const kitsNaHora = new Set();
+    // A marca de cada kit na hora (componentes ja lidos): a trava de vencido
+    // confere os componentes.
+    const marcasNaHora = new Map();
     const kitsDaTroca = [];
     for (const [idx, item] of new_items.entries()) {
       const marca = marcacoes ? marcacoes[idx] : null;
@@ -1257,12 +1260,15 @@ async function handle(req, res) {
             const marca = kits.marcaDoKit(item.product_id, pr[0].name, pr[0].kit_modo, lk);
             if (marca) {
               if (marca.modo === 'na_hora') {
+                const recusa = kits.recusaDoKitNaHora(item.product_id, pr[0].name, lk);
+                if (recusa) throw new TrocaV2Error(409, recusa);
                 if (lk.daParaMontar < qty) {
                   throw Object.assign(new Error(`INSUFFICIENT_STOCK:${item.product_id}`),
                     { code: 'INSUFFICIENT_STOCK', product_id: item.product_id, variant_id: null });
                 }
                 costPrice = lk.custo;
                 kitsNaHora.add(String(item.product_id));
+                marcasNaHora.set(String(item.product_id), marca);
               }
               kitsDaTroca.push({ _kit: marca, quantity: qty, total_price: lineTotal });
             }
@@ -1314,7 +1320,10 @@ async function handle(req, res) {
     if (Array.isArray(new_items) && new_items.length) {
       const vencido = await lotes.checarVencidoNaVenda(client, {
         companyId,
-        itens: new_items.map((it) => ({ product_id: it.product_id, variant_id: it.variant_id || null, quantidade: parseFloat(it.quantity) })),
+        itens: new_items.map((it) => {
+          const kit = !it.variant_id && it.product_id ? marcasNaHora.get(String(it.product_id)) : null;
+          return { product_id: it.product_id, variant_id: it.variant_id || null, quantidade: parseFloat(it.quantity), ...(kit ? { kit } : {}) };
+        }),
         pdvSettings: caixaCheck.pdvSettings,
       });
       if (vencido) throw new TrocaV2Error(409, vencido);

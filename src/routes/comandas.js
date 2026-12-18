@@ -641,6 +641,8 @@ router.post('/:number/items', async function (req, res) {
       pdvSettings: config.lote.pdvSettings,
       segment: config.lote.segment,
       lerPendentes: (pids) => pendentesNasComandas(companyId, pids),
+      // 517: kit montado na hora confere os componentes (so com a trava ligada).
+      procurarKits: true,
     });
     if (vencido) return res.status(409).json(vencido);
     const userId = quemFez(req);

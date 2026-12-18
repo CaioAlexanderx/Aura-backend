@@ -67,6 +67,8 @@ const MSG = {
   exterior: 'Ainda não emitimos NF-e para clientes de fora do Brasil.',
   semProdutos: 'Esta venda só tem serviços. A NF-e é nota de mercadoria; o serviço sai na nota de serviço (NFS-e).',
   numeracao: 'A numeração da NF-e ainda não está pronta nesta loja. Fale com o suporte.',
+  comKit: (nome) => (nome ? `Esta venda tem o kit "${nome}"` : 'Esta venda tem um kit')
+    + ', e a NF-e ainda não separa o kit em itens. Emita a NFC-e desta venda ou tire o kit da venda.',
 };
 
 function ufsHabilitadas() {
@@ -262,7 +264,9 @@ async function lerProdutos(db, companyId, productIds) {
   if (!productIds.length) return map;
   const sql = (extra) => `SELECT id, ncm, tax_profile, unit, barcode${extra} FROM products
       WHERE id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2')}`;
-  const tentativas = [', nota_fiscal, cest, origem, icms_st_paid', ', cest, origem, icms_st_paid', ''];
+  // 517: kit_modo na primeira tentativa (a NF-e ainda nao abre o kit).
+  const tentativas = [', nota_fiscal, cest, origem, icms_st_paid, kit_modo', ', nota_fiscal, cest, origem, icms_st_paid',
+    ', cest, origem, icms_st_paid', ''];
   let rows = null;
   for (const extra of tentativas) {
     try {
@@ -581,6 +585,13 @@ async function montarNotaDaVenda(db, { companyId, saleId, body, buscarIbge = ibg
   const productById = await lerProdutos(db, companyId, productIds);
   const { produtos, servicos } = separarServicos(naoFrete, productById);
   if (!produtos.length) return bloqueio(422, 'NFE_SEM_PRODUTOS', MSG.semProdutos);
+  // 517 (Perfumaria fase 2): a NFC-e abre o kit em uma linha por componente
+  // (parecer da Celia); a NF-e 55 ainda nao. Sair como um item so, com o NCM
+  // do kit, seria a nota errada: recusa, nos dois modos.
+  const linhaDoKit = produtos.find((it) => (productById.get(it.product_id) || {}).kit_modo);
+  if (linhaDoKit) {
+    return bloqueio(422, 'NFE55_COM_KIT', MSG.comKit(linhaDoKit.product_name), { product_id: linhaDoKit.product_id });
+  }
 
   const freteC = linhasFrete.reduce((s, it) =>
     s + centavos(Math.round(Number(it.quantity) * Number(it.unit_price) * 100) / 100) - centavos(it.discount), 0);

@@ -642,6 +642,13 @@ async function handleSale(req, res, opts = {}) {
             const lk = await kits.prepararLinha(client, { kitId: item.product_id, cache: kitsDaVenda });
             kitDaLinha = kits.marcaDoKit(item.product_id, p[0].name, p[0].kit_modo, lk);
             if (kitDaLinha && kitDaLinha.modo === 'na_hora') {
+              // Componente arquivado ou que virou tester depois de o kit
+              // existir: o kit na hora nao vende (a offline passa: ja aconteceu).
+              const recusa = offline ? null : kits.recusaDoKitNaHora(item.product_id, p[0].name, lk);
+              if (recusa) {
+                await client.query('ROLLBACK');
+                return res.status(409).json(recusa);
+              }
               stockAvailable = lk.daParaMontar;
               costPrice = lk.custo;
             }
@@ -691,15 +698,26 @@ async function handleSale(req, res, opts = {}) {
     // na comanda).
     if (!offline && !sale_date) {
       const itensDoLote = [];
+      // 517: o kit montado na hora vai com a marca (`kit`): a trava confere
+      // os componentes, que e de onde sai o estoque.
+      const kitDoItem = (it) => (it && it._kit && it._kit.modo === 'na_hora' ? it._kit : null);
       if (consumoDaComanda) {
+        const kitsDaComanda = new Map();
+        for (const it of enrichedItems) {
+          if (kitDoItem(it) && !it.variant_id) kitsDaComanda.set(String(it.product_id), it._kit);
+        }
         for (const [chave, c] of consumoDaComanda) {
           const q = Math.round((c.qtd - ((isencaoDaComanda && isencaoDaComanda.get(chave)) || 0)) * 1000) / 1000;
-          if (q > 0) itensDoLote.push({ product_id: c.product_id, variant_id: c.variant_id, quantidade: q });
+          if (q > 0) {
+            const kit = c.variant_id ? null : (kitsDaComanda.get(String(c.product_id)) || null);
+            itensDoLote.push({ product_id: c.product_id, variant_id: c.variant_id, quantidade: q, ...(kit ? { kit } : {}) });
+          }
         }
       } else {
         for (const it of enrichedItems) {
-          if (!it.product_id || it.sem_baixa_de_estoque || !produtosVisiveis.has(String(it.product_id))) continue;
-          itensDoLote.push({ product_id: it.product_id, variant_id: it.variant_id || null, quantidade: parseFloat(it.quantity) });
+          const kit = kitDoItem(it);
+          if (!it.product_id || (it.sem_baixa_de_estoque && !kit) || !produtosVisiveis.has(String(it.product_id))) continue;
+          itensDoLote.push({ product_id: it.product_id, variant_id: it.variant_id || null, quantidade: parseFloat(it.quantity), ...(kit ? { kit } : {}) });
         }
       }
       const vencido = await lotes.checarVencidoNaVenda(client, {

@@ -198,6 +198,18 @@ function sqlEstoqueDoCatalogo(alias) {
 }
 
 /**
+ * Por que o componente nao pode mais sair num kit: 'arquivado' (produto ou
+ * apresentacao com is_active = false), 'tester' (apresentacao nao_vende) ou
+ * null.
+ */
+function foraDeVenda(r) {
+  if (!r) return null;
+  if (r.produto_ativo === false || (r.variant_id && r.variante_ativa === false)) return 'arquivado';
+  if (r.variant_id && r.nao_vende === true) return 'tester';
+  return null;
+}
+
+/**
  * Componentes de um ou mais kits. Devolve Map kitId -> [componente], na ordem.
  * componente = { product_id, variant_id, quantidade, nome, apresentacao,
  *                estoque, custo, preco, company_id, ordem }
@@ -209,6 +221,7 @@ async function lerComponentes(conn, kitIds) {
   const { rows } = await conn.query(
     `SELECT ki.kit_product_id, ki.product_id, ki.variant_id, ki.quantidade, ki.ordem,
             p.name AS nome, v.sku_suffix AS apresentacao, p.company_id,
+            p.is_active AS produto_ativo, v.is_active AS variante_ativa, v.nao_vende,
             CASE WHEN ki.variant_id IS NULL THEN p.stock_qty ELSE v.stock_qty END AS estoque,
             COALESCE(v.cost_override, p.cost_price) AS custo,
             COALESCE(v.price_override, p.price) AS preco
@@ -234,6 +247,9 @@ async function lerComponentes(conn, kitIds) {
       preco: num(r.preco),
       company_id: r.company_id,
       ordem: r.ordem === null || r.ordem === undefined ? 0 : Number(r.ordem),
+      // Arquivado ou tester DEPOIS de o kit existir (o editor ja recusa na
+      // hora de salvar). null = vende normalmente.
+      fora_de_venda: foraDeVenda(r),
     });
   }
   return mapa;
@@ -636,6 +652,26 @@ async function registrarKitsDaVenda(client, { itens, saleId, referenceType = 'sa
 }
 
 /**
+ * Kit montado na hora com componente arquivado ou que virou tester DEPOIS de
+ * o kit existir: nao vende (a baixa sairia de um item fora de venda). O kit
+ * pronto ja tirou os componentes na montagem e vende normalmente. Usa os
+ * componentes ja lidos (prepararLinha): nenhuma consulta a mais.
+ * Devolve o corpo do 409 KIT_COMPONENTE_FORA_DE_VENDA ou null.
+ */
+function recusaDoKitNaHora(kitId, kitNome, linha) {
+  const c = ((linha && linha.componentes) || []).find((x) => x && x.fora_de_venda);
+  if (!c) return null;
+  const nome = c.apresentacao ? `${c.nome} (${c.apresentacao})` : c.nome;
+  const motivo = c.fora_de_venda === 'tester' ? 'virou tester' : 'está arquivado';
+  return {
+    error: `O ${rotuloDoKit(kitNome, 'kit')} leva "${nome}", que ${motivo}. Troque esse item em Kits para vender o kit.`,
+    code: 'KIT_COMPONENTE_FORA_DE_VENDA',
+    product_id: String(kitId),
+    componente: { product_id: c.product_id, variant_id: c.variant_id || null, nome, motivo: c.fora_de_venda },
+  };
+}
+
+/**
  * Marca da linha de venda de um kit (o `_kit` que registrarKitsDaVenda le).
  * Componentes sem nada (kit sem itens): a linha vende como produto comum.
  */
@@ -673,6 +709,8 @@ function itensDoKit(comps) {
     estoque: c.estoque,
     custo: c.custo,
     preco_sozinho: c.preco,
+    // So quando o item foi arquivado ou virou tester depois de entrar no kit.
+    ...(c.fora_de_venda ? { fora_de_venda: c.fora_de_venda } : {}),
   }));
 }
 
@@ -809,6 +847,7 @@ module.exports = {
   dividirPrecoDoKit,
   registrarKitsDaVenda,
   marcaDoKit,
+  recusaDoKitNaHora,
   resumoDoKit,
   itensDoKit,
   listarKits,

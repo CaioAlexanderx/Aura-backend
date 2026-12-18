@@ -1069,11 +1069,28 @@ router.patch('/:pid', async (req, res) => {
   // Numericos que aceitam null (limpar a conversao/peso/origem).
   const nullableNumFields = ['purchase_factor','weight_kg','origem'];
 
+  // 18/12/2026 (Perfumaria fase 2, 517): o estoque do kit nao se edita aqui.
+  // O cadastro comum manda stock_qty SEMPRE (useProducts.buildBody), e no kit
+  // montado na hora esse numero e o "da para montar" do catalogo: gravar de
+  // volta criaria saldo fantasma no kit. Por isso, no kit, o stock_qty e
+  // ignorado em silencio (o resto do PATCH vale). So o kit pronto com um
+  // numero DIFERENTE do saldo recusa (400): ali a lojista quis mudar o
+  // estoque, e isso e Montar/Desmontar. Tudo no proprio UPDATE: nenhuma
+  // consulta a mais para produto comum.
+  let idxEstoque = null;
+
   function montarUpdate(comDuracao, comCartao, comNfse, comNota) {
     const updates = [], values = []; let idx = 1;
+    idxEstoque = null;
     for (const [bodyKey, dbCol] of Object.entries(fieldMap)) {
       if (req.body[bodyKey] !== undefined) {
-        updates.push(`${dbCol} = $${idx}`); let val = req.body[bodyKey];
+        if (dbCol === 'stock_qty') {
+          updates.push(`stock_qty = CASE WHEN kit_modo IS NULL THEN $${idx}::numeric ELSE stock_qty END`);
+          idxEstoque = idx;
+        } else {
+          updates.push(`${dbCol} = $${idx}`);
+        }
+        let val = req.body[bodyKey];
         if (numFields.includes(dbCol)) val = parseFloat(val);
         if (nullableNumFields.includes(dbCol)) val = (val === null || val === '') ? null : (Number.isFinite(Number(val)) ? Number(val) : null);
         if (dbCol === 'purchase_factor' && val !== null && val <= 0) return res.status(400).json({ error: 'purchase_factor deve ser maior que zero' });
@@ -1125,8 +1142,11 @@ router.patch('/:pid', async (req, res) => {
 
   function rodarUpdate({ updates, values, idx }) {
     const u = updates.concat(['updated_at = NOW()']);
+    const travaDoKit = idxEstoque
+      ? ` AND NOT (COALESCE(kit_modo, '') = 'pronto' AND stock_qty IS DISTINCT FROM $${idxEstoque}::numeric)`
+      : '';
     return db.query(
-      `UPDATE products SET ${u.join(', ')} WHERE ${visibilityWhere(`$${idx}`, `$${idx + 1}`)} RETURNING *`,
+      `UPDATE products SET ${u.join(', ')} WHERE ${visibilityWhere(`$${idx}`, `$${idx + 1}`)}${travaDoKit} RETURNING *`,
       [...values, pid, cid]
     );
   }
@@ -1163,7 +1183,21 @@ router.patch('/:pid', async (req, res) => {
       }
       if (!result) throw ultimo;
     }
-    if (!result.rows.length) return res.status(404).json({ error: 'Produto nao encontrado' });
+    if (!result.rows.length) {
+      // Nenhuma linha: produto que nao existe OU kit pronto com outro estoque
+      // (a trava do UPDATE). So aqui, no caminho da falha, uma leitura decide.
+      if (idxEstoque) {
+        const { rows: k } = await db.query(
+          `SELECT kit_modo FROM products WHERE ${visibilityWhere('$1', '$2')}`, [pid, cid]);
+        if (k && k[0] && k[0].kit_modo === 'pronto') {
+          return res.status(400).json({
+            error: 'O estoque do kit pronto muda em Kits, com Montar ou Desmontar.',
+            code: 'KIT_ESTOQUE_PELO_KIT',
+          });
+        }
+      }
+      return res.status(404).json({ error: 'Produto nao encontrado' });
+    }
     const row = result.rows[0];
     const supplierOut = row.supplier_id
       ? { id: row.supplier_id, name: row.supplier_name, cnpj: row.supplier_cnpj }
