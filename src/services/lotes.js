@@ -577,8 +577,12 @@ async function kitsDoCaixa(client, vencidos) {
       [[...new Set(vencidos.map((i) => String(i.product_id)))]]
     ));
   } catch (err) {
-    if (err && (err.code === '42P01' || err.code === '42703')) return [];
-    throw err;
+    // Leitura extra do aviso (GET /validades/caixa, pool sem transacao):
+    // se falhar, o Caixa recebe so os itens sem kit em vez de um 500.
+    if (!(err && (err.code === '42P01' || err.code === '42703'))) {
+      console.warn('[lotes] kitsDoCaixa falhou; seguindo sem kits:', err && (err.code || err.message));
+    }
+    return [];
   }
   const porKit = new Map();
   for (const r of rows || []) {
