@@ -31,9 +31,11 @@
 // ============================================================
 'use strict';
 
+const crypto = require('crypto');
 const {
-  calcularEntrada, falhaDeSchema, round,
+  calcularEntrada, falhaDeSchema, round, temLote,
 } = require('./entradaDeMercadoria');
+const lotes = require('./lotes');
 
 const num = (v) => (v === null || v === undefined ? null : Number(v));
 
@@ -114,7 +116,14 @@ function planejarEntradaEmLote({ produtos, variantes, linhas }) {
     if (linha.supplierCode) st.codigo = linha.supplierCode;
 
     for (const it of entrada.itens) {
-      movimentos.push({ product_id: st.produto.id, q: it.quantidade, c: entrada.custoUnitario, variant_id: it.variant_id });
+      const m = { product_id: st.produto.id, q: it.quantidade, c: entrada.custoUnitario, variant_id: it.variant_id };
+      // 516: so a linha com lote ganha os campos (o plano sem lote e o de sempre).
+      if (temLote(it)) {
+        m.lote = it.lote || null;
+        m.validade = it.validade || null;
+        m.company_id = st.produto.company_id;
+      }
+      movimentos.push(m);
     }
 
     porLinha.push({
@@ -156,6 +165,19 @@ function planejarEntradaEmLote({ produtos, variantes, linhas }) {
  */
 async function gravarEntradaEmLote(client, { cid, plano, fornecedor, nota, receiptId }) {
   const ids = (xs) => xs.map((x) => x.id);
+
+  // 516: acerta os lotes ANTES de somar o saldo, nos produtos com lote
+  // nesta entrada e nos que ja tem lote (a carga sem lote nao ressuscita o
+  // lote que ja saiu). Produto sem lote: so um EXISTS pelo pool.
+  const comLote = plano.movimentos.filter((m) => temLote(m));
+  const semLote = [...new Set(plano.movimentos.filter((m) => !temLote(m)).map((m) => String(m.product_id)))];
+  const paraAcertar = new Set([
+    ...comLote.map((m) => String(m.product_id)),
+    ...(await lotes.produtosComLote(semLote)),
+  ]);
+  if (paraAcertar.size) {
+    await lotes.acertarLotes(client, { productIds: [...paraAcertar] });
+  }
 
   // 1. estoque
   if (plano.estoqueProduto.length) {
@@ -239,8 +261,25 @@ async function gravarEntradaEmLote(client, { cid, plano, fornecedor, nota, recei
     );
   }
 
-  // 5. movimentos, na ordem das linhas
-  if (plano.movimentos.length) {
+  // 5. movimentos, na ordem das linhas. 516: com lote, o id do movimento
+  //    nasce aqui (o lote aponta para ele); sem lote, o SQL de sempre.
+  if (plano.movimentos.length && comLote.length) {
+    const m = plano.movimentos.map((x) => ({ ...x, id: crypto.randomUUID() }));
+    await client.query(
+      `INSERT INTO stock_movements
+         (id, product_id, company_id, type, quantity, reference_type, reference_id, notes, supplier_id, unit_cost, variant_id)
+       SELECT u.id, u.product_id, $1, 'in', u.q, 'entrada', $2, $3, $4, u.c, u.variant_id
+         FROM unnest($5::uuid[], $6::uuid[], $7::numeric[], $8::numeric[], $9::uuid[]) WITH ORDINALITY
+              AS u(id, product_id, q, c, variant_id, ord)
+        ORDER BY u.ord`,
+      [cid, receiptId, nota ? `NF ${nota}` : null, fornecedor ? fornecedor.id : null,
+        m.map((x) => x.id), m.map((x) => x.product_id), m.map((x) => x.q), m.map((x) => x.c), m.map((x) => x.variant_id)]
+    );
+    await lotes.criarLotes(client, m.filter((x) => temLote(x)).map((x) => ({
+      company_id: x.company_id, product_id: x.product_id, variant_id: x.variant_id || null,
+      lote: x.lote, validade: x.validade, quantidade: x.q, stock_movement_id: x.id,
+    })));
+  } else if (plano.movimentos.length) {
     const m = plano.movimentos;
     await client.query(
       `INSERT INTO stock_movements

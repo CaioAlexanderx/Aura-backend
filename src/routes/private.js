@@ -480,5 +480,10 @@ router.use('/estoque', require('./estoqueRuptura'));
 // (POST/GET /estoque/transferencias). Passa pelo negarEmConsultaSemCustoNoResto
 // do /estoque acima; o acesso ao destino e conferido dentro do servico.
 router.use('/estoque/transferencias', require('./estoqueTransferencias'));
+// 18/12/2026 (Perfumaria fase 1, migration 516): tela Validades (GET /),
+// lista do Caixa (GET /caixa) e baixa de lote (POST /:loteId/baixa). Sem
+// requirePlan; o acesso do Estoque (ver, so consulta, mexer) e conferido
+// dentro do router; /caixa vale para quem entra na loja.
+router.use('/validades', require('./validades').companyRouter);
 
 module.exports = router;

@@ -75,10 +75,37 @@ function parseBRFloat(val) {
  *     unit: string,
  *     ncm: string|null,
  *     supplier_code: string|null,
- *     ean: string|null
+ *     ean: string|null,
+ *     lote?: string|null,        (so com o grupo rastro no item)
+ *     validade?: string|null,    (AAAA-MM-DD, so com rastro)
+ *     rastros?: Array<{ lote, validade, quantidade }>
  *   }>
  * }}
  */
+// 18/12/2026 (Perfumaria fase 1, migration 516): o grupo rastro do item
+// (nLote, qLote, dVal) preenche lote e validade da entrada. Lido do texto
+// cru de cada <det>, na ordem: o parser converteria "000123" em 123.
+function rastrosDoXml(xmlString) {
+  const blocos = String(xmlString || '').match(/<(?:[\w-]+:)?det\b[\s\S]*?<\/(?:[\w-]+:)?det>/g) || [];
+  const tag = (txt, nome) => {
+    const m = new RegExp(`<(?:[\\w-]+:)?${nome}>\\s*([^<]*?)\\s*</(?:[\\w-]+:)?${nome}>`).exec(txt);
+    return m ? m[1] : null;
+  };
+  return blocos.map((det) => {
+    const grupos = det.match(/<(?:[\w-]+:)?rastro>[\s\S]*?<\/(?:[\w-]+:)?rastro>/g) || [];
+    return grupos.map((g) => {
+      const lote = tag(g, 'nLote');
+      const dVal = tag(g, 'dVal');
+      const q = tag(g, 'qLote');
+      return {
+        lote: lote ? lote.slice(0, 40) : null,
+        validade: dVal && /^\d{4}-\d{2}-\d{2}$/.test(dVal) ? dVal : null,
+        quantidade: q !== null ? parseBRFloat(q) : null,
+      };
+    }).filter((r) => r.lote || r.validade);
+  });
+}
+
 function parseNFeXML(xmlString) {
   const { XMLParser } = getXMLParser();
 
@@ -121,6 +148,7 @@ function parseNFeXML(xmlString) {
     );
   }
 
+  const rastros = rastrosDoXml(xmlString);
   const items = det
     .map((item, idx) => {
       const prod     = item.prod || {};
@@ -141,6 +169,12 @@ function parseNFeXML(xmlString) {
         ncm:           /^\d{8}$/.test(ncmRaw) ? ncmRaw : null,
         supplier_code: prod.cProd ? String(prod.cProd).trim().slice(0, 50) : null,
         ean:           validEan,
+        // 516: so o item com rastro ganha os campos (o shape de sempre fica).
+        ...(rastros[idx] && rastros[idx].length ? {
+          lote:     rastros[idx][0].lote,
+          validade: rastros[idx][0].validade,
+          rastros:  rastros[idx],
+        } : {}),
       };
     })
     .filter(it => it.description && it.quantity > 0);
@@ -168,4 +202,4 @@ function parseNFeXML(xmlString) {
   };
 }
 
-module.exports = { parseNFeXML, parseBRFloat };
+module.exports = { parseNFeXML, parseBRFloat, rastrosDoXml };
