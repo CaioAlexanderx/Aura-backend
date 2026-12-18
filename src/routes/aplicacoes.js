@@ -113,7 +113,7 @@ companyRouter.post('/montadoras', async (req, res) => {
 companyRouter.get('/indice', async (req, res) => {
   try {
     const montadoraId = typeof req.query.montadora_id === 'string' && req.query.montadora_id ? req.query.montadora_id : null;
-    if (montadoraId && !/^[0-9a-f-]{36}$/i.test(montadoraId)) return res.status(400).json({ error: 'Montadora inválida.', code: 'APLICACAO_INVALIDA' });
+    if (montadoraId && !aplicacoes.ehUuid(montadoraId)) return res.status(400).json({ error: 'Montadora inválida.', code: 'APLICACAO_INVALIDA' });
     const corpo = await aplicacoes.indice(db, { companyId: req.params.id, montadoraId });
     return enviarJson(req, res, corpo);
   } catch (err) {

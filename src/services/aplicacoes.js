@@ -721,9 +721,16 @@ async function resolverCarro(db, companyId, q) {
   if (!mont) return null;
   let modeloChave = null;
   let modeloNome = null;
-  if (ehUuid(q.modelo_id)) {
-    const { rows } = await db.query(`SELECT mo.chave, mo.nome FROM veiculo_modelos mo WHERE mo.id = $2 AND ${companyGroupWhere('$1', 'mo.')}`, [companyId, q.modelo_id]);
-    if (rows[0]) { modeloChave = rows[0].chave; modeloNome = rows[0].nome; }
+  if (q.modelo_id !== undefined && q.modelo_id !== null && q.modelo_id !== '') {
+    // modelo_id que a loja nao ve (outro dono, outra montadora, inexistente
+    // ou quebrado): carro desconhecido, como a montadora que nao existe.
+    // Nunca cai na montadora inteira.
+    if (!ehUuid(q.modelo_id)) return null;
+    const { rows } = await db.query(
+      `SELECT mo.chave, mo.nome FROM veiculo_modelos mo WHERE mo.id = $2 AND mo.montadora_id = $3 AND ${companyGroupWhere('$1', 'mo.')}`,
+      [companyId, q.modelo_id, mont.id]);
+    if (!rows[0]) return null;
+    modeloChave = rows[0].chave; modeloNome = rows[0].nome;
   } else if (limparTexto(q.modelo)) {
     modeloChave = chaveDoNome(q.modelo);
     // O nome como a loja cadastrou ("gol" -> "Gol"); sem cadastro, o digitado.
@@ -821,27 +828,29 @@ async function importar(db, { companyId, linhas, userId, batchId }) {
   const conn = await db.connect();
   try {
     await conn.query('BEGIN');
-    // Codigos normalizados uma vez (CTE materializada) e juncao por
-    // igualdade (hash): 5.000 codigos x 20.000 pecas em ~1 s. A versao com
-    // "x.chave IN (c1, c2)" virava laco aninhado e levava 2 minutos.
-    const { rows: achados } = await conn.query(
-      `WITH v AS MATERIALIZED (
-         SELECT p.id, p.company_id,
-                upper(regexp_replace(COALESCE(p.sku, ''), '[^A-Za-z0-9]', '', 'g')) AS c1,
-                upper(regexp_replace(COALESCE(p.barcode, ''), '[^A-Za-z0-9]', '', 'g')) AS c2
-           FROM products p WHERE p.is_active IS NOT FALSE AND ${productVisibilityWhere('$1', 'p.')}
-       ), q AS MATERIALIZED (SELECT DISTINCT unnest($2::text[]) AS chave)
-       SELECT q.chave, v.id, v.company_id FROM v JOIN q ON q.chave = v.c1
-       UNION
-       SELECT q.chave, v.id, v.company_id FROM v JOIN q ON q.chave = v.c2
-       UNION
-       SELECT c.chave, v.id, v.company_id FROM peca_codigos c JOIN v ON v.id = c.product_id JOIN q ON q.chave = c.chave`,
-      [companyId, codigos]);
+    // SKU e codigo de barras normalizados AQUI, com o mesmo chaveDoCodigo
+    // da planilha e da peca_codigos (acento: "Ção-1" = CAO1 dos dois lados;
+    // o regexp do SQL tirava a letra inteira). Uma leitura das pecas
+    // visiveis com codigo; os similares/originais vem por igualdade de chave.
+    const procurados = new Set(codigos);
     const porCodigo = new Map();
-    for (const r of achados) {
-      if (!porCodigo.has(r.chave)) porCodigo.set(r.chave, new Map());
-      porCodigo.get(r.chave).set(String(r.id), r.company_id);
+    const anotar = (chave, id, dona) => {
+      if (!procurados.has(chave)) return;
+      if (!porCodigo.has(chave)) porCodigo.set(chave, new Map());
+      porCodigo.get(chave).set(String(id), dona);
+    };
+    const { rows: visiveis } = await conn.query(
+      `SELECT p.id, p.company_id, p.sku, p.barcode FROM products p
+        WHERE p.is_active IS NOT FALSE AND (COALESCE(p.sku, '') <> '' OR COALESCE(p.barcode, '') <> '')
+          AND ${productVisibilityWhere('$1', 'p.')}`, [companyId]);
+    for (const r of visiveis) {
+      if (r.sku) anotar(chaveDoCodigo(r.sku), r.id, r.company_id);
+      if (r.barcode) anotar(chaveDoCodigo(r.barcode), r.id, r.company_id);
     }
+    const { rows: porSimilar } = await conn.query(
+      `SELECT c.chave, p.id, p.company_id FROM peca_codigos c JOIN products p ON p.id = c.product_id
+        WHERE c.chave = ANY ($2::text[]) AND p.is_active IS NOT FALSE AND ${productVisibilityWhere('$1', 'p.')}`, [companyId, codigos]);
+    for (const r of porSimilar) anotar(r.chave, r.id, r.company_id);
     const comPeca = [];
     for (const x of prontas) {
       const ps = porCodigo.get(x.codigo);
@@ -849,25 +858,37 @@ async function importar(db, { companyId, linhas, userId, batchId }) {
       else if (ps.size > 1) pular(x.linha, 'O código acha mais de uma peça');
       else { const [[pid, dona]] = [...ps.entries()]; comPeca.push({ ...x, product_id: pid, company_id: dona }); }
     }
-    const modelos = await resolverModelos(conn, companyId,
-      comPeca.filter((x) => x.modelo_chave).map((x) => ({ montadora_id: x.montadora_id, chave: x.modelo_chave, nome: x.modelo_nome })));
     const pids = [...new Set(comPeca.map((x) => x.product_id))];
     const existentes = new Set();
+    // Veiculos por peca (os que ja tem + os deste lote): o mesmo teto do
+    // PUT da ficha (300). Sem isso a planilha passava do teto e todo Salvar
+    // da peca depois voltava 400.
+    const porPeca = new Map();
     if (pids.length > 0) {
       const { rows } = await conn.query(
         `SELECT a.product_id, a.montadora_id, mo.chave AS modelo_chave, a.ano_de, a.ano_ate, a.motores, a.observacao
            FROM peca_aplicacoes a LEFT JOIN veiculo_modelos mo ON mo.id = a.modelo_id
           WHERE a.product_id = ANY($1::uuid[]) AND a.montadora_id IS NOT NULL`, [pids]);
-      for (const r of rows) existentes.add(`${r.product_id}#${chaveDaAplicacao(r, r.modelo_chave)}`);
+      for (const r of rows) {
+        existentes.add(`${r.product_id}#${chaveDaAplicacao(r, r.modelo_chave)}`);
+        porPeca.set(String(r.product_id), (porPeca.get(String(r.product_id)) || 0) + 1);
+      }
     }
     let jaTinha = 0;
     const entrar = [];
     for (const x of comPeca) {
       const k = `${x.product_id}#${chaveDaAplicacao(x, x.modelo_chave)}`;
       if (existentes.has(k)) { jaTinha += 1; continue; }
+      const n = porPeca.get(x.product_id) || 0;
+      if (n >= MAX_APLICACOES_POR_PECA) { pular(x.linha, `A peça já tem ${MAX_APLICACOES_POR_PECA} veículos`); continue; }
+      porPeca.set(x.product_id, n + 1);
       existentes.add(k);
-      entrar.push({ ...x, modelo_id: x.modelo_chave ? modelos.get(`${x.montadora_id}|${x.modelo_chave}`).id : null });
+      entrar.push(x);
     }
+    // So os modelos das linhas que entram nascem (linha pulada nao cria modelo).
+    const modelos = await resolverModelos(conn, companyId,
+      entrar.filter((x) => x.modelo_chave).map((x) => ({ montadora_id: x.montadora_id, chave: x.modelo_chave, nome: x.modelo_nome })));
+    for (const x of entrar) x.modelo_id = x.modelo_chave ? modelos.get(`${x.montadora_id}|${x.modelo_chave}`).id : null;
     if (entrar.length > 0) {
       await conn.query(
         `INSERT INTO peca_aplicacoes (company_id, product_id, montadora_id, modelo_id, ano_de, ano_ate, motores, import_batch_id, criado_por)
@@ -911,5 +932,5 @@ module.exports = {
   // banco
   catalogo, criarMontadora, indice, abrirPeca, gravarPeca, pecasParaOCarro, serve, importar, desfazerImportacao,
   // constantes
-  ErroAplicacao, MAX_APLICACOES_POR_PECA, MAX_CODIGOS_POR_PECA, MAX_LINHAS_IMPORTACAO, TETO_APLICACOES_NO_INDICE,
+  ErroAplicacao, ehUuid, MAX_APLICACOES_POR_PECA, MAX_CODIGOS_POR_PECA, MAX_LINHAS_IMPORTACAO, TETO_APLICACOES_NO_INDICE,
 };

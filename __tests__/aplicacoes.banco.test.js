@@ -144,9 +144,10 @@ beforeAll(async () => {
     req.companyRole = quem.companyRole;
     next();
   });
-  const { somenteLeituraEmConsulta } = require('../src/middleware/estoqueSoConsulta');
+  const { somenteLeituraEmConsulta, semCustoEmConsulta } = require('../src/middleware/estoqueSoConsulta');
   const rotas = require('../src/routes/aplicacoes');
   app.use('/companies/:id/aplicacoes', somenteLeituraEmConsulta);
+  app.use('/companies/:id/aplicacoes', semCustoEmConsulta());
   app.use('/companies/:id/aplicacoes', rotas.companyRouter);
   app.use('/me', rotas.meRouter);
   // eslint-disable-next-line no-unused-vars
@@ -473,5 +474,80 @@ describe('7. acesso e cascata', () => {
     await q(`DELETE FROM products WHERE id = $1`, [P.pastilha]);
     expect((await um(`SELECT count(*)::int n FROM peca_aplicacoes WHERE product_id = $1`, [P.pastilha])).n).toBe(0);
     expect((await um(`SELECT count(*)::int n FROM peca_codigos WHERE product_id = $1`, [P.pastilha])).n).toBe(0);
+  });
+});
+
+describe('8. revisao be#1272', () => {
+  test('1. so consulta sem pdv: /pecas, /indice e /serve sem preco nem custo; private.js monta semCustoEmConsulta', async () => {
+    const fonte = require('fs').readFileSync(require('path').join(__dirname, '../src/routes/private.js'), 'utf8');
+    const i1 = fonte.indexOf("router.use('/aplicacoes', somenteLeituraEmConsulta);");
+    const i2 = fonte.indexOf("router.use('/aplicacoes', semCustoEmConsulta());");
+    const i3 = fonte.indexOf("router.use('/aplicacoes', require('./aplicacoes').companyRouter);");
+    expect(i1).toBeGreaterThan(0);
+    expect(i2).toBeGreaterThan(i1);
+    expect(i3).toBeGreaterThan(i2);
+    const temDinheiro = (corpo) => /"(preco|price|custo|cost_price|cost)"/.test(JSON.stringify(corpo));
+    const pecas = await request(app).get(`${base}/pecas`).set('x-quem', 'consulta').query({ montadora: 'vw', modelo: 'gol', ano: 2015 });
+    expect(pecas.status).toBe(200);
+    expect(pecas.body.pecas.length).toBeGreaterThan(0);
+    expect(temDinheiro(pecas.body)).toBe(false);
+    const dono = await request(app).get(`${base}/pecas`).query({ montadora: 'vw', modelo: 'gol', ano: 2015 });
+    expect(dono.body.pecas[0].preco).toBe(100);
+    const idx = await request(app).get(`${base}/indice`).set('x-quem', 'consulta');
+    expect(idx.status).toBe(200);
+    expect(temDinheiro(idx.body)).toBe(false);
+    const sv = await request(app).get(`${base}/serve`).set('x-quem', 'consulta').query({ product_id: P.filtro, montadora: 'vw', modelo: 'gol' });
+    expect(sv.status).toBe(200);
+    expect(temDinheiro(sv.body)).toBe(false);
+  });
+
+  test('2. planilha respeita 300 veiculos por peca (os que ja tinha + os do lote)', async () => {
+    const pid = (await um(`INSERT INTO products (company_id, name, sku, price, unit, is_active) VALUES ($1, 'Peca teto', 'TETO-300', 10, 'un', true) RETURNING id`, [loja])).id;
+    await q(`INSERT INTO peca_aplicacoes (company_id, product_id, montadora_id, ano_de) SELECT $1, $2, $3, 1990 + g FROM generate_series(1, 5) g`, [loja, pid, M.fiat]);
+    const linhas = [];
+    for (let i = 0; i < 300; i += 1) linhas.push({ linha: i + 2, codigo: 'TETO-300', montadora: 'VW', modelo: `Teto ${i}` });
+    const r = await request(app).post(`${base}/importar`).send({ linhas });
+    expect(r.status).toBe(200);
+    expect(r.body.gravadas).toBe(295);
+    expect(r.body.puladas).toHaveLength(5);
+    expect(r.body.puladas[0]).toEqual({ linha: 297, motivo: 'A peça já tem 300 veículos' });
+    expect((await um(`SELECT count(*)::int n FROM peca_aplicacoes WHERE product_id = $1`, [pid])).n).toBe(300);
+    // So os modelos das linhas gravadas nascem.
+    expect((await um(`SELECT count(*)::int n FROM veiculo_modelos WHERE chave LIKE 'teto %'`)).n).toBe(295);
+    // A ficha continua gravavel depois da planilha.
+    const ficha = await request(app).get(`${base}/produtos/${pid}`);
+    const corpo = { aplicacoes: ficha.body.aplicacoes.map((a) => ({ montadora_id: a.montadora.id, modelo_id: a.modelo ? a.modelo.id : null, ano_de: a.ano_de, ano_ate: a.ano_ate, motores: a.motores })) };
+    expect((await request(app).put(`${base}/produtos/${pid}`).send(corpo)).status).toBe(200);
+  });
+
+  test('3. apelidos sem hifen: "mercedes benz" e "harley davidson"', async () => {
+    const r = await request(app).get(`${base}/catalogo`);
+    const ap = (chave) => r.body.montadoras.find((m) => m.chave === chave).apelidos;
+    expect(ap('mercedes-benz')).toContain('mercedes benz');
+    expect(ap('harley-davidson')).toContain('harley davidson');
+  });
+
+  test('4. /indice com montadora_id que nao e uuid: 400, nunca 500', async () => {
+    const r = await request(app).get(`${base}/indice`).query({ montadora_id: '-'.repeat(36) });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('APLICACAO_INVALIDA');
+  });
+
+  test('5. codigo com acento: SKU "Ção-1" e a planilha "cao 1" acham a mesma peca', async () => {
+    const pid = (await um(`INSERT INTO products (company_id, name, sku, price, unit, is_active) VALUES ($1, 'Peca acento', 'Ção-1', 10, 'un', true) RETURNING id`, [loja])).id;
+    const r = await request(app).post(`${base}/importar`).send({ linhas: [{ linha: 2, codigo: 'cao 1', montadora: 'Fiat', modelo: 'Uno' }] });
+    expect(r.body).toMatchObject({ gravadas: 1, puladas: [] });
+    expect((await um(`SELECT count(*)::int n FROM peca_aplicacoes WHERE product_id = $1`, [pid])).n).toBe(1);
+  });
+
+  test('6. modelo_id desconhecido ou de outro dono: lista vazia, nao a montadora inteira', async () => {
+    const alheio = (await um(`INSERT INTO veiculo_modelos (company_id, montadora_id, nome, chave) VALUES ($1, $2, 'Gol', 'gol') RETURNING id`, [alheia, M.vw])).id;
+    for (const modelo_id of [alheio, uuid(), 'nao-e-uuid']) {
+      const r = await request(app).get(`${base}/pecas`).query({ montadora_id: M.vw, modelo_id });
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({ carro: null, pecas: [] });
+    }
+    const outraMontadora = (await um(`SELECT id FROM veiculo_modelos WHERE company_id = $1 AND chave = 'gol'`, [loja])).id;
+    expect((await request(app).get(`${base}/pecas`).query({ montadora_id: M.fiat, modelo_id: outraMontadora })).body).toEqual({ carro: null, pecas: [] });
   });
 });

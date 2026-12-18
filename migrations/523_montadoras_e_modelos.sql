@@ -85,7 +85,7 @@ INSERT INTO montadoras (nome, chave, apelidos) VALUES
   ('Ford', 'ford', '{}'),
   ('GWM', 'gwm', '{}'),
   ('Haojue', 'haojue', '{}'),
-  ('Harley-Davidson', 'harley-davidson', '{harley}'),
+  ('Harley-Davidson', 'harley-davidson', '{harley,"harley davidson"}'),
   ('Honda', 'honda', '{}'),
   ('Hyundai', 'hyundai', '{}'),
   ('Iveco', 'iveco', '{}'),
@@ -94,7 +94,7 @@ INSERT INTO montadoras (nome, chave, apelidos) VALUES
   ('Kawasaki', 'kawasaki', '{}'),
   ('Kia', 'kia', '{}'),
   ('Land Rover', 'land rover', '{}'),
-  ('Mercedes-Benz', 'mercedes-benz', '{mercedes,mb}'),
+  ('Mercedes-Benz', 'mercedes-benz', '{mercedes,mb,"mercedes benz"}'),
   ('Mitsubishi', 'mitsubishi', '{}'),
   ('Nissan', 'nissan', '{}'),
   ('Peugeot', 'peugeot', '{}'),
@@ -116,6 +116,12 @@ ON CONFLICT (chave) WHERE company_id IS NULL DO NOTHING;
 ALTER TABLE montadoras ENABLE ROW LEVEL SECURITY;
 ALTER TABLE veiculo_modelos ENABLE ROW LEVEL SECURITY;
 -- ── BLOCO COMPARTILHADO COM A 521 (fim) ─────────────────────
+
+-- Apelidos sem hifen (revisao be#1272): se a 521 subiu antes com a lista
+-- antiga, o ON CONFLICT acima nao muda nada; aqui completa, sem repetir.
+UPDATE montadoras m SET apelidos = m.apelidos || ARRAY[x.apelido]
+  FROM (VALUES ('mercedes-benz', 'mercedes benz'), ('harley-davidson', 'harley davidson')) AS x(chave, apelido)
+ WHERE m.company_id IS NULL AND m.chave = x.chave AND NOT (x.apelido = ANY (m.apelidos));
 
 -- ── Frente 'mecanica' no CHECK, so se ainda faltar ──────────
 DO $$

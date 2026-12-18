@@ -508,6 +508,8 @@ router.use('/olfativo', require('./olfativo'));
 // "serve neste carro?" e planilha. Sem requirePlan (Essencial). "So consulta"
 // le e nao grava (a escrita confere a chave estoque dentro do router).
 router.use('/aplicacoes', somenteLeituraEmConsulta);
+// /pecas devolve preco: so consulta sem pdv nao ve preco nem custo (como /kits).
+router.use('/aplicacoes', semCustoEmConsulta());
 router.use('/aplicacoes', require('./aplicacoes').companyRouter);
 // 18/12/2026 (Perfumaria fase 6, sem migration): painel da perfumaria
 // (GET /perfumaria/painel). Sem requirePlan no prefixo (o plano do JWT fica
