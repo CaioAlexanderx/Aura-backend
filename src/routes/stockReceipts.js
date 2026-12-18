@@ -188,6 +188,9 @@ function lerRecebimento(req) {
       items: variantes || undefined,
       unit_cost: it.unit_cost,
       update_cost: it.update_cost === undefined ? b.update_cost : it.update_cost,
+      // 516: lote e validade do item sem grade (na grade, cada linha traz os seus).
+      lote: it.lote,
+      validade: it.validade,
     });
     if (lida.erro) { erros.push({ index, product_id: pid, error: lida.erro }); return; }
     if (lida.itens.some((i) => i.variant_id && !UUID.test(i.variant_id))) {
@@ -219,8 +222,10 @@ function responderErro(res, r) {
 //   supplier_id | new_supplier { name, cnpj, phone } | nenhum
 //   invoice_number, nfe_key (44 dígitos), origin (nota|planilha|digitar|lista)
 //   update_cost (padrão true; cada item pode trocar)
-//   items[]: { product_id, quantity | variants[{ variant_id, quantity }],
-//              unit_cost, supplier_code, update_cost }   até 300
+//   items[]: { product_id, quantity | variants[{ variant_id, quantity, lote?, validade? }],
+//              unit_cost, supplier_code, update_cost, lote?, validade? }   até 300
+//            (516: lote até 40 caracteres e validade AAAA-MM-DD, opcionais;
+//            com um dos dois a linha cria o lote em stock_lots)
 //            ou, para cadastrar na hora (B2b):
 //            { new_product: { name, price*, category, ncm, barcode, sku, unit },
 //              quantity, unit_cost, supplier_code, update_cost }

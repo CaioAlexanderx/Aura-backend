@@ -133,6 +133,9 @@ const noitesSvc = require('../services/noites');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
 // 17/12/2026 (Perfumaria fase 0, migration 515): tester nao entra na comanda.
 const apresentacoes = require('../services/apresentacoes');
+// 18/12/2026 (Perfumaria fase 1, migration 516): produto vencido no modo
+// 'trava' nao entra na comanda (409 PRODUTO_VENCIDO).
+const lotes = require('../services/lotes');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ITEMS_PER_CALL = 100;
@@ -167,6 +170,9 @@ async function assertComandaEnabled(companyId) {
   const { rows } = await db.query(
     `SELECT pdv_settings->>'comanda_enabled' AS enabled,
             pdv_settings->>'comanda_cancel_manager_only' AS so_gerente,
+            pdv_settings->>'vencido_no_caixa' AS vencido_no_caixa,
+            pdv_settings->'lote_validade' AS lote_validade,
+            c.segment AS segment,
             ${salao.COLUNAS_DO_PLANO}
        FROM companies c WHERE id = $1`,
     [companyId]
@@ -183,6 +189,11 @@ async function assertComandaEnabled(companyId) {
     barCozinha: salao.salaoNoPlano(rows[0].plan, rows[0].module_overrides, 'bar_cozinha'),
     // noites (514): couvert automatico na criacao so para quem tem o modulo.
     noites: noitesSvc.planoTemNoites(rows[0].plan, rows[0].module_overrides),
+    // 516: o que a trava do vencido precisa (lotes.decisaoDaTrava), sem reler.
+    lote: {
+      pdvSettings: { vencido_no_caixa: rows[0].vencido_no_caixa, lote_validade: rows[0].lote_validade },
+      segment: rows[0].segment === undefined ? null : rows[0].segment,
+    },
   };
 }
 
@@ -578,6 +589,23 @@ async function responderRepeticao(res, { companyId, key, number, hash, comNome, 
   return true;
 }
 
+// 516: itens abertos (nao cobrados, nao cancelados) das comandas abertas da
+// loja, somados por produto e variacao. So roda com a trava ligada.
+async function pendentesNasComandas(companyId, productIds) {
+  const comVenda = await temItemVenda(db);
+  const comCancel = await temCancelamento(db);
+  const { rows } = await db.query(
+    `SELECT i.product_id, i.variant_id, SUM(i.quantity) AS quantidade
+       FROM pdv_comanda_items i
+       JOIN pdv_comandas c ON c.id = i.comanda_id
+      WHERE c.company_id = $1 AND c.status = 'open'
+        AND i.product_id = ANY($2::uuid[])${comVenda ? ' AND i.sale_id IS NULL' : ''}${comCancel ? ' AND i.cancelled_at IS NULL' : ''}
+      GROUP BY i.product_id, i.variant_id`,
+    [companyId, productIds]
+  );
+  return rows;
+}
+
 router.post('/:number/items', async function (req, res) {
   const companyId = req.params.id;
   let client = null;
@@ -602,6 +630,19 @@ router.post('/:number/items', async function (req, res) {
         }));
       }
     }
+    // 18/12/2026 (516): produto vencido no modo 'trava' (o que entra na
+    // comanda e cobrado depois). A loja que nao escolheu 'trava' nao vai ao
+    // banco. Leitura antes do BEGIN. Conta junto o que ja esta pendente nas
+    // comandas abertas da loja (esta e as outras): lancar 1 de cada vez nao
+    // passa do que sai antes do vencido.
+    const vencido = await lotes.checarVencidoNaVenda(db, {
+      companyId,
+      itens: norm.items.map((it) => ({ product_id: it.product_id, variant_id: it.variant_id, quantidade: it.quantity })),
+      pdvSettings: config.lote.pdvSettings,
+      segment: config.lote.segment,
+      lerPendentes: (pids) => pendentesNasComandas(companyId, pids),
+    });
+    if (vencido) return res.status(409).json(vencido);
     const userId = quemFez(req);
     // Sondado ANTES do BEGIN: um 42703 dentro da transacao a abortaria.
     const comNome = await temColunaNome(db);

@@ -350,7 +350,89 @@ async function carregarCartoes(q, companyId, opts = {}) {
     agora = r.rows[0].agora;
   }
   agora = agora instanceof Date ? agora : new Date(agora);
-  return { cartoes: rows.map((r) => cartaoOut(r, agora)), agora };
+  const cartoes = rows.map((r) => cartaoOut(r, agora));
+  if (!opts.cartao) await juntarCancelados(q, companyId, opts.setor || null, cartoes, agora);
+  return { cartoes, agora };
+}
+
+// ─── Itens cancelados (18/12/2026, pedido do Caio) ───────────
+// Cancelar um item tira a quantidade dele do preparo (comandas.js,
+// cancelarItem): sem isto o item sumia do cartão e, se era o único, o
+// cartão sumia junto, e a cozinha seguia fazendo sem saber. Agora o item
+// cancelado nos últimos JANELA_MIN minutos aparece riscado no cartão da
+// rodada dele (`cancelado: true`, quantidade cancelada, depois dos ativos).
+// Cartão em que só sobraram cancelados sai com status 'cancelado': fora do
+// atraso, do resumo do Salão e de pronto/entregue, e some sozinho com a
+// janela. Sem migration: o setor vem do produto (setoresDosProdutos), então
+// item lançado à mão (sem produto) fica fora. Comanda aberta ou fechada
+// dentro do teto, como os cartões.
+async function juntarCancelados(q, companyId, setor, cartoes, agora) {
+  let rows;
+  try {
+    ({ rows } = await q.query(
+      `SELECT i.id AS item_id, i.name AS nome, i.quantity AS quantidade, i.product_id,
+              i.comanda_id, i.rodada, i.cancelled_at,
+              c.number AS comanda_number, c.name AS comanda_name, c.mesa_id,
+              m.numero AS mesa_numero, m.nome AS mesa_nome
+         FROM pdv_comanda_items i
+         JOIN pdv_comandas c ON c.id = i.comanda_id AND c.company_id = $1
+         LEFT JOIN pdv_mesas m ON m.id = c.mesa_id
+        WHERE i.cancelled_at >= NOW() - INTERVAL '${JANELA_MIN} minutes'
+          AND i.rodada IS NOT NULL AND i.product_id IS NOT NULL
+          AND (c.status = 'open'
+               OR (c.status = 'closed' AND c.closed_at >= NOW() - INTERVAL '${TETO_H} hours'))
+        ORDER BY i.cancelled_at ASC, i.seq ASC
+        LIMIT 200`,
+      [companyId]
+    ));
+  } catch (err) {
+    if (err && (err.code === '42703' || err.code === '42P01')) return; // sem a 511/512
+    throw err;
+  }
+  if (!rows.length) return;
+  const setores = await setoresDosProdutos(q, companyId, rows.map((r) => r.product_id));
+  const porChave = new Map(cartoes.map((c) => [c.chave, c]));
+  let novos = false;
+  for (const r of rows) {
+    const s = setores.get(String(r.product_id).toLowerCase());
+    if (!s || (setor && s !== setor)) continue;
+    const chave = chaveDoCartao(r.comanda_id, r.rodada, s);
+    let c = porChave.get(chave);
+    if (!c) {
+      const desde = r.cancelled_at instanceof Date ? r.cancelled_at : new Date(r.cancelled_at);
+      c = {
+        chave,
+        comanda_id: r.comanda_id,
+        comanda_number: Number(r.comanda_number),
+        comanda_name: r.comanda_name || null,
+        mesa: r.mesa_numero == null ? null : { numero: Number(r.mesa_numero), nome: r.mesa_nome || null },
+        rodada: Number(r.rodada),
+        setor: s,
+        status: 'cancelado',
+        desde,
+        minutos: Math.floor(Math.max(0, agora.getTime() - desde.getTime()) / 60000),
+        atrasado: false,
+        impresso: true,
+        itens: [],
+        _mesa_id: r.mesa_id || null,
+      };
+      porChave.set(chave, c);
+      cartoes.push(c);
+      novos = true;
+    }
+    c.itens.push({
+      item_id: r.item_id,
+      nome: r.nome || '',
+      quantidade: Number(r.quantidade) || 0,
+      obs: null,
+      pronto: false,
+      cancelado: true,
+    });
+  }
+  if (novos) {
+    cartoes.sort((a, b) => (a.desde - b.desde) || (a.comanda_number - b.comanda_number)
+      || (a.rodada - b.rodada) || (a.setor < b.setor ? -1 : a.setor > b.setor ? 1 : 0));
+  }
 }
 
 /**
@@ -362,7 +444,7 @@ function resumoDoSalao(cartoes) {
   const porComanda = new Map();
   let saindo = 0;
   for (const c of cartoes) {
-    if (c.status === 'entregue') continue;
+    if (c.status === 'entregue' || c.status === 'cancelado') continue;
     saindo += 1;
     const r = porComanda.get(c.comanda_id) || { pronto_para_levar: false, atrasado: null, _excesso: -1 };
     if (c.status === 'pronto') r.pronto_para_levar = true;

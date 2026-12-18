@@ -26,6 +26,10 @@
 //   OBJETO OU NULL: label_printer_prefs (calibracao por modelo fixo)
 //   SOMENTE LEITURA: personalizados_ativado_em (ISO; o PUT ignora o corpo e
 //                    grava so ao ligar a frente, ver aplicarDataDeAtivacao)
+//   LOTE E VALIDADE (18/12/2026, Perfumaria fase 1, migration 516):
+//     lote_validade (boolean) — ausente = ligado so na frente perfumaria;
+//     vencido_no_caixa ('avisa' | 'trava', padrao 'avisa').
+//     GET e PUT devolvem o valor EFETIVO (services/lotes.js lerConfig).
 //
 // 26/05/2026: ampliada whitelist pra desbloquear UI Studio/Food. Antes,
 // app/studio/(estudio)/configuracoes.tsx tentava salvar studio_approval_*
@@ -48,8 +52,6 @@ const kits = require('../services/kits');
 // devolvem o valor EFETIVO. No PUT: true/false igual ao da frente (ou null)
 // = volta ao automatico (a chave sai do banco); diferente = fica gravado.
 // Desligado so esconde o menu: os kits criados continuam vendendo.
-// A frente vem numa leitura propria, so quando a chave nao esta gravada (o
-// SELECT de pdv_settings fica como sempre). Falha = sem frente (desligado).
 // Valor efetivo da chave `kits`: o gravado, ou o padrao da frente. O segment
 // vem na mesma leitura de companies da rota (sem consulta a mais).
 function kitsEfetivo(segment, gravado) {
@@ -66,6 +68,7 @@ function kitsGravado(settings, saved, segment) {
   }
   return typeof saved[kits.CHAVE] === 'boolean' ? saved[kits.CHAVE] : undefined;
 }
+const { lerConfig } = require('../services/lotes');
 
 const ALLOWED_BOOL_KEYS = [
   'require_customer',
@@ -145,6 +148,8 @@ const ALLOWED_STRING_ARRAY_KEYS = {
 // String enum: studio_approval_mode pode ser "wa_me" ou "whatsapp_business"
 const ALLOWED_STRING_KEYS = {
   studio_approval_mode: ['wa_me', 'whatsapp_business'],
+  // 18/12/2026 (516) — produto vencido no Caixa: so avisa ou nao deixa vender.
+  vencido_no_caixa: ['avisa', 'trava'],
 };
 
 // 24/09/2026 — modelo de etiqueta escolhido pela loja (aura-app
@@ -510,6 +515,8 @@ const DEFAULT_SETTINGS = {
   condicional_prazo_padrao:  3,
   // 29/11/2026 — desligado = so Orcamento no menu Opcoes do Caixa, como hoje.
   condicional_enabled:       false,
+  // 18/12/2026 (516) — 'avisa' = o Caixa avisa e a venda passa.
+  vencido_no_caixa:          'avisa',
 };
 
 function validateSettings(settings) {
@@ -671,6 +678,30 @@ function aplicarDataDeAtivacao(clean, saved, verticalActive) {
   return clean;
 }
 
+// 18/12/2026 (Perfumaria fase 1, migration 516) — lote_validade NAO entra em
+// DEFAULT_SETTINGS: ausente quer dizer "ligado so na frente perfumaria", e
+// gravar o padrao congelaria a escolha (a loja que vira perfumaria depois
+// nao ligaria sozinha). O app manda o objeto inteiro que leu (com o valor
+// efetivo); por isso o PUT so grava a chave quando ela ja estava gravada ou
+// quando o valor e diferente do padrao da frente. Nao-boolean: 400.
+function aplicarLoteValidade(clean, saved, body, segment) {
+  delete clean.lote_validade;
+  if (typeof saved.lote_validade === 'boolean') clean.lote_validade = saved.lote_validade;
+  if (body && 'lote_validade' in body) {
+    const v = body.lote_validade;
+    if (typeof v !== 'boolean') throw new AppError('lote_validade deve ser boolean', 400);
+    const padrao = lerConfig({}, segment).controle;
+    if (typeof saved.lote_validade === 'boolean' || v !== padrao) clean.lote_validade = v;
+  }
+  return clean;
+}
+
+// O que sai na resposta: o valor efetivo das duas chaves do lote.
+function comLoteEfetivo(settings, segment) {
+  const cfg = lerConfig(settings, segment);
+  return { ...settings, lote_validade: cfg.controle, vencido_no_caixa: cfg.vencido_no_caixa };
+}
+
 // GET /companies/:id/pdv-settings
 router.get('/pdv-settings', asyncHandler(async (req, res) => {
   const companyId = req.params.id;
@@ -682,7 +713,10 @@ router.get('/pdv-settings', asyncHandler(async (req, res) => {
   // Merge defaults com saved: garante que campos novos tenham valor para
   // empresas com pdv_settings antigo, sem precisar migration.
   const saved = rows[0].pdv_settings || {};
-  const settings = applyVerticalInvariants({ ...DEFAULT_SETTINGS, ...saved }, rows[0].vertical_active);
+  const settings = comLoteEfetivo(
+    applyVerticalInvariants({ ...DEFAULT_SETTINGS, ...saved }, rows[0].vertical_active),
+    rows[0].segment
+  );
   settings[kits.CHAVE] = kitsEfetivo(rows[0].segment, saved);
   res.json({ settings });
 }));
@@ -713,12 +747,20 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
       && !ehDonoOuGerente(req)) {
     throw new AppError('Só o dono ou o gerente muda quem pode cancelar na comanda.', 403);
   }
+  // 18/12/2026 (516): a trava do vencido no Caixa tambem nao e desligada (nem
+  // ligada) por quem opera o Caixa. Valor igual ao salvo passa.
+  if (settings && typeof settings.vencido_no_caixa === 'string'
+      && settings.vencido_no_caixa !== (saved.vencido_no_caixa === 'trava' ? 'trava' : 'avisa')
+      && !ehDonoOuGerente(req)) {
+    throw new AppError('Só o dono ou o gerente muda o que o Caixa faz com produto vencido.', 403);
+  }
   const clean = applyVerticalInvariants(
     validateSettings({ ...saved, ...(settings || {}) }),
     rows[0].vertical_active
   );
   aplicarDataDeAtivacao(clean, saved, rows[0].vertical_active);
   if (kitsAqui !== undefined) clean[kits.CHAVE] = kitsAqui;
+  aplicarLoteValidade(clean, saved, settings, rows[0].segment);
 
   // A data de ativacao do banco vence o objeto do app (SQL_PRESERVA_DATA):
   // uma copia antiga, sem a chave, nao apaga a data gravada entre a leitura
@@ -727,7 +769,7 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
     'UPDATE companies SET pdv_settings = $1::jsonb || ' + ativacao.SQL_PRESERVA_DATA + ', updated_at = NOW() WHERE id = $2',
     [JSON.stringify(clean), companyId]
   );
-  res.json({ settings: { ...clean, [kits.CHAVE]: kitsEfetivo(rows[0].segment, clean) } });
+  res.json({ settings: { ...comLoteEfetivo(clean, rows[0].segment), [kits.CHAVE]: kitsEfetivo(rows[0].segment, clean) } });
 }));
 
 module.exports = router;

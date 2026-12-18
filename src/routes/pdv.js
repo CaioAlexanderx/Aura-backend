@@ -128,6 +128,9 @@ const recebeVendaPix = require('../services/recebeVendaPix');
 const apresentacoes = require('../services/apresentacoes');
 // 18/12/2026 (Perfumaria fase 2, migration 517): kits.
 const kits = require('../services/kits');
+// 18/12/2026 (Perfumaria fase 1, migration 516): trava do produto vencido
+// (409 PRODUTO_VENCIDO), so com pdv_settings.vencido_no_caixa = 'trava'.
+const lotes = require('../services/lotes');
 
 const fmt = (v) => parseFloat(v || 0).toFixed(2);
 const SP_DATE_NOW = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
@@ -155,12 +158,14 @@ async function assertCaixaOpenOrAllowed(client, companyId) {
       `SELECT pdv_settings FROM companies WHERE id = $1`, [companyId]
     );
     const caixaRequired = !!(cfgRows[0]?.pdv_settings?.caixa_enabled);
-    if (!caixaRequired) return { ok: true };
+    // 516: o pdv_settings lido volta junto (a trava do vencido usa sem reler).
+    const pdvSettings = cfgRows[0] ? (cfgRows[0].pdv_settings || {}) : undefined;
+    if (!caixaRequired) return { ok: true, pdvSettings };
     const { rows: sessoes } = await client.query(
       `SELECT id FROM caixa_sessoes WHERE company_id = $1 AND status = 'aberta' LIMIT 1`,
       [companyId]
     );
-    if (sessoes.length > 0) return { ok: true };
+    if (sessoes.length > 0) return { ok: true, pdvSettings };
     return { ok: false, status: 409, body: CAIXA_REQUIRED_BODY() };
   } catch (e) {
     console.warn('[PDV] assertCaixaOpenOrAllowed fail-open:', e.message);
@@ -435,6 +440,8 @@ async function handleSale(req, res, opts = {}) {
   // envio aconteceu; sem ele cada trecho le o que precisa, como sempre.
   const rapido = !offline && vendaRapida.caminhoRapido();
   let contexto = null;
+  // 516: pdv_settings lido no caminho de sempre (assertCaixaOpenOrAllowed).
+  let settingsDaFila;
   try {
     // p-144/p-143: BEGIN + trava e busca da chave + pdv_settings + sessao do
     // caixa num envio so. null = nao abriu por ali (nada ficou aberto).
@@ -474,6 +481,7 @@ async function handleSale(req, res, opts = {}) {
         await client.query('ROLLBACK');
         return res.status(caixaCheck.status).json(caixaCheck.body);
       }
+      settingsDaFila = caixaCheck.pdvSettings;
     }
     }
     // C11: trava a condicional e os itens (nesta ordem) na transacao da venda;
@@ -672,6 +680,37 @@ async function handleSale(req, res, opts = {}) {
       }
       productNames.push(productName);
       enrichedItems.push({ ...item, product_name_snapshot: productName, cost_price: costPrice, item_discount: itemDiscount, line_total: lineTotal, stock_company_id: stockCompanyId, sem_baixa_de_estoque: semBaixaDeEstoque || !!(kitDaLinha && kitDaLinha.modo === 'na_hora'), ...(kitDaLinha ? { _kit: kitDaLinha } : {}) });
+    }
+    // 18/12/2026 (Perfumaria fase 1, 516): produto vencido. So no modo
+    // 'trava' e nunca na venda offline (ja aconteceu) nem na retroativa (o
+    // lote nao estava vencido no dia). Com o pdv_settings ja lido (abertura
+    // em um envio ou assertCaixaOpenOrAllowed), a loja que nao escolheu
+    // 'trava' (o padrao) ou desligou o controle nao vai ao banco; sem ele,
+    // uma leitura de companies antes dos lotes. Na venda de
+    // comanda so conta o que passa do pendente (o lancado ja foi conferido
+    // na comanda).
+    if (!offline && !sale_date) {
+      const itensDoLote = [];
+      if (consumoDaComanda) {
+        for (const [chave, c] of consumoDaComanda) {
+          const q = Math.round((c.qtd - ((isencaoDaComanda && isencaoDaComanda.get(chave)) || 0)) * 1000) / 1000;
+          if (q > 0) itensDoLote.push({ product_id: c.product_id, variant_id: c.variant_id, quantidade: q });
+        }
+      } else {
+        for (const it of enrichedItems) {
+          if (!it.product_id || it.sem_baixa_de_estoque || !produtosVisiveis.has(String(it.product_id))) continue;
+          itensDoLote.push({ product_id: it.product_id, variant_id: it.variant_id || null, quantidade: parseFloat(it.quantity) });
+        }
+      }
+      const vencido = await lotes.checarVencidoNaVenda(client, {
+        companyId: req.params.id,
+        itens: itensDoLote,
+        pdvSettings: contexto ? (contexto.pdvSettings || {}) : settingsDaFila,
+      });
+      if (vencido) {
+        await client.query('ROLLBACK');
+        return res.status(409).json(vencido);
+      }
     }
     // Salao: o que a baixa desta venda de comanda deixa negativo. `faltou` =
     // o que saiu alem do saldo positivo que havia.

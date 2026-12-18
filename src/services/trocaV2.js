@@ -138,6 +138,9 @@ const vendaNaPromocao = require('./vendaNaPromocao');
 const apresentacoes = require('./apresentacoes');
 // 18/12/2026 (Perfumaria fase 2, migration 517): kits.
 const kits = require('./kits');
+// 18/12/2026 (Perfumaria fase 1, 516): o item NOVO da troca e uma venda:
+// produto vencido trava (409 PRODUTO_VENCIDO) so no modo 'trava'.
+const lotes = require('./lotes');
 const { estrategiaDaTroca, prazoDeCancelamento } = require('./nfcePrazoCancelamento');
 const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/customerScope');
 // INC-2026-11-19-01: o item devolvido vale o que a cliente pagou (servidor).
@@ -219,13 +222,15 @@ async function assertCaixaOpenOrAllowed(client, companyId) {
       [companyId]
     );
     const caixaRequired = !!(cfgRows[0]?.pdv_settings?.caixa_enabled);
-    if (!caixaRequired) return { ok: true };
+    // 516: o pdv_settings lido volta junto (a trava do vencido usa sem reler).
+    const pdvSettings = cfgRows[0] ? (cfgRows[0].pdv_settings || {}) : undefined;
+    if (!caixaRequired) return { ok: true, pdvSettings };
 
     const { rows: sessoes } = await client.query(
       `SELECT id FROM caixa_sessoes WHERE company_id = $1 AND status = 'aberta' LIMIT 1`,
       [companyId]
     );
-    if (sessoes.length > 0) return { ok: true, sessaoId: sessoes[0].id };
+    if (sessoes.length > 0) return { ok: true, sessaoId: sessoes[0].id, pdvSettings };
     return {
       ok: false,
       status: 409,
@@ -1302,6 +1307,17 @@ async function handle(req, res) {
          VALUES ($1,NULL,NULL,$2,$3,$4,$5,$6,$7,$8)`,
         [trocaSaleRow.id, ret.original_digital_order_id, String(ret.original_digital_order_item_id), ret.product_id || null, ret.variant_id || null, toFiniteNum(ret.quantity), toFiniteNum(ret.unit_price), ret.product_name_snapshot || null]
       );
+    }
+
+    // 516: item novo vencido no modo 'trava' (a loja que nao escolheu
+    // 'trava' nao vai ao banco). O lancado na troca nao e venda offline.
+    if (Array.isArray(new_items) && new_items.length) {
+      const vencido = await lotes.checarVencidoNaVenda(client, {
+        companyId,
+        itens: new_items.map((it) => ({ product_id: it.product_id, variant_id: it.variant_id || null, quantidade: parseFloat(it.quantity) })),
+        pdvSettings: caixaCheck.pdvSettings,
+      });
+      if (vencido) throw new TrocaV2Error(409, vencido);
     }
 
     // ── B) Lock de estoque atomico (dentro da transacao) ──
