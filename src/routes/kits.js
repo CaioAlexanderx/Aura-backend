@@ -157,7 +157,24 @@ router.delete('/:kitId', exigirEscrita(async (req, res) => {
       error: 'Desmonte os kits prontos antes de desfazer o kit.', code: 'KIT_COM_ESTOQUE', estoque: Number(atual.stock_qty),
     });
   }
-  // Como o DELETE de produto: apaga; com historico (vendas), arquiva.
+  // Kit com historico (venda, baixa de componente, kit aberto gravado): so
+  // arquiva. Apagar zeraria sale_items.product_id e a venda antiga perderia
+  // o kit: o cancelamento nao devolveria os componentes e a reemissao da
+  // NFC-e nao abriria o kit.
+  const { rows: [hist] } = await db.query(
+    `SELECT EXISTS (SELECT 1 FROM sale_items WHERE product_id = $1)
+         OR EXISTS (SELECT 1 FROM stock_movements WHERE kit_product_id = $1)
+         OR EXISTS (SELECT 1 FROM sale_item_kit_components WHERE kit_product_id = $1) AS tem`,
+    [atual.id]
+  );
+  if (hist && hist.tem) {
+    await db.query(
+      `UPDATE products SET is_active = false, updated_at = NOW() WHERE id = $1 AND company_id = $2`,
+      [atual.id, companyId]
+    );
+    return res.json({ deleted: true, id: atual.id, archived: true });
+  }
+  // Sem historico: apaga (os itens do kit vao junto).
   const r = await excluirProdutoComHistorico(db, {
     pid: atual.id, cid: companyId, whereVisivel: 'id = $1 AND company_id = $2',
   });

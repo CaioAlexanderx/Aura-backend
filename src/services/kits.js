@@ -23,6 +23,8 @@
 // ============================================================
 'use strict';
 
+const { ratearDesconto } = require('./descontoDaVendaNaNfce');
+
 const MODOS = ['na_hora', 'pronto'];
 const MODO_PADRAO = 'na_hora';
 const MAX_ITENS = 50;
@@ -401,11 +403,20 @@ async function baixarComponentes(client, {
  * quem chama NAO devolve estoque ao proprio kit desses (vendido na hora, o
  * kit nunca teve saldo baixado).
  */
+// Tipos de movimento que RETIRAM de novo o que uma devolucao repos
+// (cancelar a devolucao do crediario, cancelar a troca). Nao contam como
+// "saiu na venda" na conta por kit.
+const RETOMADAS = ['devolucao_cancel', 'troca_cancel'];
+
 async function devolverComponentes(client, {
   referenceId, kitProductId = null, fracao = 1, quantidadeDeKits = null,
-  referenceType = 'sale_cancel', prefixo = 'Cancelamento - ',
+  referenceType = 'sale_cancel', prefixo = 'Cancelamento - ', sinal = 1,
 }) {
   if (!referenceId) return new Set();
+  // sinal -1 (desfazer uma devolucao): exige quantidadeDeKits; retira de
+  // novo a parte desses kits, nunca mais do que ja tinha voltado.
+  const retomar = sinal < 0;
+  if (retomar && (quantidadeDeKits === null || quantidadeDeKits === undefined)) return new Set();
   const f = Math.min(Math.max(num(fracao), 0), 1);
   // Com quantidadeDeKits (troca): o que sai por kit = o que saiu na venda /
   // kits vendidos nela (sale_items), vezes os kits que voltam, nunca mais
@@ -415,7 +426,9 @@ async function devolverComponentes(client, {
     `WITH mov AS (
        SELECT m.product_id, m.variant_id, m.company_id, m.kit_product_id,
               SUM(CASE WHEN m.type = 'out' THEN m.quantity ELSE -m.quantity END) AS saldo,
-              SUM(CASE WHEN m.type = 'out' THEN m.quantity ELSE 0 END) AS saiu
+              SUM(CASE WHEN m.type = 'out' AND COALESCE(m.reference_type, '') <> ALL($7::text[]) THEN m.quantity ELSE 0 END) AS saiu,
+              SUM(CASE WHEN m.type = 'in' THEN m.quantity
+                       WHEN COALESCE(m.reference_type, '') = ANY($7::text[]) THEN -m.quantity ELSE 0 END) AS voltou
          FROM stock_movements m
         WHERE m.reference_id = $1 AND m.kit_product_id IS NOT NULL
           AND m.type IN ('out', 'in')
@@ -426,7 +439,8 @@ async function devolverComponentes(client, {
      conta AS (
        SELECT mov.*,
               CASE WHEN $6::numeric IS NULL THEN ROUND(mov.saldo * $3::numeric, 3)
-                   ELSE LEAST(mov.saldo, ROUND(mov.saiu * $6::numeric / NULLIF((
+                   ELSE LEAST(CASE WHEN $8::boolean THEN mov.voltou ELSE mov.saldo END,
+                              ROUND(mov.saiu * $6::numeric / NULLIF((
                      SELECT SUM(si.quantity) FROM sale_items si
                       WHERE si.sale_id = $1::uuid AND si.product_id = mov.kit_product_id), 0), 3))
               END AS q
@@ -437,27 +451,28 @@ async function devolverComponentes(client, {
      ),
      volta_v AS (
        UPDATE product_variants v
-          SET stock_qty = COALESCE(v.stock_qty, 0) + s.q, updated_at = NOW()
+          SET stock_qty = COALESCE(v.stock_qty, 0) + CASE WHEN $8::boolean THEN -s.q ELSE s.q END, updated_at = NOW()
          FROM (SELECT variant_id, product_id, SUM(q) AS q FROM volta WHERE variant_id IS NOT NULL
                 GROUP BY variant_id, product_id) s
         WHERE v.id = s.variant_id AND v.product_id = s.product_id
      ),
      volta_p AS (
        UPDATE products p
-          SET stock_qty = COALESCE(p.stock_qty, 0) + s.q, updated_at = NOW()
+          SET stock_qty = COALESCE(p.stock_qty, 0) + CASE WHEN $8::boolean THEN -s.q ELSE s.q END, updated_at = NOW()
          FROM (SELECT product_id, SUM(q) AS q FROM volta WHERE variant_id IS NULL GROUP BY product_id) s
         WHERE p.id = s.product_id
      ),
      movimentos AS (
        INSERT INTO stock_movements (product_id, company_id, type, quantity, variant_id, reference_id,
                                     reference_type, notes, kit_product_id)
-       SELECT volta.product_id, volta.company_id, 'in', volta.q, volta.variant_id, $1::uuid, $4,
+       SELECT volta.product_id, volta.company_id, CASE WHEN $8::boolean THEN 'out' ELSE 'in' END,
+              volta.q, volta.variant_id, $1::uuid, $4,
               $5 || CASE WHEN k.name ~* '^kit\\M' THEN k.name ELSE 'kit ' || COALESCE(k.name, '') END,
               volta.kit_product_id
          FROM volta LEFT JOIN products k ON k.id = volta.kit_product_id
      )
      SELECT DISTINCT kit_product_id FROM mov`,
-    [referenceId, kitProductId, f, referenceType, prefixo || '', porKits]
+    [referenceId, kitProductId, f, referenceType, prefixo || '', porKits, RETOMADAS, retomar]
   );
   return new Set(rows.map((r) => String(r.kit_product_id)));
 }
@@ -482,6 +497,27 @@ async function prepararLinha(client, { kitId, cache = null }) {
 }
 
 /**
+ * Kit mais caro que a soma: `extraC` (centavos) somado ao valor das linhas,
+ * na proporcao de `bases`; piso por linha e a sobra, centavo a centavo, na
+ * maior (empate: a primeira). Linha de base 0 (embalagem) fica fora.
+ */
+function repartirAcrescimo(bases, extraC) {
+  const partes = bases.map(() => 0);
+  const idx = bases.map((_, i) => i).filter((i) => bases[i] > 0);
+  const soma = idx.reduce((s, i) => s + bases[i], 0);
+  if (!(extraC > 0) || soma <= 0) return partes;
+  let dado = 0;
+  for (const i of idx) {
+    partes[i] = Number((BigInt(bases[i]) * BigInt(extraC)) / BigInt(soma));
+    dado += partes[i];
+  }
+  const maiores = [...idx].sort((a, b) => (bases[b] - bases[a]) || (a - b));
+  let sobra = extraC - dado;
+  for (let j = 0; sobra > 0; j = (j + 1) % maiores.length) { partes[maiores[j]] += 1; sobra -= 1; }
+  return partes;
+}
+
+/**
  * Kit ABERTO na nota (parecer da Celia, 18/12/2026). Divide o valor da linha
  * do kit (`totalDaLinha`, ja sem o lapis) entre os componentes, na proporcao
  * de preco sozinho x quantidade:
@@ -489,8 +525,8 @@ async function prepararLinha(client, { kitId, cache = null }) {
  *     (valor = vProd) e a diferenca vira desconto (vDesc), na mesma proporcao;
  *   - kit mais caro que a soma: o valor de cada componente sobe na
  *     proporcao, sem desconto;
- *   - centavos: cada parte arredondada e a sobra (ou falta) na maior linha
- *     (empate: a primeira);
+ *   - centavos: a regra da nota (ratearDesconto de descontoDaVendaNaNfce):
+ *     piso por linha e a sobra na maior (empate: a primeira);
  *   - componente a R$ 0,00 e embalagem: fica com valor 0, fora do rateio.
  * Cupom e desconto da venda nao entram aqui (vem depois, sobre a linha).
  *
@@ -515,21 +551,15 @@ function dividirPrecoDoKit(componentes, { quantidadeDeKits, totalDaLinha }) {
   });
   const S = linhas.reduce((s, l) => s + l.base, 0);
   const T = Math.max(0, Math.round(num(totalDaLinha) * 100));
-  const partes = linhas.map(() => 0);
-  const maior = linhas.reduce((m, l, i) => (l.base > (m < 0 ? -1 : linhas[m].base) ? i : m), -1);
-  const ratear = (total) => {
-    let soma = 0;
-    linhas.forEach((l, i) => {
-      partes[i] = l.base > 0 ? Math.round((l.base * total) / S) : 0;
-      soma += partes[i];
-    });
-    if (maior >= 0) partes[maior] += total - soma;
-  };
-  if (S > 0 && T <= S) ratear(S - T);
-  else if (S > 0) ratear(T);
+  const bases = linhas.map((l) => l.base);
+  // Mesma regra de centavos da nota (descontoDaVendaNaNfce.ratearDesconto):
+  // piso por linha e a sobra na maior; nenhuma linha passa da propria base,
+  // entao nenhum vDesc fica negativo e a soma fecha no centavo.
+  const descontos = S > 0 && T < S ? ratearDesconto(bases, S - T, bases.map(() => true)) : bases.map(() => 0);
+  const acrescimos = S > 0 && T > S ? repartirAcrescimo(bases, T - S) : bases.map(() => 0);
   return linhas.map((l, i) => {
-    const valorC = S > 0 && T > S ? partes[i] : l.base;
-    const descontoC = S > 0 && T <= S ? partes[i] : 0;
+    const valorC = l.base + acrescimos[i];
+    const descontoC = descontos[i];
     return {
       product_id: l.product_id,
       variant_id: l.variant_id,

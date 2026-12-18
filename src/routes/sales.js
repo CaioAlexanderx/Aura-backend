@@ -1001,12 +1001,22 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     if (isTroca) {
       // 1) Re-baixa os itens DEVOLVIDOS (a troca tinha somado de volta ao estoque)
       const retRows = await client.query(
-        'SELECT product_id, variant_id, quantity FROM troca_returned_items WHERE troca_sale_id = $1',
+        'SELECT tri.product_id, tri.variant_id, tri.quantity, tri.original_sale_id, p.kit_modo ' +
+        'FROM troca_returned_items tri LEFT JOIN products p ON p.id = tri.product_id WHERE tri.troca_sale_id = $1',
         [saleId]
       );
       for (let k = 0; k < retRows.rows.length; k++) {
         const ri = retRows.rows[k];
         const rq = parseFloat(ri.quantity);
+        // 18/12/2026 (517): kit na hora devolvido na troca voltou como
+        // componentes; cancelar a troca retira os componentes de novo.
+        if (ri.kit_modo && ri.product_id && !ri.variant_id && ri.original_sale_id) {
+          const retirados = await kits.devolverComponentes(client, {
+            referenceId: ri.original_sale_id, kitProductId: ri.product_id, quantidadeDeKits: rq,
+            referenceType: 'troca_cancel', prefixo: 'Cancelamento de troca - ', sinal: -1,
+          });
+          if (retirados.has(String(ri.product_id))) { trocaReturnedDecremented++; continue; }
+        }
         if (ri.variant_id) {
           await client.query(
             'UPDATE product_variants SET stock_qty = COALESCE(stock_qty,0) - $1, updated_at = NOW() WHERE id = $2',

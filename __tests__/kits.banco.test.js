@@ -9,7 +9,7 @@
 //   3. venda de produto comum: igual a antes (sem kit aberto, sem kit_product_id)
 //   4. venda na hora (rapido e fila): tira os componentes, nao o kit;
 //      unit_cost = custo do kit; um movimento por componente; kit aberto
-//      (169 x 189: vDesc 12,60 / 4,44 / 1,90 / 1,06; embalagem a R$ 0)
+//      (169 x 189: vDesc 12,61 / 4,44 / 1,90 / 1,05, regra da nota; embalagem a R$ 0)
 //   5. falta componente: 409 com o nome do kit; vender sem estoque ligado passa
 //   6. cancelamento devolve os componentes; NFC-e abre o kit pela venda,
 //      igual depois de o kit mudar (reemissao)
@@ -151,6 +151,7 @@ beforeAll(async () => {
   app.use('/companies/:id', require('../src/routes/transactionSale'));
   app.use('/companies/:id', require('../src/routes/pdvSettings'));
   app.use('/companies/:id/sync/push', require('../src/routes/syncPush'));
+  app.use('/companies/:id/credit', require('../src/routes/creditRefund'));
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => res.status(err.statusCode || err.status || 500).json({ error: err.message }));
 });
@@ -311,7 +312,7 @@ describe('3 a 6. venda', () => {
     const aberto = (await q(`SELECT product_id, quantidade::float AS q, preco_sozinho::float AS preco, valor::float AS valor,
                                     desconto::float AS desconto, custo::float AS custo, kit_modo, sale_item_id
                                FROM sale_item_kit_components WHERE sale_id = $1 ORDER BY ordem`, [saleId])).rows;
-    expect(aberto.map((x) => [x.valor, x.desconto])).toEqual([[119, 12.6], [42, 4.44], [18, 1.9], [10, 1.06], [0, 0]]);
+    expect(aberto.map((x) => [x.valor, x.desconto])).toEqual([[119, 12.61], [42, 4.44], [18, 1.9], [10, 1.05], [0, 0]]);
     expect(aberto.every((x) => x.sale_item_id === si.id && x.kit_modo === 'na_hora')).toBe(true);
     expect(aberto[4]).toMatchObject({ product_id: P.caixa, preco: 0, custo: 1.5 });
   });
@@ -343,7 +344,7 @@ describe('3 a 6. venda', () => {
     const itens = [{ product_id: kitA, product_name: 'Kit Dia das Mães', quantity: 1, unit_price: 169, barcode: '2990000009001' }];
     const antes = await abrirKitsNaNota(db, { companyId: loja, saleId: vendaFila, itens });
     expect(antes.map((x) => [x.product_id, x.quantity, x.unit_price, x.discount || 0])).toEqual([
-      [P.perfume, 1, 119, 12.6], [P.locao, 1, 42, 4.44], [P.sabonete, 1, 18, 1.9], [P.necessaire, 1, 10, 1.06],
+      [P.perfume, 1, 119, 12.61], [P.locao, 1, 42, 4.44], [P.sabonete, 1, 18, 1.9], [P.necessaire, 1, 10, 1.05],
     ]);
     expect(antes[0]).toMatchObject({ barcode: '2990000001001', infAdProd: 'Kit Dia das Mães' });
     expect(antes.some((x) => x.barcode === '2990000009001')).toBe(false);
@@ -584,6 +585,124 @@ describe('9b. pedido da loja on-line', () => {
     expect(await devolverEstoqueDoPedido(orderId, { client: conn })).toEqual({ devolvido: true, itens: 1 });
     expect(await saldos()).toEqual(antes);
     expect(await saldo(kitA)).toBe(0);
+  });
+});
+
+describe('11. devolucao do crediario, cancelar troca e desfazer kit com historico', () => {
+  const COMPS = ['perfume', 'locao', 'sabonete', 'necessaire', 'caixa'];
+  const cliente = uuid();
+
+  beforeAll(async () => {
+    await q(`UPDATE companies SET pdv_settings = '{"crediario_enabled": true}'::jsonb WHERE id = $1`, [loja]);
+    await q(`INSERT INTO customers (id, company_id, name) VALUES ($1, $2, 'Cliente Fixture Kit')`, [cliente, loja]);
+    await q(`UPDATE products SET stock_qty = stock_qty + 20 WHERE id = ANY($1::uuid[])`, [COMPS.map((k) => P[k])]);
+  });
+  afterAll(async () => {
+    await q(`UPDATE companies SET pdv_settings = '{}'::jsonb WHERE id = $1`, [loja]);
+  });
+
+  test('crediario: devolver 1 de 2 kits volta 1 de cada componente; cancelar a devolucao retira de novo', async () => {
+    const v = await vender([linhaKitA(2)], { customer_id: cliente, payment_method: 'crediario', installments: 2 });
+    if (v.status !== 201) throw new Error(JSON.stringify(v.body));
+    const saleId = v.body.sale.id;
+    const item = await um('SELECT id FROM sale_items WHERE sale_id = $1', [saleId]);
+    const depoisDaVenda = await saldos();
+
+    const d = await request(app).post(`${base}/credit/sales/${saleId}/refund`).send({ items: [{ sale_item_id: item.id, quantity: 1 }] });
+    if (d.status !== 201) throw new Error(JSON.stringify(d.body));
+    let s = await saldos();
+    for (const k of COMPS) expect(s[k]).toBe(depoisDaVenda[k] + 1);
+    expect(await saldo(kitA)).toBe(0);
+
+    const c = await request(app).post(`${base}/sales/${d.body.devolucao_sale_id}/cancel`).send({ reason: 'teste' });
+    if (c.status !== 200) throw new Error(JSON.stringify(c.body));
+    s = await saldos();
+    expect(s).toEqual(depoisDaVenda);
+    expect(await saldo(kitA)).toBe(0);
+
+    // A venda inteira cancelada agora devolve os 2 kits.
+    const fim = await request(app).post(`${base}/sales/${saleId}/cancel`).send({ reason: 'teste' });
+    if (fim.status !== 200) throw new Error(JSON.stringify(fim.body));
+    s = await saldos();
+    for (const k of COMPS) expect(s[k]).toBe(depoisDaVenda[k] + 2);
+    expect(await saldo(kitA)).toBe(0);
+  });
+
+  test('cancelar a troca: os componentes devolvidos saem de novo e os do kit novo voltam', async () => {
+    const v = await vender([linhaKitA(2)]);
+    expect(v.status).toBe(201);
+    const saleId = v.body.sale.id;
+    const item = await um('SELECT id FROM sale_items WHERE sale_id = $1', [saleId]);
+    const depoisDaVenda = await saldos();
+    const t = await request(app).post(`${base}/pdv/troca`).send({
+      original_sale_ids: [saleId],
+      returned_items: [{ original_sale_id: saleId, original_sale_item_id: item.id, product_id: kitA, quantity: 1, unit_price: 169 }],
+      new_items: [{ product_id: P.sabonete, quantity: 1, unit_price: 169, product_name_snapshot: 'Sabonete Âmbar' }],
+    });
+    if (![200, 201].includes(t.status)) throw new Error(JSON.stringify(t.body));
+    let s = await saldos();
+    expect(s.perfume).toBe(depoisDaVenda.perfume + 1);
+    expect(s.sabonete).toBe(depoisDaVenda.sabonete); // +1 do kit, -1 levado
+    const troca = await um(`SELECT id FROM sales WHERE exchange_of_sale_id = $1 AND type = 'troca'`, [saleId]);
+    const c = await request(app).post(`${base}/sales/${troca.id}/cancel`).send({ reason: 'teste' });
+    if (c.status !== 200) throw new Error(JSON.stringify(c.body));
+    s = await saldos();
+    expect(s).toEqual(depoisDaVenda);
+    expect(await saldo(kitA)).toBe(0);
+    const fim = await request(app).post(`${base}/sales/${saleId}/cancel`).send({ reason: 'teste' });
+    if (fim.status !== 200) throw new Error(JSON.stringify(fim.body));
+    s = await saldos();
+    for (const k of COMPS) expect(s[k]).toBe(depoisDaVenda[k] + 2);
+  });
+
+  test('desfazer kit com venda: so arquiva; cancelar devolve os componentes e a nota segue aberta', async () => {
+    const k = await request(app).post(`${base}/kits`).send({
+      nome: 'Kit Viagem', preco: 50, itens: [{ product_id: P.sabonete, quantidade: 2 }, { product_id: P.necessaire, quantidade: 1 }],
+    });
+    expect(k.status).toBe(201);
+    const kitV = k.body.kit.id;
+    const antes = await saldos();
+    const v = await vender([{ product_id: kitV, quantity: 1, unit_price: 50, product_name_snapshot: 'Kit Viagem' }]);
+    expect(v.status).toBe(201);
+    const del = await request(app).delete(`${base}/kits/${kitV}`);
+    expect(del.status).toBe(200);
+    expect(del.body).toEqual({ deleted: true, id: kitV, archived: true });
+    expect(await um('SELECT is_active, kit_modo FROM products WHERE id = $1', [kitV])).toEqual({ is_active: false, kit_modo: 'na_hora' });
+    expect((await um('SELECT product_id FROM sale_items WHERE sale_id = $1', [v.body.sale.id])).product_id).toBe(kitV);
+    expect((await request(app).get(`${base}/kits`)).body.kits.some((x) => x.id === kitV)).toBe(false);
+
+    const { abrirKitsNaNota } = require('../src/services/kitNaNota');
+    const abertos = await abrirKitsNaNota(require('../src/config/database'), {
+      companyId: loja, saleId: v.body.sale.id, itens: [{ product_id: kitV, quantity: 1, unit_price: 50 }],
+    });
+    expect(abertos.map((x) => x.product_id)).toEqual([P.sabonete, P.necessaire]);
+
+    const c = await request(app).delete(`${base}/pdv/sale/${v.body.sale.id}`);
+    expect(c.status).toBe(200);
+    expect(await saldos()).toEqual(antes);
+  });
+
+  test('so consulta de estoque, sem Caixa: nao ve preco, soma, custo nem margem do kit, e nao grava', async () => {
+    const { somenteLeituraEmConsulta, semCustoEmConsulta } = require('../src/middleware/estoqueSoConsulta');
+    const membro = uuid();
+    await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Fixture Consulta')`,
+      [membro, `fixture-${membro}@example.test`]);
+    await q(`INSERT INTO company_members (company_id, user_id, role_label, permissions, status, is_active)
+             VALUES ($1, $2, 'estoquista', '{"estoque": true, "estoque_consulta": true}'::jsonb, 'active', true)`, [loja, membro]);
+    const consulta = express();
+    consulta.use(express.json());
+    consulta.use((req, res, next) => { req.user = { id: membro, role: 'client', plan: 'negocio' }; req.companyRole = 'estoquista'; next(); });
+    consulta.use('/companies/:id/kits', somenteLeituraEmConsulta);
+    consulta.use('/companies/:id/kits', semCustoEmConsulta(['custo', 'margem']));
+    consulta.use('/companies/:id/kits', require('../src/routes/kits'));
+    const r = await request(consulta).get(`${base}/kits/${kitA}`);
+    expect(r.status).toBe(200);
+    expect(r.body.kit.nome).toBe('Kit Dia das Mães');
+    for (const campo of ['preco', 'custo', 'margem', 'soma_separados']) expect(r.body.kit).not.toHaveProperty(campo);
+    for (const campo of ['preco_sozinho', 'custo']) expect(r.body.kit.itens[0]).not.toHaveProperty(campo);
+    expect(r.body.kit.itens[0]).toHaveProperty('estoque');
+    const w = await request(consulta).post(`${base}/kits/${kitA}/montar`).send({ quantidade: 1 });
+    expect(w.status).toBe(403);
   });
 });
 

@@ -14,13 +14,14 @@
 //
 // O desconto que a linha do kit traz alem do lapis (a parte do cupom/desconto
 // da venda que o rateio deu a ela) e dividido entre os componentes na
-// proporcao do valor liquido de cada um; centavos: cada parte arredondada e
-// a sobra na maior linha. Assim soma(vProd) - soma(vDesc) continua igual ao
+// proporcao do valor liquido de cada um; centavos pela regra da nota
+// (ratearDesconto): piso e a sobra na maior linha. Assim soma(vProd) - soma(vDesc) continua igual ao
 // da linha do kit e os pagamentos fecham.
 // ============================================================
 'use strict';
 
 const { rotuloDoKit } = require('./kits');
+const { ratearDesconto } = require('./descontoDaVendaNaNfce');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ehUuid = (v) => typeof v === 'string' && UUID.test(v);
@@ -29,21 +30,13 @@ const centavos = (v) => {
   return Number.isFinite(n) ? Math.round(n * 100) : 0;
 };
 
-/** Divide `totalC` (centavos) na proporcao de `bases` (centavos): arredonda e poe a sobra na maior. */
+/**
+ * Divide `totalC` (centavos) na proporcao de `bases` (centavos) pela regra da
+ * nota (ratearDesconto): piso e sobra na maior, nenhuma parte passa da base.
+ */
 function dividir(bases, totalC) {
-  const partes = bases.map(() => 0);
-  const soma = bases.reduce((s, b) => s + Math.max(0, b), 0);
-  if (!(totalC > 0) || soma <= 0) return partes;
-  let maior = -1;
-  let dado = 0;
-  bases.forEach((b, i) => {
-    if (b <= 0) return;
-    partes[i] = Math.round((b * totalC) / soma);
-    dado += partes[i];
-    if (maior < 0 || b > bases[maior]) maior = i;
-  });
-  if (maior >= 0) partes[maior] += totalC - dado;
-  return partes;
+  const b = bases.map((x) => Math.max(0, x));
+  return ratearDesconto(b, totalC, b.map(() => true));
 }
 
 /** Linhas gravadas de um kit vendido -> itens da nota (sem a parte extra de desconto). */

@@ -84,10 +84,11 @@ describe('dividirPrecoDoKit (kit aberto na nota)', () => {
     { product_id: P(3), quantidade: 1, preco: 18, custo: 8, nome: 'Sabonete' },
     { product_id: P(4), quantidade: 1, preco: 10, custo: 4, nome: 'Necessaire' },
   ];
-  test('kit de R$ 169 com soma R$ 189: vDesc 12,60 / 4,44 / 1,90 / 1,06', () => {
+  test('kit de R$ 169 com soma R$ 189: vDesc 12,61 / 4,44 / 1,90 / 1,05 (piso e sobra na maior, regra da nota)', () => {
     const r = kits.dividirPrecoDoKit(comps, { quantidadeDeKits: 1, totalDaLinha: 169 });
     expect(r.map((x) => x.valor)).toEqual([119, 42, 18, 10]);
-    expect(r.map((x) => x.desconto)).toEqual([12.6, 4.44, 1.9, 1.06]);
+    expect(r.map((x) => x.desconto)).toEqual([12.61, 4.44, 1.9, 1.05]);
+    expect(Math.round(r.reduce((s, x) => s + x.desconto, 0) * 100)).toBe(2000);
     expect(r.map((x) => x.custo)).toEqual([60, 20, 8, 4]);
   });
   test('kit mais caro que a soma: o valor sobe na proporcao, sem desconto, e fecha no centavo', () => {
@@ -101,7 +102,25 @@ describe('dividirPrecoDoKit (kit aberto na nota)', () => {
     const r = kits.dividirPrecoDoKit([...comps, { product_id: P(5), quantidade: 1, preco: 0, custo: 1.5, nome: 'Caixa' }],
       { quantidadeDeKits: 1, totalDaLinha: 169 });
     expect(r[4]).toEqual(expect.objectContaining({ valor: 0, desconto: 0, custo: 1.5 }));
-    expect(r.slice(0, 4).map((x) => x.desconto)).toEqual([12.6, 4.44, 1.9, 1.06]);
+    expect(r.slice(0, 4).map((x) => x.desconto)).toEqual([12.61, 4.44, 1.9, 1.05]);
+  });
+  test.each([1, 2])('%i centavo(s) de diferenca entre 4 componentes iguais: nenhum vDesc negativo, soma exata', (dif) => {
+    const iguais = [1, 2, 3, 4].map((i) => ({ product_id: P(i), quantidade: 1, preco: 10, custo: 5 }));
+    const r = kits.dividirPrecoDoKit(iguais, { quantidadeDeKits: 1, totalDaLinha: (4000 - dif) / 100 });
+    const d = r.map((x) => Math.round(x.desconto * 100));
+    expect(d.every((x) => x >= 0)).toBe(true);
+    expect(d.reduce((s, x) => s + x, 0)).toBe(dif);
+    expect(d[0]).toBe(dif); // a sobra vai para a primeira das maiores (empate)
+    const liquido = r.reduce((s, x) => s + Math.round(x.valor * 100) - Math.round(x.desconto * 100), 0);
+    expect(liquido).toBe(4000 - dif);
+  });
+  test('componente de preco 0 com 1 centavo de diferenca: a embalagem nao recebe desconto nem valor', () => {
+    const r = kits.dividirPrecoDoKit([
+      { product_id: P(1), quantidade: 1, preco: 10, custo: 5 },
+      { product_id: P(5), quantidade: 1, preco: 0, custo: 1 },
+      { product_id: P(2), quantidade: 1, preco: 10, custo: 5 },
+    ], { quantidadeDeKits: 1, totalDaLinha: 19.99 });
+    expect(r.map((x) => [x.valor, x.desconto])).toEqual([[10, 0.01], [0, 0], [10, 0]]);
   });
   test('kit pelo preco exato da soma: sem desconto', () => {
     const r = kits.dividirPrecoDoKit(comps, { quantidadeDeKits: 1, totalDaLinha: 189 });
@@ -134,6 +153,8 @@ describe('kitNaNota', () => {
     const extra = r.map((x, i) => Math.round(x.discount * 100) - [1260, 444][i]);
     expect(extra[0] + extra[1]).toBe(1001);
     expect(dividir([100, 0, 300], 5)).toEqual([1, 0, 4]);
+    // nunca passa da base (nenhum vDesc acima do liquido da linha)
+    expect(dividir([1, 1], 3)).toEqual([1, 1]);
   });
   test('abrirKitsNaNota troca so a linha do kit, na ordem', async () => {
     const db = {

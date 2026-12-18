@@ -485,7 +485,7 @@ router.use('/estoque/transferencias', require('./estoqueTransferencias'));
 // margem) e nao grava; quem so nao ve custo recebe sem custo. A escrita
 // confere a chave estoque do membro dentro do router.
 router.use('/kits', somenteLeituraEmConsulta);
-router.use('/kits', semCustoEmConsulta(['custo']));
+router.use('/kits', semCustoEmConsulta(['custo', 'margem']));
 router.use('/kits', require('./kits'));
 
 module.exports = router;

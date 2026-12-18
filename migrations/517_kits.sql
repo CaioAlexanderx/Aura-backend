@@ -40,8 +40,10 @@
 -- dos componentes e um UPDATE de stock_qty comum, que o gatilho unico de
 -- saldo (trg_sync_saldo_*) ja registra.
 --
--- Nenhuma linha muda de valor. Idempotente (IF NOT EXISTS e DROP/ADD do
--- CHECK com a tolerancia a duplicate_object da 366/417/515).
+-- Nenhuma linha muda de valor. Idempotente (IF NOT EXISTS; o CHECK entra
+-- NOT VALID com a tolerancia a duplicate_object da 366/417/515 e depois
+-- VALIDATE). Indices parciais em stock_movements (so linhas de kit), como
+-- o da 424.
 --
 -- Ordem de deploy: esta migration ANTES do codigo (o runner roda no
 -- preDeploy). O codigo novo le products.kit_modo na venda e no catalogo.
@@ -59,15 +61,18 @@
 
 ALTER TABLE products ADD COLUMN IF NOT EXISTS kit_modo VARCHAR(10) NULL;
 
-ALTER TABLE products DROP CONSTRAINT IF EXISTS chk_products_kit_modo;
-
+-- CHECK em duas etapas: NOT VALID nao varre a tabela segurando o lock
+-- forte; o VALIDATE varre com lock leve. Ja existente: o ADD cai no
+-- duplicate_object e o VALIDATE de um CHECK ja valido nao faz nada.
 DO $$
 BEGIN
   ALTER TABLE products
     ADD CONSTRAINT chk_products_kit_modo
-    CHECK (kit_modo IS NULL OR kit_modo IN ('na_hora', 'pronto'));
+    CHECK (kit_modo IS NULL OR kit_modo IN ('na_hora', 'pronto')) NOT VALID;
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
+
+ALTER TABLE products VALIDATE CONSTRAINT chk_products_kit_modo;
 
 COMMENT ON COLUMN products.kit_modo IS
   'Kit (Perfumaria fase 2, 517). NULL = produto comum; na_hora = a venda tira os componentes (product_kit_items); pronto = a loja monta antes e a venda tira o estoque do kit. Ver services/kits.js.';
@@ -94,6 +99,13 @@ ALTER TABLE product_kit_items ENABLE ROW LEVEL SECURITY;
 
 ALTER TABLE stock_movements ADD COLUMN IF NOT EXISTS kit_product_id UUID NULL;
 
+-- A devolucao le os movimentos de kit pela venda (reference_id); o DELETE
+-- do kit procura historico pelo kit. Parciais: so as linhas de kit.
+CREATE INDEX IF NOT EXISTS idx_stock_movements_kit_ref
+  ON stock_movements (reference_id) WHERE kit_product_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_stock_movements_kit_produto
+  ON stock_movements (kit_product_id) WHERE kit_product_id IS NOT NULL;
+
 COMMENT ON COLUMN stock_movements.kit_product_id IS
   'Kit de onde veio a baixa/devolucao do componente (517). NULL = movimento que nao e de kit. O cancelamento devolve o que esta gravado aqui.';
 
@@ -117,6 +129,7 @@ CREATE TABLE IF NOT EXISTS sale_item_kit_components (
 
 CREATE INDEX IF NOT EXISTS idx_sale_item_kit_components_item ON sale_item_kit_components (sale_item_id);
 CREATE INDEX IF NOT EXISTS idx_sale_item_kit_components_sale ON sale_item_kit_components (sale_id);
+CREATE INDEX IF NOT EXISTS idx_sale_item_kit_components_kit ON sale_item_kit_components (kit_product_id);
 
 COMMENT ON TABLE sale_item_kit_components IS
   'Kit aberto na venda (517): por componente, quantidade (ja vezes os kits da linha), preco sozinho, valor (vProd), desconto (vDesc) e custo unitario. Soma de valor - desconto = sale_items.total_price da linha do kit. A NFC-e abre o kit por aqui.';
