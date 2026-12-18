@@ -2096,6 +2096,288 @@
       "cnae_descricao": null
     }
   },
+  "negocio|joias|cnae|-": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "cnae",
+          "{}",
+          true,
+          "joias",
+          "1813001",
+          "Impressao"
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "cnae",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": false,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "negocio",
+      "vertical_active": null,
+      "pdv_settings": {},
+      "segment": "joias",
+      "segment_source": "cnae",
+      "segment_suggested": "joias",
+      "cnae_principal": "1813001",
+      "cnae_descricao": "Impressao"
+    }
+  },
+  "negocio|joias|cnae|os": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "cnae",
+          "{\"os_enabled\":true}",
+          true,
+          "joias",
+          "1813001",
+          "Impressao"
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "cnae",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": true,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "negocio",
+      "vertical_active": null,
+      "pdv_settings": {
+        "os_enabled": true
+      },
+      "segment": "joias",
+      "segment_source": "cnae",
+      "segment_suggested": "joias",
+      "cnae_principal": "1813001",
+      "cnae_descricao": "Impressao"
+    }
+  },
+  "negocio|joias|landing|-": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "landing",
+          "{}",
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "landing",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": false,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "negocio",
+      "vertical_active": null,
+      "pdv_settings": {},
+      "segment": "joias",
+      "segment_source": "landing",
+      "segment_suggested": null,
+      "cnae_principal": null,
+      "cnae_descricao": null
+    }
+  },
+  "negocio|joias|landing|os": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "landing",
+          "{\"os_enabled\":true}",
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "landing",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": true,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "negocio",
+      "vertical_active": null,
+      "pdv_settings": {
+        "os_enabled": true
+      },
+      "segment": "joias",
+      "segment_source": "landing",
+      "segment_suggested": null,
+      "cnae_principal": null,
+      "cnae_descricao": null
+    }
+  },
+  "negocio|joias|user|-": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "user",
+          "{}",
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "user",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": false,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "negocio",
+      "vertical_active": null,
+      "pdv_settings": {},
+      "segment": "joias",
+      "segment_source": "user",
+      "segment_suggested": null,
+      "cnae_principal": null,
+      "cnae_descricao": null
+    }
+  },
+  "negocio|joias|user|os": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "user",
+          "{\"os_enabled\":true}",
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "user",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": true,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "negocio",
+      "vertical_active": null,
+      "pdv_settings": {
+        "os_enabled": true
+      },
+      "segment": "joias",
+      "segment_source": "user",
+      "segment_suggested": null,
+      "cnae_principal": null,
+      "cnae_descricao": null
+    }
+  },
   "negocio|outro|cnae|-": {
     "sql": [
       {
@@ -4226,6 +4508,288 @@
         "os_enabled": true
       },
       "segment": "perfumaria",
+      "segment_source": "user",
+      "segment_suggested": null,
+      "cnae_principal": null,
+      "cnae_descricao": null
+    }
+  },
+  "essencial|joias|cnae|-": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "cnae",
+          "{}",
+          true,
+          "joias",
+          "1813001",
+          "Impressao"
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "cnae",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": false,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "essencial",
+      "vertical_active": null,
+      "pdv_settings": {},
+      "segment": "joias",
+      "segment_source": "cnae",
+      "segment_suggested": "joias",
+      "cnae_principal": "1813001",
+      "cnae_descricao": "Impressao"
+    }
+  },
+  "essencial|joias|cnae|os": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "cnae",
+          "{\"os_enabled\":true}",
+          true,
+          "joias",
+          "1813001",
+          "Impressao"
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "cnae",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": true,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "essencial",
+      "vertical_active": null,
+      "pdv_settings": {
+        "os_enabled": true
+      },
+      "segment": "joias",
+      "segment_source": "cnae",
+      "segment_suggested": "joias",
+      "cnae_principal": "1813001",
+      "cnae_descricao": "Impressao"
+    }
+  },
+  "essencial|joias|landing|-": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "landing",
+          "{}",
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "landing",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": false,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "essencial",
+      "vertical_active": null,
+      "pdv_settings": {},
+      "segment": "joias",
+      "segment_source": "landing",
+      "segment_suggested": null,
+      "cnae_principal": null,
+      "cnae_descricao": null
+    }
+  },
+  "essencial|joias|landing|os": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "landing",
+          "{\"os_enabled\":true}",
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "landing",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": true,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "essencial",
+      "vertical_active": null,
+      "pdv_settings": {
+        "os_enabled": true
+      },
+      "segment": "joias",
+      "segment_source": "landing",
+      "segment_suggested": null,
+      "cnae_principal": null,
+      "cnae_descricao": null
+    }
+  },
+  "essencial|joias|user|-": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "user",
+          "{}",
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "user",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": false,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "essencial",
+      "vertical_active": null,
+      "pdv_settings": {},
+      "segment": "joias",
+      "segment_source": "user",
+      "segment_suggested": null,
+      "cnae_principal": null,
+      "cnae_descricao": null
+    }
+  },
+  "essencial|joias|user|os": {
+    "sql": [
+      {
+        "text": "SELECT id, plan, vertical_active, pdv_settings, segment FROM companies WHERE id = $1 FOR UPDATE",
+        "params": [
+          "c-novo-1"
+        ]
+      },
+      {
+        "text": "UPDATE companies\n        SET segment = $2,\n            segment_source = $3,\n            segment_suggested = CASE WHEN $5 THEN $6 ELSE segment_suggested END,\n            cnae_principal    = CASE WHEN $5 THEN $7 ELSE cnae_principal END,\n            cnae_descricao    = CASE WHEN $5 THEN $8 ELSE cnae_descricao END,\n            pdv_settings = COALESCE(pdv_settings, '{}'::jsonb) || $4::jsonb,\n            updated_at = NOW()\n      WHERE id = $1\n      RETURNING id, segment, segment_source, vertical_active, pdv_settings",
+        "params": [
+          "c-novo-1",
+          "joias",
+          "user",
+          "{\"os_enabled\":true}",
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    ],
+    "resultado": {
+      "segment": "joias",
+      "segment_source": "user",
+      "vertical_active": null,
+      "flags": {
+        "matcon_enabled": false,
+        "otica_enabled": false,
+        "os_enabled": true,
+        "studio_enabled": false
+      }
+    },
+    "erro": null,
+    "empresa": {
+      "id": "c-novo-1",
+      "plan": "essencial",
+      "vertical_active": null,
+      "pdv_settings": {
+        "os_enabled": true
+      },
+      "segment": "joias",
       "segment_source": "user",
       "segment_suggested": null,
       "cnae_principal": null,

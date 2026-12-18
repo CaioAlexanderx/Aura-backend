@@ -517,5 +517,11 @@ router.use('/aplicacoes', require('./aplicacoes').companyRouter);
 // frente perfumaria sao lidos do banco dentro do router; "so consulta" leva
 // 403 e o custo some para quem nao ve custo (corte feito no servico).
 router.use('/perfumaria', require('./painelPerfumaria'));
+// 18/12/2026 (Joias e semijoias fase 0, migration 520): ficha da peca
+// (GET/PUT /joia/produtos/:pid). Sem requirePlan (Essencial). Segue o Estoque:
+// "so consulta" le e nao grava (a escrita confere a chave estoque dentro do
+// router). Nenhuma consulta nova no Caixa, na lista ou no catalogo.
+router.use('/joia/produtos', somenteLeituraEmConsulta);
+router.use('/joia', require('./joia'));
 
 module.exports = router;
