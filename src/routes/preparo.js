@@ -12,9 +12,11 @@
 // POST /preparo/impresso  { chaves: [chave] } → { chaves: [as que ESTE pedido marcou] }
 //
 // Cartao = { chave, comanda_id, comanda_number, comanda_name, mesa:
-//   {numero, nome}|null, rodada, setor, status ('novo'|'pronto'|'entregue'),
-//   desde, minutos, atrasado, impresso, itens: [{ item_id, nome, quantidade,
-//   obs, pronto }] }. Regras do cartão, da janela (entregue: 10 min;
+//   {numero, nome}|null, rodada, setor, status ('novo'|'pronto'|'entregue'
+//   |'cancelado'), desde, minutos, atrasado, impresso, itens: [{ item_id,
+//   nome, quantidade, obs, pronto, cancelado? }] }. Item cancelado nos
+//   últimos 10 min vem com cancelado: true (riscado na tela); cartão só com
+//   cancelados vem 'cancelado' (18/12/2026). Regras do cartão, da janela (entregue: 10 min;
 //   pedido de até 12 h; comanda paga: até entregar; cancelada: fora) e do atraso:
 //   services/barCozinha.js.
 //

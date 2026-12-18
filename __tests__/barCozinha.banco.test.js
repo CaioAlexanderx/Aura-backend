@@ -11,7 +11,8 @@
 //      cozinha); pedido de mais de 12 h sai
 //   5. pronto / desfazer / entregue idempotentes; entregue some depois de 10 min
 //   6. impresso marca uma vez só entre dois pedidos
-//   7. item cancelado some do cartão
+//   7. item cancelado fica riscado no cartão por 10 min (cancelado: true);
+//      cartão só com cancelados vem 'cancelado', fora do Salão (18/12)
 //   8. cobrança parcial parte a linha e o preparo fica na original (quantidade
 //      do lançamento no cartão, obs copiada na parte cobrada); pedir 4,
 //      cobrar 2 e cancelar o resto deixa o cartão com 2
@@ -411,13 +412,18 @@ describe('tela Bar e cozinha', () => {
     expect((await request(app).post(`${baseA}/preparo/impresso`).send({ chaves: [k] })).body.chaves).toEqual([]);
   });
 
-  test('7. item cancelado sai do cartão; cartão sem item some', async () => {
+  test('7. item cancelado fica riscado no cartão; cartão só com cancelados vem cancelado', async () => {
     const c = (await request(app).get(`${baseA}/comandas/20`)).body.comanda;
     const batata3 = c.items.find((i) => i.rodada === 3);
     const r = await request(app).post(`${baseA}/comandas/20/items/${batata3.id}/cancel`).send({ reason: 'Desistiu' });
     expect(r.status).toBe(200);
     expect(r.body.comanda.cancelled_items.find((i) => i.id === batata3.id).preparo).toBeNull();
-    expect((await cartoes(baseA)).find((x) => x.rodada === 3)).toBeUndefined();
+    // O cartão fica, com o item riscado, e status 'cancelado' (sem atraso,
+    // já impresso: o aparelho não imprime de novo).
+    const so = (await cartoes(baseA)).find((x) => x.comanda_id === ids.c20 && x.rodada === 3);
+    expect(so).toMatchObject({ setor: 'cozinha', status: 'cancelado', atrasado: false, impresso: true });
+    expect(so.itens).toEqual([{ item_id: batata3.id, nome: 'Batata frita', quantidade: 2, obs: null, pronto: false, cancelado: true }]);
+    expect((await cartoes(baseA, 'bar')).find((x) => x.comanda_id === ids.c20 && x.rodada === 3)).toBeUndefined();
     // E marcar o cartão sem item = 404.
     expect((await request(app).post(`${baseA}/preparo/pronto`).send({ comanda_id: ids.c20, rodada: 3, setor: 'cozinha' })).status).toBe(404);
 
@@ -426,7 +432,9 @@ describe('tela Bar e cozinha', () => {
     const chope = c.items.find((i) => i.name === 'Chope');
     await request(app).delete(`${baseA}/comandas/20/items/${chope.id}`);
     const bar1 = (await cartoes(baseA)).find((x) => x.chave === `${ids.c20}:1:bar`);
-    expect(bar1.itens.map((i) => i.nome)).toEqual(['Caipirinha']);
+    expect(bar1.itens.map((i) => [i.nome, !!i.cancelado])).toEqual([['Caipirinha', false], ['Chope', true]]);
+    // O item cancelado não muda o estado do cartão (o resto já estava pronto).
+    expect(bar1.status).toBe('pronto');
   });
 
   test('8. cobrança parcial: o preparo fica na linha original, com a quantidade do pedido', async () => {
@@ -463,7 +471,10 @@ describe('tela Bar e cozinha', () => {
     const { rows: [p] } = await client.query('SELECT quantidade::float AS q FROM pdv_comanda_preparo WHERE item_id = $1', [linha.id]);
     expect(p.q).toBe(2);
     const card2 = (await cartoes(baseA, 'bar')).find((c) => c.comanda_id === ids.c21);
-    expect(card2.itens).toEqual([{ item_id: linha.id, nome: 'Caipirinha', quantidade: 2, obs: 'bem gelada', pronto: false }]);
+    expect(card2.itens).toEqual([
+      { item_id: linha.id, nome: 'Caipirinha', quantidade: 2, obs: 'bem gelada', pronto: false },
+      { item_id: linha.id, nome: 'Caipirinha', quantidade: 2, obs: null, pronto: false, cancelado: true },
+    ]);
     // E marcar o cartão continua valendo.
     expect((await request(app).post(`${baseA}/preparo/pronto`).send(doCartao(card2))).body.cartao.status).toBe('pronto');
     await request(app).post(`${baseA}/preparo/desfazer`).send(doCartao(card2));
@@ -532,7 +543,9 @@ describe('Salão', () => {
     const tela = await cartoes(baseA);
     const r = await request(app).get(`${baseA}/mesas`);
     expect(r.status).toBe(200);
-    expect(r.body.pedidos_saindo).toBe(tela.filter((c) => c.status !== 'entregue').length);
+    const saindoDaTela = (l) => l.filter((c) => c.status !== 'entregue' && c.status !== 'cancelado').length;
+    expect(tela.some((c) => c.status === 'cancelado')).toBe(true);
+    expect(r.body.pedidos_saindo).toBe(saindoDaTela(tela));
     expect(r.body.pedidos_saindo).toBeGreaterThan(0);
     const m1 = r.body.mesas.find((m) => m.numero === 1);
     const m2 = r.body.mesas.find((m) => m.numero === 2);
@@ -551,7 +564,7 @@ describe('Salão', () => {
     }
     const r2 = await request(app).get(`${baseA}/mesas`);
     expect(r2.body.mesas.find((m) => m.numero === 1)).toMatchObject({ pronto_para_levar: false, atrasado: null });
-    expect(r2.body.pedidos_saindo).toBe(r.body.pedidos_saindo - tela.filter((x) => x.comanda_id === ids.c20 && x.status !== 'entregue').length);
+    expect(r2.body.pedidos_saindo).toBe(r.body.pedidos_saindo - saindoDaTela(tela.filter((x) => x.comanda_id === ids.c20)));
 
     // GET /comandas/:number: obs e preparo em cada item.
     const g = await request(app).get(`${baseA}/comandas/20`);
@@ -594,6 +607,32 @@ describe('Salão', () => {
   });
 });
 
+describe('item cancelado na tela (18/12)', () => {
+  test('13. some depois de 10 min; cartão entregue não reabre; item à mão fica fora', async () => {
+    const a = await request(app).post(`${baseA}/comandas/25/items`).send({ items: [CAIPI(1), AVULSO()] });
+    const c25 = a.body.comanda.id;
+    const caipi = a.body.comanda.items.find((i) => i.name === 'Caipirinha');
+    const avulso = a.body.comanda.items.find((i) => i.name === 'Gelo extra');
+    const doBar = async () => (await cartoes(baseA)).find((c) => c.comanda_id === c25 && c.setor === 'bar');
+    // Entregue e depois cancelado: o cartão não volta a "novo".
+    await request(app).post(`${baseA}/preparo/entregue`).send({ comanda_id: c25, rodada: 1, setor: 'bar' });
+    expect((await request(app).post(`${baseA}/comandas/25/items/${caipi.id}/cancel`).send({ reason: 'Errado' })).status).toBe(200);
+    expect((await request(app).post(`${baseA}/comandas/25/items/${avulso.id}/cancel`).send({ reason: 'Errado' })).status).toBe(200);
+    const c = await doBar();
+    expect(c.status).toBe('cancelado');
+    expect(c.itens.map((i) => i.nome)).toEqual(['Caipirinha']); // o avulso não tem setor
+    expect((await request(app).get(`${baseA}/mesas`)).body.pedidos_saindo)
+      .toBe((await cartoes(baseA)).filter((x) => x.status !== 'entregue' && x.status !== 'cancelado').length);
+    // Passados 10 min do cancelamento, some.
+    await client.query(`UPDATE pdv_comanda_items SET cancelled_at = NOW() - INTERVAL '11 minutes' WHERE id = $1`, [caipi.id]);
+    expect(await doBar()).toBeUndefined();
+  });
+
+  test('14. a loja B não vê os riscados da loja A', async () => {
+    expect((await cartoes(baseB)).some((c) => c.status === 'cancelado')).toBe(false);
+  });
+});
+
 describe('gate e isolamento', () => {
   test('12. Essencial: 403 nas rotas do preparo e o lançamento não cria preparo (obs fica)', async () => {
     const rotas = [
@@ -626,7 +665,7 @@ describe('gate e isolamento', () => {
     expect(lb.body.comanda.items[0].preparo).toBeNull();
     expect(await cartoes(baseB)).toEqual([]);
 
-    const daA = (await cartoes(baseA)).find((c) => c.status !== 'entregue');
+    const daA = (await cartoes(baseA)).find((c) => c.status !== 'entregue' && c.status !== 'cancelado');
     expect(daA).toBeTruthy();
     expect((await request(app).post(`${baseB}/preparo/pronto`).send(doCartao(daA))).status).toBe(404);
     expect((await request(app).post(`${baseB}/preparo/impresso`).send({ chaves: [daA.chave] })).body.chaves).toEqual([]);
