@@ -446,7 +446,11 @@ router.get('/', async (req, res) => {
 // As duas rotas abaixo devolvem a variante com os MESMOS campos: o
 // GET /:pid/variants (um produto) e o GET /variants?product_ids= (lote,
 // p-73). As colunas vivem aqui para as duas nunca divergirem.
-const VARIANT_COLS = `pv.id, pv.sku_suffix, pv.price_override, pv.stock_qty, pv.barcode, pv.color_name,
+// 17/12/2026 (Perfumaria fase 0, migration 515): nao_vende (tester) e
+// cost_override (custo da apresentacao) saem nas duas, para o seletor de
+// variante do Caixa mostrar o tester desabilitado. cost_override e custo:
+// middleware/estoqueSoConsulta.js o tira de quem nao ve custo.
+const VARIANT_COLS = `pv.id, pv.sku_suffix, pv.price_override, pv.cost_override, pv.stock_qty, pv.barcode, pv.color_name, pv.nao_vende,
         COALESCE(json_agg(json_build_object('attribute', pvv.attribute_name, 'value', pvv.value) ORDER BY pvv.attribute_name) FILTER (WHERE pvv.id IS NOT NULL), '[]'::json) AS attributes`;
 // 427 (De/Por): promocao da variante e, para herdar, preco e promocao do
 // produto (prefixo produto_). Saem da resposta por promoDaVarianteDaLinha.
@@ -506,9 +510,11 @@ function serializeBatchVariant(row, agora = new Date()) {
     product_id: row.product_id,
     sku_suffix: row.sku_suffix,
     price_override: row.price_override,
+    cost_override: row.cost_override === undefined ? null : row.cost_override,
     stock_qty: row.stock_qty,
     barcode: row.barcode,
     color_name: row.color_name,
+    nao_vende: row.nao_vende === true,
     attributes: row.attributes || [],
     color: color || null,
     size: size || null,

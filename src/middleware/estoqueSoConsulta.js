@@ -66,6 +66,9 @@ const CAMPOS_DE_CUSTO = new Set([
   'total_est_cost', 'stock_unit_cost', 'total_cost', 'custo_total',
   'custo_medio', 'margin_alert', 'margem_catalogo', 'waste_cost',
   'total_waste_cost',
+  // 17/12/2026 (Perfumaria fase 0, migration 515): custo da apresentacao
+  // (variante) e o mapa dele no GET da grade.
+  'cost_override', 'costs',
 ]);
 
 // Saem só de quem não tem a permissão pdv (ver o cabeçalho).
@@ -74,6 +77,8 @@ const CAMPOS_DE_PRECO = new Set([
   'avg_price', 'sale_price', 'effective_price',
   // 08/11/2026 (De/Por, migration 427): o preco de promocao e o que vale agora.
   'promo_price', 'preco_efetivo', 'preco_de', 'preco_por',
+  // 17/12/2026 (515): o mapa de preco por apresentacao no GET da grade.
+  'prices',
 ]);
 
 function lerPermissoes(raw) {
@@ -96,7 +101,9 @@ function podeVerCusto({ isOwner, roleLabel, permissions }) {
 }
 
 // Campos de custo no CORPO da escrita: quem não vê custo não grava custo.
-const CUSTO_NA_ESCRITA = ['cost_price', 'cost', 'unit_cost', 'weighted_avg_cost', 'last_purchase_unit_cost'];
+// 17/12/2026 (515): `costs` (mapa da grade) e cost_override tambem — sem o
+// mapa, o PUT da grade deixa o custo gravado como esta.
+const CUSTO_NA_ESCRITA = ['cost_price', 'cost', 'unit_cost', 'weighted_avg_cost', 'last_purchase_unit_cost', 'cost_override', 'costs'];
 
 function semCustoNaEscrita(body) {
   if (Array.isArray(body)) return body.map(semCustoNaEscrita);

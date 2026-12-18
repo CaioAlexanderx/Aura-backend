@@ -111,7 +111,8 @@ describe('a excecao do estoque', () => {
   const norm = (s) => s.replace(/\s+/g, ' ').trim();
 
   test('o personalizavel e o primeiro ramo; o resto e o CASE de sempre', () => {
-    const antes = `CASE WHEN EXISTS ( SELECT 1 FROM product_variants v WHERE v.product_id = products.id AND v.is_active = true ) THEN EXISTS ( SELECT 1 FROM product_variants v WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0 ) ELSE products.stock_qty > 0 END`;
+    // 17/12/2026 (515): a variante tester (nao_vende) nao conta como saldo.
+    const antes = `CASE WHEN EXISTS ( SELECT 1 FROM product_variants v WHERE v.product_id = products.id AND v.is_active = true ) THEN EXISTS ( SELECT 1 FROM product_variants v WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0 AND v.nao_vende = false ) ELSE products.stock_qty > 0 END`;
     expect(norm(EM_ESTOQUE)).toBe(`( ${norm(PERSONALIZAVEL)} OR ${antes} )`);
   });
 

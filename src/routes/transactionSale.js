@@ -36,6 +36,8 @@ const AppError = require('../errors/AppError');
 const { refundCreditSale } = require('../services/credit/refund');
 // p-85 (08/11/2026, migration 427): preco efetivo (De/Por).
 const { precoEfetivoDoProduto, precoEfetivoDaVariante, colunasPromo } = require('../services/precoEfetivo');
+// 17/12/2026 (Perfumaria fase 0, migration 515): o tester nao entra na venda.
+const apresentacoes = require('../services/apresentacoes');
 
 /**
  * Promocao do produto (e da variante) para o item sem unit_price. Fora da
@@ -324,12 +326,17 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
 
     if (variant_id) {
       const varRes = await client.query(
-        `SELECT id, sku_suffix, price_override, stock_qty, is_active
+        `SELECT id, sku_suffix, price_override, stock_qty, is_active, nao_vende
          FROM product_variants WHERE id = $1 AND product_id = $2 FOR UPDATE`,
         [variant_id, product_id]
       );
       if (!varRes.rows.length) throw new AppError('Variante nao encontrada', 404);
       if (varRes.rows[0].is_active === false) throw new AppError('Variante inativa', 400);
+      // 409 com o code (o tratador global so devolveria a mensagem).
+      if (apresentacoes.ehTester(varRes.rows[0])) {
+        await client.query('ROLLBACK');
+        return res.status(409).json(apresentacoes.corpoNaoVende({ product_id, variant_id }));
+      }
       variant = varRes.rows[0];
       const varStock = parseFloat(variant.stock_qty || 0);
       // 06/10/2026: a chave so e consultada quando o saldo falta.

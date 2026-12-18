@@ -62,6 +62,11 @@ router.get('/', requireAuth, async (req, res) => {
       `SELECT
          v.id, v.sku_suffix, v.price_override, v.stock_qty,
          v.barcode, v.barcode_format, v.is_active,
+         -- 17/12/2026 (Perfumaria fase 0, migration 515): custo da
+         -- apresentacao e tester. Em producao este GET fica atras do
+         -- GET /:pid/variants de routes/products.js (montado antes), que
+         -- devolve os mesmos dois campos.
+         v.cost_override, v.nao_vende,
          v.created_at, v.updated_at,
          JSON_AGG(
            JSON_BUILD_OBJECT('attribute', vv.attribute_name, 'value', vv.value)

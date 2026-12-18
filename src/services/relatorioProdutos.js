@@ -41,6 +41,15 @@
 // nada (vendeu antes de o custo ser cadastrado), entra o custo de hoje.
 // Quem não vê custo (podeVerCusto) recebe esses campos como null — o corte é
 // feito aqui, não por nome de chave.
+// 17/12/2026 (Perfumaria fase 0, migration 515): a variante pode ter custo
+// próprio (product_variants.cost_override, a "apresentação" do perfume). O
+// custo do item com variante é COALESCE(NULLIF(v.cost_override, 0), custo do
+// produto): vale no valor parado, no "sem custo" e no custo de hoje que
+// entra quando a venda não gravou custo. No agrupar=produto, o produto sem
+// custo próprio tem custo quando TODAS as variantes têm o delas (custo da
+// linha = média simples delas); com uma só sem custo, a linha é "sem
+// custo", como antes. O valor parado do produto é sempre a soma das
+// variantes, cada uma com o seu custo.
 //
 // ── RITMO E DIAS ATÉ ACABAR ────────────────────────────────────────────
 // A conta da ruptura (projetar), sobre o período pedido: ritmo = unidades ÷
@@ -235,6 +244,8 @@ const EMPRESAS_DO_GRUPO = `(
      WHERE ${GRUPO('g')} IN (SELECT ${GRUPO('r')} FROM companies r WHERE r.id = ANY($1::uuid[]))
   )`;
 const CUSTO_DO_PRODUTO = 'COALESCE(NULLIF(p.weighted_avg_cost, 0), NULLIF(p.cost_price, 0))';
+// 17/12/2026 (515): o custo da variante (apresentação) vem antes do produto.
+const CUSTO_DO_ITEM = (v) => `COALESCE(NULLIF(${v}.cost_override, 0), ${CUSTO_DO_PRODUTO})`;
 
 // $1 lojas do escopo, $2 categoria (uuid, com a subárvore), $3 categoria
 // por texto (products.category, legado), $4 marca, $5 busca (ILIKE), $6 só ativos.
@@ -257,7 +268,8 @@ const SQL_CATALOGO = `
          p.price AS preco_produto,
          COALESCE(pv.price_override, p.price) AS preco,
          CASE WHEN pv.id IS NULL THEN p.stock_qty ELSE pv.stock_qty END AS estoque,
-         ${CUSTO_DO_PRODUTO} AS custo,
+         ${CUSTO_DO_ITEM('pv')} AS custo,
+         ${CUSTO_DO_PRODUTO} AS custo_produto,
          NULLIF(btrim(p.brand), '') AS marca,
          cat.id AS categoria_id,
          COALESCE(cat.name, NULLIF(btrim(p.category), '')) AS categoria,
@@ -362,12 +374,13 @@ const SQL_VENDAS = `
   SELECT i.product_id, i.variant_id,
          COALESCE(SUM(i.qtd) FILTER (WHERE i.no_periodo AND i.do_escopo), 0) AS vendidos,
          COALESCE(SUM(i.receita) FILTER (WHERE i.no_periodo AND i.do_escopo), 0) AS faturamento,
-         COALESCE(SUM(i.qtd * COALESCE(i.custo_unit, ${CUSTO_DO_PRODUTO}))
+         COALESCE(SUM(i.qtd * COALESCE(i.custo_unit, ${CUSTO_DO_ITEM('cv')}))
                     FILTER (WHERE i.no_periodo AND i.do_escopo), 0) AS cmv,
          COALESCE(SUM(i.qtd) FILTER (WHERE i.no_periodo), 0) AS saida,
          to_char((MAX(i.created_at) AT TIME ZONE '${TZ}')::date, 'YYYY-MM-DD') AS ultima_venda
     FROM item i
     LEFT JOIN products p ON p.id = i.product_id
+    LEFT JOIN product_variants cv ON cv.id = i.variant_id AND cv.product_id = i.product_id
    WHERE i.do_escopo OR p.is_group_shared = true
    GROUP BY i.product_id, i.variant_id`;
 
@@ -541,7 +554,13 @@ function montarLinhas(catalogo, vendas, dias, { agrupar, hoje }) {
     for (const it of prod.itens) somarVenda(total, it.venda);
     somarVenda(total, prod.orfa);
     const estoque = round3(filhas.reduce((s, f) => s + f.estoque, 0));
-    const custo = numOuNull(l.custo);
+    // 17/12/2026 (515): sem custo no produto, vale o das variantes quando
+    // todas têm (média simples, só para exibir/ordenar a linha).
+    const custoProduto = numOuNull(l.custo_produto !== undefined ? l.custo_produto : l.custo);
+    const todasComCusto = filhas.length > 0 && filhas.every((f) => f.tem_custo);
+    const custo = custoProduto !== null && custoProduto > 0
+      ? custoProduto
+      : (todasComCusto ? filhas.reduce((s, f) => s + f.custo, 0) / filhas.length : null);
     const din = dinheiro(custo, total, estoque, round2(l.preco_produto));
     // O valor do estoque a preço de venda soma o preço de cada variante.
     din.valor_estoque_venda = round2(filhas.reduce((s, f) => s + f.valor_estoque_venda, 0));

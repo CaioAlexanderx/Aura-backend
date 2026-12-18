@@ -60,6 +60,18 @@
 // antigo deixou, so na Finesse, 8.146 variantes inativas — 2.862 com
 // stock_qty > 0 — e perdia price_override, promocao e miniatura a cada
 // Salvar. Regras em services/gradeDeVariantes.js.
+//
+// 17/12/2026 (Perfumaria fase 0, migration 515): a apresentacao do perfume
+// tem preco, custo e tester proprios. Tres mapas paralelos ao `matrix`,
+// esparsos como `barcodes` (so a chave com valor aparece):
+//   prices    {"|100 ml": 389.9}  — price_override (ausente = preco do produto)
+//   costs     {"|100 ml": 142.5}  — cost_override  (ausente = custo do produto)
+//   nao_vende {"|Tester": true}   — tester (ausente = vende)
+// O PUT aceita os tres. Mapa que veio: grava em cada combinacao, na que
+// continua (mesma linha) e na nova; chave ausente no mapa = sem valor
+// proprio (null / false). Mapa que NAO veio: o gravado fica como esta (o
+// app antigo nao manda e nao apaga nada). Preco e sempre do lojista: o
+// servidor nunca preenche preco sozinho (services/apresentacoes.js).
 // ============================================================
 
 const router = require('express').Router({ mergeParams: true });
@@ -74,6 +86,8 @@ const { hexPeloNome } = require('../services/paletaDeCores');
 const {
   coresDoProduto, resolverNomeDaCor, nomeSugeridoDoSufixo, chaveDoHex,
 } = require('../services/nomeDaCorNaGrade');
+// 17/12/2026 (Perfumaria fase 0): preco, custo e tester por apresentacao.
+const { lerMapaDeValores, lerMapaNaoVende } = require('../services/apresentacoes');
 
 // ─── 30/06/2026: Normalizacao de cor (nome -> hex) ───────────
 // Imports/legados gravavam NOME no atributo Cor (ex.: "DARK BROWN",
@@ -148,6 +162,12 @@ function buildMatrixKey(colorHex, sizeValue) {
   return (colorHex || '') + '|' + (sizeValue || '');
 }
 
+// Valor de um mapa `prices`/`costs` ja validado: numero ou null.
+function valorDoMapa(mapa, chave) {
+  const v = mapa[chave];
+  return v === undefined ? null : v;
+}
+
 function skuSuffixFromAttrs(colorHex, colorName, sizeValue) {
   // Ex: "#FF0000" + "P" -> "VERMELHO-P"; "#FF0000" alone -> "VERMELHO"
   // Usa hex puro se nao tiver nome.
@@ -191,6 +211,7 @@ router.get('/:pid/variations', async (req, res) => {
     // Busca variantes ativas + atributos (23/05/2026: inclui image_url)
     const { rows: variantRows } = await db.query(
       `SELECT pv.id, pv.sku_suffix, pv.stock_qty, pv.barcode, pv.image_url, pv.color_name,
+        pv.price_override, pv.cost_override, pv.nao_vende,
         COALESCE(json_agg(
           json_build_object('attribute', pvv.attribute_name, 'value', pvv.value)
           ORDER BY pvv.attribute_name
@@ -198,7 +219,8 @@ router.get('/:pid/variations', async (req, res) => {
        FROM product_variants pv
        LEFT JOIN product_variant_values pvv ON pvv.variant_id = pv.id
        WHERE pv.product_id = $1 AND pv.is_active = true
-       GROUP BY pv.id, pv.sku_suffix, pv.stock_qty, pv.barcode, pv.image_url, pv.color_name
+       GROUP BY pv.id, pv.sku_suffix, pv.stock_qty, pv.barcode, pv.image_url, pv.color_name,
+         pv.price_override, pv.cost_override, pv.nao_vende
        ORDER BY pv.created_at ASC`,
       [pid]
     );
@@ -209,6 +231,10 @@ router.get('/:pid/variations', async (req, res) => {
     const matrix = {};
     const barcodes = {};   // matrixKey -> barcode (21/05/2026)
     const images = {};     // matrixKey -> image_url (23/05/2026)
+    // 17/12/2026 (Perfumaria fase 0): esparsos, como barcodes.
+    const prices = {};     // matrixKey -> price_override (numero)
+    const costs = {};      // matrixKey -> cost_override (numero)
+    const naoVende = {};   // matrixKey -> true (tester)
 
     const sugeridos = new Map();   // hex -> parte da cor do sku_suffix (14/11/2026)
     for (const v of variantRows) {
@@ -227,6 +253,14 @@ router.get('/:pid/variations', async (req, res) => {
       matrix[key] = parseInt(v.stock_qty) || 0;
       if (v.barcode) barcodes[key] = v.barcode;
       if (v.image_url) images[key] = v.image_url;   // 23/05/2026
+      // A chave repetida (legado da corrida de 01/06) fica com a mais nova,
+      // como o matrix: a chave sem valor na mais nova sai do mapa.
+      if (v.price_override !== null && v.price_override !== undefined) prices[key] = parseFloat(v.price_override);
+      else delete prices[key];
+      if (v.cost_override !== null && v.cost_override !== undefined) costs[key] = parseFloat(v.cost_override);
+      else delete costs[key];
+      if (v.nao_vende === true) naoVende[key] = true;
+      else delete naoVende[key];
     }
 
     const colors = Array.from(colorsMap.entries()).map(([hex, name]) => ({
@@ -271,6 +305,9 @@ router.get('/:pid/variations', async (req, res) => {
       matrix,
       barcodes,
       images,   // 23/05/2026: foto por combinacao
+      prices,   // 17/12/2026: preco proprio por combinacao (ausente = do produto)
+      costs,    // 17/12/2026: custo proprio por combinacao (ausente = do produto)
+      nao_vende: naoVende,   // 17/12/2026: tester (so as chaves true)
       gallery: galeria,   // 08/09/2026: { main: [...], by_color: { "#hex": [...] } }
       mode,
       total_variants: variantRows.length,
@@ -283,7 +320,8 @@ router.get('/:pid/variations', async (req, res) => {
 
 // PUT /companies/:id/products/:pid/variations
 // Body: { colors: [{hex, name?}], sizes: ["P","M"], matrix: {"hex|size": stock, ...}, barcodes: {"hex|size": "ean", ...} }
-//       + opcionais: confirmar_remocao_com_estoque (bool), matrix_lida ({"hex|size": n})
+//       + opcionais: confirmar_remocao_com_estoque (bool), matrix_lida ({"hex|size": n}),
+//         prices / costs ({"hex|size": numero|null}) e nao_vende ({"hex|size": true}) — 17/12/2026
 // Atualiza no lugar o que continua, cria o novo, desativa o que saiu.
 router.put('/:pid/variations', async (req, res) => {
   const { id: cid, pid } = req.params;
@@ -299,6 +337,16 @@ router.put('/:pid/variations', async (req, res) => {
   const matrizLida = req.body && req.body.matrix_lida && typeof req.body.matrix_lida === 'object'
     ? req.body.matrix_lida : null;
   const veioBarcodes = !!(req.body && Object.prototype.hasOwnProperty.call(req.body, 'barcodes'));
+  // 17/12/2026 (Perfumaria fase 0): mapa ausente = o gravado fica.
+  const mapaPrecos = lerMapaDeValores(req.body, 'prices', 'Preço');
+  const mapaCustos = lerMapaDeValores(req.body, 'costs', 'Custo');
+  const mapaNaoVende = lerMapaNaoVende(req.body);
+  for (const m of [mapaPrecos, mapaCustos, mapaNaoVende]) {
+    if (m.erro) return res.status(400).json({ error: m.erro });
+  }
+  const prices = mapaPrecos.veio ? mapaPrecos.mapa : {};
+  const costs = mapaCustos.veio ? mapaCustos.mapa : {};
+  const naoVende = mapaNaoVende.veio ? mapaNaoVende.mapa : {};
 
   // Validacoes
   if (!Array.isArray(colors) || !Array.isArray(sizes)) {
@@ -337,7 +385,7 @@ router.put('/:pid/variations', async (req, res) => {
   }
   // Reescreve chaves de matrix/barcodes que usavam o token de cor antigo.
   if (colorKeyRemap.length > 0) {
-    for (const map of [matrix, barcodes]) {
+    for (const map of [matrix, barcodes, prices, costs, naoVende]) {
       for (const k of Object.keys(map)) {
         const sep = k.indexOf('|');
         const h = sep >= 0 ? k.slice(0, sep) : k;
@@ -522,6 +570,10 @@ router.put('/:pid/variations', async (req, res) => {
       let sets = 'stock_qty = $2, sku_suffix = $3';
       // Body sem `barcodes` (cliente antigo): o codigo gravado fica.
       if (veioBarcodes) { params.push(barcodes[k] || null); sets += ', barcode = $' + params.length; }
+      // 17/12/2026: preco, custo e tester so mudam quando o mapa veio.
+      if (mapaPrecos.veio) { params.push(valorDoMapa(prices, k)); sets += ', price_override = $' + params.length; }
+      if (mapaCustos.veio) { params.push(valorDoMapa(costs, k)); sets += ', cost_override = $' + params.length; }
+      if (mapaNaoVende.veio) { params.push(naoVende[k] === true); sets += ', nao_vende = $' + params.length; }
       // 14/11/2026: so grava nome aceito; sem ele o color_name fica como esta.
       if (combo.colorHex && nc && nc.gravar) { params.push(nc.gravar); sets += ', color_name = $' + params.length; }
       await client.query(
@@ -535,12 +587,17 @@ router.put('/:pid/variations', async (req, res) => {
       const nc = combo.nomeDaCor;
       const skuSuffix = skuSuffixFromAttrs(combo.colorHex, nc ? nc.nomeDoSku : combo.colorName, combo.sizeValue);
       // 21/05/2026: persiste barcode por combinacao (lookup na chave matrixKey)
-      const barcodeVal = barcodes[buildMatrixKey(combo.colorHex, combo.sizeValue)] || null;
+      const kNova = buildMatrixKey(combo.colorHex, combo.sizeValue);
+      const barcodeVal = barcodes[kNova] || null;
 
+      // 17/12/2026: a apresentacao nova ja nasce com preco, custo e tester
+      // do corpo (mapa ausente: null, null, false — como antes).
       const { rows: variantRow } = await client.query(
-        `INSERT INTO product_variants (product_id, sku_suffix, stock_qty, barcode, color_name, is_active)
-         VALUES ($1, $2, $3, $4, $5, true) RETURNING id`,
-        [pid, skuSuffix || null, combo.stock, barcodeVal, (nc && nc.paraNova) || null]
+        `INSERT INTO product_variants (product_id, sku_suffix, stock_qty, barcode, color_name,
+                                       price_override, cost_override, nao_vende, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true) RETURNING id`,
+        [pid, skuSuffix || null, combo.stock, barcodeVal, (nc && nc.paraNova) || null,
+         valorDoMapa(prices, kNova), valorDoMapa(costs, kNova), naoVende[kNova] === true]
       );
       const variantId = variantRow[0].id;
 

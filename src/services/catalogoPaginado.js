@@ -43,6 +43,11 @@ const LIMITE_MAXIMO = 60;
  * A regra e a de montarProdutoPublico: com variante ativa, basta uma com
  * saldo; sem variante, o saldo do proprio produto.
  *
+ * 17/12/2026 (Perfumaria fase 0, migration 515): a variante tester
+ * (nao_vende) nao conta como "com saldo" — ela nao aparece na loja
+ * (storefrontBuilder.fetchVariantesPorProduto). O mesmo vale nos filtros de
+ * tamanho/cor, nas opcoes do filtro e na promocao no ar, abaixo.
+ *
  * EXCECAO (p-179, loja unica 3.2a, 17/11/2026): o produto PERSONALIZAVEL
  * (fragmento abaixo) nao passa pelo estoque. Ele e feito sob encomenda e
  * quase sempre tem saldo 0; sem a excecao ele sumiria da grade, da home,
@@ -73,7 +78,7 @@ const EM_ESTOQUE = `(
   )
   THEN EXISTS (
     SELECT 1 FROM product_variants v
-     WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0
+     WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0 AND v.nao_vende = false
   )
   ELSE products.stock_qty > 0
   END
@@ -165,7 +170,7 @@ const EM_PROMOCAO_NO_AR = `(
     AND products.promo_starts_at <= NOW() AND products.promo_ends_at > NOW())
   OR EXISTS (
     SELECT 1 FROM product_variants pv
-     WHERE pv.product_id = products.id AND pv.is_active = true AND pv.stock_qty > 0
+     WHERE pv.product_id = products.id AND pv.is_active = true AND pv.stock_qty > 0 AND pv.nao_vende = false
        AND pv.promo_price > 0 AND pv.promo_price < COALESCE(pv.price_override, products.price)
        AND pv.promo_starts_at <= NOW() AND pv.promo_ends_at > NOW()
   )
@@ -328,7 +333,7 @@ async function paginaDoCatalogo({
     }
     filtros.push(`EXISTS (
       SELECT 1 FROM product_variants v
-       WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0
+       WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0 AND v.nao_vende = false
          AND ${dentro.join(' AND ')}
     )`);
   }
@@ -574,6 +579,7 @@ async function facetasDoCatalogo({ cid, visibilityWhere, exigeFoto, categoria, s
            COUNT(DISTINCT products.id)::int AS total
       FROM products
       JOIN product_variants v        ON v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0
+                                    AND v.nao_vende = false
       JOIN product_variant_values av ON av.variant_id = v.id
      WHERE ${visibilityWhere}
        -- QUALIFICADO: product_variants tambem tem is_active, e sem o

@@ -60,7 +60,7 @@ async function carregarPecas(cid, items) {
   let variantMap = {};
   if (variantIds.length > 0) {
     const { rows: varRows } = await comColunasPromo((com) => db.query(`
-      SELECT pv.id, pv.product_id, pv.price_override, pv.stock_qty, pv.is_active,
+      SELECT pv.id, pv.product_id, pv.price_override, pv.stock_qty, pv.is_active, pv.nao_vende,
              ${com ? colunasPromo('pv') : colunasPromoNulas()},
              ''::text AS label, ${colunasDoRotulo('pv.id')}
       FROM product_variants pv
@@ -112,7 +112,9 @@ function conferirItem(item, { productMap, variantMap, productHasVariants }, agor
     if (!variant || variant.product_id !== p.id) {
       return { erro: `Variante invalida para "${p.name}"`, motivo: 'variante' };
     }
-    if (variant.is_active === false) {
+    // 17/12/2026 (Perfumaria fase 0, 515): o tester (nao_vende) nao aparece
+    // na loja; se vier na sacola, e indisponivel como a variante inativa.
+    if (variant.is_active === false || variant.nao_vende === true) {
       return { erro: `Variante de "${p.name}" nao esta disponivel`, motivo: 'indisponivel' };
     }
     // Preco proprio da variante, a promocao dela, ou o efetivo do

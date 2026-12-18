@@ -260,3 +260,76 @@ describe('relatório de Produtos — banco real', () => {
     expect(r.linhas.every((l) => l.custo === null && l.lucro === null)).toBe(true);
   });
 });
+
+// 17/12/2026 (Perfumaria fase 0, migration 515): custo da apresentação
+// (product_variants.cost_override). Loja D, só deste bloco, desfeita no fim.
+//   Perfume A  sem custo no produto; 100 ml (custo 142,50, estoque 4) e
+//              50 ml (custo 80, estoque 6). 1 × 100 ml vendido por 389,90
+//              sem custo gravado na venda -> entra o custo da apresentação.
+//   Perfume B  sem custo no produto; 100 ml (custo 142,50, estoque 2) e
+//              Tester sem custo (estoque 1) -> o produto fica "sem custo".
+//   Perfume C  custo 100 no produto; 30 ml com custo próprio 55 (estoque 2)
+//              e 15 ml sem (estoque 3, usa o do produto).
+describe('custo da apresentação (cost_override, migration 515)', () => {
+  const D = uuid();
+  const pf = {};
+  const rodarD = (query = {}, opts = {}) => rodar({ todas: '1', ...query }, { empresas: [D], ...opts });
+
+  beforeAll(async () => {
+    await client.query('SAVEPOINT perfumaria');
+    await client.query(
+      `INSERT INTO companies (id, owner_id, legal_name, trade_name, is_primary) VALUES ($1, $2, 'Perfumes Fixture', 'Loja Perfumes', false)`,
+      [D, outroDono]
+    );
+    const apresentacao = async (pid, rotulo, estoque, custo) => {
+      const v = await variante(pid, rotulo, estoque);
+      await client.query('UPDATE product_variants SET cost_override = $1 WHERE id = $2', [custo, v]);
+      return v;
+    };
+    pf.a = await produto(D, { name: 'Perfume A', price: 389.9, cost_price: 0, stock_qty: 10 });
+    pf.a100 = await apresentacao(pf.a, '100 ml', 4, 142.5);
+    pf.a50 = await apresentacao(pf.a, '50 ml', 6, 80);
+    pf.b = await produto(D, { name: 'Perfume B', price: 300, cost_price: 0, stock_qty: 3 });
+    pf.b100 = await apresentacao(pf.b, '100 ml', 2, 142.5);
+    pf.bt = await apresentacao(pf.b, 'Tester', 1, null);
+    pf.c = await produto(D, { name: 'Perfume C', price: 200, cost_price: 100, stock_qty: 5 });
+    pf.c30 = await apresentacao(pf.c, '30 ml', 2, 55);
+    pf.c15 = await apresentacao(pf.c, '15 ml', 3, null);
+    await venda(D, { total: 389.9, quando: '2026-11-10T10:00:00-03:00', itens: [
+      { produto: pf.a, variante: pf.a100, qtd: 1, preco: 389.9, custo: null },
+    ] });
+  });
+
+  afterAll(async () => {
+    await client.query('ROLLBACK TO SAVEPOINT perfumaria');
+  });
+
+  test('item: custo, valor parado e "sem custo" pela apresentação; venda sem custo usa o dela', async () => {
+    const r = await rodarD();
+    expect(linha(r, `v:${pf.a100}`)).toMatchObject({ custo: 142.5, tem_custo: true, valor_parado: 570, vendidos: 1, faturamento: 389.9, lucro: 247.4 });
+    expect(linha(r, `v:${pf.a50}`)).toMatchObject({ custo: 80, tem_custo: true, valor_parado: 480 });
+    expect(linha(r, `v:${pf.b100}`)).toMatchObject({ custo: 142.5, valor_parado: 285 });
+    expect(linha(r, `v:${pf.bt}`)).toMatchObject({ custo: null, tem_custo: false, valor_parado: null });
+    expect(linha(r, `v:${pf.c30}`)).toMatchObject({ custo: 55, valor_parado: 110 });
+    expect(linha(r, `v:${pf.c15}`)).toMatchObject({ custo: 100, valor_parado: 300 });
+    expect(r.cobertura_custo).toMatchObject({ com_custo: 5, sem_custo: 1 });
+    expect(r.totais).toMatchObject({ valor_estoque_custo: 1745, lucro: 247.4 });
+    // Filtro "sem custo": só o tester.
+    expect((await rodarD({ sem_custo: '1' })).linhas.map((l) => l.chave)).toEqual([`v:${pf.bt}`]);
+  });
+
+  test('produto: tem custo quando todas as apresentações têm; valor parado soma cada uma', async () => {
+    const r = await rodarD({ agrupar: 'produto' });
+    expect(linha(r, `p:${pf.a}`)).toMatchObject({ tem_custo: true, custo: 111.25, valor_parado: 1050, lucro: 247.4, margem: 63.5 });
+    expect(linha(r, `p:${pf.b}`)).toMatchObject({ tem_custo: false, custo: null, valor_parado: null, lucro: null });
+    expect(linha(r, `p:${pf.c}`)).toMatchObject({ tem_custo: true, custo: 100, valor_parado: 410 });
+    expect(r.cobertura_custo).toMatchObject({ com_custo: 2, sem_custo: 1 });
+  });
+
+  test('quem não vê custo: nada do custo da apresentação sai', async () => {
+    const r = await rodarD({}, { podeVerCusto: false });
+    expect(r.linhas.every((l) => l.custo === null && l.valor_parado === null && l.lucro === null)).toBe(true);
+    expect(r.totais.valor_estoque_custo).toBeNull();
+    expect(JSON.stringify(r)).not.toMatch(/custo_produto|cost_override|142\.5/);
+  });
+});

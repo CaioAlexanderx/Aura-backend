@@ -131,6 +131,8 @@ const salao = require('../services/salao');
 const barCozinha = require('../services/barCozinha');
 const noitesSvc = require('../services/noites');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
+// 17/12/2026 (Perfumaria fase 0, migration 515): tester nao entra na comanda.
+const apresentacoes = require('../services/apresentacoes');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ITEMS_PER_CALL = 100;
@@ -585,6 +587,21 @@ router.post('/:number/items', async function (req, res) {
     if (!number) return res.status(400).json({ error: 'Informe o número da comanda (1 a 9999).', code: 'COMANDA_NUMBER_INVALID' });
     const norm = normalizarItens((req.body || {}).items);
     if (norm.error) return res.status(400).json({ error: norm.error });
+    // 17/12/2026 (515): a apresentacao marcada "Nao vende" (tester) nao e
+    // lancada: o que entra na comanda e cobrado depois. Leitura antes do
+    // BEGIN; so quando algum item traz variacao.
+    const variacoes = norm.items.map((it) => it.variant_id).filter(Boolean);
+    if (variacoes.length) {
+      const { rows: testers } = await db.query(
+        'SELECT id, product_id FROM product_variants WHERE id = ANY($1::uuid[]) AND nao_vende = true LIMIT 1',
+        [variacoes]
+      );
+      if (testers.length) {
+        return res.status(409).json(apresentacoes.corpoNaoVende({
+          product_id: testers[0].product_id, variant_id: testers[0].id,
+        }));
+      }
+    }
     const userId = quemFez(req);
     // Sondado ANTES do BEGIN: um 42703 dentro da transacao a abortaria.
     const comNome = await temColunaNome(db);

@@ -40,6 +40,11 @@ const {
   lerComClientesSemFalhar, lerParaResolverSemFalhar, comClientesDoProduto, comClientesDaVariante,
 } = require('../services/comClientes');
 const { condicionalLiberada } = require('../services/condicional');
+// 17/12/2026 (Perfumaria fase 0, migration 515): o tester (nao_vende) vem
+// marcado no bipe para o Caixa avisar e nao por no carrinho. Cada variante
+// da lista traz nao_vende; o bipe do codigo da propria variante traz
+// variant_nao_vende (e, quando e tester, o code e a mensagem do 409 da venda).
+const { NAO_VENDE_CODE, NAO_VENDE_MENSAGEM } = require('../services/apresentacoes');
 
 /** Reservas dos produtos do bipe, ou null quando o Pedido nao esta liberado. */
 function reservasDoBipe(req, companyId, ids) {
@@ -176,6 +181,7 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
                   'id', pv.id, 'sku_suffix', pv.sku_suffix,
                   'price_override', pv.price_override,
                   'stock_qty', pv.stock_qty, 'barcode', pv.barcode,
+                  'nao_vende', pv.nao_vende,
                   'attributes', (
                     SELECT json_agg(json_build_object('attr', pvval.attribute_name, 'val', pvval.value))
                     FROM product_variant_values pvval WHERE pvval.variant_id=pv.id
@@ -200,7 +206,7 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
       `SELECT p.id, p.name, p.price, p.cost_price, p.stock_qty,
               p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA},
               pv.id AS variant_id, pv.sku_suffix, pv.price_override,
-              pv.stock_qty AS variant_stock${promoDe(com, 'pv', 'variant_')}
+              pv.stock_qty AS variant_stock, pv.nao_vende AS variant_nao_vende${promoDe(com, 'pv', 'variant_')}
        FROM product_variants pv
        JOIN products p ON p.id=pv.product_id
        WHERE ${DA_LOJA_OU_DO_GRUPO} AND pv.barcode=ANY($2::text[]) AND pv.is_active=TRUE AND p.is_active=TRUE
@@ -209,7 +215,10 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
       [company_id, alts]
     )));
     if (varRows.length) {
-      const { variant_promo_price, variant_promo_starts_at, variant_promo_ends_at, ...linha } = varRows[0];
+      const {
+        variant_promo_price, variant_promo_starts_at, variant_promo_ends_at, variant_nao_vende, ...linha
+      } = varRows[0];
+      const tester = variant_nao_vende === true;
       const daVariante = camposDaVariante({
         price_override: linha.price_override,
         promo_price: variant_promo_price, promo_starts_at: variant_promo_starts_at, promo_ends_at: variant_promo_ends_at,
@@ -226,6 +235,9 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
         // 427: o preco que vale agora PARA A VARIANTE bipada (o do produto
         // esta em product.preco_efetivo).
         ...daVariante,
+        // 515: tester. O Caixa avisa e nao poe no carrinho; a venda daria 409.
+        variant_nao_vende: tester,
+        ...(tester ? { code: NAO_VENDE_CODE, aviso: NAO_VENDE_MENSAGEM } : {}),
       });
     }
 

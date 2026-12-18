@@ -123,6 +123,9 @@ const vendaRapida = require('../services/vendaRapida');
 const creditoDaCliente = require('../services/creditoDaCliente');
 // 25/11/2026 (RA-10): Pix pelo Recebe na Aura da venda (cancelamento).
 const recebeVendaPix = require('../services/recebeVendaPix');
+// 17/12/2026 (Perfumaria fase 0, migration 515): tester (nao_vende) e custo
+// proprio da apresentacao (cost_override).
+const apresentacoes = require('../services/apresentacoes');
 
 const fmt = (v) => parseFloat(v || 0).toFixed(2);
 const SP_DATE_NOW = "(NOW() AT TIME ZONE 'America/Sao_Paulo')::date";
@@ -598,12 +601,24 @@ async function handleSale(req, res, opts = {}) {
           let stockLabel = p[0].name;
           if (item.variant_id) {
             const { rows: v } = lido ? { rows: lido.v } : await client.query(
-              `SELECT stock_qty, sku_suffix FROM product_variants WHERE id=$1 AND product_id=$2`,
+              `SELECT stock_qty, sku_suffix, cost_override, nao_vende FROM product_variants WHERE id=$1 AND product_id=$2`,
               [item.variant_id, item.product_id]
             );
             if (v.length) {
+              // 17/12/2026 (Perfumaria fase 0): o tester nao e vendido. So a
+              // venda offline passa: ela ja aconteceu no aparelho e a sync
+              // nunca recusa venda feita (services/sync/vendaOffline.js, D5);
+              // o Caixa ja nao deixa o tester entrar no carrinho.
+              if (!offline && apresentacoes.ehTester(v[0])) {
+                await client.query('ROLLBACK');
+                return res.status(409).json(apresentacoes.corpoNaoVende({
+                  product_id: item.product_id, variant_id: item.variant_id,
+                }));
+              }
               stockAvailable = parseFloat(v[0].stock_qty);
               stockLabel = p[0].name + (v[0].sku_suffix ? ` (${v[0].sku_suffix})` : ' (variante)');
+              // unit_cost = COALESCE(v.cost_override, p.cost_price)
+              costPrice = apresentacoes.custoDaLinha(p[0].cost_price, v[0].cost_override);
             }
           }
           // Venda de comanda: so o que passa da quantidade pendente na
