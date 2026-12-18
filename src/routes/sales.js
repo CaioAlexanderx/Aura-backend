@@ -98,6 +98,8 @@ const matconSaleHooks = require('../services/matconSaleHooks');
 const comandaSaleHooks = require('../services/comandaSaleHooks');
 const condicionalVenda = require('../services/condicionalVenda');
 const kits = require('../services/kits');
+// 18/12/2026 (Perfumaria fase 3, 519): decant cancelado nao volta ao saldo.
+const decants = require('../services/decants');
 const editarVenda = require('../services/editarVenda');
 const { prazoDeCancelamento } = require('../services/nfcePrazoCancelamento');
 const nfceCancelamento = require('../services/nfceCancelamento');
@@ -915,10 +917,14 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     const kitsDevolvidos = itemsRes.rows.some((i) => i.kit_modo)
       ? await kits.devolverComponentes(client, { referenceId: saleId })
       : new Set();
+    // 18/12/2026 (Perfumaria fase 3): o decant ja foi fracionado. O registro
+    // fica (marcado cancelado); os ml nao voltam e o decant nao ganha saldo.
+    const decantsCancelados = await decants.aoCancelarVenda(client, { saleId });
     for (let idx = 0; idx < itemsRes.rows.length; idx++) {
       const item = itemsRes.rows[idx];
       const qty = parseFloat(item.quantity);
       if (!item.variant_id && item.product_id && kitsDevolvidos.has(String(item.product_id))) continue;
+      if (!item.variant_id && item.product_id && decantsCancelados.has(String(item.product_id))) continue;
       if (item.variant_id) {
         await client.query(
           'UPDATE product_variants SET stock_qty = COALESCE(stock_qty, 0) + $1, updated_at = NOW() WHERE id = $2',

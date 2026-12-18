@@ -108,6 +108,12 @@ const MODULE_PLAN_MAP = {
   // GET /companies/:id/olfativo/recomendar lê plan + module_overrides do
   // banco e exige a frente perfumaria, salvo override true por empresa.
   recomendador_perfumaria: 'negocio',
+  // 18/12/2026 (Perfumaria fase 3, migration 519) — Decants. Chave própria
+  // (espelha o mod `decants` do app). NÃO LIBERAR ANTES DE 01/01/2027: além
+  // do plano, services/decants.js exige a frente perfumaria (ou override
+  // true), o aceite vigente, pdv_settings.decants = true (ausente =
+  // desligado) e a data. O gate lê plan + module_overrides do banco.
+  decants: 'negocio',
 
   // 16/11/2026 (p-127) — Personalizados: a frente Studio dentro do shell
   // Negócio. As chaves espelham os mods do app (hooks/useVisibleModules.ts)
