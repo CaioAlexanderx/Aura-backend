@@ -246,6 +246,10 @@ router.use('/fiscal-certificate', require('./fiscalCertificate'));
 // GET /:nid engoliria "automatica".
 router.use('/nfse/automatica', require('./nfseAutomatica'));
 router.use('/nfse', require('./nfse'));
+// 18/12/2026: relatório de notas fiscais do período (PDF com a marca da loja
+// ou ZIP com o XML autorizado de cada nota). Mesmo acesso da lista de Notas;
+// gate do módulo "nfe" lido do banco dentro do router. GET nunca grava.
+router.use('/notas/relatorio', require('./relatorioNotas'));
 router.use('/storage', require('./storage'));
 router.use('/obligations', require('./fiscalObligations'));
 router.use('/obligations', require('./fiscalPdf'));
