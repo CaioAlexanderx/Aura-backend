@@ -39,6 +39,40 @@ const AppError = require('../errors/AppError');
 const valeTrocaPrazo = require('../utils/valeTrocaPrazo');
 const ativacao = require('../services/personalizadosAtivacao');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
+const kits = require('../services/kits');
+
+// 18/12/2026 (Perfumaria fase 2, migration 517) — `kits` (boolean). AUSENTE =
+// ligado so na frente Perfumaria (companies.segment), por isso fica fora do
+// DEFAULT_SETTINGS: um default gravado no primeiro PUT congelaria a escolha
+// e a loja que virasse perfumaria depois nao teria kits. O GET e o PUT
+// devolvem o valor EFETIVO. No PUT: true/false igual ao da frente (ou null)
+// = volta ao automatico (a chave sai do banco); diferente = fica gravado.
+// Desligado so esconde o menu: os kits criados continuam vendendo.
+// A frente vem numa leitura propria, so quando a chave nao esta gravada (o
+// SELECT de pdv_settings fica como sempre). Falha = sem frente (desligado).
+async function frenteDaLoja(companyId) {
+  try {
+    const { rows } = await pool.query('SELECT segment FROM companies WHERE id = $1', [companyId]);
+    return rows && rows[0] ? rows[0].segment : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function kitsEfetivo(companyId, gravado) {
+  if (typeof gravado[kits.CHAVE] === 'boolean') return gravado[kits.CHAVE];
+  return kits.kitsPadraoDaFrente(await frenteDaLoja(companyId));
+}
+
+function kitsGravado(settings, saved, segment) {
+  if (settings && Object.prototype.hasOwnProperty.call(settings, kits.CHAVE)) {
+    const v = settings[kits.CHAVE];
+    if (v === null || v === undefined) return undefined;
+    if (typeof v !== 'boolean') throw new AppError(kits.CHAVE + ' deve ser boolean', 400);
+    return v === kits.kitsPadraoDaFrente(segment) ? undefined : v;
+  }
+  return typeof saved[kits.CHAVE] === 'boolean' ? saved[kits.CHAVE] : undefined;
+}
 
 const ALLOWED_BOOL_KEYS = [
   'require_customer',
@@ -655,9 +689,9 @@ router.get('/pdv-settings', asyncHandler(async (req, res) => {
   // Merge defaults com saved: garante que campos novos tenham valor para
   // empresas com pdv_settings antigo, sem precisar migration.
   const saved = rows[0].pdv_settings || {};
-  res.json({
-    settings: applyVerticalInvariants({ ...DEFAULT_SETTINGS, ...saved }, rows[0].vertical_active),
-  });
+  const settings = applyVerticalInvariants({ ...DEFAULT_SETTINGS, ...saved }, rows[0].vertical_active);
+  settings[kits.CHAVE] = await kitsEfetivo(companyId, saved);
+  res.json({ settings });
 }));
 
 // PUT /companies/:id/pdv-settings
@@ -676,6 +710,9 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
   );
   if (!rows.length) throw new AppError('Empresa nao encontrada', 404);
   const saved = rows[0].pdv_settings || {};
+  const pedeKits = !!settings && Object.prototype.hasOwnProperty.call(settings, kits.CHAVE)
+    && settings[kits.CHAVE] !== null && settings[kits.CHAVE] !== undefined;
+  const kitsAqui = kitsGravado(settings, saved, pedeKits ? await frenteDaLoja(companyId) : null);
   // 16/12/2026: "so gerente cancela" nao pode ser desligado por quem ele
   // barra. O app manda o objeto inteiro que leu: valor igual ao salvo passa.
   if (settings && typeof settings.comanda_cancel_manager_only === 'boolean'
@@ -688,6 +725,7 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
     rows[0].vertical_active
   );
   aplicarDataDeAtivacao(clean, saved, rows[0].vertical_active);
+  if (kitsAqui !== undefined) clean[kits.CHAVE] = kitsAqui;
 
   // A data de ativacao do banco vence o objeto do app (SQL_PRESERVA_DATA):
   // uma copia antiga, sem a chave, nao apaga a data gravada entre a leitura
@@ -696,7 +734,7 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
     'UPDATE companies SET pdv_settings = $1::jsonb || ' + ativacao.SQL_PRESERVA_DATA + ', updated_at = NOW() WHERE id = $2',
     [JSON.stringify(clean), companyId]
   );
-  res.json({ settings: clean });
+  res.json({ settings: { ...clean, [kits.CHAVE]: await kitsEfetivo(companyId, clean) } });
 }));
 
 module.exports = router;

@@ -72,6 +72,8 @@ const { productVisibilityWhere }   = require('../utils/companyGroup');
 const { separarServicos, totaisDosItens, pagamentosDosProdutos } = require('../services/nfceSemServico');
 // 13/11/2026: desconto da venda (cupom + manual) rateado nos itens da nota.
 const { itensComDescontoDaVenda, ehUuid, MENSAGEM_DESCONTO_TOTAL } = require('../services/descontoDaVendaNaNfce');
+// 18/12/2026 (Perfumaria fase 2, migration 517): kit aberto na nota.
+const { abrirKitsNaNota } = require('../services/kitNaNota');
 // 14/11/2026: trava "uma nota de produtos por venda" (NF-e 55 de venda).
 const { nfeDeVendaQueTrava }       = require('../services/nfe55Venda');
 // 14/11/2026 (CP5): cancelamento da NF-e 55 pelo evento da 55, não o da NFC-e.
@@ -639,6 +641,11 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
         return res.status(422).json({ error: MENSAGEM_DESCONTO_TOTAL, code: 'NFCE_DESCONTO_TOTAL' });
       }
       if (comDesconto) itensDaVenda = comDesconto.itens;
+      // 18/12/2026 (parecer da Celia): o kit sai ABERTO, uma linha por
+      // componente, pela divisao gravada na venda (services/kitNaNota.js).
+      // Venda sem kit: nada muda.
+      const abertos = await abrirKitsNaNota(db, { companyId: req.params.id, saleId: sale_id, itens: itensDaVenda });
+      if (abertos) itensDaVenda = abertos;
     }
 
     // So UUID vai para a busca: a linha de frete do Caixa chega com
@@ -927,6 +934,8 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
             discount: Number(i.discount)||0,
             barcode: i.barcode||undefined,
           };
+          // Kit aberto: o nome do kit nas informacoes do item.
+          if (i.infAdProd) base.infAdProd = i.infAdProd;
           // S3.2: motor tributário só no caminho próprio (gateway intocado)
           // 11/11/2026: o cadastro decide — "imposto já veio pago" (ST) vira
           // CSOSN 500 + CFOP 5405, a origem e o CEST saem do produto.

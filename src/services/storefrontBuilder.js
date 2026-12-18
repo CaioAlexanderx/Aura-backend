@@ -503,7 +503,7 @@ function listVisibilityWhere(cidParam) {
 // A pagina nasce com UMA pagina de produtos, nao com o catalogo. Antes
 // eram 500 (419 KB na Finesse) pra desenhar 24. O resto chega pela rota
 // /storefront/:slug/catalogo conforme a cliente navega.
-const { POR_PAGINA, EM_ESTOQUE, PERSONALIZAVEL, COLUNA_PERSONALIZAVEL, NA_VITRINE, filtroDeFoto, contarPorCategoria, arvoreDeCategorias, facetasDoCatalogo, faixaDePreco } = require('./catalogoPaginado');
+const { POR_PAGINA, EM_ESTOQUE, COLUNA_ESTOQUE, PERSONALIZAVEL, COLUNA_PERSONALIZAVEL, NA_VITRINE, filtroDeFoto, contarPorCategoria, arvoreDeCategorias, facetasDoCatalogo, faixaDePreco } = require('./catalogoPaginado');
 const LIMITE_DO_PAYLOAD = POR_PAGINA;
 
 /**
@@ -678,7 +678,7 @@ function montarProdutoPublico(p, { variantsByProduct, categoryById, primaryLinkB
 async function produtoPublicoPorId({ cid, id, exigeFoto, mostrarPrecos }) {
   if (!/^[0-9a-f-]{36}$/i.test(String(id || ''))) return null;
   const sql = (com) => `
-    SELECT id, name, description, price, image_url, image_thumb_url, gallery_urls, category, stock_qty, created_at,
+    SELECT id, name, description, price, image_url, image_thumb_url, gallery_urls, category, ${COLUNA_ESTOQUE}, created_at,
            material, medidas, cuidados, duration_minutes, ${com ? colunasPromo() : colunasPromoNulas()},
            ${COLUNA_PERSONALIZAVEL}
     FROM products
@@ -850,7 +850,7 @@ async function fetchStorefrontProducts(cid, featuredIds, _hiddenIds, exigeFoto) 
     // NA_VITRINE ja diz QUEM aparece; o ANY aqui seria a mesma regra
     // escrita duas vezes. O array segue como ORDEM da curadoria.
     const sql = (com) => `
-      SELECT id, name, description, price, image_url, image_thumb_url, gallery_urls, category, stock_qty, created_at,
+      SELECT id, name, description, price, image_url, image_thumb_url, gallery_urls, category, ${COLUNA_ESTOQUE}, created_at,
              material, medidas, cuidados, duration_minutes, ${com ? colunasPromo() : colunasPromoNulas()},
              ${COLUNA_PERSONALIZAVEL}
       FROM products
@@ -867,7 +867,7 @@ async function fetchStorefrontProducts(cid, featuredIds, _hiddenIds, exigeFoto) 
   }
 
   const sql = (com) => `
-    SELECT id, name, description, price, image_url, image_thumb_url, gallery_urls, category, stock_qty, created_at,
+    SELECT id, name, description, price, image_url, image_thumb_url, gallery_urls, category, ${COLUNA_ESTOQUE}, created_at,
            material, medidas, cuidados, duration_minutes, ${com ? colunasPromo() : colunasPromoNulas()},
            ${COLUNA_PERSONALIZAVEL}
     FROM products

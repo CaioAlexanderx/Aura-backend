@@ -103,6 +103,9 @@ function comReservas(produto, reservas) {
 const promoDe = (com, alias, prefixo = '') => `, ${com ? colunasPromo(alias, prefixo) : colunasPromoNulas(prefixo)}`;
 // Informativo: o Caixa vende igual; a Nova condicional usa para barrar.
 const SOB_ENCOMENDA = `, ${sobEncomendaSql('p.')}`;
+// 18/12/2026 (Perfumaria fase 2, migration 517): o kit montado na hora sai
+// com o estoque = "da para montar" (services/kits.js); os demais, o saldo.
+const ESTOQUE_DO_CATALOGO = require('../services/kits').sqlEstoqueDoCatalogo('p');
 // As mesmas, dentro do json_build_object das variantes.
 const promoNoJson = (com) => (com
   ? `,
@@ -174,7 +177,7 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
     // 1. Match exato por barcode
     let { rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
       `SELECT p.id, p.name, p.description, p.price, p.cost_price,
-              p.stock_qty, p.barcode, p.barcode_format, p.category,
+              ${ESTOQUE_DO_CATALOGO} AS stock_qty, p.barcode, p.barcode_format, p.category,
               p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA},
               COALESCE(json_agg(
                 json_build_object(
@@ -203,7 +206,7 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
 
     // 2. Match por barcode de variante
     const { rows: varRows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
-      `SELECT p.id, p.name, p.price, p.cost_price, p.stock_qty,
+      `SELECT p.id, p.name, p.price, p.cost_price, ${ESTOQUE_DO_CATALOGO} AS stock_qty,
               p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA},
               pv.id AS variant_id, pv.sku_suffix, pv.price_override,
               pv.stock_qty AS variant_stock, pv.nao_vende AS variant_nao_vende${promoDe(com, 'pv', 'variant_')}
@@ -243,7 +246,7 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
 
     // 3. Match por SKU
     ({ rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
-      `SELECT p.id, p.name, p.price, p.cost_price, p.stock_qty,
+      `SELECT p.id, p.name, p.price, p.cost_price, ${ESTOQUE_DO_CATALOGO} AS stock_qty,
               p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
        FROM products p
        WHERE ${DA_LOJA_OU_DO_GRUPO} AND p.sku=$2 AND p.is_active=TRUE
@@ -257,7 +260,7 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
 
     // 4. Busca textual por nome/SKU (retorna até 8 sugestões)
     ({ rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
-      `SELECT p.id, p.name, p.price, p.stock_qty, p.barcode, p.sku, p.category, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
+      `SELECT p.id, p.name, p.price, ${ESTOQUE_DO_CATALOGO} AS stock_qty, p.barcode, p.sku, p.category, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
        FROM products p
        WHERE ${DA_LOJA_OU_DO_GRUPO} AND p.is_active=TRUE
          AND (p.name ILIKE $2 OR p.sku ILIKE $2)
@@ -288,7 +291,7 @@ router.post('/scan/batch', requireAuth, async (req, res) => {
   if (!codes?.length) return res.status(400).json({ error: 'codes obrigatório' });
   try {
     const { rows: linhas } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
-      `SELECT p.id, p.name, p.price, p.cost_price, p.stock_qty, p.barcode, p.sku, p.category, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
+      `SELECT p.id, p.name, p.price, p.cost_price, ${ESTOQUE_DO_CATALOGO} AS stock_qty, p.barcode, p.sku, p.category, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
        FROM products p
        WHERE ${DA_LOJA_OU_DO_GRUPO} AND p.is_active=TRUE
          AND (p.barcode=ANY($2) OR p.sku=ANY($2))`,

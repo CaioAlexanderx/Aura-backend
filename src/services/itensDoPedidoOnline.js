@@ -41,13 +41,17 @@ const { ehPecaPersonalizada, cotarPersonalizados, statusInicialDaArte } = requir
  * is_personalizable e customization_config, para separar a peca
  * personalizada da de prateleira sem outra ida ao banco.
  */
+// 18/12/2026 (Perfumaria fase 2, 517): o kit montado na hora vale o "da para
+// montar" (o mesmo estoque que a vitrine mostra).
+const { COLUNA_ESTOQUE } = require('./catalogoPaginado');
+
 async function carregarPecas(cid, items) {
   const productIds = items.map(i => i.product_id);
   // p-85 (08/11/2026, migration 427): o preco do pedido e o PRECO EFETIVO
   // (De/Por), pela regra unica de services/precoEfetivo.js — o mesmo que
   // a vitrine mostra. Base sem a 427: promo nulo, preco normal.
   const { rows: products } = await comColunasPromo((com) => db.query(
-    `SELECT id, name, price, stock_qty, image_url, is_active,
+    `SELECT id, name, price, ${COLUNA_ESTOQUE}, image_url, is_active,
             is_personalizable, customization_config,
             ${com ? colunasPromo() : colunasPromoNulas()}
      FROM products
