@@ -492,5 +492,12 @@ router.use('/kits', require('./kits'));
 // requirePlan; o acesso do Estoque (ver, so consulta, mexer) e conferido
 // dentro do router; /caixa vale para quem entra na loja.
 router.use('/validades', require('./validades').companyRouter);
+// 18/12/2026 (Perfumaria fase 4, migration 518): mapa olfativo (ficha da
+// linha) e do que o cliente gosta. Sem requirePlan (Essencial). A ficha do
+// produto segue o Estoque: "so consulta" le e nao grava (a escrita confere a
+// chave estoque dentro do router); as preferencias do cliente seguem o PATCH
+// de clientes (quem entra na loja grava).
+router.use('/olfativo/produtos', somenteLeituraEmConsulta);
+router.use('/olfativo', require('./olfativo'));
 
 module.exports = router;
