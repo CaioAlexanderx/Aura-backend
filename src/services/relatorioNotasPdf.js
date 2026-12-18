@@ -23,6 +23,9 @@
 
 const PDFDocument = require('pdfkit');
 const { textoPdf } = require('./nfseNacional/danfseLocal');
+// Nome na frente = nome da loja (regra única, utils/nomeDaLoja); a razão
+// social vai na linha de identificação fiscal, junto do CNPJ.
+const { nomeDaLoja, razaoSocialDaLoja } = require('../utils/nomeDaLoja');
 const {
   TIPOS, GRUPOS, ROTULO_TIPO, ROTULO_GRUPO, emBrasilia, dataBr, brl, formatarDoc,
 } = require('./relatorioNotas');
@@ -193,8 +196,10 @@ function rotulosEmLinha(doc, partes, x, y, largura) {
 }
 
 function cabecalho(doc, { empresa, filtros, logo, agora }) {
-  const razao = empresa.legal_name || empresa.trade_name || '';
-  const fantasia = empresa.trade_name && empresa.trade_name !== empresa.legal_name ? empresa.trade_name : '';
+  const nome = String(nomeDaLoja(empresa) || '').trim();
+  const razaoSocial = String(razaoSocialDaLoja(empresa) || '').trim();
+  // linha fiscal: a razão social só quando difere do nome mostrado
+  const razaoFiscal = razaoSocial && razaoSocial !== nome ? razaoSocial : '';
   let xTexto;
   let fundoLogo;
   let desenhouLogo = false;
@@ -209,7 +214,7 @@ function cabecalho(doc, { empresa, filtros, logo, agora }) {
   if (!desenhouLogo) {
     doc.roundedRect(M, M, 52, 52, 9).fill(COR.violeta);
     doc.font('Helvetica-Bold').fontSize(19).fillColor('#ffffff');
-    doc.text(t(iniciais(empresa.trade_name || empresa.legal_name)), M, M + 16, { width: 52, align: 'center', lineBreak: false });
+    doc.text(t(iniciais(nome)), M, M + 16, { width: 52, align: 'center', lineBreak: false });
     xTexto = M + 52 + 14;
     fundoLogo = M + 52;
   }
@@ -219,11 +224,11 @@ function cabecalho(doc, { empresa, filtros, logo, agora }) {
   const larguraTexto = xDireita - 14 - xTexto;
   let y = M + 2;
   doc.font('Helvetica-Bold').fontSize(12.5).fillColor(COR.tinta);
-  linha(doc, caber(doc, razao, larguraTexto), xTexto, y);
+  linha(doc, caber(doc, nome, larguraTexto), xTexto, y);
   y += 16;
-  if (fantasia) {
+  if (razaoFiscal) {
     doc.font('Helvetica').fontSize(8.5).fillColor(COR.cinza);
-    linha(doc, caber(doc, fantasia, larguraTexto), xTexto, y);
+    linha(doc, caber(doc, razaoFiscal, larguraTexto), xTexto, y);
     y += 12;
   }
   const docs = [];
@@ -636,8 +641,8 @@ function secao(doc, y, tipo, notas, ctx) {
 
 function rodapes(doc, { empresa, filtros }) {
   const faixa = doc.bufferedPageRange();
-  const razao = empresa.legal_name || empresa.trade_name || '';
-  const esquerda = [razao, 'Relatório de notas fiscais', nomeDoPeriodo(filtros.de, filtros.ate), 'Gerado pela Aura · getaura.com.br']
+  const nome = String(nomeDaLoja(empresa) || '').trim();
+  const esquerda = [nome, 'Relatório de notas fiscais', nomeDoPeriodo(filtros.de, filtros.ate), 'Gerado pela Aura · getaura.com.br']
     .filter(Boolean).join(' · ');
   for (let i = 0; i < faixa.count; i++) {
     doc.switchToPage(faixa.start + i);
@@ -662,7 +667,7 @@ function gerarPdf({ empresa, filtros, notas, resumo, logo = null, agora = new Da
         size: 'A4', margin: M, bufferPages: true, compress,
         info: {
           Title: 'Relatório de notas fiscais',
-          Author: t(empresa.legal_name || empresa.trade_name || ''),
+          Author: t(String(nomeDaLoja(empresa) || '').trim()),
           Creator: 'Aura',
         },
       });

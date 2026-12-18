@@ -261,3 +261,21 @@ describe('baixarXml', () => {
     expect(await baixarXml('https://provedor.invalid/a.xml', { fetchImpl, timeoutMs: 30 })).toBeNull();
   });
 });
+
+describe('LEIA-ME: nome da loja na frente, razão social na linha fiscal', () => {
+  const { textoLeiaMe } = require('../src/services/relatorioNotasZip');
+  const f = { de: '2026-12-01', ate: '2026-12-18' };
+  const base = { f, notas: [], faltando: [], arquivos: [], remontados: 1, agora: new Date('2026-12-18T15:00:00-03:00') };
+
+  test('com nome fantasia: título com a loja, razão social e CNPJ abaixo', () => {
+    const txt = textoLeiaMe({ ...base, empresa: { trade_name: 'Loja Exemplo', legal_name: 'LOJA FICTÍCIA DE TESTES LTDA', cnpj: '11222333000181' } });
+    const linhas = txt.replace(/^\uFEFF/, '').split(/\r?\n/);
+    expect(linhas[1]).toBe('Loja Exemplo');
+    expect(linhas[2]).toBe('Razão social: LOJA FICTÍCIA DE TESTES LTDA · CNPJ 11.222.333/0001-81');
+  });
+
+  test('sem nome fantasia: a razão social é o nome da loja', () => {
+    const txt = textoLeiaMe({ ...base, empresa: { trade_name: '  ', legal_name: 'LOJA FICTÍCIA DE TESTES LTDA', cnpj: '11222333000181' } });
+    expect(txt.replace(/^\uFEFF/, '').split(/\r?\n/)[1]).toBe('LOJA FICTÍCIA DE TESTES LTDA');
+  });
+});

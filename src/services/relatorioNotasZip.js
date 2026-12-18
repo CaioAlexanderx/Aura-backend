@@ -24,6 +24,7 @@
 'use strict';
 
 const { criarZip } = require('../utils/zipMinimo');
+const { nomeDaLoja, razaoSocialDaLoja } = require('../utils/nomeDaLoja');
 const { montarNfeProc } = require('./sefazSp/nfeProc');
 const { podeServirNota } = require('./nfseNacional/notaDaAura');
 const {
@@ -114,11 +115,14 @@ function motivoSemXml(n) {
 
 function textoLeiaMe({ empresa, f, notas, faltando, arquivos, remontados = 0, agora }) {
   const g = emBrasilia(agora);
-  const razao = empresa.legal_name || empresa.trade_name || '';
+  // título com o nome da loja; razão social + CNPJ na linha fiscal abaixo
+  const nome = String(nomeDaLoja(empresa) || '').trim();
+  const razao = String(razaoSocialDaLoja(empresa) || '').trim();
   const doc = empresa.cnpj ? `CNPJ ${formatarDoc(empresa.cnpj)}` : (empresa.cpf ? `CPF ${formatarDoc(empresa.cpf)}` : '');
   const linhas = [
     'Relatório de notas fiscais - XML autorizados',
-    [razao, doc].filter(Boolean).join(' · '),
+    nome,
+    [razao ? `Razão social: ${razao}` : '', doc].filter(Boolean).join(' · '),
     `Período: ${dataBr(f.de)} a ${dataBr(f.ate)}`,
     `Gerado em: ${g.data} às ${g.hhmm}`,
     '',
