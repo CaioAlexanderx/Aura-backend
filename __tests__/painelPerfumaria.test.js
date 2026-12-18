@@ -4,7 +4,7 @@
 'use strict';
 
 const {
-  lerPeriodo, painelNaFrente, montarPainel, somarValidade, ErroDoPainel, PARADO_DIAS,
+  lerPeriodo, painelNaFrente, montarPainel, somarValidade, aplicarSaidaPorKit, ErroDoPainel, PARADO_DIAS,
 } = require('../src/services/painelPerfumaria');
 
 const HOJE = '2026-12-18';
@@ -75,8 +75,12 @@ describe('montarPainel', () => {
     kits: new Set(['k1', 'k2']),
     testers: new Set(['vt']),
     cadastro: new Map([['p2', '2026-01-10'], ['p3', '2026-11-30']]),
-    testersAbertos: { unidades: 2, valor_custo: 71.25 },
-    validade: { controle: true, vencidos: { unidades: 3, valor_custo: 120 }, ate_60: { unidades: 5, valor_custo: 200.5 } },
+    testersAbertos: { unidades: 2, valor_custo: 71.25, sem_custo: 0 },
+    validade: {
+      controle: true,
+      vencidos: { unidades: 3, valor_custo: 120, sem_custo: 0 },
+      ate_60: { unidades: 5, valor_custo: 200.5, sem_custo: 1 },
+    },
   };
 
   test('marcas que mais vendem: 4 maiores, Outras marcas, Sem marca; marca sem diferenca de caixa/espaco', () => {
@@ -127,8 +131,22 @@ describe('montarPainel', () => {
       vendidos: 4, faturamento: 607, margem: 43.9,
       top: [{ nome: 'Kit Dia das Mães', vendidos: 3, faturamento: 507 }, { nome: 'Kit Pronto', vendidos: 1, faturamento: 100 }],
     });
-    expect(p.testers).toEqual({ unidades: 2, valor_custo: 71.25 });
-    expect(p.validade).toEqual({ controle: true, vencidos: { unidades: 3, valor_custo: 120 }, ate_60: { unidades: 5, valor_custo: 200.5 } });
+    expect(p.testers).toEqual({ unidades: 2, valor_custo: 71.25, sem_custo: 0 });
+    expect(p.validade).toEqual({
+      controle: true,
+      vencidos: { unidades: 3, valor_custo: 120, sem_custo: 0 },
+      ate_60: { unidades: 5, valor_custo: 200.5, sem_custo: 1 },
+    });
+  });
+
+  test('tudo sem custo: valor null (nunca R$ 0), com a contagem', () => {
+    const p = montarPainel([], {
+      testersAbertos: { unidades: 2, valor_custo: 0, sem_custo: 2 },
+      validade: { controle: true, vencidos: { unidades: 1, valor_custo: 0, sem_custo: 1 }, ate_60: { unidades: 0, valor_custo: 0, sem_custo: 0 } },
+    }, { hoje: HOJE, podeVerCusto: true });
+    expect(p.testers).toEqual({ unidades: 2, valor_custo: null, sem_custo: 2 });
+    expect(p.validade.vencidos).toEqual({ unidades: 1, valor_custo: null, sem_custo: 1 });
+    expect(p.validade.ate_60).toEqual({ unidades: 0, valor_custo: 0, sem_custo: 0 });
   });
 
   test('sem custo: margem e valores a custo em null, marcas_margem vazia; contagens ficam', () => {
@@ -136,12 +154,15 @@ describe('montarPainel', () => {
     expect(p.pode_ver_custo).toBe(false);
     expect(p.marcas_margem).toEqual([]);
     expect(p.parados.valor_custo).toBeNull();
+    expect(p.parados.sem_custo).toBeNull();
     expect(p.parados.produtos).toBe(3);
     expect(p.parados.lista.every((x) => x.valor_custo === null)).toBe(true);
+    // Sem custo a lista não sai na ordem do valor a custo: há mais tempo parado primeiro.
+    expect(p.parados.lista.map((x) => x.nome)).toEqual(['Nunca vendeu antigo', 'Parado sem custo', 'Parado velho']);
     expect(p.kits.margem).toBeNull();
     expect(p.kits.faturamento).toBe(607);
-    expect(p.testers).toEqual({ unidades: 2, valor_custo: null });
-    expect(p.validade.vencidos).toEqual({ unidades: 3, valor_custo: null });
+    expect(p.testers).toEqual({ unidades: 2, valor_custo: null, sem_custo: null });
+    expect(p.validade.vencidos).toEqual({ unidades: 3, valor_custo: null, sem_custo: null });
     expect(p.marcas_vendas[0].faturamento).toBe(1200);
   });
 
@@ -161,14 +182,35 @@ describe('montarPainel', () => {
 });
 
 describe('somarValidade', () => {
-  test('vencidos e ate 60 (cumulativo com os de 30), custo da apresentacao', () => {
-    const custos = new Map([['p1:', 10], ['p2:v2', 40], ['p3:', null]]);
+  test('acerto em memoria, vencidos e ate 60 (cumulativo com os de 30), sem custo conta a parte', () => {
     const r = somarValidade([
-      { product_id: 'P1', variant_id: null, quantidade: 2, situacao: 'vencido' },
-      { product_id: 'p2', variant_id: 'V2', quantidade: '1.5', situacao: 'ate_30' },
-      { product_id: 'p1', variant_id: null, quantidade: 3, situacao: 'ate_60' },
-      { product_id: 'p3', variant_id: null, quantidade: 4, situacao: 'ate_60' },
-    ], custos);
-    expect(r).toEqual({ vencidos: { unidades: 2, valor_custo: 20 }, ate_60: { unidades: 8.5, valor_custo: 90 } });
+      // p1: saldo 4, lotes 2 (vencido) + 3 (ate 60) = 5 → o acerto tira 1 do que sai primeiro (o vencido)
+      { product_id: 'P1', variant_id: null, id: 'a', validade: '2026-12-01', quantidade: 2, criado_em: '2026-01-01', saldo: 4, custo: 10 },
+      { product_id: 'p1', variant_id: null, id: 'b', validade: '2027-02-01', quantidade: 3, criado_em: '2026-01-02', saldo: 4, custo: 10 },
+      { product_id: 'p2', variant_id: 'V2', id: 'c', validade: '2027-01-05', quantidade: '1.5', criado_em: '2026-01-01', saldo: 9, custo: '40' },
+      // fora dos 60 dias
+      { product_id: 'p2', variant_id: 'V2', id: 'd', validade: '2027-06-01', quantidade: 2, criado_em: '2026-01-01', saldo: 9, custo: '40' },
+      // sem custo
+      { product_id: 'p3', variant_id: null, id: 'e', validade: '2027-01-10', quantidade: 4, criado_em: '2026-01-01', saldo: 4, custo: null },
+    ], HOJE);
+    expect(r).toEqual({
+      vencidos: { unidades: 1, valor_custo: 10, sem_custo: 0 },
+      ate_60: { unidades: 8.5, valor_custo: 90, sem_custo: 4 },
+    });
+  });
+});
+
+describe('aplicarSaidaPorKit', () => {
+  test('o que saiu por kit na hora entra na ultima saida e no ritmo', () => {
+    const dias = { porLoja: new Map([['c', ['2026-12-10', '2026-12-11', '2026-12-12', '2026-12-13']]]), todos: ['2026-12-10', '2026-12-11', '2026-12-12', '2026-12-13'] };
+    const [l] = aplicarSaidaPorKit([
+      linha({ pid: 'k', nome: 'So no kit', estoque: 4, parado: 40, lucro: 0 }),
+    ], new Map([['p:k', { quantidade: 8, ultima: '2026-12-13' }]]), dias, HOJE);
+    expect(l.dias_sem_vender).toBe(5);
+    expect(l.media_diaria).toBe(2);
+    expect(l.dias_ate_acabar).not.toBeNull();
+    const p = montarPainel([l], {}, { hoje: HOJE, podeVerCusto: true });
+    expect(p.parados.produtos).toBe(0);
+    expect(p.vai_faltar.map((x) => x.nome)).toEqual(['So no kit']);
   });
 });

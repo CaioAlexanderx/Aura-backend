@@ -4,7 +4,12 @@
 //   1. loja: marcas (vendas e margem), mais vendidos, parado de 90 dias
 //      (tester e kit fora), baixa Tester em reais, lote vencido e a vencer
 //      em reais, kit vendido; venda cancelada e troca fora
-//   2. grupo (escopo=grupo): soma a filial da frente perfumaria
+//   2. grupo (escopo=grupo): soma a filial da frente perfumaria; a filial
+//      fica fora para quem nela tem Painel desligado, só consulta ou nenhum
+//      vínculo, e a loja do grupo sem o módulo no plano fica fora de todos
+//   1b. perfume vendido só dentro de kit na hora (stock_movements com
+//      kit_product_id): não é parado e entra no "vai faltar"
+//   1c. mais de 5.000 itens: o painel soma todos (sem o teto da exportação)
 //   3. gate: Essencial (403), outra frente (403), override por empresa (200)
 //   4. pessoas: so consulta (403), Painel desligado (403), sem custo (null)
 //   5. periodo invalido (400)
@@ -44,6 +49,11 @@ const donoId = uuid();
 const consultaId = uuid();
 const semPainelId = uuid();
 const semCustoId = uuid();
+const filialSemPainelId = uuid();
+const semVinculoId = uuid();
+const filialConsultaId = uuid();
+const grupoEssencial = uuid();
+const grande = uuid();
 const loja = uuid();
 const filial = uuid();
 const essencial = uuid();
@@ -100,7 +110,8 @@ beforeAll(async () => {
     }
   }));
 
-  for (const [id, nome] of [[donoId, 'Dono'], [consultaId, 'Consulta'], [semPainelId, 'Sem painel'], [semCustoId, 'Sem custo']]) {
+  for (const [id, nome] of [[donoId, 'Dono'], [consultaId, 'Consulta'], [semPainelId, 'Sem painel'], [semCustoId, 'Sem custo'],
+    [filialSemPainelId, 'Filial sem painel'], [semVinculoId, 'Sem vinculo'], [filialConsultaId, 'Filial consulta']]) {
     await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', $3)`,
       [id, `fixture-${id}@example.test`, `Fixture ${nome}`]);
   }
@@ -114,13 +125,26 @@ beforeAll(async () => {
   await empresa(essencial, 'Fixture Essencial', 'essencial', 'perfumaria');
   await empresa(varejo, 'Fixture Varejo', 'negocio', 'varejo');
   await empresa(varejoLiberado, 'Fixture Liberado', 'essencial', 'varejo', { overrides: { painel_perfumaria: true } });
+  await empresa(grupoEssencial, 'Fixture Grupo Essencial', 'essencial', 'perfumaria', { dona: loja });
+  await empresa(grande, 'Fixture Grande', 'negocio', 'perfumaria');
   for (const [uid, perms] of [
     [consultaId, { estoque_consulta: true, estoque: true }],
     [semPainelId, { painel: false, pdv: true }],
     [semCustoId, { painel: true, custos: false }],
+    [filialSemPainelId, { painel: true, pdv: true }],
+    [semVinculoId, { painel: true, pdv: true }],
+    [filialConsultaId, { painel: true, pdv: true }],
   ]) {
     await q(`INSERT INTO company_members (company_id, user_id, role_label, permissions, status, is_active)
              VALUES ($1, $2, 'vendedor', $3::jsonb, 'active', true)`, [loja, uid, JSON.stringify(perms)]);
+  }
+  // Na filial: um com o Painel desligado, outro só consulta; semVinculo não é membro dela.
+  for (const [uid, perms] of [
+    [filialSemPainelId, { painel: false, pdv: true }],
+    [filialConsultaId, { estoque_consulta: true, estoque: true }],
+  ]) {
+    await q(`INSERT INTO company_members (company_id, user_id, role_label, permissions, status, is_active)
+             VALUES ($1, $2, 'vendedor', $3::jsonb, 'active', true)`, [filial, uid, JSON.stringify(perms)]);
   }
 
   const novo = async (companyId, nome, { marca = null, preco = 10, custo = null, estoque = 0, criadoHa = 10, kit = null } = {}) => (await um(
@@ -137,6 +161,12 @@ beforeAll(async () => {
   P.novo = await novo(loja, 'Lançamento', { preco: 80, custo: 30, estoque: 6, criadoHa: 20 });
   P.kit = await novo(loja, 'Kit Presente', { preco: 120, custo: 50, estoque: 0, criadoHa: 300, kit: 'na_hora' });
   P.filial = await novo(filial, 'Perfume da Filial', { marca: 'Filial Marca', preco: 80, custo: 30, estoque: 5, criadoHa: 300 });
+  P.doKit = await novo(loja, 'Perfume do Kit', { preco: 90, custo: 40, estoque: 2, criadoHa: 300 });
+  P.essencial = await novo(grupoEssencial, 'Perfume Essencial', { marca: 'Essencial Marca', preco: 60, custo: 20, estoque: 3, criadoHa: 300 });
+  P.grande = await novo(grande, 'Linha Grande', { preco: 10, custo: 1, criadoHa: 300 });
+  // 5.001 apresentações paradas (acima do teto de 5.000 da exportação).
+  await q(`INSERT INTO product_variants (product_id, sku_suffix, cost_override, stock_qty, is_active)
+           SELECT $1, 'G' || g, 1, 1, true FROM generate_series(1, 5001) g`, [P.grande]);
   P.varejo = await novo(varejoLiberado, 'Item Varejo', { marca: 'Varejo', preco: 40, custo: 10, estoque: 5, criadoHa: 300 });
 
   await venda(loja, [{ pid: P.linha, vid: V100, qtd: 2, preco: 250, custo: 100 }]);
@@ -147,6 +177,11 @@ beforeAll(async () => {
   await venda(loja, [{ pid: P.outra, qtd: 3, preco: 50, custo: 25 }], { dias: 120 }); // fora dos 90 dias
   await venda(filial, [{ pid: P.filial, qtd: 1, preco: 80, custo: 30 }]);
   await venda(varejoLiberado, [{ pid: P.varejo, qtd: 2, preco: 40, custo: 10 }]);
+  await venda(grupoEssencial, [{ pid: P.essencial, qtd: 1, preco: 60, custo: 20 }]);
+  // O Perfume do Kit saiu só dentro do Kit Presente (kit na hora, 517): sem sale_items.
+  await q(`INSERT INTO stock_movements (product_id, company_id, type, quantity, reference_type, notes, kit_product_id, created_at)
+           VALUES ($1, $2, 'out', 4, 'sale', 'kit Kit Presente', $3, now() - interval '5 days')`,
+    [P.doKit, loja, P.kit]);
 
   // Lotes (validade): 1 vencido na apresentacao (custo 100); 2 a vencer em 20 dias (custo 25).
   await q(`INSERT INTO stock_lots (company_id, product_id, variant_id, lote, validade, quantidade, quantidade_entrada)
@@ -164,7 +199,10 @@ beforeAll(async () => {
   app.use(express.json());
   app.use((req, res, next) => {
     const quem = req.get('x-user') || 'dono';
-    const ids = { dono: donoId, consulta: consultaId, sempainel: semPainelId, semcusto: semCustoId };
+    const ids = {
+      dono: donoId, consulta: consultaId, sempainel: semPainelId, semcusto: semCustoId,
+      filialsempainel: filialSemPainelId, semvinculo: semVinculoId, filialconsulta: filialConsultaId,
+    };
     req.user = { id: ids[quem], role: 'client', plan: 'negocio' };
     req.companyRole = quem === 'dono' ? 'owner' : 'member';
     next();
@@ -219,24 +257,44 @@ describe('1. painel da loja (90 dias)', () => {
   test('validade em reais, testers abertos no periodo, kits', () => {
     expect(r.body.validade).toEqual({
       controle: true,
-      vencidos: { unidades: 1, valor_custo: 100 },
-      ate_60: { unidades: 2, valor_custo: 50 },
+      vencidos: { unidades: 1, valor_custo: 100, sem_custo: 0 },
+      ate_60: { unidades: 2, valor_custo: 50, sem_custo: 0 },
     });
-    expect(r.body.testers).toEqual({ unidades: 1, valor_custo: 100 });
+    expect(r.body.testers).toEqual({ unidades: 1, valor_custo: 100, sem_custo: 0 });
     expect(r.body.kits).toEqual({
       vendidos: 1, faturamento: 120, margem: 58.3,
       top: [{ nome: 'Kit Presente', vendidos: 1, faturamento: 120 }],
     });
   });
 
+  test('vendido so dentro de kit na hora: nao e parado e entra no vai faltar', () => {
+    expect(r.body.parados.lista.map((x) => x.nome)).not.toContain('Perfume do Kit');
+    expect(r.body.vai_faltar.map((x) => x.nome)).toContain('Perfume do Kit');
+    expect(r.body.mais_vendidos.map((x) => x.nome)).not.toContain('Perfume do Kit');
+  });
+
+  test('GET nao grava: o lote vencido fica como estava', async () => {
+    const l = await um(`SELECT quantidade FROM stock_lots WHERE product_id = $1 AND lote = 'L1'`, [P.linha]);
+    expect(Number(l.quantidade)).toBe(1);
+  });
+
   test('periodo "mes" e 365: a baixa Tester de 200 dias so entra nos 12 meses', async () => {
     const ano = await painel(loja, '?periodo=365');
     expect(ano.status).toBe(200);
-    expect(ano.body.testers).toEqual({ unidades: 2, valor_custo: 200 });
+    expect(ano.body.testers).toEqual({ unidades: 2, valor_custo: 200, sem_custo: 0 });
     expect(ano.body.marcas_vendas.find((m) => m.marca === 'Outra Marca').faturamento).toBe(350);
     const mes = await painel(loja, '?periodo=mes');
     expect(mes.status).toBe(200);
     expect(mes.body.periodo.chave).toBe('mes');
+  });
+});
+
+describe('1c. mais de 5.000 itens', () => {
+  test('o painel soma todos: nada cortado pelo teto da exportacao', async () => {
+    const r = await painel(grande);
+    expect(r.status).toBe(200);
+    expect(r.body.parados).toMatchObject({ produtos: 1, itens: 5001, valor_custo: 5001, sem_custo: 0 });
+    expect(r.body.parados.lista).toHaveLength(30);
   });
 });
 
@@ -247,6 +305,20 @@ describe('2. grupo', () => {
     expect(r.body.escopo).toBe('grupo');
     expect(r.body.marcas_vendas.map((m) => m.marca)).toEqual(['Casa Teste', 'Outra Marca', 'Filial Marca']);
     expect(r.body.mais_vendidos.find((x) => x.nome === 'Perfume da Filial')).toMatchObject({ loja: 'Fixture Filial' });
+  });
+  test('loja do grupo sem o modulo no plano (Essencial) fica fora, mesmo para a dona', async () => {
+    const r = await painel(loja, '?escopo=grupo');
+    expect(r.body.marcas_vendas.map((m) => m.marca)).not.toContain('Essencial Marca');
+  });
+  test.each([
+    ['filialsempainel', 'Painel desligado na filial'],
+    ['filialconsulta', 'so consulta na filial'],
+    ['semvinculo', 'sem vinculo com a filial'],
+  ])('%s (%s): a filial fica fora do grupo', async (quem) => {
+    const r = await painel(loja, '?escopo=grupo', quem);
+    expect(r.status).toBe(200);
+    expect(r.body.escopo).toBe('loja');
+    expect(r.body.marcas_vendas.map((m) => m.marca)).toEqual(['Casa Teste', 'Outra Marca']);
   });
   test('escopo invalido: 400', async () => {
     const r = await painel(loja, '?escopo=tudo');
@@ -289,11 +361,24 @@ describe('4. pessoas', () => {
     expect(r.status).toBe(200);
     expect(r.body.pode_ver_custo).toBe(false);
     expect(r.body.marcas_margem).toEqual([]);
-    expect(r.body.parados).toMatchObject({ produtos: 1, valor_custo: null });
-    expect(r.body.validade.vencidos).toEqual({ unidades: 1, valor_custo: null });
-    expect(r.body.testers).toEqual({ unidades: 1, valor_custo: null });
+    expect(r.body.parados).toMatchObject({ produtos: 1, valor_custo: null, sem_custo: null });
+    expect(r.body.validade.vencidos).toEqual({ unidades: 1, valor_custo: null, sem_custo: null });
+    expect(r.body.testers).toEqual({ unidades: 1, valor_custo: null, sem_custo: null });
     expect(r.body.kits.margem).toBeNull();
     expect(r.body.marcas_vendas[0]).toEqual({ marca: 'Casa Teste', faturamento: 500, parte: 71.4 });
+  });
+});
+
+describe('4b. instabilidade', () => {
+  test('falha de conexao ao ler a permissao: 503 DB_CONN_TRANSIENT', async () => {
+    const db = require('../src/config/database');
+    const real = db.query.getMockImplementation();
+    db.query
+      .mockImplementationOnce(real) // gate (companies)
+      .mockImplementationOnce(() => Promise.reject(new Error('Connection terminated unexpectedly')));
+    const r = await painel(loja, '', 'semcusto');
+    expect(r.status).toBe(503);
+    expect(r.body.code).toBe('DB_CONN_TRANSIENT');
   });
 });
 

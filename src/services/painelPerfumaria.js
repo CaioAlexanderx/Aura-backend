@@ -14,8 +14,14 @@
 //     e data de cadastro dos produtos do relatório;
 //   - baixas com motivo Tester no período (stock_movements, índice
 //     (company_id, created_at), reference_type 'baixa_lote');
-//   - validades: lotes.listarDaLoja / listarDoGrupo (acertam os lotes, como a
-//     tela Validades) e o custo de cada item. Só com o controle ligado.
+//   - validades: os lotes com o acerto feito EM MEMÓRIA (lotes.acertarEmMemoria,
+//     a mesma regra da fase 1), sem gravar nada: o GET não roda acertarLotes.
+//     Só com o controle ligado;
+//   - o que saiu por kit na hora (stock_movements com kit_product_id, 517): o
+//     componente vendido só dentro de kit não tem sale_items, então entra na
+//     última saída ("parado") e no ritmo ("vai faltar").
+// O relatório é calculado SEM o teto de 5.000 linhas da exportação (uma
+// perfumaria grande, por apresentação, ou o grupo somado passa dele).
 // Coluna ou tabela que ainda não existe (42703/42P01) deixa o pedaço vazio.
 //
 // PREÇO: a Aura nunca sugere preço nem desconto. O painel só aponta fatos.
@@ -28,8 +34,11 @@
 
 const pool = require('../config/database');
 const { relatorioProdutos, normalizarParametros } = require('./relatorioProdutos');
-const { hojeBRT } = require('./ruptura');
+const { hojeBRT, projetar, diasDeVendaFuturos } = require('./ruptura');
+const { SQL_DIAS } = require('./relatorioProdutos');
 const lotes = require('./lotes');
+const { hojeNoBrasil } = require('./modoDaLoja');
+const { productVisibilityWhere } = require('../utils/companyGroup');
 
 const TZ = 'America/Sao_Paulo';
 const PERIODOS = ['mes', '30', '90', '365'];
@@ -42,6 +51,7 @@ const TOP_VAI_FALTAR = 3;
 const TOP_KITS = 3;
 const LISTA_PARADOS = 30;
 const VALIDADE_DIAS = 60;
+const HISTORICO_DIAS = 365;
 // Baixa de lote com motivo Tester (services/lotes.js#darBaixa grava
 // "Baixa de lote: Tester" e, com observação, " · <obs>").
 const NOTA_TESTER = 'Baixa de lote: Tester%';
@@ -87,6 +97,57 @@ function painelNaFrente(segment, overrides) {
 
 const chaveDaMarca = (m) => (m ? String(m).trim().toLocaleLowerCase('pt-BR') : '');
 
+const chaveDaLinha = (pid, vid) => (vid ? `v:${String(vid).toLowerCase()}` : `p:${String(pid).toLowerCase()}`);
+
+/**
+ * O que saiu por kit na hora entra na última saída e no ritmo da linha
+ * (devolve cópias). Pura.
+ *
+ * @param {object[]} linhas
+ * @param {Map<string, {quantidade:number, ultima:string|null}>} saidaPorKit
+ *   chave "v:<variant_id>" ou "p:<product_id>"; quantidade = líquida no período
+ * @param {{ porLoja: Map<string,string[]>, todos: string[] }} dias  dias com venda no período
+ */
+function aplicarSaidaPorKit(linhas, saidaPorKit, dias, hoje) {
+  if (!saidaPorKit || !saidaPorKit.size) return linhas || [];
+  const porLoja = (dias && dias.porLoja) || new Map();
+  const todos = (dias && dias.todos) || [];
+  return (linhas || []).map((l) => {
+    const s = saidaPorKit.get(chaveDaLinha(l.product_id, l.variant_id));
+    if (!s) return l;
+    const out = { ...l, _saida_kit: num(s.quantidade) };
+    if (s.ultima) {
+      const d = Math.max(0, diasEntre(s.ultima, hoje));
+      out.dias_sem_vender = l.dias_sem_vender === null || l.dias_sem_vender === undefined ? d : Math.min(num(l.dias_sem_vender), d);
+    }
+    if (out._saida_kit > 0 && num(l.estoque) > 0) {
+      const lojaId = l.loja && l.loja.company_id ? String(l.loja.company_id).toLowerCase() : '';
+      const abertos = (!l.compartilhado && porLoja.get(lojaId)) || todos;
+      // A saída direta no período, como o relatório a mediu (ritmo × dias abertos).
+      const direto = Math.max(num(l.vendidos), num(l.media_diaria) * abertos.length);
+      const p = projetar({
+        estoque: num(l.estoque), unidades: direto + out._saida_kit, diasAbertos: abertos,
+        futuros: diasDeVendaFuturos(abertos, hoje), hoje, ate: hoje,
+      });
+      if (p) {
+        out.media_diaria = p.ritmo_diario;
+        out.dias_ate_acabar = p.dias_ate_acabar;
+      }
+    }
+    return out;
+  });
+}
+
+/** Unidades e valor a custo de um balde (validade, testers). Pura. */
+function balde(b, podeVerCusto) {
+  const unidades = r3(b && b.unidades);
+  if (!podeVerCusto) return { unidades, valor_custo: null, sem_custo: null };
+  const semCusto = r3(b && b.sem_custo);
+  // Tudo sem custo: não é R$ 0, é "sem custo".
+  const valor = unidades > 0 && semCusto >= unidades ? null : r2(b && b.valor_custo);
+  return { unidades, valor_custo: valor, sem_custo: semCusto };
+}
+
 /**
  * Junta as linhas do relatório de Produtos (agrupar=item) e os extras nos
  * seis painéis. Pura: os testes chamam direto.
@@ -107,8 +168,9 @@ function montarPainel(linhas, extras = {}, { hoje, podeVerCusto, grupo = false }
   const ehTester = (l) => !!l.variant_id && testers.has(String(l.variant_id));
   const custoOk = (v) => (podeVerCusto ? v : null);
 
-  const mercadoria = (linhas || []).filter((l) => !ehKit(l) && !ehTester(l));
-  const doKit = (linhas || []).filter(ehKit);
+  const todas = aplicarSaidaPorKit(linhas, extras.saidaPorKit, extras.diasAbertos, hoje);
+  const mercadoria = todas.filter((l) => !ehKit(l) && !ehTester(l));
+  const doKit = todas.filter(ehKit);
 
   // 1 e 2 · marcas
   const marcas = new Map();
@@ -149,7 +211,7 @@ function montarPainel(linhas, extras = {}, { hoje, podeVerCusto, grupo = false }
     .map((l) => ({ nome: l.nome_exibicao, vendidos: r3(l.vendidos), faturamento: r2(l.faturamento), ...(grupo && l.loja ? { loja: l.loja.nome } : {}) }));
 
   const vaiFaltar = mercadoria
-    .filter((l) => num(l.estoque) > 0 && num(l.vendidos) > 0 && l.dias_ate_acabar !== null && l.dias_ate_acabar !== undefined
+    .filter((l) => num(l.estoque) > 0 && num(l.vendidos) + num(l._saida_kit) > 0 && l.dias_ate_acabar !== null && l.dias_ate_acabar !== undefined
       && num(l.dias_ate_acabar) <= VAI_FALTAR_DIAS)
     .sort((a, b) => num(a.dias_ate_acabar) - num(b.dias_ate_acabar) || num(b.media_diaria) - num(a.media_diaria))
     .slice(0, TOP_VAI_FALTAR)
@@ -166,10 +228,12 @@ function montarPainel(linhas, extras = {}, { hoje, podeVerCusto, grupo = false }
   const paradas = mercadoria.filter(parado);
   const produtosParados = new Set(paradas.map((l) => String(l.product_id)));
   const valorParado = paradas.reduce((s, l) => s + (l.tem_custo ? num(l.valor_parado) : 0), 0);
+  const parado_ha = (l) => (l.dias_sem_vender === null || l.dias_sem_vender === undefined ? Infinity : num(l.dias_sem_vender));
+  // Quem não vê custo não recebe a lista na ordem do valor a custo.
   const listaParados = paradas
     .slice()
-    .sort((a, b) => num(b.valor_parado) - num(a.valor_parado)
-      || (b.dias_sem_vender === null ? Infinity : num(b.dias_sem_vender)) - (a.dias_sem_vender === null ? Infinity : num(a.dias_sem_vender))
+    .sort((a, b) => (podeVerCusto ? num(b.valor_parado) - num(a.valor_parado) : 0)
+      || (parado_ha(b) === parado_ha(a) ? 0 : (parado_ha(b) > parado_ha(a) ? 1 : -1))
       || String(a.nome_exibicao).localeCompare(String(b.nome_exibicao), 'pt-BR'))
     .slice(0, LISTA_PARADOS)
     .map((l) => ({
@@ -213,17 +277,15 @@ function montarPainel(linhas, extras = {}, { hoje, podeVerCusto, grupo = false }
       produtos: produtosParados.size,
       itens: paradas.length,
       valor_custo: custoOk(r2(valorParado)),
-      sem_custo: paradas.filter((l) => !l.tem_custo).length,
+      sem_custo: custoOk(paradas.filter((l) => !l.tem_custo).length),
       lista: listaParados,
     },
-    validade: val
-      ? {
-        controle: !!val.controle,
-        vencidos: { unidades: r3(val.vencidos && val.vencidos.unidades), valor_custo: custoOk(r2(val.vencidos && val.vencidos.valor_custo)) },
-        ate_60: { unidades: r3(val.ate_60 && val.ate_60.unidades), valor_custo: custoOk(r2(val.ate_60 && val.ate_60.valor_custo)) },
-      }
-      : { controle: false, vencidos: { unidades: 0, valor_custo: custoOk(0) }, ate_60: { unidades: 0, valor_custo: custoOk(0) } },
-    testers: { unidades: r3(ta.unidades), valor_custo: custoOk(r2(ta.valor_custo)) },
+    validade: {
+      controle: !!(val && val.controle),
+      vencidos: balde(val && val.vencidos, podeVerCusto),
+      ate_60: balde(val && val.ate_60, podeVerCusto),
+    },
+    testers: balde(ta, podeVerCusto),
     kits: {
       vendidos: r3(kitsVendidos),
       faturamento: r2(kitsFat),
@@ -234,19 +296,38 @@ function montarPainel(linhas, extras = {}, { hoje, podeVerCusto, grupo = false }
 }
 
 /**
- * Lotes da lista de Validades → unidades e valor a custo, vencidos e até 60
- * dias (cumulativo, como o cartão "Vencem em 60 dias"). `custos`: Map de
- * "product_id:variant_id" → custo unitário (null sem custo). Pura.
+ * Validade em reais, SEM gravar: os lotes de cada produto/apresentação
+ * passam pelo acerto em memória (lotes.acertarEmMemoria, a regra da fase 1)
+ * e cada um cai em vencido ou até 60 dias (cumulativo com os de 30, como o
+ * cartão "Vencem em 60 dias"). Lote de item sem custo conta em `sem_custo`
+ * (unidades), nunca como R$ 0. Pura.
+ *
+ * @param {object[]} rows  { product_id, variant_id, id, lote, validade, quantidade, criado_em, saldo, custo }
  */
-function somarValidade(lotesDaLista, custos) {
-  const out = { vencidos: { unidades: 0, valor_custo: 0 }, ate_60: { unidades: 0, valor_custo: 0 } };
-  for (const l of lotesDaLista || []) {
-    const q = num(l.quantidade);
-    const c = custos.get(`${String(l.product_id).toLowerCase()}:${l.variant_id ? String(l.variant_id).toLowerCase() : ''}`);
-    const alvo = l.situacao === 'vencido' ? out.vencidos : (l.situacao === 'ate_30' || l.situacao === 'ate_60') ? out.ate_60 : null;
-    if (!alvo) continue;
-    alvo.unidades += q;
-    if (c !== null && c !== undefined) alvo.valor_custo += q * num(c);
+function somarValidade(rows, hoje) {
+  const out = {
+    vencidos: { unidades: 0, valor_custo: 0, sem_custo: 0 },
+    ate_60: { unidades: 0, valor_custo: 0, sem_custo: 0 },
+  };
+  const grupos = new Map();
+  for (const r of rows || []) {
+    const k = chaveDaLinha(r.product_id, r.variant_id);
+    if (!grupos.has(k)) grupos.set(k, { saldo: r.saldo, custo: r.custo, lotes: [] });
+    grupos.get(k).lotes.push(r);
+  }
+  for (const g of grupos.values()) {
+    const { lotes: acertados } = lotes.acertarEmMemoria(g.saldo, g.lotes);
+    const custo = g.custo === null || g.custo === undefined ? null : num(g.custo);
+    for (const l of acertados) {
+      const q = num(l.quantidade);
+      if (!(q > 0)) continue;
+      const sit = lotes.situacao(l.validade, hoje);
+      const alvo = sit === 'vencido' ? out.vencidos : (sit === 'ate_30' || sit === 'ate_60') ? out.ate_60 : null;
+      if (!alvo) continue;
+      alvo.unidades = r3(alvo.unidades + q);
+      if (custo !== null && custo > 0) alvo.valor_custo += q * custo;
+      else alvo.sem_custo = r3(alvo.sem_custo + q);
+    }
   }
   return out;
 }
@@ -296,7 +377,8 @@ async function lerExtrasDosProdutos(db, productIds) {
 async function lerTestersAbertos(db, { lojas, de, ate }) {
   const { rows } = await db.query(
     `SELECT COALESCE(SUM(m.quantity::numeric), 0) AS unidades,
-            COALESCE(SUM(m.quantity::numeric * m.unit_cost::numeric) FILTER (WHERE m.unit_cost IS NOT NULL), 0) AS valor
+            COALESCE(SUM(m.quantity::numeric * m.unit_cost::numeric) FILTER (WHERE COALESCE(m.unit_cost, 0) > 0), 0) AS valor,
+            COALESCE(SUM(m.quantity::numeric) FILTER (WHERE COALESCE(m.unit_cost, 0) <= 0), 0) AS sem_custo
        FROM stock_movements m
       WHERE m.company_id = ANY($1::uuid[])
         AND m.created_at >= ($2::date::timestamp AT TIME ZONE '${TZ}')
@@ -306,47 +388,104 @@ async function lerTestersAbertos(db, { lojas, de, ate }) {
     [lojas, de, ate, NOTA_TESTER]
   ).catch((e) => { if (falhaDeSchema(e)) return { rows: [] }; throw e; });
   const r = rows[0] || {};
-  return { unidades: num(r.unidades), valor_custo: num(r.valor) };
+  return { unidades: num(r.unidades), valor_custo: num(r.valor), sem_custo: num(r.sem_custo) };
 }
 
-async function lerValidade(db, { lojas, companyId, grupo }) {
+// Lotes (com saldo e custo) dos produtos/apresentações que têm lote com
+// validade até hoje + 60. Só leitura: o acerto é feito em memória.
+const SQL_LOTES_DA_VALIDADE = (onde) => `
+  SELECT sl.id, sl.product_id, sl.variant_id, sl.lote,
+         to_char(sl.validade, 'YYYY-MM-DD') AS validade, sl.quantidade, sl.criado_em,
+         CASE WHEN sl.variant_id IS NULL THEN p.stock_qty ELSE v.stock_qty END AS saldo,
+         COALESCE(NULLIF(v.cost_override, 0), NULLIF(p.weighted_avg_cost, 0), NULLIF(p.cost_price, 0)) AS custo
+    FROM stock_lots sl
+    JOIN products p ON p.id = sl.product_id
+    LEFT JOIN product_variants v ON v.id = sl.variant_id
+   WHERE sl.quantidade > 0
+     AND p.is_active = true
+     AND (sl.variant_id IS NULL OR v.is_active = true)
+     AND ${onde}
+     AND EXISTS (
+       SELECT 1 FROM stock_lots e
+        WHERE e.product_id = sl.product_id
+          AND e.variant_id IS NOT DISTINCT FROM sl.variant_id
+          AND e.quantidade > 0
+          AND e.validade IS NOT NULL
+          AND e.validade <= $2::date)`;
+
+async function lerValidade(db, { lojas, companyId, grupo, hoje = hojeNoBrasil() }) {
   // Controle de lote de cada loja (lotes.lerConfig).
   const { rows: cfgs } = await db.query(
-    'SELECT id, pdv_settings, segment, COALESCE(trade_name, legal_name) AS nome FROM companies WHERE id = ANY($1::uuid[])',
+    'SELECT id, pdv_settings, segment FROM companies WHERE id = ANY($1::uuid[])',
     [lojas]
   );
-  const ligadas = cfgs.filter((c) => lotes.lerConfig(c.pdv_settings, c.segment).controle);
+  const ligadas = cfgs.filter((c) => lotes.lerConfig(c.pdv_settings, c.segment).controle).map((c) => c.id);
   if (!ligadas.length) return null;
-  let lista;
+  const limite = lotes.somarDias(hoje, VALIDADE_DIAS);
+  let rows;
   try {
-    const res = grupo
-      ? await lotes.listarDoGrupo(db, { lojas: ligadas.map((c) => ({ id: c.id, nome: c.nome })), dias: VALIDADE_DIAS })
-      : await lotes.listarDaLoja(db, { companyId, dias: VALIDADE_DIAS });
-    lista = res.lotes;
+    ({ rows } = grupo
+      ? await db.query(SQL_LOTES_DA_VALIDADE('sl.company_id = ANY($1::uuid[])'), [ligadas, limite])
+      : await db.query(SQL_LOTES_DA_VALIDADE(productVisibilityWhere('$1', 'p.')), [companyId, limite]));
   } catch (e) {
     if (falhaDeSchema(e)) return null;
     throw e;
   }
-  const pids = [...new Set(lista.map((l) => String(l.product_id)))];
-  const custos = new Map();
-  if (pids.length) {
-    const { rows } = await db.query(
-      `SELECT p.id AS product_id, v.id AS variant_id,
-              COALESCE(NULLIF(v.cost_override, 0), NULLIF(p.weighted_avg_cost, 0), NULLIF(p.cost_price, 0)) AS custo
-         FROM products p
-         LEFT JOIN product_variants v ON v.product_id = p.id
-        WHERE p.id = ANY($1::uuid[])
-        UNION ALL
-       SELECT p.id, NULL, COALESCE(NULLIF(p.weighted_avg_cost, 0), NULLIF(p.cost_price, 0))
-         FROM products p WHERE p.id = ANY($1::uuid[])`,
-      [pids]
-    );
-    for (const r of rows) {
-      custos.set(`${String(r.product_id).toLowerCase()}:${r.variant_id ? String(r.variant_id).toLowerCase() : ''}`,
-        r.custo === null || r.custo === undefined ? null : Number(r.custo));
-    }
+  return { controle: true, ...somarValidade(rows, hoje) };
+}
+
+/**
+ * O que saiu dos produtos do relatório por kit na hora (stock_movements com
+ * kit_product_id; montar/desmontar kit pronto fora): líquido no período
+ * (saída − volta) e a última saída em 1 ano. Chave "v:"/"p:".
+ */
+async function lerSaidaPorKit(db, { productIds, de, ate, hoje }) {
+  const ids = [...new Set((productIds || []).map(String))];
+  const mapa = new Map();
+  if (!ids.length) return mapa;
+  const inicio = [de, somaDias(hoje, -HISTORICO_DIAS)].sort()[0];
+  let rows;
+  try {
+    ({ rows } = await db.query(
+      `SELECT m.product_id, m.variant_id,
+              COALESCE(SUM(CASE WHEN m.type = 'out' THEN m.quantity::numeric ELSE -m.quantity::numeric END)
+                FILTER (WHERE m.created_at >= ($2::date::timestamp AT TIME ZONE '${TZ}')), 0) AS quantidade,
+              to_char((MAX(m.created_at) FILTER (WHERE m.type = 'out') AT TIME ZONE '${TZ}')::date, 'YYYY-MM-DD') AS ultima
+         FROM stock_movements m
+        WHERE m.product_id = ANY($1::uuid[])
+          AND m.kit_product_id IS NOT NULL
+          AND m.type IN ('out', 'in')
+          AND COALESCE(m.reference_type, '') NOT IN ('kit_montagem', 'kit_desmontagem')
+          AND m.created_at >= ($4::date::timestamp AT TIME ZONE '${TZ}')
+          AND m.created_at <  (($3::date + 1)::timestamp AT TIME ZONE '${TZ}')
+        GROUP BY m.product_id, m.variant_id`,
+      [ids, de, ate, inicio]
+    ));
+  } catch (e) {
+    if (falhaDeSchema(e)) return mapa;
+    throw e;
   }
-  return { controle: true, ...somarValidade(lista, custos) };
+  for (const r of rows) {
+    mapa.set(chaveDaLinha(r.product_id, r.variant_id), { quantidade: Math.max(0, num(r.quantidade)), ultima: r.ultima || null });
+  }
+  return mapa;
+}
+
+/** Dias com venda no período, por loja e de todas (a base do ritmo, como no relatório). */
+async function lerDiasAbertos(db, { empresas, de, ate }) {
+  const { rows } = await db.query(SQL_DIAS, [empresas, de, ate]);
+  const porLoja = new Map();
+  const todos = new Set();
+  for (const r of rows) {
+    const k = String(r.company_id).toLowerCase();
+    if (!porLoja.has(k)) porLoja.set(k, new Set());
+    porLoja.get(k).add(r.dia);
+    todos.add(r.dia);
+  }
+  return {
+    porLoja: new Map([...porLoja].map(([k, v]) => [k, [...v].sort()])),
+    todos: [...todos].sort(),
+  };
 }
 
 /**
@@ -360,18 +499,25 @@ async function lerValidade(db, { lojas, companyId, grupo }) {
 async function montarDoBanco({ companyId, lojas, periodo, podeVerCusto, db = pool, hoje = hojeBRT() }) {
   const empresas = [...new Set([companyId, ...(lojas || [])].map(String))];
   const grupo = empresas.length > 1;
-  const parametros = normalizarParametros(
+  const normalizados = normalizarParametros(
     { agrupar: 'item', todas: '1', so_ativos: '1', de: periodo.de, ate: periodo.ate },
     { hoje, podeVerCusto: true }
   );
+  // Sem o teto de 5.000 linhas da exportação: o painel soma tudo.
+  const parametros = { ...normalizados, todas: false, offset: 0, limit: Number.MAX_SAFE_INTEGER };
   // O custo é cortado em montarPainel (o relatório vem completo).
   const [relatorio, testersAbertos, validade] = await Promise.all([
     relatorioProdutos({ companyId, companyIds: empresas, parametros, db }),
     lerTestersAbertos(db, { lojas: empresas, de: periodo.de, ate: periodo.ate }),
     lerValidade(db, { lojas: empresas, companyId, grupo }),
   ]);
-  const extras = await lerExtrasDosProdutos(db, relatorio.linhas.map((l) => l.product_id));
-  const painel = montarPainel(relatorio.linhas, { ...extras, testersAbertos, validade }, { hoje, podeVerCusto, grupo });
+  const pids = relatorio.linhas.map((l) => l.product_id);
+  const [extras, saidaPorKit] = await Promise.all([
+    lerExtrasDosProdutos(db, pids),
+    lerSaidaPorKit(db, { productIds: pids, de: periodo.de, ate: periodo.ate, hoje }),
+  ]);
+  const diasAbertos = saidaPorKit.size ? await lerDiasAbertos(db, { empresas, de: periodo.de, ate: periodo.ate }) : null;
+  const painel = montarPainel(relatorio.linhas, { ...extras, testersAbertos, validade, saidaPorKit, diasAbertos }, { hoje, podeVerCusto, grupo });
   return {
     periodo: { chave: periodo.chave, de: periodo.de, ate: periodo.ate, dias: periodo.dias },
     escopo: grupo ? 'grupo' : 'loja',
@@ -387,6 +533,7 @@ module.exports = {
   lerPeriodo,
   painelNaFrente,
   montarPainel,
+  aplicarSaidaPorKit,
   somarValidade,
   montarDoBanco,
 };
