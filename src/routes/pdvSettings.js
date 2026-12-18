@@ -44,6 +44,16 @@ const valeTrocaPrazo = require('../utils/valeTrocaPrazo');
 const ativacao = require('../services/personalizadosAtivacao');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
 const kits = require('../services/kits');
+// 18/12/2026 (Perfumaria fase 3, 519): `decants` e SOMENTE LEITURA aqui.
+// Ausente = DESLIGADO. So PUT /companies/:id/decants/ligado (o dono, com o
+// aceite e a data) grava a chave; este PUT mantem a do banco e ignora a do
+// corpo (o app manda o objeto inteiro que leu).
+const CHAVE_DECANTS = 'decants';
+function manterDecants(clean, saved) {
+  delete clean[CHAVE_DECANTS];
+  if (typeof saved[CHAVE_DECANTS] === 'boolean') clean[CHAVE_DECANTS] = saved[CHAVE_DECANTS];
+  return clean;
+}
 
 // 18/12/2026 (Perfumaria fase 2, migration 517) — `kits` (boolean). AUSENTE =
 // ligado so na frente Perfumaria (companies.segment), por isso fica fora do
@@ -718,6 +728,7 @@ router.get('/pdv-settings', asyncHandler(async (req, res) => {
     rows[0].segment
   );
   settings[kits.CHAVE] = kitsEfetivo(rows[0].segment, saved);
+  settings[CHAVE_DECANTS] = saved[CHAVE_DECANTS] === true;
   res.json({ settings });
 }));
 
@@ -761,6 +772,7 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
   aplicarDataDeAtivacao(clean, saved, rows[0].vertical_active);
   if (kitsAqui !== undefined) clean[kits.CHAVE] = kitsAqui;
   aplicarLoteValidade(clean, saved, settings, rows[0].segment);
+  manterDecants(clean, saved);
 
   // A data de ativacao do banco vence o objeto do app (SQL_PRESERVA_DATA):
   // uma copia antiga, sem a chave, nao apaga a data gravada entre a leitura
@@ -769,7 +781,11 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
     'UPDATE companies SET pdv_settings = $1::jsonb || ' + ativacao.SQL_PRESERVA_DATA + ', updated_at = NOW() WHERE id = $2',
     [JSON.stringify(clean), companyId]
   );
-  res.json({ settings: { ...comLoteEfetivo(clean, rows[0].segment), [kits.CHAVE]: kitsEfetivo(rows[0].segment, clean) } });
+  res.json({ settings: {
+    ...comLoteEfetivo(clean, rows[0].segment),
+    [kits.CHAVE]: kitsEfetivo(rows[0].segment, clean),
+    [CHAVE_DECANTS]: clean[CHAVE_DECANTS] === true,
+  } });
 }));
 
 module.exports = router;

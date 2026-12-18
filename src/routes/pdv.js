@@ -128,6 +128,9 @@ const recebeVendaPix = require('../services/recebeVendaPix');
 const apresentacoes = require('../services/apresentacoes');
 // 18/12/2026 (Perfumaria fase 2, migration 517): kits.
 const kits = require('../services/kits');
+// 18/12/2026 (Perfumaria fase 3, migration 519): decants, fracionados no ato
+// da venda. NAO LIBERAR ANTES DE 01/01/2027 (services/decants.js).
+const decants = require('../services/decants');
 // 18/12/2026 (Perfumaria fase 1, migration 516): trava do produto vencido
 // (409 PRODUTO_VENCIDO), so com pdv_settings.vencido_no_caixa = 'trava'.
 const lotes = require('../services/lotes');
@@ -571,6 +574,21 @@ async function handleSale(req, res, opts = {}) {
       });
     }
     let kitsDaVenda = null; // kit -> componentes lidos nesta venda
+    // 18/12/2026 (Perfumaria fase 3, 519): decants. Loja sem a chave
+    // `decants` no pdv_settings (toda loja que nunca ligou): null, sem ida
+    // ao banco. Com decant na venda: de qual frasco sai cada um (FEFO, um
+    // frasco por decant, nada vencido). Gate falhando ou sem frasco: 409
+    // (a venda offline nunca e recusada: grava 'sem_frasco').
+    const decantsDaVenda = await decants.prepararVenda(client, {
+      companyId: req.params.id,
+      pdvSettings: contexto ? (contexto.pdvSettings || {}) : settingsDaFila,
+      itens: items,
+      offline: !!offline,
+    });
+    if (decantsDaVenda && decantsDaVenda.erro) {
+      await client.query('ROLLBACK');
+      return res.status(decantsDaVenda.erro.status).json(decantsDaVenda.erro.body);
+    }
     for (const [idx, item] of items.entries()) {
       const lido = leitura ? leitura.porItem[idx] : null;
       const qty = parseFloat(item.quantity);
@@ -645,6 +663,15 @@ async function handleSale(req, res, opts = {}) {
               stockAvailable = lk.daParaMontar;
               costPrice = lk.custo;
             }
+          }
+          // 18/12/2026 (Perfumaria fase 3): decant nao tem saldo proprio. A
+          // linha sai dos ml de um frasco aberto (conferido em
+          // prepararVenda) e o custo e o do frasco + a embalagem.
+          const decantDaLinha = decantsDaVenda && decantsDaVenda.porIdx && !item.variant_id
+            ? decantsDaVenda.porIdx.get(idx) : null;
+          if (decantDaLinha) {
+            semBaixaDeEstoque = true;
+            costPrice = decantDaLinha.custoUnitario;
           }
           // Venda de comanda: so o que passa da quantidade pendente na
           // comanda (somando as linhas do mesmo produto) precisa de saldo.
@@ -1031,6 +1058,14 @@ async function handleSale(req, res, opts = {}) {
       const baixasDeKit = await kits.registrarKitsDaVenda(client, { itens: enrichedItems, saleId: sale.id });
       if (offline && baixasDeKit.length) offline.baixas = (offline.baixas || []).concat(baixasDeKit);
     }
+    // 18/12/2026 (Perfumaria fase 3): tira os ml dos frascos, grava o
+    // registro do fracionamento e a embalagem. Venda sem decant: nada.
+    const etiquetasDeDecant = decantsDaVenda && decantsDaVenda.porIdx
+      ? await decants.registrarNaVenda(client, {
+        preparo: decantsDaVenda, itens: enrichedItems, saleId: sale.id,
+        userId: req.user && req.user.id, companyId: req.params.id,
+      })
+      : [];
     timing.etapa('itens_estoque');
 
     // F1 (29/05/2026): crediario atomico DENTRO da transacao principal.
@@ -1403,6 +1438,8 @@ async function handleSale(req, res, opts = {}) {
       // Salao (16/12/2026): so aparece na venda de comanda que deixou saldo
       // negativo (a venda passou mesmo assim).
       ...(avisosEstoque.length ? { avisos_estoque: avisosEstoque } : {}),
+      // Perfumaria fase 3: so aparece na venda com decant (dados da etiqueta).
+      ...(etiquetasDeDecant.length ? { decants: etiquetasDeDecant } : {}),
     };
     // tq-15: a repeticao da mesma chave devolve este mesmo corpo.
     if (idemKey) vendaIdempotente.guardarResposta({ companyId: req.params.id, saleId: sale.id, corpo });
@@ -1713,9 +1750,14 @@ router.delete('/sale/:saleId', async (req, res) => {
     const kitsDevolvidos = items.some((i) => i.kit_modo)
       ? await kits.devolverComponentes(client, { referenceId: req.params.saleId })
       : new Set();
+    // 18/12/2026 (Perfumaria fase 3): o decant foi fracionado (o liquido
+    // saiu do frasco). O registro fica, marcado cancelado; os ml nao voltam
+    // e o decant nao ganha saldo proprio.
+    const decantsCancelados = await decants.aoCancelarVenda(client, { saleId: req.params.saleId });
     for (const item of items) {
       if (!item.product_id) continue;
       if (!item.variant_id && kitsDevolvidos.has(String(item.product_id))) continue;
+      if (!item.variant_id && decantsCancelados.has(String(item.product_id))) continue;
       const qty = parseFloat(item.quantity);
       const stockCompanyId = item.stock_company_id || req.params.id;
       if (item.variant_id) {

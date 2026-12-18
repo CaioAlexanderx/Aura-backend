@@ -505,5 +505,15 @@ router.use('/olfativo', require('./olfativo'));
 // frente perfumaria sao lidos do banco dentro do router; "so consulta" leva
 // 403 e o custo some para quem nao ve custo (corte feito no servico).
 router.use('/perfumaria', require('./painelPerfumaria'));
+// 18/12/2026 (Perfumaria fase 3, migration 519): decants. NAO LIBERAR ANTES
+// DE 01/01/2027: sem requirePlan no prefixo (o plano do JWT fica velho); o
+// gate completo (plano Negocio lido do banco, frente perfumaria, aceite,
+// pdv_settings.decants = true e a data) e conferido no servico. "So
+// consulta" le sem custo e nao grava. Testers: "Abrir como tester".
+router.use('/decants', somenteLeituraEmConsulta);
+router.use('/decants', semCustoEmConsulta(['custo', 'margem', 'custo_por_ml', 'custo_unitario']));
+router.use('/decants', require('./decants'));
+router.use('/testers', somenteLeituraEmConsulta);
+router.use('/testers', require('./decants').testers);
 
 module.exports = router;
