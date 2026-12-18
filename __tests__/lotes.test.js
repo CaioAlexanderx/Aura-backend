@@ -211,6 +211,9 @@ describe('textos', () => {
       .toEqual({ quantidade: 2.5, motivo: 'tester', observacao: 'aberto na loja' });
     expect(lotes.lerBaixa({ quantidade: 1, motivo: 'vencido' })).toEqual({ quantidade: 1, motivo: 'vencido', observacao: null });
     expect(() => lotes.lerBaixa({ quantidade: 0, motivo: 'vencido' })).toThrow(/quantidade/);
+    expect(() => lotes.lerBaixa({ quantidade: 0.0004, motivo: 'vencido' })).toThrow(/quantidade/);
+    expect(() => lotes.lerBaixa({ quantidade: '0,0001', motivo: 'vencido' })).toThrow(/quantidade/);
+    expect(lotes.lerBaixa({ quantidade: 0.001, motivo: 'vencido' }).quantidade).toBe(0.001);
     expect(() => lotes.lerBaixa({ quantidade: 1, motivo: 'perdido' })).toThrow(/motivo/);
     expect(() => lotes.lerBaixa({ quantidade: 1, motivo: 'outro', observacao: 'x'.repeat(201) })).toThrow(/200/);
   });

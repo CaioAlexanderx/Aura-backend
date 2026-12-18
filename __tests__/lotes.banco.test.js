@@ -158,6 +158,8 @@ beforeAll(async () => {
   P.grade = await prod(lojaP, 'Noite de Âmbar', { cost_price: 100 });
   P.daOutra = await prod(lojaP2, 'Flor de Laranjeira');
   P.mercado = await prod(lojaV, 'Iogurte', { stock_qty: 5 });
+  P.cedro = await prod(lojaP, 'Cedro');
+  P.comanda = await prod(lojaP, 'Vetiver', { stock_qty: 7 });
 
   const variante = async (pid, rotulo, extra = {}) => {
     const campos = { stock_qty: 0, is_active: true, nao_vende: false, ...extra };
@@ -324,6 +326,39 @@ describe('acerto pela venda', () => {
   });
 });
 
+describe('entrada sem lote depois da venda', () => {
+  test('a carga nova não ressuscita o lote que já saiu', async () => {
+    const e = await request(app).post(`${base}/products/${P.cedro}/stock-entries`)
+      .send({ quantity: 5, lote: 'C1', validade: d(-4) });
+    expect(e.status).toBe(201);
+    // Modo avisa: a venda das 5 passa e não mexe no lote.
+    const v = await vender(lojaP, [{ product_id: P.cedro, quantity: 5, unit_price: 90, product_name_snapshot: 'Cedro' }]);
+    expect(v.status).toBe(201);
+    expect((await lotesDo(P.cedro))[0].quantidade).toBe(5);
+    const carga = await request(app).post(`${base}/products/${P.cedro}/stock-entries`).send({ quantity: 10 });
+    expect(carga.status).toBe(201);
+    expect(await saldo(P.cedro)).toBe(10);
+    expect((await lotesDo(P.cedro))[0]).toMatchObject({ lote: 'C1', quantidade: 0 });
+    const t = await request(app).get(`${base}/validades`);
+    expect(t.body.lotes.find((l) => l.lote === 'C1')).toBeUndefined();
+    const cx = await request(app).get(`${base}/validades/caixa`);
+    expect(cx.body.itens.find((i) => i.product_id === P.cedro)).toBeUndefined();
+  });
+
+  test('pela Chegou mercadoria também', async () => {
+    const e = await request(app).post(`${base}/products/${P.cedro}/stock-entries`)
+      .send({ quantity: 3, lote: 'C2', validade: d(-2) });
+    expect(e.status).toBe(201);
+    await q('UPDATE products SET stock_qty = stock_qty - 13 WHERE id = $1', [P.cedro]); // vendeu tudo
+    const r = await request(app).post(`${base}/products/stock-receipts`).send({
+      idempotency_key: `lotes-${uuid()}`, items: [{ product_id: P.cedro, quantity: 4 }],
+    });
+    expect(r.status).toBe(201);
+    expect((await lotesDo(P.cedro)).map((l) => [l.lote, l.quantidade])).toEqual([['C1', 0], ['C2', 0]]);
+    await q('UPDATE products SET stock_qty = 0 WHERE id = $1', [P.cedro]);
+  });
+});
+
 describe('tela Validades', () => {
   test('lista e resumo: 60 dias cumulativos e testers', async () => {
     const r = await request(app).get(`${base}/validades`);
@@ -420,6 +455,15 @@ describe('baixa do lote', () => {
     });
   });
 
+  test('quantidade que arredonda para zero: 400 e nenhum movimento', async () => {
+    const g = await loteG1();
+    const r = await request(app).post(`${base}/validades/${g.id}/baixa`).send({ quantidade: 0.0004, motivo: 'vencido' });
+    expect(r.status).toBe(400);
+    expect(r.body).toEqual({ error: 'Informe a quantidade que sai do estoque.', code: 'QUANTIDADE_INVALIDA' });
+    const { n } = await um(`SELECT COUNT(*)::int AS n FROM stock_movements WHERE reference_id = $1`, [g.id]);
+    expect(n).toBe(1); // só a baixa do tester
+  });
+
   test('lote de outro dono: 404', async () => {
     const { id } = await um('SELECT id FROM stock_lots WHERE product_id = $1', [P.mercado]);
     const r = await request(app).post(`${base}/validades/${id}/baixa`).send({ quantidade: 1, motivo: 'vencido' });
@@ -486,6 +530,29 @@ describe('trava do vencido', () => {
     expect(r.body.code).toBe('PRODUTO_VENCIDO');
   });
 
+  test('comanda: o pendente desta e das outras comandas abertas conta', async () => {
+    // Vetiver: saldo 7 = sem lote 2 + lote V1 vencido 5. Lançar 1 por vez:
+    // a 1ª e a 2ª passam; a 3ª (em outra comanda) já seria vencida.
+    await q(
+      `INSERT INTO stock_lots (company_id, product_id, lote, validade, quantidade, quantidade_entrada)
+       VALUES ($1, $2, 'V1', $3, 5, 5)`, [lojaP, P.comanda, d(-2)]);
+    const lanca = (n) => request(app).post(`${base}/comandas/${n}/items`).send({
+      items: [{ name: 'Vetiver', product_id: P.comanda, quantity: 1, unit_price: 120 }],
+    });
+    expect((await lanca(21)).status).toBe(201);
+    expect((await lanca(21)).status).toBe(201);
+    const r3 = await lanca(22);
+    expect(r3.status).toBe(409);
+    expect(r3.body).toMatchObject({ code: 'PRODUTO_VENCIDO', product_id: P.comanda, lote: 'V1', antes_do_vencido: 2 });
+    expect((await lanca(21)).status).toBe(409);
+    // Item cancelado ou já cobrado não conta: cancela um e o próximo passa.
+    await q(
+      `UPDATE pdv_comanda_items SET cancelled_at = NOW()
+        WHERE id = (SELECT id FROM pdv_comanda_items WHERE product_id = $1 AND company_id = $2 ORDER BY seq LIMIT 1)`,
+      [P.comanda, lojaP]);
+    expect((await lanca(22)).status).toBe(201);
+  });
+
   test('item somado a uma venda feita (Financeiro): 409, sem "lote X, "', async () => {
     const tx = await um(`SELECT id FROM transactions WHERE company_id = $1 AND idempotency_key = $2`, [lojaP, `pdv-sale-${saleIdP1}`]);
     expect(tx).toBeTruthy();
@@ -543,6 +610,27 @@ describe('controle desligado', () => {
 });
 
 describe('pdv-settings', () => {
+  test('a trava do vencido só muda com dono ou gerente', async () => {
+    const lido = (await request(app).get(`${base}/pdv-settings`)).body.settings;
+    quem = { id: consultaId, papel: 'Operador de caixa' };
+    try {
+      const muda = await request(app).put(`${base}/pdv-settings`).send({ settings: { ...lido, vencido_no_caixa: 'trava' } });
+      expect(muda.status).toBe(403);
+      expect(muda.body.error).toBe('Só o dono ou o gerente muda o que o Caixa faz com produto vencido.');
+      // O objeto inteiro de volta, sem mudar a trava, passa.
+      const igual = await request(app).put(`${base}/pdv-settings`).send({ settings: lido });
+      expect(igual.status).toBe(200);
+      quem = { id: consultaId, papel: 'Gerente' };
+      const gerente = await request(app).put(`${base}/pdv-settings`).send({ settings: { vencido_no_caixa: 'trava' } });
+      expect(gerente.status).toBe(200);
+      expect(gerente.body.settings.vencido_no_caixa).toBe('trava');
+    } finally {
+      quem = { id: donoId, papel: 'owner' };
+    }
+    const volta = await request(app).put(`${base}/pdv-settings`).send({ settings: { vencido_no_caixa: 'avisa' } });
+    expect(volta.status).toBe(200);
+  });
+
   test('GET devolve o valor efetivo pela frente', async () => {
     const p = await request(app).get(`${base}/pdv-settings`);
     expect(p.body.settings).toMatchObject({ lote_validade: true, vencido_no_caixa: 'avisa', comanda_enabled: true });

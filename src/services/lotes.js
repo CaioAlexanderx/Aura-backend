@@ -43,6 +43,7 @@
 // ============================================================
 'use strict';
 
+const db = require('../config/database');
 const { hojeNoBrasil } = require('./modoDaLoja');
 const { productVisibilityWhere } = require('../utils/companyGroup');
 const { rotuloDaVariante } = require('./nomeDaCor');
@@ -267,6 +268,30 @@ const chaveDe = (pid, vid) => `${String(pid).toLowerCase()}:${vid ? String(vid).
  *   productIds  — lotes destes produtos.
  * Um comando so. Devolve quantos lotes mudaram.
  */
+/**
+ * Dos produtos dados, os que tem lote com quantidade (EXISTS pelo indice
+ * parcial da 516). Vai pelo pool, fora da transacao de quem chama: a loja
+ * que nao usa lote ganha uma leitura barata e nenhuma linha a mais no rastro
+ * da transacao; sem a tabela (516 pendente) devolve [] sem abortar nada.
+ * A linha do produto ja esta travada (FOR UPDATE) por quem chama, e lote
+ * novo so nasce de entrada, que trava a mesma linha.
+ */
+async function produtosComLote(productIds) {
+  const ids = [...new Set((productIds || []).filter(Boolean).map(String))];
+  if (!ids.length) return [];
+  try {
+    const { rows } = await db.query(
+      `SELECT p.id FROM unnest($1::uuid[]) AS p(id)
+        WHERE EXISTS (SELECT 1 FROM stock_lots sl WHERE sl.product_id = p.id AND sl.quantidade > 0)`,
+      [ids]
+    );
+    return rows.map((r) => String(r.id));
+  } catch (e) {
+    if (e && (e.code === '42P01' || e.code === '42703')) return [];
+    throw e;
+  }
+}
+
 async function acertarLotes(client, { companyId = null, donos = null, productIds = null } = {}) {
   const params = [];
   const filtros = [];
@@ -545,13 +570,18 @@ function decisaoDaTrava(pdvSettings, segment) {
  * @param pdvSettings  o pdv_settings da loja, quando quem chama ja leu;
  *                     undefined = nao leu
  * @param segment      a frente, quando quem chama ja leu; undefined = nao leu
+ * @param lerPendentes (opcional) async (productIds) => [{ product_id,
+ *                     variant_id, quantidade }]: o que ja saiu do estoque no
+ *                     papel e ainda nao baixou (itens abertos de comanda). E
+ *                     somado a cada item antes da comparacao; so e chamado
+ *                     com a trava ligada.
  * @returns null (pode vender) ou o corpo do 409 PRODUTO_VENCIDO.
  * Custo: nenhuma consulta quando decisaoDaTrava = 'nao'. Quando falta
  * saber, uma leitura de companies (nunca de stock_lots: a loja que nao
  * trava nao depende da tabela da 516); so com a trava ligada, a leitura
  * dos lotes.
  */
-async function checarVencidoNaVenda(client, { companyId, itens, pdvSettings, segment, hoje = hojeNoBrasil() }) {
+async function checarVencidoNaVenda(client, { companyId, itens, pdvSettings, segment, lerPendentes, hoje = hojeNoBrasil() }) {
   let decisao = decisaoDaTrava(pdvSettings, segment);
   if (decisao === 'nao') return null;
   if (!(itens || []).some((it) => it && it.product_id && numero(it.quantidade) > 0)) return null;
@@ -573,6 +603,12 @@ async function checarVencidoNaVenda(client, { companyId, itens, pdvSettings, seg
   }
   if (!porChave.size) return null;
   const pids = [...new Set([...porChave.values()].map((i) => String(i.product_id)))];
+  if (typeof lerPendentes === 'function') {
+    for (const p of (await lerPendentes(pids)) || []) {
+      const atual = porChave.get(chaveDe(p.product_id, p.variant_id));
+      if (atual) atual.quantidade = r3(atual.quantidade + numero(p.quantidade));
+    }
+  }
   const { rows } = await client.query(SQL_COM_VENCIDO('sl.product_id = ANY($1::uuid[])'), [pids, hoje]);
   if (!rows.length) return null;
   const grupos = agruparPorChave(rows);
@@ -600,7 +636,9 @@ function lerBaixa(body) {
   const b = body || {};
   const q = typeof b.quantidade === 'number' ? b.quantidade
     : (typeof b.quantidade === 'string' ? Number(b.quantidade.trim().replace(',', '.')) : NaN);
-  if (!Number.isFinite(q) || q <= 0) {
+  // Abaixo de 0,0005 a quantidade arredonda para 0 (3 casas): nunca grava
+  // movimento de quantidade 0.
+  if (!Number.isFinite(q) || q < 0.0005 || !(r3(q) > 0)) {
     throw new ErroDeLote(400, { error: 'Informe a quantidade que sai do estoque.', code: 'QUANTIDADE_INVALIDA' });
   }
   const motivo = typeof b.motivo === 'string' ? b.motivo.trim().toLowerCase() : '';
@@ -705,6 +743,7 @@ async function darBaixa(client, { companyId, loteId, quantidade, motivo, observa
 }
 
 module.exports = {
+  produtosComLote,
   LOTE_MAX,
   DIAS_PADRAO,
   DIAS_MAX,

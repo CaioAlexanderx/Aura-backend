@@ -256,11 +256,15 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
   const pid = produto.id;
   const { temGrade, estoqueAntes, custoAntes, custoDepois } = calcularEntrada({ produto, variantes, entrada });
 
-  // 516: com lote, acerta os lotes do produto ANTES de somar o saldo (o
-  // excesso que a venda deixou sai dos lotes, nao da entrada nova). Sem
-  // lote, nenhuma ida a mais ao banco.
+  // 516: acerta os lotes do produto ANTES de somar o saldo (o excesso que a
+  // venda deixou sai dos lotes, nao da entrada nova; sem isso a carga nova
+  // "ressuscita" o lote que ja saiu). Vale para entrada com lote e para a
+  // entrada sem lote de produto que ja tem lote. Produto sem lote: so um
+  // EXISTS pelo pool, e a transacao segue com o SQL de sempre.
   const comLote = entrada.itens.some(temLote);
-  if (comLote) await lotes.acertarLotes(client, { productIds: [pid] });
+  if (comLote || (await lotes.produtosComLote([pid])).length) {
+    await lotes.acertarLotes(client, { productIds: [pid] });
+  }
 
   // 1. estoque
   if (temGrade) {

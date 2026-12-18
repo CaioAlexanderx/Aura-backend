@@ -719,6 +719,13 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
       && !ehDonoOuGerente(req)) {
     throw new AppError('Só o dono ou o gerente muda quem pode cancelar na comanda.', 403);
   }
+  // 18/12/2026 (516): a trava do vencido no Caixa tambem nao e desligada (nem
+  // ligada) por quem opera o Caixa. Valor igual ao salvo passa.
+  if (settings && typeof settings.vencido_no_caixa === 'string'
+      && settings.vencido_no_caixa !== (saved.vencido_no_caixa === 'trava' ? 'trava' : 'avisa')
+      && !ehDonoOuGerente(req)) {
+    throw new AppError('Só o dono ou o gerente muda o que o Caixa faz com produto vencido.', 403);
+  }
   const clean = applyVerticalInvariants(
     validateSettings({ ...saved, ...(settings || {}) }),
     rows[0].vertical_active

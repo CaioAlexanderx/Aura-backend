@@ -166,11 +166,17 @@ function planejarEntradaEmLote({ produtos, variantes, linhas }) {
 async function gravarEntradaEmLote(client, { cid, plano, fornecedor, nota, receiptId }) {
   const ids = (xs) => xs.map((x) => x.id);
 
-  // 516: com lote em alguma linha, acerta os lotes desses produtos ANTES de
-  // somar o saldo. Sem lote, nenhuma ida a mais ao banco.
+  // 516: acerta os lotes ANTES de somar o saldo, nos produtos com lote
+  // nesta entrada e nos que ja tem lote (a carga sem lote nao ressuscita o
+  // lote que ja saiu). Produto sem lote: so um EXISTS pelo pool.
   const comLote = plano.movimentos.filter((m) => temLote(m));
-  if (comLote.length) {
-    await lotes.acertarLotes(client, { productIds: [...new Set(comLote.map((m) => m.product_id))] });
+  const semLote = [...new Set(plano.movimentos.filter((m) => !temLote(m)).map((m) => String(m.product_id)))];
+  const paraAcertar = new Set([
+    ...comLote.map((m) => String(m.product_id)),
+    ...(await lotes.produtosComLote(semLote)),
+  ]);
+  if (paraAcertar.size) {
+    await lotes.acertarLotes(client, { productIds: [...paraAcertar] });
   }
 
   // 1. estoque

@@ -589,6 +589,23 @@ async function responderRepeticao(res, { companyId, key, number, hash, comNome, 
   return true;
 }
 
+// 516: itens abertos (nao cobrados, nao cancelados) das comandas abertas da
+// loja, somados por produto e variacao. So roda com a trava ligada.
+async function pendentesNasComandas(companyId, productIds) {
+  const comVenda = await temItemVenda(db);
+  const comCancel = await temCancelamento(db);
+  const { rows } = await db.query(
+    `SELECT i.product_id, i.variant_id, SUM(i.quantity) AS quantidade
+       FROM pdv_comanda_items i
+       JOIN pdv_comandas c ON c.id = i.comanda_id
+      WHERE c.company_id = $1 AND c.status = 'open'
+        AND i.product_id = ANY($2::uuid[])${comVenda ? ' AND i.sale_id IS NULL' : ''}${comCancel ? ' AND i.cancelled_at IS NULL' : ''}
+      GROUP BY i.product_id, i.variant_id`,
+    [companyId, productIds]
+  );
+  return rows;
+}
+
 router.post('/:number/items', async function (req, res) {
   const companyId = req.params.id;
   let client = null;
@@ -615,12 +632,15 @@ router.post('/:number/items', async function (req, res) {
     }
     // 18/12/2026 (516): produto vencido no modo 'trava' (o que entra na
     // comanda e cobrado depois). A loja que nao escolheu 'trava' nao vai ao
-    // banco. Leitura antes do BEGIN.
+    // banco. Leitura antes do BEGIN. Conta junto o que ja esta pendente nas
+    // comandas abertas da loja (esta e as outras): lancar 1 de cada vez nao
+    // passa do que sai antes do vencido.
     const vencido = await lotes.checarVencidoNaVenda(db, {
       companyId,
       itens: norm.items.map((it) => ({ product_id: it.product_id, variant_id: it.variant_id, quantidade: it.quantity })),
       pdvSettings: config.lote.pdvSettings,
       segment: config.lote.segment,
+      lerPendentes: (pids) => pendentesNasComandas(companyId, pids),
     });
     if (vencido) return res.status(409).json(vencido);
     const userId = quemFez(req);
