@@ -30,7 +30,7 @@ function banco({ pdv_settings = {}, vertical_active = null, papel = 'owner' } = 
   db.query.mockImplementation(async (sql, params) => {
     const text = typeof sql === 'string' ? sql : (sql && sql.text) || '';
     if (/AS role FROM companies/.test(text)) return { rows: papel ? [{ role: papel }] : [] };
-    if (/^\s*SELECT pdv_settings, vertical_active FROM companies/.test(text)) {
+    if (/^\s*SELECT pdv_settings, vertical_active(, segment)? FROM companies/.test(text)) {
       return { rows: [{ pdv_settings: state.pdv_settings, vertical_active: state.vertical_active }] };
     }
     if (/^\s*UPDATE companies SET pdv_settings = \$1::jsonb \|\|/.test(text)) {

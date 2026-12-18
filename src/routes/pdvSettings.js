@@ -50,18 +50,11 @@ const kits = require('../services/kits');
 // Desligado so esconde o menu: os kits criados continuam vendendo.
 // A frente vem numa leitura propria, so quando a chave nao esta gravada (o
 // SELECT de pdv_settings fica como sempre). Falha = sem frente (desligado).
-async function frenteDaLoja(companyId) {
-  try {
-    const { rows } = await pool.query('SELECT segment FROM companies WHERE id = $1', [companyId]);
-    return rows && rows[0] ? rows[0].segment : null;
-  } catch (_) {
-    return null;
-  }
-}
-
-async function kitsEfetivo(companyId, gravado) {
+// Valor efetivo da chave `kits`: o gravado, ou o padrao da frente. O segment
+// vem na mesma leitura de companies da rota (sem consulta a mais).
+function kitsEfetivo(segment, gravado) {
   if (typeof gravado[kits.CHAVE] === 'boolean') return gravado[kits.CHAVE];
-  return kits.kitsPadraoDaFrente(await frenteDaLoja(companyId));
+  return kits.kitsPadraoDaFrente(segment);
 }
 
 function kitsGravado(settings, saved, segment) {
@@ -682,7 +675,7 @@ function aplicarDataDeAtivacao(clean, saved, verticalActive) {
 router.get('/pdv-settings', asyncHandler(async (req, res) => {
   const companyId = req.params.id;
   const { rows } = await pool.query(
-    'SELECT pdv_settings, vertical_active FROM companies WHERE id = $1',
+    'SELECT pdv_settings, vertical_active, segment FROM companies WHERE id = $1',
     [companyId]
   );
   if (!rows.length) throw new AppError('Empresa nao encontrada', 404);
@@ -690,7 +683,7 @@ router.get('/pdv-settings', asyncHandler(async (req, res) => {
   // empresas com pdv_settings antigo, sem precisar migration.
   const saved = rows[0].pdv_settings || {};
   const settings = applyVerticalInvariants({ ...DEFAULT_SETTINGS, ...saved }, rows[0].vertical_active);
-  settings[kits.CHAVE] = await kitsEfetivo(companyId, saved);
+  settings[kits.CHAVE] = kitsEfetivo(rows[0].segment, saved);
   res.json({ settings });
 }));
 
@@ -705,14 +698,14 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
   }
 
   const { rows } = await pool.query(
-    'SELECT pdv_settings, vertical_active FROM companies WHERE id = $1',
+    'SELECT pdv_settings, vertical_active, segment FROM companies WHERE id = $1',
     [companyId]
   );
   if (!rows.length) throw new AppError('Empresa nao encontrada', 404);
   const saved = rows[0].pdv_settings || {};
   const pedeKits = !!settings && Object.prototype.hasOwnProperty.call(settings, kits.CHAVE)
     && settings[kits.CHAVE] !== null && settings[kits.CHAVE] !== undefined;
-  const kitsAqui = kitsGravado(settings, saved, pedeKits ? await frenteDaLoja(companyId) : null);
+  const kitsAqui = kitsGravado(settings, saved, pedeKits ? rows[0].segment : null);
   // 16/12/2026: "so gerente cancela" nao pode ser desligado por quem ele
   // barra. O app manda o objeto inteiro que leu: valor igual ao salvo passa.
   if (settings && typeof settings.comanda_cancel_manager_only === 'boolean'
@@ -734,7 +727,7 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
     'UPDATE companies SET pdv_settings = $1::jsonb || ' + ativacao.SQL_PRESERVA_DATA + ', updated_at = NOW() WHERE id = $2',
     [JSON.stringify(clean), companyId]
   );
-  res.json({ settings: { ...clean, [kits.CHAVE]: await kitsEfetivo(companyId, clean) } });
+  res.json({ settings: { ...clean, [kits.CHAVE]: kitsEfetivo(rows[0].segment, clean) } });
 }));
 
 module.exports = router;
