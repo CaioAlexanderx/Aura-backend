@@ -62,6 +62,22 @@ describe('suggestSegmentFromCnae', () => {
     expect(suggestSegmentFromCnae('4781-4/00', [{ code: '4783101' }])).toBe('varejo');
   });
 
+  // Revisao do be#1270: joias nos secundarios fica atras das outras frentes.
+  test('otica com relojoaria antes da otica nos secundarios -> otica, nao joias', () => {
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4783102' }, { code: '4774100' }])).toBe('otica');
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4789001' }, { code: '4723700' }])).toBe('adega');
+  });
+
+  test('joalheria no principal -> joias, mesmo com outra frente nos secundarios', () => {
+    expect(suggestSegmentFromCnae('4783-1/01', [{ code: '4774100' }])).toBe('joias');
+    expect(suggestSegmentFromCnae('4789-0/01', [{ code: '4781400' }])).toBe('joias');
+  });
+
+  test('joias so nos secundarios: vence varejo, perde para frente especifica', () => {
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4781400' }, { code: '4783101' }])).toBe('joias');
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4783102' }])).toBe('joias');
+  });
+
   test('desconhecido, vazio ou malformado -> null', () => {
     expect(suggestSegmentFromCnae('6201-5/01')).toBeNull(); // software
     expect(suggestSegmentFromCnae('')).toBeNull();
