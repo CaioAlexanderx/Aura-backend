@@ -499,5 +499,11 @@ router.use('/validades', require('./validades').companyRouter);
 // de clientes (quem entra na loja grava).
 router.use('/olfativo/produtos', somenteLeituraEmConsulta);
 router.use('/olfativo', require('./olfativo'));
+// 18/12/2026 (Perfumaria fase 6, sem migration): painel da perfumaria
+// (GET /perfumaria/painel). Sem requirePlan no prefixo (o plano do JWT fica
+// velho): o modulo "painel_perfumaria" (Negocio ou superior, ou override) e a
+// frente perfumaria sao lidos do banco dentro do router; "so consulta" leva
+// 403 e o custo some para quem nao ve custo (corte feito no servico).
+router.use('/perfumaria', require('./painelPerfumaria'));
 
 module.exports = router;
