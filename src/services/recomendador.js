@@ -31,6 +31,7 @@ const MAX_JUNTO = 4;
 const MIN_VEZES_JUNTO = 2;
 const DIAS_JUNTO = 180;
 const MAX_CANDIDATOS = 3000;
+const MAX_LINHAS_JUNTO = 100;
 const MAX_PEDACOS = 3;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -265,6 +266,8 @@ async function candidatos(consultar, companyId, { comRotulos }) {
  */
 async function saemJunto(consultar, companyId, ids) {
   if (!ids.length) return [];
+  // Ativo, visivel e com estoque sao filtrados ANTES do corte: os mais
+  // vendidos juntos que sairam de linha ou zeraram nao escondem os validos.
   const { rows } = await consultar(
     `WITH vendas AS (
        SELECT DISTINCT s.id
@@ -283,16 +286,19 @@ async function saemJunto(consultar, companyId, ids) {
           AND NOT (si.product_id = ANY($2::uuid[]))
         GROUP BY si.product_id
        HAVING COUNT(DISTINCT si.sale_id) >= ${MIN_VEZES_JUNTO}
-        ORDER BY vezes DESC
-        LIMIT 40
+     ), validos AS (
+       SELECT p.id AS product_id, p.name AS nome, j.vezes, ${FICHA},
+              ${ESTOQUE_VENDAVEL} AS estoque
+         FROM juntos j
+         JOIN products p ON p.id = j.product_id
+         LEFT JOIN product_olfativo o ON o.product_id = p.id
+        WHERE p.is_active IS NOT FALSE
+          AND ${productVisibilityWhere('$1', 'p.')}
      )
-     SELECT p.id AS product_id, p.name AS nome, j.vezes, ${FICHA},
-            ${ESTOQUE_VENDAVEL} AS estoque
-       FROM juntos j
-       JOIN products p ON p.id = j.product_id
-       LEFT JOIN product_olfativo o ON o.product_id = p.id
-      WHERE p.is_active IS NOT FALSE
-        AND ${productVisibilityWhere('$1', 'p.')}`,
+     SELECT * FROM validos
+      WHERE estoque > 0
+      ORDER BY vezes DESC, product_id
+      LIMIT ${MAX_LINHAS_JUNTO}`,
     [companyId, ids]
   );
   return rows.map((r) => ({ ...r, product_id: String(r.product_id), estoque: Number(r.estoque) || 0 }));

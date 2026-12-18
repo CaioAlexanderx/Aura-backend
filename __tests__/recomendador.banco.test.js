@@ -10,6 +10,8 @@
 //      sem troca, 2 vendas ou mais
 //   4. gate: Essencial 403, outra frente 403, override true libera
 //   5. GET nao grava; instabilidade = 503 DB_CONN_TRANSIENT
+//   6. "estoque so consulta": 403 (vezes e volume de venda)
+//   7. "junto": 40 fora de linha/sem estoque na frente nao escondem o valido
 //
 // Mesmo arranjo de olfativo.banco.test.js: transacao revertida no afterAll.
 // ============================================================
@@ -44,6 +46,7 @@ const sqls = [];
 
 const donoId = uuid();
 const outroDonoId = uuid();
+const consultaId = uuid();
 const loja = uuid();        // matriz, Negocio, perfumaria
 const filial = uuid();      // mesmo dono e grupo
 const alheia = uuid();      // outro dono
@@ -87,7 +90,7 @@ beforeAll(async () => {
     }
   }));
 
-  for (const [id, nome] of [[donoId, 'Dono'], [outroDonoId, 'Outro']]) {
+  for (const [id, nome] of [[donoId, 'Dono'], [outroDonoId, 'Outro'], [consultaId, 'Consulta']]) {
     await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', $3)`,
       [id, `fixture-${id}@example.test`, `Fixture ${nome}`]);
   }
@@ -174,6 +177,22 @@ beforeAll(async () => {
   await venda(filial, [P.noite, P.daOutraLoja]);
   await venda(filial, [P.noite, P.daOutraLoja]);
 
+  // 7: 40 produtos que saem mais junto, mas fora de linha ou sem estoque, e
+  // um valido abaixo deles.
+  P.base2 = await novo(loja, 'Base do corte');
+  const ruins = [];
+  for (let i = 0; i < 40; i += 1) {
+    ruins.push(await novo(loja, `Ruim ${i}`, i % 2 ? { ativo: false } : { estoque: 0 }));
+  }
+  P.valido = await novo(loja, 'Valido abaixo');
+  for (let i = 0; i < 3; i += 1) await venda(loja, [P.base2, ...ruins]);
+  await venda(loja, [P.base2, P.valido]);
+  await venda(loja, [P.base2, P.valido]);
+
+  await q(`INSERT INTO company_members (company_id, user_id, role_label, permissions)
+           VALUES ($1, $2, 'employee', '{"estoque": true, "estoque_consulta": true, "pdv": true}'::jsonb)`,
+  [loja, consultaId]);
+
   const cliente = async (company, nome) => (await um(
     `INSERT INTO customers (company_id, name) VALUES ($1, $2) RETURNING id`, [company, nome])).id;
   C.um = await cliente(loja, 'Cliente Fixture Um');
@@ -186,8 +205,13 @@ beforeAll(async () => {
   app = express();
   app.use(express.json());
   app.use((req, res, next) => {
-    req.user = { id: donoId, role: 'client' };
-    req.companyRole = 'owner';
+    if (req.headers['x-quem'] === 'consulta') {
+      req.user = { id: consultaId, role: 'client' };
+      req.companyRole = 'member';
+    } else {
+      req.user = { id: donoId, role: 'client' };
+      req.companyRole = 'owner';
+    }
     next();
   });
   app.use('/companies/:id/olfativo', require('../src/routes/olfativo'));
@@ -326,5 +350,23 @@ describe('5. so leitura e instabilidade', () => {
     } finally {
       db.isTransientConnError = antes;
     }
+  });
+});
+
+describe('6. estoque so consulta', () => {
+  test('403 ESTOQUE_SO_CONSULTA', async () => {
+    const r = await rec(loja, `?produtos=${P.noite}`).set('x-quem', 'consulta');
+    expect(r.status).toBe(403);
+    expect(r.body).toEqual({ error: 'Este acesso é só para consultar o estoque.', code: 'ESTOQUE_SO_CONSULTA' });
+  });
+});
+
+describe('7. corte do "junto" depois dos filtros', () => {
+  test('40 fora de linha/sem estoque na frente nao escondem o valido', async () => {
+    const r = await rec(loja, `?produtos=${P.base2}`);
+    expect(r.status).toBe(200);
+    expect(r.body.junto).toEqual([
+      { product_id: P.valido, nome: 'Valido abaixo', vezes: 2, motivo: 'Saiu junto em 2 vendas' },
+    ]);
   });
 });

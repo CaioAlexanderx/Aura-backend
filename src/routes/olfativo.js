@@ -32,6 +32,7 @@ const olfativo = require('../services/olfativo');
 const { podeMexer } = require('../services/transferenciaDeEstoque');
 const recomendador = require('../services/recomendador');
 const { getVisibleModules } = require('../services/modules');
+const { lerConsulta } = require('../middleware/estoqueSoConsulta');
 
 function responderErro(res, err) {
   if (err instanceof olfativo.ErroOlfativo) return res.status(err.status).json(err.body);
@@ -105,7 +106,7 @@ router.put('/produtos/:pid', async (req, res) => {
 // GATE (lido do BANCO; o plano do JWT fica velho): modulo
 // `recomendador_perfumaria` visivel (Negocio ou override) -> senao 403
 // PLANO_SEM_RECOMENDADOR; frente perfumaria ou override true -> senao 403
-// RECOMENDADOR_SO_PERFUMARIA.
+// RECOMENDADOR_SO_PERFUMARIA. "Estoque so consulta": 403 ESTOQUE_SO_CONSULTA.
 const MODULO_RECOMENDADOR = 'recomendador_perfumaria';
 const TRANSITORIO = { error: 'Instabilidade momentânea de conexão. Tente novamente.', code: 'DB_CONN_TRANSIENT' };
 const consultar = (sql, params) => (typeof db.queryRetry === 'function' ? db.queryRetry(sql, params) : db.query(sql, params));
@@ -141,6 +142,12 @@ router.get('/recomendar', async (req, res) => {
         error: 'O "Pode gostar" do Caixa é da frente Perfumaria.',
         code: 'RECOMENDADOR_SO_PERFUMARIA',
       });
+    }
+
+    // "Estoque so consulta" nao usa: "vezes" e volume de venda (como o painel).
+    const consulta = await lerConsulta(req);
+    if (consulta.ativo) {
+      return res.status(403).json({ error: 'Este acesso é só para consultar o estoque.', code: 'ESTOQUE_SO_CONSULTA' });
     }
 
     const carrinho = recomendador.lerCarrinho(req.query.produtos);
