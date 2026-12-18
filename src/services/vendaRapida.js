@@ -187,7 +187,7 @@ async function lerProdutos(client, { companyId, items, employeeId, comPromocao, 
          FROM unnest($1::uuid[], $3::uuid[]) WITH ORDINALITY AS i(product_id, variant_id, ord)
      ),
      prod AS (
-       SELECT p.id, p.name, p.cost_price, p.stock_qty, p.company_id, p.unit
+       SELECT p.id, p.name, p.cost_price, p.stock_qty, p.company_id, p.unit, p.kit_modo
               ${comPromocao ? ', p.price, p.promo_price, p.promo_starts_at, p.promo_ends_at' : ''}
          FROM products p JOIN companies c ON c.id = $2
         WHERE p.id IN (SELECT product_id FROM itens) AND ${productVisibilityWhere('$2', 'p.')}
@@ -214,7 +214,7 @@ async function lerProdutos(client, { companyId, items, employeeId, comPromocao, 
      )
      SELECT i.ord, prod.name, prod.cost_price,
             COALESCE(tp.stock_qty, prod.stock_qty) AS stock_qty,
-            prod.company_id AS stock_company_id, prod.unit,
+            prod.company_id AS stock_company_id, prod.unit, prod.kit_modo,
             tv.id AS variante_id, tv.stock_qty AS variante_stock_qty, tv.sku_suffix AS variante_sku_suffix,
             tv.cost_override AS variante_cost_override, tv.nao_vende AS variante_nao_vende
             ${comPromocao ? `, prod.price, prod.promo_price, prod.promo_starts_at, prod.promo_ends_at,
@@ -234,7 +234,7 @@ async function lerProdutos(client, { companyId, items, employeeId, comPromocao, 
     const idx = indices[Number(r.ord) - 1];
     const item = items[idx];
     const alvo = porItem[idx];
-    alvo.p = [{ name: r.name, cost_price: r.cost_price, stock_qty: r.stock_qty, stock_company_id: r.stock_company_id, unit: r.unit }];
+    alvo.p = [{ name: r.name, cost_price: r.cost_price, stock_qty: r.stock_qty, stock_company_id: r.stock_company_id, unit: r.unit, kit_modo: r.kit_modo }];
     if (item.variant_id && r.variante_id) {
       // 17/12/2026 (Perfumaria fase 0, 515): custo proprio e tester da
       // apresentacao, as mesmas colunas que o caminho de sempre le.

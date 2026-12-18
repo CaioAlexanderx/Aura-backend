@@ -61,6 +61,8 @@ const { nomesDeCorDasVariantes } = require('../services/nomeDaCor');
 const { avisoDeNcm } = require('../services/ncmTable');
 // 24/10/2026: exclusao confirmada nunca e negada (anula historico ou arquiva).
 const { excluirProdutoComHistorico } = require('../services/excluirProduto');
+// 18/12/2026 (Perfumaria fase 2, migration 517): estoque do kit no catalogo.
+const ESTOQUE_DO_CATALOGO = require('../services/kits').sqlEstoqueDoCatalogo('products');
 const { respostaDeBarcodeDuplicado } = require('../services/barcodeDuplicado');
 // p-84 (08/11/2026, migration 427): De/Por. Campos novos em toda resposta de
 // produto e variante: promo_price, promo_starts_at, promo_ends_at,
@@ -289,7 +291,8 @@ router.get('/', async (req, res) => {
     // base sem a 427 cai para NULL e memoriza por 5 min (precoEfetivo.js).
     const dataP = comColunasPromo((comPromo) => comFallbackDeFicha((colsFicha, colDuracao, colsMatcon, colCartao, colsNfse, colNota) => db.query(
       `SELECT id, name, sku, barcode, category, description, price, cost_price,
-              stock_qty, stock_min, stock_max, unit, color, size, image_url, ncm,
+              ${ESTOQUE_DO_CATALOGO} AS stock_qty, kit_modo,
+              stock_min, stock_max, unit, color, size, image_url, ncm,
               -- brand (migration 261) e mais antiga que a 305/342/350 acima,
               -- entao fica direto aqui, sem degrau de fallback 42703.
               brand,
@@ -395,6 +398,9 @@ router.get('/', async (req, res) => {
       variant_color_names: nomesDeCorDasVariantes(r.variant_cores),
       // 427 (De/Por): sem promocao, promo_* nulos e preco_efetivo = price.
       ...camposDoProduto(r, agora),
+      // 517 (Perfumaria fase 2): so o kit ganha a chave; stock_qty do kit
+      // montado na hora ja e o "da para montar".
+      ...(r.kit_modo ? { kit_modo: r.kit_modo } : {}),
     }));
 
     // B2: pecas separadas em pedidos do balcao abertos. stock_qty continua o

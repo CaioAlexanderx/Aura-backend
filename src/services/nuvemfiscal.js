@@ -336,6 +336,8 @@ function buildDet(items, opts = {}) {
     return {
       nItem: i + 1, prod,
       imposto: { ICMS, PIS: { PISNT: { CST: '07' } }, COFINS: { COFINSNT: { CST: '07' } } },
+      // 18/12/2026 (kit aberto, 517): "Kit <nome>" no item, so quando vem.
+      ...(item.infAdProd ? { infAdProd: String(item.infAdProd).slice(0, 500) } : {}),
     };
   });
 }

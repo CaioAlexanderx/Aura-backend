@@ -79,6 +79,8 @@ const CAMPOS_DE_PRECO = new Set([
   'promo_price', 'preco_efetivo', 'preco_de', 'preco_por',
   // 17/12/2026 (515): o mapa de preco por apresentacao no GET da grade.
   'prices',
+  // 18/12/2026 (517): o preco do kit, o de cada item sozinho e a soma deles.
+  'preco', 'preco_sozinho', 'soma_separados',
 ]);
 
 function lerPermissoes(raw) {

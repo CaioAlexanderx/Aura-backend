@@ -70,6 +70,12 @@ const PERSONALIZAVEL = `(
  */
 const COLUNA_PERSONALIZAVEL = `${PERSONALIZAVEL} AS personalizavel`;
 
+// 18/12/2026 (Perfumaria fase 2, migration 517): o kit montado na hora nao
+// tem saldo proprio; na vitrine ele vale o "da para montar" (services/kits.js).
+// Produto que nao e kit: o saldo, como sempre.
+const ESTOQUE_DO_CATALOGO = require('./kits').sqlEstoqueDoCatalogo('products');
+const COLUNA_ESTOQUE = `${ESTOQUE_DO_CATALOGO} AS stock_qty`;
+
 const EM_ESTOQUE = `(
   ${PERSONALIZAVEL}
   OR CASE WHEN EXISTS (
@@ -81,6 +87,7 @@ const EM_ESTOQUE = `(
      WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0 AND v.nao_vende = false
   )
   ELSE products.stock_qty > 0
+    OR (products.kit_modo = 'na_hora' AND ${require('./kits').sqlDaParaMontar('products')} > 0)
   END
 )`;
 
@@ -402,7 +409,7 @@ async function paginaDoCatalogo({
   paramsDaPagina.push(lim, off);
   // p-85 (427): promo_* para o De/Por da vitrine (montarProdutoPublico).
   const { rows: produtos } = await comColunasPromo((com) => bd().query(
-    `SELECT id, name, description, price, image_url, image_thumb_url, gallery_urls, category, stock_qty, created_at,
+    `SELECT id, name, description, price, image_url, image_thumb_url, gallery_urls, category, ${COLUNA_ESTOQUE}, created_at,
             material, medidas, cuidados, duration_minutes, ${com ? colunasPromo() : colunasPromoNulas()},
             ${COLUNA_PERSONALIZAVEL}
      FROM products
@@ -730,7 +737,7 @@ function janelaDePaginas(atual, totalPaginas, vizinhas = 1) {
 }
 
 module.exports = {
-  POR_PAGINA, LIMITE_MAXIMO, EM_ESTOQUE, PERSONALIZAVEL, COLUNA_PERSONALIZAVEL, COM_FOTO, NA_VITRINE, filtroDeFoto, EM_PROMOCAO_NO_AR, PRECO_NA_VITRINE,
+  POR_PAGINA, LIMITE_MAXIMO, EM_ESTOQUE, COLUNA_ESTOQUE, PERSONALIZAVEL, COLUNA_PERSONALIZAVEL, COM_FOTO, NA_VITRINE, filtroDeFoto, EM_PROMOCAO_NO_AR, PRECO_NA_VITRINE,
   JANELA_DE_VENDAS_DIAS, VENDIDOS_RECENTES,
   arvoreDeCategorias, facetasDoCatalogo, faixaDePreco, condicaoDeCategoria,
   paginaDoCatalogo, contarPorCategoria, janelaDePaginas, normalizar, ordemSql,

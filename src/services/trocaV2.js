@@ -136,6 +136,8 @@ const vendaNaPromocao = require('./vendaNaPromocao');
 // 17/12/2026 (Perfumaria fase 0, migration 515): o tester nao sai na troca e
 // o custo da linha nova e o da apresentacao.
 const apresentacoes = require('./apresentacoes');
+// 18/12/2026 (Perfumaria fase 2, migration 517): kits.
+const kits = require('./kits');
 // 18/12/2026 (Perfumaria fase 1, 516): o item NOVO da troca e uma venda:
 // produto vencido trava (409 PRODUTO_VENCIDO) so no modo 'trava'.
 const lotes = require('./lotes');
@@ -797,13 +799,22 @@ async function undoCancellations(cancelled) {
   }
 }
 
-async function adjustStock(client, returnedItems, newItems, currentCompanyId, trocaSaleId) {
+async function adjustStock(client, returnedItems, newItems, currentCompanyId, trocaSaleId, kitsNaHora = null) {
   // Devolver estoque dos itens retornados (incremento simples — produto volta ao estoque)
   for (const ret of returnedItems) {
     const qty = parseFloat(ret.quantity);
     if (!ret.product_id) continue;
-    const { rows: pInfo } = await client.query('SELECT company_id FROM products WHERE id=$1', [ret.product_id]);
+    const { rows: pInfo } = await client.query('SELECT company_id, kit_modo FROM products WHERE id=$1', [ret.product_id]);
     const stockCompanyId = pInfo[0]?.company_id || currentCompanyId;
+    // 18/12/2026 (Perfumaria fase 2): kit vendido na hora volta como
+    // componentes (o que saiu na venda, na parte dos kits devolvidos).
+    if (pInfo[0]?.kit_modo && !ret.variant_id && ret.original_sale_id) {
+      const devolvidos = await kits.devolverComponentes(client, {
+        referenceId: ret.original_sale_id, kitProductId: ret.product_id, quantidadeDeKits: qty,
+        referenceType: 'troca', prefixo: 'Troca v2 - devolucao - ',
+      });
+      if (devolvidos.has(String(ret.product_id))) continue;
+    }
     if (ret.variant_id) {
       await client.query(`UPDATE product_variants SET stock_qty=stock_qty+$1, updated_at=NOW() WHERE id=$2`, [qty, ret.variant_id]);
     } else {
@@ -819,6 +830,8 @@ async function adjustStock(client, returnedItems, newItems, currentCompanyId, tr
   // Decrementar estoque dos novos itens — lock atomico
   for (const item of newItems) {
     if (!item.product_id) continue;
+    // Kit na hora: a baixa foi dos componentes (kits.registrarKitsDaVenda).
+    if (!item.variant_id && kitsNaHora && kitsNaHora.has(String(item.product_id))) continue;
     const qty = parseFloat(item.quantity);
     let stockLabel = item.product_name_snapshot || item.product_id;
     let stockCompanyId = currentCompanyId;
@@ -1217,6 +1230,8 @@ async function handle(req, res) {
     const marcacoes = (new_items || []).length
       ? await vendaNaPromocao.marcarItens((sql, params) => client.query(sql, params), new_items, { companyId })
       : null;
+    const kitsNaHora = new Set();
+    const kitsDaTroca = [];
     for (const [idx, item] of new_items.entries()) {
       const marca = marcacoes ? marcacoes[idx] : null;
       const { qty, unitPrice, itemDiscount, lineTotal } = newItemLine(item);
@@ -1225,7 +1240,7 @@ async function handle(req, res) {
       if (item.product_id) {
         // 17/12/2026 (515): unit_cost = COALESCE(v.cost_override, p.cost_price).
         const { rows: pr } = await client.query(
-          `SELECT p.name, p.cost_price,
+          `SELECT p.name, p.cost_price, p.kit_modo,
                   (SELECT pv.cost_override FROM product_variants pv
                     WHERE pv.id = $3::uuid AND pv.product_id = p.id) AS variante_cost_override
              FROM products p
@@ -1235,6 +1250,23 @@ async function handle(req, res) {
         if (pr.length) {
           productName = productName || pr[0].name;
           costPrice = apresentacoes.custoDaLinha(pr[0].cost_price, pr[0].variante_cost_override);
+          // 18/12/2026 (Perfumaria fase 2): kit levado na troca. Na hora:
+          // confere o "da para montar", custo do kit e baixa dos componentes.
+          if (!item.variant_id && kits.ehKit(pr[0])) {
+            const lk = await kits.prepararLinha(client, { kitId: item.product_id });
+            const marca = kits.marcaDoKit(item.product_id, pr[0].name, pr[0].kit_modo, lk);
+            if (marca) {
+              if (marca.modo === 'na_hora') {
+                if (lk.daParaMontar < qty) {
+                  throw Object.assign(new Error(`INSUFFICIENT_STOCK:${item.product_id}`),
+                    { code: 'INSUFFICIENT_STOCK', product_id: item.product_id, variant_id: null });
+                }
+                costPrice = lk.custo;
+                kitsNaHora.add(String(item.product_id));
+              }
+              kitsDaTroca.push({ _kit: marca, quantity: qty, total_price: lineTotal });
+            }
+          }
         }
       }
       await client.query(
@@ -1248,6 +1280,10 @@ async function handle(req, res) {
         [trocaSaleRow.id, item.product_id || null, item.variant_id || null, qty, unitPrice, costPrice, lineTotal, productName, itemDiscount,
          ...(marca ? [marca.preco_lista, marca.em_promocao] : [])]
       );
+    }
+
+    if (kitsDaTroca.length) {
+      await kits.registrarKitsDaVenda(client, { itens: kitsDaTroca, saleId: trocaSaleRow.id, referenceType: 'troca' });
     }
 
     for (const ret of saleReturns) {
@@ -1285,7 +1321,7 @@ async function handle(req, res) {
     }
 
     // ── B) Lock de estoque atomico (dentro da transacao) ──
-    await adjustStock(client, returned_items, new_items, companyId, trocaSaleRow.id);
+    await adjustStock(client, returned_items, new_items, companyId, trocaSaleRow.id, kitsNaHora);
 
     await insertSalePayments(client, trocaSaleRow.id, companyId, sessaoId, totals, _paymentSplits, _refundSplits);
     const payoutsInserted = await insertTrocaPayouts(client, trocaSaleRow.id, companyId, sessaoId, effectiveCustomerId, _refundSplits, req.user?.id);

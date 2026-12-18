@@ -126,6 +126,8 @@ const recebeVendaPix = require('../services/recebeVendaPix');
 // 17/12/2026 (Perfumaria fase 0, migration 515): tester (nao_vende) e custo
 // proprio da apresentacao (cost_override).
 const apresentacoes = require('../services/apresentacoes');
+// 18/12/2026 (Perfumaria fase 2, migration 517): kits.
+const kits = require('../services/kits');
 // 18/12/2026 (Perfumaria fase 1, migration 516): trava do produto vencido
 // (409 PRODUTO_VENCIDO), so com pdv_settings.vencido_no_caixa = 'trava'.
 const lotes = require('../services/lotes');
@@ -568,6 +570,7 @@ async function handleSale(req, res, opts = {}) {
         companyId: req.params.id, items, employeeId: employee_id, comPromocao,
       });
     }
+    let kitsDaVenda = null; // kit -> componentes lidos nesta venda
     for (const [idx, item] of items.entries()) {
       const lido = leitura ? leitura.porItem[idx] : null;
       const qty = parseFloat(item.quantity);
@@ -586,6 +589,7 @@ async function handleSale(req, res, opts = {}) {
       // por estoque nem gera baixa/stock_movements. So o TIPO decide: item que
       // sai em NFS-e com unit de mercadoria segue controlando estoque.
       let semBaixaDeEstoque = false;
+      let kitDaLinha = null;
       if (item.product_id) {
         // 02/11/2026: mesma regra de visibilidade do Estoque (bidirecional no
         // grupo, utils/companyGroup.js). Antes só matriz → filial: a matriz
@@ -594,7 +598,7 @@ async function handleSale(req, res, opts = {}) {
         // Produto compartilhado é UMA linha para o grupo: a baixa vai na
         // linha da dona (stock_company_id), nos dois sentidos.
         const { rows: p } = lido ? { rows: lido.p } : await client.query(
-          `SELECT p.name, p.cost_price, p.stock_qty, p.company_id AS stock_company_id, p.unit
+          `SELECT p.name, p.cost_price, p.stock_qty, p.company_id AS stock_company_id, p.unit, p.kit_modo
            FROM products p JOIN companies c ON c.id=$2
            WHERE p.id=$1 AND ${productVisibilityWhere('$2', 'p.')}`,
           [item.product_id, req.params.id]
@@ -627,6 +631,19 @@ async function handleSale(req, res, opts = {}) {
               stockLabel = p[0].name + (v[0].sku_suffix ? ` (${v[0].sku_suffix})` : ' (variante)');
               // unit_cost = COALESCE(v.cost_override, p.cost_price)
               costPrice = apresentacoes.custoDaLinha(p[0].cost_price, v[0].cost_override);
+            }
+          }
+          // 18/12/2026 (Perfumaria fase 2): kit. Nos dois modos a linha leva o
+          // kit aberto (nota fiscal). No 'na_hora' o saldo conferido e o "da
+          // para montar", o custo e o dos componentes agora e a baixa e dos
+          // componentes (services/kits.js), nunca do kit.
+          if (!item.variant_id && kits.ehKit(p[0])) {
+            kitsDaVenda = kitsDaVenda || new Map();
+            const lk = await kits.prepararLinha(client, { kitId: item.product_id, cache: kitsDaVenda });
+            kitDaLinha = kits.marcaDoKit(item.product_id, p[0].name, p[0].kit_modo, lk);
+            if (kitDaLinha && kitDaLinha.modo === 'na_hora') {
+              stockAvailable = lk.daParaMontar;
+              costPrice = lk.custo;
             }
           }
           // Venda de comanda: so o que passa da quantidade pendente na
@@ -662,7 +679,7 @@ async function handleSale(req, res, opts = {}) {
         }
       }
       productNames.push(productName);
-      enrichedItems.push({ ...item, product_name_snapshot: productName, cost_price: costPrice, item_discount: itemDiscount, line_total: lineTotal, stock_company_id: stockCompanyId, sem_baixa_de_estoque: semBaixaDeEstoque });
+      enrichedItems.push({ ...item, product_name_snapshot: productName, cost_price: costPrice, item_discount: itemDiscount, line_total: lineTotal, stock_company_id: stockCompanyId, sem_baixa_de_estoque: semBaixaDeEstoque || !!(kitDaLinha && kitDaLinha.modo === 'na_hora'), ...(kitDaLinha ? { _kit: kitDaLinha } : {}) });
     }
     // 18/12/2026 (Perfumaria fase 1, 516): produto vencido. So no modo
     // 'trava' e nunca na venda offline (ja aconteceu) nem na retroativa (o
@@ -1007,6 +1024,12 @@ async function handleSale(req, res, opts = {}) {
     if (couponId) {
       await client.query(`UPDATE coupons SET current_uses=current_uses+1,updated_at=NOW() WHERE id=$1`, [couponId]);
     }
+    }
+    // 18/12/2026 (Perfumaria fase 2): kit aberto e baixa dos componentes do
+    // 'na_hora'. Venda sem kit: nada (nenhuma ida ao banco).
+    if (kitsDaVenda) {
+      const baixasDeKit = await kits.registrarKitsDaVenda(client, { itens: enrichedItems, saleId: sale.id });
+      if (offline && baixasDeKit.length) offline.baixas = (offline.baixas || []).concat(baixasDeKit);
     }
     timing.etapa('itens_estoque');
 
@@ -1681,12 +1704,18 @@ router.delete('/sale/:saleId', async (req, res) => {
     const condCtx = await condicionalVenda.travarAoCancelar(client, { companyId: req.params.id, saleId: req.params.saleId });
     const { rows: items } = await client.query(
       `SELECT si.product_id, si.variant_id, si.quantity, si.product_name_snapshot,
-              COALESCE(p.company_id,$2) AS stock_company_id
+              COALESCE(p.company_id,$2) AS stock_company_id, p.kit_modo
        FROM sale_items si LEFT JOIN products p ON p.id=si.product_id WHERE si.sale_id=$1`,
       [req.params.saleId, req.params.id]
     );
+    // 18/12/2026 (Perfumaria fase 2): kit vendido na hora devolve os
+    // componentes que saíram (services/kits.js), nunca o kit.
+    const kitsDevolvidos = items.some((i) => i.kit_modo)
+      ? await kits.devolverComponentes(client, { referenceId: req.params.saleId })
+      : new Set();
     for (const item of items) {
       if (!item.product_id) continue;
+      if (!item.variant_id && kitsDevolvidos.has(String(item.product_id))) continue;
       const qty = parseFloat(item.quantity);
       const stockCompanyId = item.stock_company_id || req.params.id;
       if (item.variant_id) {

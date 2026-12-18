@@ -112,7 +112,7 @@ describe('a excecao do estoque', () => {
 
   test('o personalizavel e o primeiro ramo; o resto e o CASE de sempre', () => {
     // 17/12/2026 (515): a variante tester (nao_vende) nao conta como saldo.
-    const antes = `CASE WHEN EXISTS ( SELECT 1 FROM product_variants v WHERE v.product_id = products.id AND v.is_active = true ) THEN EXISTS ( SELECT 1 FROM product_variants v WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0 AND v.nao_vende = false ) ELSE products.stock_qty > 0 END`;
+    const antes = `CASE WHEN EXISTS ( SELECT 1 FROM product_variants v WHERE v.product_id = products.id AND v.is_active = true ) THEN EXISTS ( SELECT 1 FROM product_variants v WHERE v.product_id = products.id AND v.is_active = true AND v.stock_qty > 0 AND v.nao_vende = false ) ELSE products.stock_qty > 0 OR (products.kit_modo = 'na_hora' AND kit_da_para_montar(products.id) > 0) END`;
     expect(norm(EM_ESTOQUE)).toBe(`( ${norm(PERSONALIZAVEL)} OR ${antes} )`);
   });
 

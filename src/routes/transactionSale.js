@@ -38,6 +38,8 @@ const { refundCreditSale } = require('../services/credit/refund');
 const { precoEfetivoDoProduto, precoEfetivoDaVariante, colunasPromo } = require('../services/precoEfetivo');
 // 17/12/2026 (Perfumaria fase 0, migration 515): o tester nao entra na venda.
 const apresentacoes = require('../services/apresentacoes');
+// 18/12/2026 (Perfumaria fase 2, migration 517): kits.
+const kits = require('../services/kits');
 // 18/12/2026 (Perfumaria fase 1, migration 516): produto vencido (409
 // PRODUTO_VENCIDO) so no modo 'trava'.
 const lotes = require('../services/lotes');
@@ -307,7 +309,7 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
 
     // 3. Carrega produto + valida pertence a empresa
     const prodRes = await client.query(
-      'SELECT id, name, price, stock_qty, unit FROM products WHERE id = $1 AND company_id = $2 FOR UPDATE',
+      'SELECT id, name, price, stock_qty, unit, kit_modo FROM products WHERE id = $1 AND company_id = $2 FOR UPDATE',
       [product_id, companyId]
     );
     if (!prodRes.rows.length) throw new AppError('Produto nao encontrado', 404);
@@ -326,6 +328,8 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
       effectivePrice = precoEfetivoDoProduto({ ...product, ...promo.produto });
     }
     let displayName = product_name_snapshot || product.name;
+    let kitDaLinha = null;
+    let kitDisponivel = null;
 
     if (variant_id) {
       const varRes = await client.query(
@@ -352,8 +356,15 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
         effectivePrice = precoEfetivoDaVariante({ ...variant, ...(promo && promo.variante) }, { ...product, ...(promo && promo.produto) });
       }
     } else {
+      // 18/12/2026 (Perfumaria fase 2): kit. 'na_hora' confere o "da para
+      // montar" e baixa os componentes (la embaixo), nunca o kit.
+      if (kits.ehKit(product)) {
+        const lk = await kits.prepararLinha(client, { kitId: product_id });
+        kitDaLinha = kits.marcaDoKit(product_id, product.name, product.kit_modo, lk);
+        if (kitDaLinha && kitDaLinha.modo === 'na_hora') kitDisponivel = lk.daParaMontar;
+      }
       // Validacao de estoque do produto (so se nao for variante, ja que produto pai pode ser ignorado)
-      const prodStock = parseFloat(product.stock_qty || 0);
+      const prodStock = kitDisponivel !== null ? kitDisponivel : parseFloat(product.stock_qty || 0);
       if (!servico && prodStock < qty && !(await vendaSemEstoqueLiberada(client, companyId))) {
         throw new AppError('Estoque insuficiente. Disponivel: ' + prodStock + ' un', 400);
       }
@@ -382,8 +393,9 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
     // 05/12/2026 (D5): sem piso, como no Caixa (pdv.js). Com a trava de saldo
     // valendo o saldo nao passa de zero; com "vender sem estoque" ligado (ou
     // venda offline sincronizada) ele pode ficar negativo.
-    if (servico) {
+    if (servico || kitDisponivel !== null) {
       // INC-2026-11-18-02: servico nao tem saldo: sem baixa.
+      // Kit 'na_hora': a baixa e dos componentes, depois do INSERT.
     } else if (variant) {
       await client.query(
         `UPDATE product_variants SET stock_qty = COALESCE(stock_qty, 0) - $1, updated_at = NOW()
@@ -408,6 +420,11 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
       [saleId, product_id, variant_id || null, qty, effectivePrice, itemTotal, displayName]
     );
     const newItem = newItemRes.rows[0];
+    if (kitDaLinha) {
+      await kits.registrarKitsDaVenda(client, {
+        saleId, itens: [{ _kit: kitDaLinha, sale_item_id: newItem.id, quantity: qty, total_price: itemTotal }],
+      });
+    }
 
     // 7. Soma no sales.total_amount
     const newSaleTotal = parseFloat(saleRes.rows[0].total_amount) + itemTotal;
@@ -492,7 +509,7 @@ router.delete('/transactions/:tx_id/sale-items/:item_id', asyncHandler(async (re
     const itemRes = await client.query(
       `SELECT si.id, si.sale_id, si.product_id, si.variant_id,
               si.quantity, si.total_price, si.product_name_snapshot,
-              p.name AS product_name, to_jsonb(s)->>'order_id' AS order_id
+              p.name AS product_name, p.kit_modo, to_jsonb(s)->>'order_id' AS order_id
        FROM sale_items si
        LEFT JOIN products p ON p.id = si.product_id
        JOIN sales s ON s.id = si.sale_id
@@ -610,8 +627,27 @@ router.delete('/transactions/:tx_id/sale-items/:item_id', asyncHandler(async (re
       : itemTotal;
     const keptTotal = parseFloat((itemTotal - refundValue).toFixed(2));
 
+    // 18/12/2026 (Perfumaria fase 2): kit vendido na hora devolve os
+    // componentes que sairam, na parte que volta agora (services/kits.js).
+    let kitDevolvido = false;
+    if (item.kit_modo && item.product_id && !item.variant_id) {
+      const { rows: doKit } = await client.query(
+        'SELECT id, quantity FROM sale_items WHERE sale_id = $1 AND product_id = $2',
+        [saleId, item.product_id]
+      );
+      const comACliente = doKit.reduce((s, r) => s + parseFloat(r.quantity) - (returnedMap.get(r.id) || 0), 0);
+      const devolvidos = await kits.devolverComponentes(client, {
+        referenceId: saleId, kitProductId: item.product_id,
+        fracao: comACliente > 0 ? remainingQty / comACliente : 1,
+        referenceType: 'sale_item_removed', prefixo: 'Devolucao - ',
+      });
+      kitDevolvido = devolvidos.has(String(item.product_id));
+    }
+
     // 3. Devolve estoque (variant tem prioridade) — so o que voltou AGORA.
-    if (item.variant_id) {
+    if (kitDevolvido) {
+      // Kit vendido na hora: o kit nunca teve saldo baixado.
+    } else if (item.variant_id) {
       await client.query(
         `UPDATE product_variants SET stock_qty = COALESCE(stock_qty, 0) + $1, updated_at = NOW()
          WHERE id = $2`,

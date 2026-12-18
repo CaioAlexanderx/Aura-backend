@@ -27,6 +27,8 @@ const creditLedger = require('../creditLedger');
 const ledger = require('./ledger');
 const { shrinkMergedCarne } = require('./shrinkMergedCarne');
 const pool = require('../../config/database');
+// 18/12/2026 (Perfumaria fase 2, 517): kit montado na hora volta como componentes.
+const kits = require('../kits');
 
 // 16/09/2026 (migration 343): sales.refund_abatement guarda o que a
 // devolucao abateu, para o cancelamento desfazer sem adivinhar. Conferido
@@ -252,10 +254,24 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
 
     if (n.product_id) {
       let stockCompanyId = saleCompanyId;
+      let kitModo = null;
       try {
-        const { rows: pInfo } = await client.query('SELECT company_id FROM products WHERE id=$1', [n.product_id]);
+        const { rows: pInfo } = await client.query('SELECT company_id, kit_modo FROM products WHERE id=$1', [n.product_id]);
         stockCompanyId = pInfo[0]?.company_id || saleCompanyId;
+        kitModo = pInfo[0]?.kit_modo || null;
       } catch (_) {}
+      // Kit na hora: voltam os componentes que sairam na venda, na parte dos
+      // kits devolvidos (o kit nao tem saldo proprio).
+      if (kitModo && !n.variant_id) {
+        const devolvidos = await kits.devolverComponentes(client, {
+          referenceId: saleId, kitProductId: n.product_id, quantidadeDeKits: n.quantity,
+          referenceType: 'devolucao', prefixo: 'Devolucao crediario - ',
+        });
+        if (devolvidos.has(String(n.product_id))) {
+          stockRestored.push({ product_id: n.product_id, variant_id: null, quantity: n.quantity });
+          continue;
+        }
+      }
       if (n.variant_id) {
         await client.query(`UPDATE product_variants SET stock_qty=stock_qty+$1, updated_at=NOW() WHERE id=$2`, [n.quantity, n.variant_id]);
       } else {
@@ -502,13 +518,26 @@ async function cancelDevolucao(client, { companyId, devolucaoSaleId }) {
 
   // 1. Estoque: retira o que a devolucao repos.
   const { rows: returned } = await client.query(
-    `SELECT product_id, variant_id, quantity FROM troca_returned_items WHERE troca_sale_id = $1`,
+    `SELECT tri.product_id, tri.variant_id, tri.quantity, tri.original_sale_id, p.kit_modo
+       FROM troca_returned_items tri LEFT JOIN products p ON p.id = tri.product_id
+      WHERE tri.troca_sale_id = $1`,
     [devolucaoSaleId]
   );
   const stockRemoved = [];
   for (const r of returned) {
     const qty = parseFloat(r.quantity) || 0;
     if (qty <= 0) continue;
+    // Kit na hora: retira de novo os componentes que a devolucao repos.
+    if (r.kit_modo && r.product_id && !r.variant_id && (r.original_sale_id || originalSaleId)) {
+      const retirados = await kits.devolverComponentes(client, {
+        referenceId: r.original_sale_id || originalSaleId, kitProductId: r.product_id, quantidadeDeKits: qty,
+        referenceType: 'devolucao_cancel', prefixo: 'Cancelamento de devolucao - ', sinal: -1,
+      });
+      if (retirados.has(String(r.product_id))) {
+        stockRemoved.push({ product_id: r.product_id, variant_id: null, quantity: qty });
+        continue;
+      }
+    }
     if (r.variant_id) {
       await client.query(
         `UPDATE product_variants SET stock_qty = COALESCE(stock_qty, 0) - $1, updated_at = NOW() WHERE id = $2`,

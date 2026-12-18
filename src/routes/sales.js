@@ -97,6 +97,7 @@ const { hasSaleHiddenColumn, visibleInListCond } = require('../utils/saleHidden'
 const matconSaleHooks = require('../services/matconSaleHooks');
 const comandaSaleHooks = require('../services/comandaSaleHooks');
 const condicionalVenda = require('../services/condicionalVenda');
+const kits = require('../services/kits');
 const editarVenda = require('../services/editarVenda');
 const { prazoDeCancelamento } = require('../services/nfcePrazoCancelamento');
 const nfceCancelamento = require('../services/nfceCancelamento');
@@ -905,12 +906,19 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     const condCtx = await condicionalVenda.travarAoCancelar(client, { companyId: companyId, saleId: saleId });
     // Repoe estoque dos itens da venda (na troca = itens NOVOS levados)
     const itemsRes = await client.query(
-      'SELECT si.product_id, si.variant_id, si.quantity FROM sale_items si WHERE si.sale_id = $1',
+      'SELECT si.product_id, si.variant_id, si.quantity, p.kit_modo FROM sale_items si ' +
+      'LEFT JOIN products p ON p.id = si.product_id WHERE si.sale_id = $1',
       [saleId]
     );
+    // 18/12/2026 (Perfumaria fase 2): kit vendido na hora devolve os
+    // componentes que sairam (services/kits.js), nunca o kit.
+    const kitsDevolvidos = itemsRes.rows.some((i) => i.kit_modo)
+      ? await kits.devolverComponentes(client, { referenceId: saleId })
+      : new Set();
     for (let idx = 0; idx < itemsRes.rows.length; idx++) {
       const item = itemsRes.rows[idx];
       const qty = parseFloat(item.quantity);
+      if (!item.variant_id && item.product_id && kitsDevolvidos.has(String(item.product_id))) continue;
       if (item.variant_id) {
         await client.query(
           'UPDATE product_variants SET stock_qty = COALESCE(stock_qty, 0) + $1, updated_at = NOW() WHERE id = $2',
@@ -993,12 +1001,22 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     if (isTroca) {
       // 1) Re-baixa os itens DEVOLVIDOS (a troca tinha somado de volta ao estoque)
       const retRows = await client.query(
-        'SELECT product_id, variant_id, quantity FROM troca_returned_items WHERE troca_sale_id = $1',
+        'SELECT tri.product_id, tri.variant_id, tri.quantity, tri.original_sale_id, p.kit_modo ' +
+        'FROM troca_returned_items tri LEFT JOIN products p ON p.id = tri.product_id WHERE tri.troca_sale_id = $1',
         [saleId]
       );
       for (let k = 0; k < retRows.rows.length; k++) {
         const ri = retRows.rows[k];
         const rq = parseFloat(ri.quantity);
+        // 18/12/2026 (517): kit na hora devolvido na troca voltou como
+        // componentes; cancelar a troca retira os componentes de novo.
+        if (ri.kit_modo && ri.product_id && !ri.variant_id && ri.original_sale_id) {
+          const retirados = await kits.devolverComponentes(client, {
+            referenceId: ri.original_sale_id, kitProductId: ri.product_id, quantidadeDeKits: rq,
+            referenceType: 'troca_cancel', prefixo: 'Cancelamento de troca - ', sinal: -1,
+          });
+          if (retirados.has(String(ri.product_id))) { trocaReturnedDecremented++; continue; }
+        }
         if (ri.variant_id) {
           await client.query(
             'UPDATE product_variants SET stock_qty = COALESCE(stock_qty,0) - $1, updated_at = NOW() WHERE id = $2',

@@ -312,6 +312,9 @@ function buildDetXml(items, { crt, tpAmb }) {
       + buildPisCofinsXml('COFINS', item.cofinsCst)
       + buildIbsCbsItemXml(resolveItemIbsCbs({ crt, tpAmb, vBC: itemIbsBase(item) }))
       + '</imposto>'
+      // 18/12/2026 (kit aberto, 517): "Kit <nome>" no item. So sai quando
+      // vem: o XML de quem nao vende kit e o mesmo.
+      + (item.infAdProd ? tag('infAdProd', txt(item.infAdProd, 500)) : '')
       + '</det>';
   }).join('');
 }

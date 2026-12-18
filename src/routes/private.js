@@ -480,6 +480,13 @@ router.use('/estoque', require('./estoqueRuptura'));
 // (POST/GET /estoque/transferencias). Passa pelo negarEmConsultaSemCustoNoResto
 // do /estoque acima; o acesso ao destino e conferido dentro do servico.
 router.use('/estoque/transferencias', require('./estoqueTransferencias'));
+// 18/12/2026 (Perfumaria fase 2, migration 517): kits e presentes. Sem
+// requirePlan, igual a ./products. "Estoque so consulta" le (sem custo nem
+// margem) e nao grava; quem so nao ve custo recebe sem custo. A escrita
+// confere a chave estoque do membro dentro do router.
+router.use('/kits', somenteLeituraEmConsulta);
+router.use('/kits', semCustoEmConsulta(['custo', 'margem']));
+router.use('/kits', require('./kits'));
 // 18/12/2026 (Perfumaria fase 1, migration 516): tela Validades (GET /),
 // lista do Caixa (GET /caixa) e baixa de lote (POST /:loteId/baixa). Sem
 // requirePlan; o acesso do Estoque (ver, so consulta, mexer) e conferido

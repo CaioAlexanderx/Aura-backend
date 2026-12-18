@@ -43,6 +43,31 @@ const AppError = require('../errors/AppError');
 const valeTrocaPrazo = require('../utils/valeTrocaPrazo');
 const ativacao = require('../services/personalizadosAtivacao');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
+const kits = require('../services/kits');
+
+// 18/12/2026 (Perfumaria fase 2, migration 517) — `kits` (boolean). AUSENTE =
+// ligado so na frente Perfumaria (companies.segment), por isso fica fora do
+// DEFAULT_SETTINGS: um default gravado no primeiro PUT congelaria a escolha
+// e a loja que virasse perfumaria depois nao teria kits. O GET e o PUT
+// devolvem o valor EFETIVO. No PUT: true/false igual ao da frente (ou null)
+// = volta ao automatico (a chave sai do banco); diferente = fica gravado.
+// Desligado so esconde o menu: os kits criados continuam vendendo.
+// Valor efetivo da chave `kits`: o gravado, ou o padrao da frente. O segment
+// vem na mesma leitura de companies da rota (sem consulta a mais).
+function kitsEfetivo(segment, gravado) {
+  if (typeof gravado[kits.CHAVE] === 'boolean') return gravado[kits.CHAVE];
+  return kits.kitsPadraoDaFrente(segment);
+}
+
+function kitsGravado(settings, saved, segment) {
+  if (settings && Object.prototype.hasOwnProperty.call(settings, kits.CHAVE)) {
+    const v = settings[kits.CHAVE];
+    if (v === null || v === undefined) return undefined;
+    if (typeof v !== 'boolean') throw new AppError(kits.CHAVE + ' deve ser boolean', 400);
+    return v === kits.kitsPadraoDaFrente(segment) ? undefined : v;
+  }
+  return typeof saved[kits.CHAVE] === 'boolean' ? saved[kits.CHAVE] : undefined;
+}
 const { lerConfig } = require('../services/lotes');
 
 const ALLOWED_BOOL_KEYS = [
@@ -688,12 +713,12 @@ router.get('/pdv-settings', asyncHandler(async (req, res) => {
   // Merge defaults com saved: garante que campos novos tenham valor para
   // empresas com pdv_settings antigo, sem precisar migration.
   const saved = rows[0].pdv_settings || {};
-  res.json({
-    settings: comLoteEfetivo(
-      applyVerticalInvariants({ ...DEFAULT_SETTINGS, ...saved }, rows[0].vertical_active),
-      rows[0].segment
-    ),
-  });
+  const settings = comLoteEfetivo(
+    applyVerticalInvariants({ ...DEFAULT_SETTINGS, ...saved }, rows[0].vertical_active),
+    rows[0].segment
+  );
+  settings[kits.CHAVE] = kitsEfetivo(rows[0].segment, saved);
+  res.json({ settings });
 }));
 
 // PUT /companies/:id/pdv-settings
@@ -712,6 +737,9 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
   );
   if (!rows.length) throw new AppError('Empresa nao encontrada', 404);
   const saved = rows[0].pdv_settings || {};
+  const pedeKits = !!settings && Object.prototype.hasOwnProperty.call(settings, kits.CHAVE)
+    && settings[kits.CHAVE] !== null && settings[kits.CHAVE] !== undefined;
+  const kitsAqui = kitsGravado(settings, saved, pedeKits ? rows[0].segment : null);
   // 16/12/2026: "so gerente cancela" nao pode ser desligado por quem ele
   // barra. O app manda o objeto inteiro que leu: valor igual ao salvo passa.
   if (settings && typeof settings.comanda_cancel_manager_only === 'boolean'
@@ -731,6 +759,7 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
     rows[0].vertical_active
   );
   aplicarDataDeAtivacao(clean, saved, rows[0].vertical_active);
+  if (kitsAqui !== undefined) clean[kits.CHAVE] = kitsAqui;
   aplicarLoteValidade(clean, saved, settings, rows[0].segment);
 
   // A data de ativacao do banco vence o objeto do app (SQL_PRESERVA_DATA):
@@ -740,7 +769,7 @@ router.put('/pdv-settings', asyncHandler(async (req, res) => {
     'UPDATE companies SET pdv_settings = $1::jsonb || ' + ativacao.SQL_PRESERVA_DATA + ', updated_at = NOW() WHERE id = $2',
     [JSON.stringify(clean), companyId]
   );
-  res.json({ settings: comLoteEfetivo(clean, rows[0].segment) });
+  res.json({ settings: { ...comLoteEfetivo(clean, rows[0].segment), [kits.CHAVE]: kitsEfetivo(rows[0].segment, clean) } });
 }));
 
 module.exports = router;
