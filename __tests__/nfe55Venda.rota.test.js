@@ -33,6 +33,7 @@ const P_CIMENTO = '11111111-1111-4111-8111-111111111111';
 const P_TINTA = '22222222-2222-4222-8222-222222222222';
 const P_SEM_NCM = '33333333-3333-4333-8333-333333333333';
 const S_MONTAGEM = '44444444-4444-4444-8444-444444444444';
+const P_KIT = '55555555-5555-4555-8555-555555555555';
 
 const C_CNPJ = 'cccccccc-0000-4000-8000-000000000001';
 const C_CPF_MG = 'cccccccc-0000-4000-8000-000000000002';
@@ -46,6 +47,7 @@ const V_COM_NFCE = VENDA(4);
 const V_OUTRA_LOJA = VENDA(5);
 const V_SEM_NCM = VENDA(6);
 const V_SO_SERVICO = VENDA(7);
+const V_COM_KIT = VENDA(8);
 
 const VIACEP = {
   12245000: { ibge: '3549904', municipio: 'Sao Jose dos Campos', uf: 'SP', logradouro: 'Avenida Central', bairro: 'Jardim Exemplo', cep: '12245000' },
@@ -86,6 +88,7 @@ function estadoInicial() {
       { id: P_TINTA, company_id: CID, ncm: '32091010', tax_profile: null, unit: 'UN', barcode: null, cest: '2400700', origem: 0, icms_st_paid: true },
       { id: P_SEM_NCM, company_id: CID, ncm: null, tax_profile: null, unit: 'UN', barcode: null, cest: null, origem: 0, icms_st_paid: false },
       { id: S_MONTAGEM, company_id: CID, ncm: null, tax_profile: null, unit: 'srv', barcode: null, cest: null, origem: 0, icms_st_paid: false },
+      { id: P_KIT, company_id: CID, ncm: '33030010', tax_profile: null, unit: 'UN', barcode: null, cest: null, origem: 0, icms_st_paid: false, kit_modo: 'na_hora' },
     ],
     customers: {
       [C_CNPJ]: {
@@ -117,6 +120,7 @@ function estadoInicial() {
       [V_OUTRA_LOJA]: { id: V_OUTRA_LOJA, company_id: OUTRA_LOJA, customer_id: C_CNPJ, type: 'sale', status: 'completed', discount_amount: '0', total_amount: '359', payment_method: 'pix' },
       [V_SEM_NCM]: { id: V_SEM_NCM, company_id: CID, customer_id: C_CNPJ, type: 'sale', status: 'completed', discount_amount: '0', total_amount: '50', payment_method: 'pix' },
       [V_SO_SERVICO]: { id: V_SO_SERVICO, company_id: CID, customer_id: C_CNPJ, type: 'sale', status: 'completed', discount_amount: '0', total_amount: '80', payment_method: 'pix' },
+      [V_COM_KIT]: { id: V_COM_KIT, company_id: CID, customer_id: C_CNPJ, type: 'sale', status: 'completed', discount_amount: '0', total_amount: '185.9', payment_method: 'pix' },
     },
     saleItems: {
       [V_OK]: [linha(P_CIMENTO, 'Cimento CP II 50kg', 10, 35.9), linha(P_TINTA, 'Tinta Acrilica 18L', 1, 90), linha(null, 'Frete', 1, 20)],
@@ -126,6 +130,7 @@ function estadoInicial() {
       [V_OUTRA_LOJA]: [linha(P_CIMENTO, 'Cimento CP II 50kg', 10, 35.9)],
       [V_SEM_NCM]: [linha(P_SEM_NCM, 'Parafuso avulso', 1, 50)],
       [V_SO_SERVICO]: [linha(S_MONTAGEM, 'Montagem', 1, 80)],
+      [V_COM_KIT]: [linha(P_CIMENTO, 'Cimento CP II 50kg', 1, 35.9), linha(P_KIT, 'Kit Presente', 1, 150)],
     },
     salePayments: {
       [V_OK]: [{ method: 'pix', amount: '254' }, { method: 'crediario', amount: '200' }],
@@ -334,6 +339,20 @@ describe('GET /nfe55/venda/:saleId/previa', () => {
     expect(r.body.frete.modalidade).toBe(0);
     expect(nfeRows()).toHaveLength(0);
     expect(state.reservas).toBe(0);
+  });
+
+  it('venda com kit (517): 422 NFE55_COM_KIT, a NF-e ainda não abre o kit', async () => {
+    const r = await previa(V_COM_KIT);
+    expect(r.status).toBe(200);
+    expect(r.body.pode_emitir).toBe(false);
+    expect(r.body.bloqueio).toEqual({
+      code: 'NFE55_COM_KIT',
+      error: 'Esta venda tem o kit "Kit Presente", e a NF-e ainda não separa o kit em itens. '
+        + 'Emita a NFC-e desta venda ou tire o kit da venda.',
+    });
+    const e = await emitir(V_COM_KIT);
+    expect([e.status, e.body.code]).toEqual([422, 'NFE55_COM_KIT']);
+    expect(nfeRows()).toHaveLength(0);
   });
 
   it('venda de outra loja: 404', async () => {

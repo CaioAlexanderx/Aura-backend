@@ -61,10 +61,19 @@ const PAGINA_MAXIMA = 1000;
 // ── o que desce de cada entidade ─────────────────────────────
 // Só o que o Caixa usa. `dados` vai inteiro para o banco do aparelho.
 
+// 517 (kits): o kit montado na hora desce com os componentes. O aparelho
+// calcula o "da para montar" com os saldos locais (que ja descontam a fila)
+// e a venda offline baixa os componentes, nao o kit. A lista so e lida no
+// kit na hora (o CASE nao roda a subconsulta para produto comum).
 const COLUNAS_PRODUTO = `p.id, p.company_id, p.name, p.sku, p.barcode, p.barcode_format, p.price,
   p.card_price, p.promo_price, p.promo_starts_at, p.promo_ends_at, p.unit, p.unit_type,
   p.fraction_unit, p.category, p.brand, p.color, p.size, p.image_thumb_url, p.is_group_shared,
-  p.is_active, p.stock_qty, p.stock_fraction, p.updated_at`;
+  p.is_active, p.stock_qty, p.stock_fraction, p.kit_modo,
+  CASE WHEN p.kit_modo = 'na_hora' THEN (
+    SELECT json_agg(json_build_object('product_id', ki.product_id, 'variant_id', ki.variant_id,
+                                      'quantidade', ki.quantidade) ORDER BY ki.ordem, ki.criado_em, ki.id)
+      FROM product_kit_items ki WHERE ki.kit_product_id = p.id) END AS kit_componentes,
+  p.updated_at`;
 
 const COLUNAS_VARIANTE = `v.id, v.product_id, v.sku_suffix, v.price_override, v.barcode,
   v.barcode_format, v.color_name, v.promo_price, v.promo_starts_at, v.promo_ends_at,
@@ -202,6 +211,17 @@ function paraItem(singular, r, deviceId = null) {
     dados.promo_price = num(dados.promo_price);
     dados.stock_qty = num(dados.stock_qty);
     dados.stock_fraction = num(dados.stock_fraction);
+    // So o kit leva as chaves (produto comum desce igual a antes).
+    if (dados.kit_modo) {
+      dados.kit_componentes = Array.isArray(dados.kit_componentes)
+        ? dados.kit_componentes.map((c) => ({
+          product_id: String(c.product_id), variant_id: c.variant_id ? String(c.variant_id) : null, quantidade: num(c.quantidade),
+        }))
+        : [];
+    } else {
+      delete dados.kit_modo;
+      delete dados.kit_componentes;
+    }
   }
   if (singular === 'variante') {
     dados.price_override = num(dados.price_override);

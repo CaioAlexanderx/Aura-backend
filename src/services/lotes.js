@@ -237,16 +237,29 @@ function mensagemVencido({ lote, validade }) {
   return `Pelo controle de lotes, este produto está vencido (${parte}venceu em ${dataBr(validade)}). Tire do estoque em Validades.`;
 }
 
-function corpoVencido({ product_id, variant_id, lote, validade, antes_do_vencido }) {
+function corpoVencido({ product_id, variant_id, lote, validade, antes_do_vencido, doKit = null }) {
   return {
-    error: mensagemVencido({ lote, validade }),
+    error: doKit ? mensagemVencidoDoKit({ lote, validade }, doKit) : mensagemVencido({ lote, validade }),
     code: VENCIDO_CODE,
     product_id: product_id || null,
     variant_id: variant_id || null,
     lote: lote || null,
     validade: validade || null,
     antes_do_vencido,
+    ...(doKit ? { kit_product_id: doKit.id || null } : {}),
   };
+}
+
+/**
+ * Kit montado na hora (517): o vencido e um componente. A frase diz qual
+ * item do kit e qual kit, sem codigo de lote.
+ */
+function mensagemVencidoDoKit({ lote, validade }, doKit) {
+  const parte = lote ? `lote ${lote}, ` : '';
+  const kit = String(doKit.nome || '').trim();
+  const rotulo = /^kit\b/i.test(kit) ? kit : `kit ${kit}`.trim();
+  const item = doKit.componente ? `"${doKit.componente}"` : 'um item';
+  return `Pelo controle de lotes, ${item} do ${rotulo} está vencido (${parte}venceu em ${dataBr(validade)}). Tire do estoque em Validades.`;
 }
 
 /** dias da query: inteiro de 1 a 60; fora disso, 60. */
@@ -540,7 +553,53 @@ async function itensDoCaixa(client, { companyId, hoje = hojeNoBrasil() }) {
       vencidas: u.vencidas,
     });
   }
+  if (itens.length) itens.push(...(await kitsDoCaixa(client, itens)));
   return itens;
+}
+
+/**
+ * 517: kit montado na hora com componente vencido. O Caixa avisa pelo
+ * proprio kit (mesma chave do carrinho): `antes_do_vencido` = quantos kits
+ * saem antes de algum componente chegar no lote vencido (o menor entre os
+ * componentes vencidos). So consulta quando ja ha item vencido; sem a
+ * tabela da 517, nada muda.
+ */
+async function kitsDoCaixa(client, vencidos) {
+  const porChave = new Map(vencidos.map((i) => [chaveDe(i.product_id, i.variant_id), i]));
+  let rows;
+  try {
+    ({ rows } = await client.query(
+      `SELECT ki.kit_product_id, ki.product_id, ki.variant_id, ki.quantidade
+         FROM product_kit_items ki
+         JOIN products k ON k.id = ki.kit_product_id
+        WHERE ki.product_id = ANY($1::uuid[])
+          AND k.kit_modo = 'na_hora' AND k.is_active IS NOT FALSE`,
+      [[...new Set(vencidos.map((i) => String(i.product_id)))]]
+    ));
+  } catch (err) {
+    if (err && (err.code === '42P01' || err.code === '42703')) return [];
+    throw err;
+  }
+  const porKit = new Map();
+  for (const r of rows || []) {
+    const v = porChave.get(chaveDe(r.product_id, r.variant_id));
+    const q = numero(r.quantidade);
+    if (!v || !(q > 0)) continue;
+    const kits = Math.max(0, Math.floor(numero(v.antes_do_vencido) / q + 1e-9));
+    const atual = porKit.get(String(r.kit_product_id));
+    if (!atual || kits < atual.antes_do_vencido) {
+      porKit.set(String(r.kit_product_id), {
+        product_id: String(r.kit_product_id),
+        variant_id: null,
+        antes_do_vencido: kits,
+        lote: v.lote,
+        validade: v.validade,
+        vencidas: 1,
+        kit: true,
+      });
+    }
+  }
+  return [...porKit.values()];
 }
 
 /**
@@ -562,11 +621,57 @@ function decisaoDaTrava(pdvSettings, segment) {
 }
 
 /**
+ * Poe a marca `kit` (como a de services/kits.js) nas linhas sem variante que
+ * sao kit montado na hora. Sem a tabela da 517, devolve as linhas como vieram.
+ */
+async function marcarKitsNaHora(client, itens) {
+  const lista = (itens || []).filter((it) => it && it.product_id && !it.variant_id && !it.kit);
+  if (!lista.length) return itens;
+  let rows;
+  try {
+    ({ rows } = await client.query(
+      `SELECT ki.kit_product_id, k.name AS kit_nome, ki.product_id, ki.variant_id, ki.quantidade,
+              p.name AS nome, v.sku_suffix AS apresentacao
+         FROM product_kit_items ki
+         JOIN products k ON k.id = ki.kit_product_id AND k.kit_modo = 'na_hora'
+         JOIN products p ON p.id = ki.product_id
+         LEFT JOIN product_variants v ON v.id = ki.variant_id
+        WHERE ki.kit_product_id = ANY($1::uuid[])
+        ORDER BY ki.kit_product_id, ki.ordem`,
+      [[...new Set(lista.map((it) => String(it.product_id)))]]
+    ));
+  } catch (err) {
+    if (err && (err.code === '42P01' || err.code === '42703')) return itens;
+    throw err;
+  }
+  if (!rows || !rows.length) return itens;
+  const marcas = new Map();
+  for (const r of rows) {
+    const k = String(r.kit_product_id);
+    if (!marcas.has(k)) marcas.set(k, { id: k, nome: r.kit_nome, modo: 'na_hora', componentes: [] });
+    marcas.get(k).componentes.push({
+      product_id: r.product_id, variant_id: r.variant_id || null, quantidade: numero(r.quantidade),
+      nome: r.nome, apresentacao: r.apresentacao || null,
+    });
+  }
+  return itens.map((it) => (it && !it.variant_id && !it.kit && marcas.has(String(it.product_id))
+    ? { ...it, kit: marcas.get(String(it.product_id)) } : it));
+}
+
+/** Componentes do kit na hora da linha (marca `_kit` de services/kits.js) ou null. */
+function kitNaHoraDaLinha(kit) {
+  if (!kit || kit.modo !== 'na_hora' || !Array.isArray(kit.componentes) || !kit.componentes.length) return null;
+  return kit.componentes;
+}
+
+/**
  * Trava da venda (vencido_no_caixa = 'trava'). Nunca chamar na venda que
  * chega da sincronizacao offline.
  *
- * @param itens        [{ product_id, variant_id, quantidade }] (somados por
- *                     produto/apresentacao aqui dentro)
+ * @param itens        [{ product_id, variant_id, quantidade, kit? }] (somados
+ *                     por produto/apresentacao aqui dentro). `kit` = a marca
+ *                     da linha de kit (services/kits.js marcaDoKit): o kit
+ *                     montado na hora confere os componentes, nao o kit.
  * @param pdvSettings  o pdv_settings da loja, quando quem chama ja leu;
  *                     undefined = nao leu
  * @param segment      a frente, quando quem chama ja leu; undefined = nao leu
@@ -581,7 +686,7 @@ function decisaoDaTrava(pdvSettings, segment) {
  * trava nao depende da tabela da 516); so com a trava ligada, a leitura
  * dos lotes.
  */
-async function checarVencidoNaVenda(client, { companyId, itens, pdvSettings, segment, lerPendentes, hoje = hojeNoBrasil() }) {
+async function checarVencidoNaVenda(client, { companyId, itens, pdvSettings, segment, lerPendentes, procurarKits = false, hoje = hojeNoBrasil() }) {
   let decisao = decisaoDaTrava(pdvSettings, segment);
   if (decisao === 'nao') return null;
   if (!(itens || []).some((it) => it && it.product_id && numero(it.quantidade) > 0)) return null;
@@ -591,15 +696,34 @@ async function checarVencidoNaVenda(client, { companyId, itens, pdvSettings, seg
     decisao = decisaoDaTrava(c[0].pdv_settings || {}, c[0].segment || null);
     if (decisao !== 'sim') return null;
   }
+  // Quem nao tem a marca do kit na linha (lancar na comanda) pede para
+  // procurar: uma leitura de product_kit_items, so com a trava ligada.
+  if (procurarKits) itens = await marcarKitsNaHora(client, itens);
   const porChave = new Map();
+  const somar = (pid, vid, q, doKit) => {
+    if (!pid || !(q > 0)) return;
+    const k = chaveDe(pid, vid);
+    const atual = porChave.get(k) || { product_id: pid, variant_id: vid || null, quantidade: 0, doKit: null };
+    atual.quantidade = r3(atual.quantidade + q);
+    if (doKit && !atual.doKit) atual.doKit = doKit;
+    porChave.set(k, atual);
+  };
   for (const it of itens || []) {
     if (!it || !it.product_id) continue;
     const q = numero(it.quantidade);
     if (q <= 0) continue;
-    const k = chaveDe(it.product_id, it.variant_id);
-    const atual = porChave.get(k) || { product_id: it.product_id, variant_id: it.variant_id || null, quantidade: 0 };
-    atual.quantidade = r3(atual.quantidade + q);
-    porChave.set(k, atual);
+    // 517: kit montado na hora sai do estoque dos componentes; e neles que
+    // o lote vencido esta. `kit` = a marca da linha (services/kits.js), com
+    // os componentes ja lidos: nenhuma consulta a mais aqui.
+    const comps = kitNaHoraDaLinha(it.kit);
+    if (comps) {
+      for (const c of comps) {
+        const nome = c.apresentacao ? `${c.nome} (${c.apresentacao})` : c.nome;
+        somar(c.product_id, c.variant_id, r3(numero(c.quantidade) * q), { id: it.kit.id, nome: it.kit.nome, componente: nome || null });
+      }
+      continue;
+    }
+    somar(it.product_id, it.variant_id, q, null);
   }
   if (!porChave.size) return null;
   const pids = [...new Set([...porChave.values()].map((i) => String(i.product_id)))];
@@ -617,7 +741,7 @@ async function checarVencidoNaVenda(client, { companyId, itens, pdvSettings, seg
     if (!g) continue;
     const u = unidadesAntesDoVencido(g.saldo, g.lotes, hoje);
     if (u.vencidas > 0 && it.quantidade > u.antes_do_vencido) {
-      return corpoVencido({ product_id: it.product_id, variant_id: it.variant_id, lote: u.lote, validade: u.validade, antes_do_vencido: u.antes_do_vencido });
+      return corpoVencido({ product_id: it.product_id, variant_id: it.variant_id, lote: u.lote, validade: u.validade, antes_do_vencido: u.antes_do_vencido, doKit: it.doKit });
     }
   }
   return null;

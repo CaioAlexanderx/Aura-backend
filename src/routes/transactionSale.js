@@ -361,7 +361,14 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
       if (kits.ehKit(product)) {
         const lk = await kits.prepararLinha(client, { kitId: product_id });
         kitDaLinha = kits.marcaDoKit(product_id, product.name, product.kit_modo, lk);
-        if (kitDaLinha && kitDaLinha.modo === 'na_hora') kitDisponivel = lk.daParaMontar;
+        if (kitDaLinha && kitDaLinha.modo === 'na_hora') {
+          const recusa = kits.recusaDoKitNaHora(product_id, product.name, lk);
+          if (recusa) {
+            await client.query('ROLLBACK');
+            return res.status(409).json(recusa);
+          }
+          kitDisponivel = lk.daParaMontar;
+        }
       }
       // Validacao de estoque do produto (so se nao for variante, ja que produto pai pode ser ignorado)
       const prodStock = kitDisponivel !== null ? kitDisponivel : parseFloat(product.stock_qty || 0);
@@ -379,7 +386,7 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
     // ligada (servico nao tem estoque nem lote: nao consulta).
     if (!servico) {
       const vencido = await lotes.checarVencidoNaVenda(client, {
-        companyId, itens: [{ product_id, variant_id: variant_id || null, quantidade: qty }],
+        companyId, itens: [{ product_id, variant_id: variant_id || null, quantidade: qty, ...(kitDaLinha ? { kit: kitDaLinha } : {}) }],
       });
       if (vencido) {
         await client.query('ROLLBACK');
