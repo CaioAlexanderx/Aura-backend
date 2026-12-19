@@ -23,7 +23,7 @@
 
 UPDATE obligations_templates SET
   description = 'Boleto mensal do MEI: INSS (5% do salário mínimo) mais ICMS de R$ 1 (comércio) e/ou ISS de R$ 5 (serviço). A partir de 2027, mais R$ 1 de CBS + IBS.',
-  aura_action = 'Calcula o valor do ano pela atividade da loja e gera o QR Code que abre o portal do MEI para pagar'
+  aura_action = 'Calcula o valor do boleto pela atividade da loja e gera o QR Code que abre o portal do MEI para pagar. Enquanto o salário mínimo do ano não é publicado, o INSS aparece como ''a confirmar''.'
 WHERE code = 'DAS_MEI';
 
 UPDATE obligations_templates SET
@@ -35,5 +35,5 @@ WHERE code = 'NFE_MEI';
 UPDATE obligations_templates SET
   name_display = 'Controle do limite de faturamento MEI (R$ 81 mil em 2026, R$ 110 mil em 2027)',
   description  = 'Vendas do ano (de 1º de janeiro até hoje) comparadas com o limite do ano. Até 20% acima, a diferença é paga em janeiro e a loja deixa o MEI no ano seguinte; acima disso, sai do MEI desde o início do ano.',
-  aura_action  = 'Acompanha as vendas do ano e avisa em 60%, 80% e 100% do limite'
+  aura_action  = 'Acompanha as vendas do ano e compara com o limite'
 WHERE code = 'MEI_LIMIT';

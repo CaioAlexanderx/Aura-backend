@@ -96,7 +96,6 @@ function recommendPlan(regime, hasEmployees, vertical) {
     pitch_points: [
       'PGDAS-D: Aura segrega receitas por anexo e pré-preenche o portal',
       'DEFIS: Aura consolida o ano inteiro para você confirmar em 15 minutos',
-      'Documento fiscal em toda venda; a Aura emite a nota pelo Caixa',
       'Fator R monitorado automaticamente para manter alíquota menor',
     ],
   };

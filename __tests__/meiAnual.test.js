@@ -230,6 +230,8 @@ describe('documento fiscal, não "nota em toda venda" (art. 106-C)', () => {
     expect(mei).not.toMatch(/Nota fiscal em toda venda/i);
     const me = recommendPlan('simples_nacional', false).pitch_points.join(' | ');
     expect(me).not.toMatch(/Nota fiscal em toda venda/i);
+    // Célia (c): a frase sai do texto do Simples.
+    expect(me).not.toMatch(/toda venda/i);
   });
 });
 
@@ -341,5 +343,18 @@ describe('ano do boleto pela competência (Célia, D1)', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe('textos dos modelos (migration 525, Célia a/b)', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '525_mei_textos_reforma_2027.sql'), 'utf8');
+  test('MEI_LIMIT: acompanha e compara, sem "avisa em 60%, 80% e 100%"', () => {
+    expect(sql).toContain("aura_action  = 'Acompanha as vendas do ano e compara com o limite'");
+    expect(sql).not.toMatch(/avisa em 60%/);
+  });
+  test('DAS_MEI: valor pela atividade e o INSS "a confirmar" enquanto o salário mínimo não sai', () => {
+    expect(sql).toContain("aura_action = 'Calcula o valor do boleto pela atividade da loja e gera o QR Code que abre o portal do MEI para pagar. Enquanto o salário mínimo do ano não é publicado, o INSS aparece como ''a confirmar''.'");
   });
 });
