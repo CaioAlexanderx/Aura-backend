@@ -630,6 +630,7 @@ router.get('/veiculos', async (req, res) => {
       company_count: companies.length,
     });
   } catch (err) {
+    if (err instanceof veiculos.ErroVeiculo) return res.status(err.status).json(err.body);
     // So o codigo: a mensagem do banco pode trazer a placa.
     console.error('[meAggregates] /veiculos erro:', (err && err.code) || 'sem_codigo');
     if (err && err.code === '42P01') return res.json({ veiculos: [], company_count: 0 });

@@ -8,7 +8,7 @@ const { Sentry } = require('../config/sentry');
 const SENSITIVE_KEYS = [
   'password', 'password_hash', 'token', 'secret', 'api_key', 'apikey',
   'cpf', 'cnpj', 'card', 'credit_card', 'cvv', 'authorization',
-  'invite_token', 'reset_token', 'access_token', 'refresh_token',
+  'invite_token', 'reset_token', 'access_token', 'refresh_token', 'placa', 'renavam', 'chassi',
 ];
 
 // 23/11/2026 (ótica, p-204): chaves curtas demais para busca por pedaço

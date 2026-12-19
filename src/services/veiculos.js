@@ -33,6 +33,7 @@ const COMBUSTIVEIS = ['flex', 'gasolina', 'etanol', 'diesel', 'gnv', 'eletrico',
 const KM_MAX = 9999999;
 
 const MSG = {
+  PARAMETRO_INVALIDO: 'Filtro de cliente inválido: mande um cliente só.',
   PLACA_INVALIDA: 'Confira a placa: use 3 letras e 4 números ou o modelo Mercosul (ABC1D23).',
   RENAVAM_INVALIDO: 'Confira o RENAVAM: os números não fecham.',
   CHASSI_INVALIDO: 'O chassi tem 17 letras e números, sem I, O e Q.',
@@ -365,7 +366,10 @@ async function listar(db, { lojasSql, lojasParams, q, customerId, limit, semVolt
   const params = [...lojasParams];
   const where = [`v.company_id IN ${lojasSql}`, 'v.arquivado_em IS NULL'];
   if (customerId) {
-    if (!UUID.test(String(customerId))) return [];
+    // ?customer_id[]=x chega como lista: o String() passaria no UUID e o
+    // Postgres daria 22P02 (500). E erro de quem chama: 400.
+    if (typeof customerId !== 'string') throw new ErroVeiculo(400, 'PARAMETRO_INVALIDO', MSG.PARAMETRO_INVALIDO);
+    if (!UUID.test(customerId)) return [];
     params.push(customerId);
     where.push(`v.customer_id = $${params.length}`);
   }
