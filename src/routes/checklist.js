@@ -40,7 +40,7 @@ function buildChecklistItems(company, refMonth) {
       code:         'LIMITE_MEI',
       category:     'fiscal',
       title:        'Verificar limite de faturamento MEI',
-      description:  `Acompanhe as vendas do ano. Limite de ${year}: ${meiAnual.fmtBRL(limiteAno)}. Até 20% acima, a diferença é paga em janeiro; acima disso, a loja sai do MEI desde o início do ano.`,
+      description:  `Acompanhe as vendas do ano. Limite de ${year}: ${meiAnual.fmtBRL(limiteAno)}. Até 20% acima, a diferença é paga em janeiro e a loja deixa o MEI no ano seguinte; acima disso, sai do MEI desde o início do ano.`,
       due_date:     null,
       applies_to_regime: 'mei',
       is_required:  true,

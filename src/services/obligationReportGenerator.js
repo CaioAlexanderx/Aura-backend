@@ -413,7 +413,7 @@ async function mei_limit(companyId) {
     instructions: [
       `1. Conferir as vendas do ano (1/1/${ano} ate hoje)`,
       sit.used_pct >= 60 ? '2. ATENCAO - converse com seu contador sobre o enquadramento' : '2. Continuar monitorando mensalmente',
-      `3. Ate 20% acima do limite (${fmtBRL(sit.limite_tolerancia)}), a diferenca e paga em janeiro; acima disso, a loja sai do MEI desde o inicio do ano`,
+      `3. Ate 20% acima do limite (${fmtBRL(sit.limite_tolerancia)}), a diferenca e paga em janeiro e a loja deixa o MEI no ano seguinte; acima disso, sai do MEI desde o inicio do ano`,
     ],
     help_url: null,
   };

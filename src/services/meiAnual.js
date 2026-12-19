@@ -25,8 +25,9 @@
 //   (services/resultadoDoPeriodo.js: vendas concluídas não canceladas +
 //   trocas). Nada de companies.annual_revenue (campo parado) nem de janela
 //   móvel de 12 meses.
-// - Tolerância de 20%: até limite × 1,2 a loja paga a diferença em janeiro;
-//   acima disso sai do MEI desde o início do ano.
+// - Tolerância de 20%: até limite × 1,2 a loja paga a diferença em janeiro
+//   e deixa o MEI no ano seguinte; acima disso sai do MEI desde o início do
+//   ano (no ano da abertura, desde a abertura).
 // - MEI aberto no ano: limite proporcional, limite ÷ 12 por mês de atividade
 //   (levantamento da Célia, seção 8: R$ 9.166,67 por mês em 2027). O mês da
 //   abertura conta como mês de atividade. A margem de 20% vale sobre o
@@ -240,6 +241,24 @@ function fmtBRL(v) {
   return 'R$ ' + Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+/** "R$ 132.000" (sem centavos quando redondo) ou "R$ 66.000,02". */
+function fmtBRLCurto(v) {
+  const n = Number(v || 0);
+  const inteiro = Number.isInteger(centavos(n));
+  return 'R$ ' + n.toLocaleString('pt-BR', { minimumFractionDigits: inteiro ? 0 : 2, maximumFractionDigits: 2 });
+}
+
+// Frases da margem de 20% (texto da Célia, portão fiscal de 19/12/2026). A
+// mesma frase no app, no PDF e nos relatórios: todos leem `mensagem` daqui.
+const SAIDA_NO_PORTAL = 'A saída é comunicada no Portal do Simples até o fim do mês seguinte. Fale com o seu contador.';
+function mensagemAte20(teto) {
+  return `Passou do limite. Até ${fmtBRLCurto(teto)} (20% a mais), a regra é pagar a diferença de imposto em janeiro, sem multa, e deixar o MEI no ano seguinte. ${SAIDA_NO_PORTAL}`;
+}
+function mensagemAcima20(proporcional) {
+  const desde = proporcional ? 'desde a abertura da empresa' : 'desde 1º de janeiro deste ano';
+  return `Passou de 20% do limite. A regra é deixar o MEI ${desde}, com o imposto do ano recalculado. ${SAIDA_NO_PORTAL}`;
+}
+
 /**
  * Situação do faturamento contra o limite. Alertas em 60, 80 e 100%.
  * faixa: dentro_do_limite | paga_diferenca_em_janeiro | sai_do_mei
@@ -255,11 +274,9 @@ function situacaoDoLimite(faturamento, limite, { proporcional = false } = {}) {
   const pctTxt = pct.toFixed(0);
   let mensagem = null;
   if (faixa === 'sai_do_mei') {
-    mensagem = proporcional
-      ? 'As vendas passaram mais de 20% do limite do MEI para o primeiro ano. Nesse caso a loja sai do MEI desde a abertura. Fale com seu contador o quanto antes.'
-      : 'As vendas do ano passaram mais de 20% do limite do MEI. Nesse caso a loja sai do MEI desde o início do ano. Fale com seu contador o quanto antes.';
+    mensagem = mensagemAcima20(proporcional);
   } else if (faixa === 'paga_diferenca_em_janeiro') {
-    mensagem = 'As vendas passaram o limite do MEI, mas ficaram dentro da margem de 20%. Nesse caso a diferença é paga em janeiro. Fale com seu contador.';
+    mensagem = mensagemAte20(tolerancia);
   } else if (pct >= 100) {
     mensagem = 'Você chegou ao limite do MEI deste ano. Fale com seu contador.';
   } else if (pct >= 80) {
@@ -379,4 +396,5 @@ module.exports = {
   empresaParaMei,
   meiDaEmpresa,
   fmtBRL,
+  fmtBRLCurto,
 };

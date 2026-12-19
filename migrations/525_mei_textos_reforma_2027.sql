@@ -34,6 +34,6 @@ WHERE code = 'NFE_MEI';
 
 UPDATE obligations_templates SET
   name_display = 'Controle do limite de faturamento MEI (R$ 81 mil em 2026, R$ 110 mil em 2027)',
-  description  = 'Vendas do ano (de 1º de janeiro até hoje) comparadas com o limite do ano. Até 20% acima, a diferença é paga em janeiro; acima disso, a loja sai do MEI desde o início do ano.',
+  description  = 'Vendas do ano (de 1º de janeiro até hoje) comparadas com o limite do ano. Até 20% acima, a diferença é paga em janeiro e a loja deixa o MEI no ano seguinte; acima disso, sai do MEI desde o início do ano.',
   aura_action  = 'Acompanha as vendas do ano e avisa em 60%, 80% e 100% do limite'
 WHERE code = 'MEI_LIMIT';

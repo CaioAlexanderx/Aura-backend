@@ -143,9 +143,9 @@ describe('limite e margem de 20%', () => {
   test('mensagens: gentis e com o próximo passo', () => {
     expect(M.situacaoDoLimite(10000, 81000).mensagem).toBeNull();
     expect(M.situacaoDoLimite(66000, 81000).mensagem).toMatch(/81% do limite/);
-    expect(M.situacaoDoLimite(90000, 81000).mensagem).toMatch(/diferença é paga em janeiro/);
-    expect(M.situacaoDoLimite(98000, 81000).mensagem).toMatch(/desde o início do ano/);
-    expect(M.situacaoDoLimite(98000, 81000, { proporcional: true }).mensagem).toMatch(/desde a abertura/);
+    expect(M.situacaoDoLimite(90000, 81000).mensagem).toMatch(/pagar a diferença de imposto em janeiro/);
+    expect(M.situacaoDoLimite(98000, 81000).mensagem).toMatch(/desde 1º de janeiro deste ano/);
+    expect(M.situacaoDoLimite(98000, 81000, { proporcional: true }).mensagem).toMatch(/desde a abertura da empresa/);
   });
 
   test('saldo e percentual', () => {
@@ -216,5 +216,43 @@ describe('documento fiscal, não "nota em toda venda" (art. 106-C)', () => {
     expect(mei).not.toMatch(/Nota fiscal em toda venda/i);
     const me = recommendPlan('simples_nacional', false).pitch_points.join(' | ');
     expect(me).not.toMatch(/Nota fiscal em toda venda/i);
+  });
+});
+
+describe('margem de 20%: a mesma frase em toda parte (portão fiscal, item 3)', () => {
+  const ATE_20 = (x) => `Passou do limite. Até ${x} (20% a mais), a regra é pagar a diferença de imposto em janeiro, sem multa, e deixar o MEI no ano seguinte. A saída é comunicada no Portal do Simples até o fim do mês seguinte. Fale com o seu contador.`;
+  const ACIMA = 'Passou de 20% do limite. A regra é deixar o MEI desde 1º de janeiro deste ano, com o imposto do ano recalculado. A saída é comunicada no Portal do Simples até o fim do mês seguinte. Fale com o seu contador.';
+  const ACIMA_ABERTURA = 'Passou de 20% do limite. A regra é deixar o MEI desde a abertura da empresa, com o imposto do ano recalculado. A saída é comunicada no Portal do Simples até o fim do mês seguinte. Fale com o seu contador.';
+
+  test('2027, até 20%: o teto da margem é R$ 132.000', () => {
+    expect(M.situacaoDoLimite(120000, 110000).mensagem).toBe(ATE_20('R$ 132.000'));
+    expect(checkMEILimit(132000, { ano: 2027 }).alert_message).toBe(ATE_20('R$ 132.000'));
+  });
+
+  test('2026, até 20%: R$ 97.200', () => {
+    expect(checkMEILimit(90000, { ano: 2026 }).alert_message).toBe(ATE_20('R$ 97.200'));
+  });
+
+  test('acima de 20%: desde 1º de janeiro', () => {
+    expect(M.situacaoDoLimite(132000.01, 110000).mensagem).toBe(ACIMA);
+  });
+
+  test('ano da abertura: teto proporcional e "desde a abertura da empresa"', () => {
+    // Aberta em julho de 2027: a margem é 20% sobre o limite proporcional.
+    const r = checkMEILimit(60000, { ano: 2027, abertura: '2027-07-10' });
+    expect(r.proporcional).toBe(true);
+    const x = 'R$ ' + r.limite_tolerancia.toLocaleString('pt-BR', { minimumFractionDigits: Number.isInteger(r.limite_tolerancia) ? 0 : 2, maximumFractionDigits: 2 });
+    expect(r.alert_message).toBe(ATE_20(x));
+    expect(checkMEILimit(70000, { ano: 2027, abertura: '2027-07-10' }).alert_message).toBe(ACIMA_ABERTURA);
+  });
+
+  test('checklist e migration 525 (MEI_LIMIT): a loja deixa o MEI no ano seguinte', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const FRASE = 'Até 20% acima, a diferença é paga em janeiro e a loja deixa o MEI no ano seguinte; acima disso, sai do MEI desde o início do ano.';
+    const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '525_mei_textos_reforma_2027.sql'), 'utf8');
+    expect(sql).toContain(FRASE);
+    const limite = buildChecklistItems({ tax_regime: 'mei' }, new Date(2027, 0, 1)).find((i) => i.code === 'LIMITE_MEI');
+    expect(limite.description).toContain(FRASE);
   });
 });
