@@ -165,6 +165,16 @@ describe('virada do ano pelo relógio (São Paulo)', () => {
     expect(fev.find((o) => o.code === 'DAS_MEI').estimated_amount).toBeNull();
   });
 
+  test('DASN-SIMEI só em maio, com "prazo até 31/05"', async () => {
+    const { generateMonthlyObligations } = require('../src/services/fiscalObligations');
+    const abr = await generateMonthlyObligations('c1', '2027-04-15T12:00:00-03:00');
+    expect(abr.find((o) => o.code === 'DASN_SIMEI')).toBeUndefined();
+    const mai = await generateMonthlyObligations('c1', '2027-05-15T12:00:00-03:00');
+    const dasn = mai.find((o) => o.code === 'DASN_SIMEI');
+    expect(dasn.description).toContain('prazo até 31/05');
+    expect(dasn.reference_period).toBe('2026');
+  });
+
   test('01/01/2027 00h10 em São Paulo: ano de 2027, limite de R$ 110 mil', async () => {
     jest.useFakeTimers({ now: new Date('2027-01-01T00:10:00-03:00'), doNotFake: SO_DATE });
     const res = await request(app).get('/api/v1/companies/c1/obligations/mei').set(authAgora());

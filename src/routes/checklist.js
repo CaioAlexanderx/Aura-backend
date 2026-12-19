@@ -52,7 +52,7 @@ function buildChecklistItems(company, refMonth) {
         code:         'DASN_SIMEI',
         category:     'fiscal',
         title:        'Entregar Declaração Anual DASN-SIMEI',
-        description:  'Declaração anual do MEI com o faturamento do ano anterior. Vencimento: 31/05. A Aura consolida os dados — transmissão no portal Gov.br.',
+        description:  'Declaração anual do MEI com o faturamento do ano anterior, prazo até 31/05. A Aura consolida os dados — transmissão no portal Gov.br.',
         due_date:     `${year}-05-31`,
         applies_to_regime: 'mei',
         is_required:  true,

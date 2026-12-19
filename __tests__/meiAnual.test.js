@@ -207,7 +207,9 @@ describe('checklist do MEI', () => {
 
   test('declaração anual só em maio, prazo 31/05', () => {
     expect(item(buildChecklistItems(mei, new Date(2027, 3, 1)), 'DASN_SIMEI')).toBeUndefined();
-    expect(item(buildChecklistItems(mei, new Date(2027, 4, 1)), 'DASN_SIMEI').due_date).toBe('2027-05-31');
+    const dasn = item(buildChecklistItems(mei, new Date(2027, 4, 1)), 'DASN_SIMEI');
+    expect(dasn.due_date).toBe('2027-05-31');
+    expect(dasn.description).toContain('prazo até 31/05');
   });
 });
 

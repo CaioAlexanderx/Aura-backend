@@ -194,7 +194,7 @@ async function generateMonthlyObligations(companyId, referenceMonth) {
     if (month === dasn.mes) {
       const dasnDue = new Date(year, dasn.mes - 1, dasn.dia);
       obligations.push({
-        code: 'DASN_SIMEI', description: 'Apoio contabil — DASN-SIMEI (ano anterior)',
+        code: 'DASN_SIMEI', description: 'Apoio contabil — DASN-SIMEI (ano anterior), prazo até 31/05',
         due_date: dasnDue, reference_period: `${year - 1}`,
         estimated_amount: null, disclaimer: 'A transmissao oficial deve ser feita pelo titular no Portal do Empreendedor.',
         checkpoint_total: 5, alerts: generateAlerts(dasnDue),
