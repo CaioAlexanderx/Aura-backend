@@ -31,10 +31,15 @@ beforeAll(() => {
 beforeEach(() => {
   empresa = { id: 'c1', tax_regime: 'mei', cnae_principal: '4781400', cnaes: null, opening_date: null };
   db.query.mockReset();
-  db.query.mockImplementation(async (sql) => {
+  // Acesso: o usuário u1 só é dono da c1 (company_members vazio). Outra
+  // empresa não devolve papel e o requireCompanyAccess responde 403.
+  db.query.mockImplementation(async (sql, params = []) => {
     const s = String(sql);
+    if (/owner_id = \$2/.test(s)) {
+      return { rows: params[0] === 'c1' && params[1] === 'u1' ? [{ role: 'owner', is_sandbox: false }] : [] };
+    }
     if (/cnae_principal, cnaes/.test(s)) return { rows: empresa ? [empresa] : [] };
-    return { rows: [{ role: 'owner' }] };
+    return { rows: [] };
   });
 });
 
@@ -69,6 +74,14 @@ describe('GET /companies/:id/obligations/mei', () => {
     empresa = { ...empresa, cnae_principal: '4781400' };
     const ok = await request(app).get('/api/v1/companies/c1/obligations/mei').set(auth);
     expect(ok.body).toMatchObject({ atividade: 'comercio', atividade_confirmada: true });
+  });
+
+  test('outra empresa (sem vínculo com o usuário): 403, sem ler vendas nem a empresa', async () => {
+    const res = await request(app).get('/api/v1/companies/c2/obligations/mei').set(auth);
+    expect(res.status).toBe(403);
+    expect(resultado.resultadoDoPeriodo).not.toHaveBeenCalled();
+    const leuEmpresa = db.query.mock.calls.some(([sql]) => /cnae_principal, cnaes/.test(String(sql)));
+    expect(leuEmpresa).toBe(false);
   });
 
   test('404: empresa não encontrada', async () => {
