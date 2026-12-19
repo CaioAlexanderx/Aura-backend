@@ -115,3 +115,33 @@ describe('GET /companies/:id/obligations/das/preview (MEI)', () => {
 });
 
 afterEach(() => resultado.resultadoDoPeriodo.mockClear());
+
+// Revisão M8: a virada do ano pelo relógio (só o Date é falso; timers reais
+// para o supertest), exercitando o padrão da rota, sem passar o ano à mão.
+describe('virada do ano pelo relógio (São Paulo)', () => {
+  const SO_DATE = ['hrtime', 'nextTick', 'performance', 'queueMicrotask', 'requestAnimationFrame',
+    'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback', 'setImmediate', 'clearImmediate',
+    'setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'];
+  afterEach(() => jest.useRealTimers());
+  // O token é assinado com o relógio falso (senão expira "no futuro").
+  const authAgora = () => ({ Authorization: `Bearer ${jwt.sign({ id: 'u1', role: 'client' }, process.env.JWT_SECRET, { expiresIn: '1h' })}` });
+
+  test('31/12/2026 23h30 em São Paulo (01/01 em UTC): ano de 2026, limite de R$ 81 mil', async () => {
+    jest.useFakeTimers({ now: new Date('2026-12-31T23:30:00-03:00'), doNotFake: SO_DATE });
+    const res = await request(app).get('/api/v1/companies/c1/obligations/mei').set(authAgora());
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ ano: 2026, hoje: '2026-12-31' });
+    expect(res.body.limite.valor).toBe(81000);
+    const args = resultado.resultadoDoPeriodo.mock.calls[0][0];
+    expect(args).toMatchObject({ de: '2026-01-01', ate: '2026-12-31' });
+  });
+
+  test('01/01/2027 00h10 em São Paulo: ano de 2027, limite de R$ 110 mil', async () => {
+    jest.useFakeTimers({ now: new Date('2027-01-01T00:10:00-03:00'), doNotFake: SO_DATE });
+    const res = await request(app).get('/api/v1/companies/c1/obligations/mei').set(authAgora());
+    expect(res.body).toMatchObject({ ano: 2027, hoje: '2027-01-01' });
+    expect(res.body.limite.valor).toBe(110000);
+    const lim = await request(app).get('/api/v1/companies/c1/obligations/das/preview').set(authAgora());
+    expect(lim.body.limit_check).toMatchObject({ ano: 2027, annual_limit: 110000 });
+  });
+});

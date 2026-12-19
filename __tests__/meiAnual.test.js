@@ -56,6 +56,7 @@ describe('ano em São Paulo, nunca UTC', () => {
     expect(M.anoEmSaoPaulo(new Date('2027-01-01T00:10:00-03:00'))).toBe(2027);
   });
 
+  // A rota, pelo relógio, está em meiAnual.rota.test.js (virada do ano).
   test('o DAS de 31/12 23h30 sai com os números de 2026', () => {
     const ano = M.anoEmSaoPaulo(new Date('2026-12-31T23:30:00-03:00'));
     expect(calculateMEIDAS('services', ano)).toMatchObject({ ano: 2026, inss: 81.05, total: 86.05, boleto_confirmado: true });
