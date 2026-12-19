@@ -81,6 +81,21 @@ describe('2. linhas', () => {
   });
 });
 
+describe('2b. limites', () => {
+  test('ate 50 servicos e 300 linhas; acima e 400 com o texto', () => {
+    const linha = { kind: 'servico', description: 'X', quantity: 1, unit_price: 1 };
+    const jobs = (n) => Array.from({ length: n }, (_, i) => ({ titulo: `S${i}`, itens: [] }));
+    expect(ov.lerLinhas({ jobs: jobs(50) }, { veiculo: true }).jobs).toHaveLength(50);
+    expect(() => ov.lerLinhas({ jobs: jobs(51) }, { veiculo: true }))
+      .toThrow(expect.objectContaining({ status: 400, code: 'MUITOS_SERVICOS', message: ov.MSG.MUITOS_SERVICOS }));
+    expect(ov.lerLinhas({ items: Array(300).fill(linha) }, { veiculo: true }).linhas).toHaveLength(300);
+    expect(() => ov.lerLinhas({ items: Array(301).fill(linha) }, { veiculo: true }))
+      .toThrow(expect.objectContaining({ status: 400, code: 'MUITAS_LINHAS', message: ov.MSG.MUITAS_LINHAS }));
+    expect(() => ov.lerLinhas({ jobs: [{ titulo: 'A', itens: Array(200).fill(linha) }], items: Array(101).fill(linha) }, { veiculo: true }))
+      .toThrow(expect.objectContaining({ code: 'MUITAS_LINHAS' }));
+  });
+});
+
 describe('3. total', () => {
   test('a peca do cliente nao soma', () => {
     expect(ov.somaItens([

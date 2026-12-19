@@ -54,7 +54,13 @@ const ETAPA_LABEL = {
 const TIPOS_DE_LINHA = ['servico', 'peca', 'peca_do_cliente', 'feito_fora'];
 const TIPOS_SO_VEICULO = ['peca_do_cliente', 'feito_fora'];
 
+// Teto por ordem: protege a transacao (uma INSERT por linha) e a tela.
+const MAX_SERVICOS = 50;
+const MAX_LINHAS = 300;
+
 const MSG = {
+  MUITOS_SERVICOS: `A ordem aceita até ${MAX_SERVICOS} serviços. Junte serviços parecidos ou abra outra ordem.`,
+  MUITAS_LINHAS: `A ordem aceita até ${MAX_LINHAS} linhas (peças e mão de obra). Junte linhas iguais ou abra outra ordem.`,
   OS_VEICULO_DESLIGADA: 'A ordem de serviço de veículo é da frente Mecânica e Autopeças, com a Ordem de Serviço ligada.',
   VEICULO_OBRIGATORIO: 'Escolha o veículo do cliente.',
   VEICULO_NAO_ENCONTRADO: 'Veículo não encontrado.',
@@ -149,6 +155,11 @@ function lerLinhas(body, { veiculo }) {
   const jobsBody = b.jobs === undefined || b.jobs === null ? [] : b.jobs;
   if (!Array.isArray(jobsBody)) throw new ErroOsVeiculo(400, 'JOBS_INVALIDOS', 'jobs deve ser array');
   if (!veiculo && jobsBody.length) throw new ErroOsVeiculo(400, 'JOBS_SO_VEICULO', MSG.JOBS_SO_VEICULO);
+  if (jobsBody.length > MAX_SERVICOS) throw new ErroOsVeiculo(400, 'MUITOS_SERVICOS', MSG.MUITOS_SERVICOS);
+  const contarItens = (j) => { const it = j && (j.itens !== undefined ? j.itens : j.items); return Array.isArray(it) ? it.length : 0; };
+  if (soltas.length + jobsBody.reduce((t, j) => t + contarItens(j), 0) > MAX_LINHAS) {
+    throw new ErroOsVeiculo(400, 'MUITAS_LINHAS', MSG.MUITAS_LINHAS);
+  }
 
   const jobs = [];
   const linhas = [];
@@ -244,6 +255,8 @@ module.exports = {
   ETAPA_LABEL,
   TIPOS_DE_LINHA,
   TIPOS_SO_VEICULO,
+  MAX_SERVICOS,
+  MAX_LINHAS,
   MSG,
   ErroOsVeiculo,
   lerKm,
