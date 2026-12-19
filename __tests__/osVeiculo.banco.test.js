@@ -57,6 +57,7 @@ const CONN =
 
 jest.setTimeout(120000);
 
+let antesDaEtapa = null;
 let pool;
 let client;
 let app;
@@ -120,7 +121,16 @@ beforeAll(async () => {
       throw err;
     }
   };
-  db.query.mockImplementation((sql, params) => enfileirar(() => rodar(sql, params)));
+  db.query.mockImplementation((sql, params) => enfileirar(async () => {
+    // Corrida simulada: outra aba entrega/cancela a OS entre a leitura e a
+    // UPDATE da etapa (ver secao 4).
+    if (antesDaEtapa && /UPDATE service_orders SET etapa_veiculo/.test(sql)) {
+      const fn = antesDaEtapa;
+      antesDaEtapa = null;
+      await fn();
+    }
+    return rodar(sql, params);
+  }));
   if (db.queryRetry && db.queryRetry.mockImplementation) {
     db.queryRetry.mockImplementation((sql, params) => enfileirar(() => rodar(sql, params)));
   }
@@ -348,6 +358,17 @@ describe('4. etapas e entrega', () => {
     expect((await etapa('finalizado')).status).toBe(200);
     r = await etapa('pronto_retirada');
     expect(r.body.order).toEqual(expect.objectContaining({ etapa_veiculo: 'pronto_retirada', status: 'pronta' }));
+  });
+
+  test('corrida: OS cancelada entre a leitura e a UPDATE nao volta pela etapa (409)', async () => {
+    const r0 = await request(app).post(so()).send(corpo({ jobs: [], items: [] }));
+    const id = r0.body.order.id;
+    antesDaEtapa = () => client.query(`UPDATE service_orders SET status = 'cancelada' WHERE id = $1`, [id]);
+    const r = await request(app).post(`${so()}/${id}/etapa`).send({ etapa: 'em_diagnostico' });
+    expect(r.status).toBe(409);
+    expect(r.body.code).toBe('OS_FECHADA');
+    expect(await um('SELECT status, etapa_veiculo FROM service_orders WHERE id = $1', [id]))
+      .toEqual({ status: 'cancelada', etapa_veiculo: 'recebido' });
   });
 
   test('venda de outro cliente: 409; do cliente da ordem: entregue', async () => {

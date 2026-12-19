@@ -1504,10 +1504,20 @@ router.post('/:osId/etapa', async function (req, res) {
     if (atual === 'pronto_retirada') sets.push('delivered_at = NULL');
     const { rowCount } = await db.query(
       `UPDATE service_orders SET ${sets.join(', ')}
-        WHERE id = $3 AND company_id = $4 AND etapa_veiculo = $5`,
+        WHERE id = $3 AND company_id = $4 AND etapa_veiculo = $5
+          AND status NOT IN ('entregue', 'cancelada')`,
       [etapa, osVeiculo.STATUS_DA_ETAPA[etapa], os.id, cid, atual]
     );
     if (!rowCount) {
+      // Outra tela entregou ou cancelou entre a leitura e aqui: a ordem
+      // fechada nao volta pela etapa.
+      const agora = await carregarOs(os.id, cid);
+      if (agora && (agora.status === 'entregue' || agora.status === 'cancelada')) {
+        return res.status(409).json({
+          error: `Esta ordem já foi ${agora.status === 'entregue' ? 'entregue' : 'cancelada'} e não muda mais de etapa.`,
+          code: 'OS_FECHADA',
+        });
+      }
       return res.status(409).json({ error: 'A ordem mudou enquanto você mexia. Abra de novo.', code: 'OS_MUDOU' });
     }
     res.json(await respostaDaOs(os.id, cid));
