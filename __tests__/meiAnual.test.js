@@ -13,11 +13,11 @@ const { calculateMEIDAS, checkMEILimit } = require('../src/services/fiscalObliga
 const { buildChecklistItems } = require('../src/routes/checklist');
 
 describe('tabela por ano', () => {
-  test('2026: limite 81.000, INSS 75,90 (5% de 1.518), sem CBS + IBS', () => {
+  test('2026: limite 81.000, INSS 81,05 (5% de 1.621, Decreto 12.797/2025), sem CBS + IBS', () => {
     const n = M.numerosDoAno(2026);
     expect(n).toMatchObject({
       ano: 2026, ano_da_tabela: 2026, limite: 81000, limite_tolerancia: 97200,
-      salario_minimo: 1518, inss: 75.9, inss_confirmado: true, icms: 1, iss: 5, cbs_ibs: 0,
+      salario_minimo: 1621, inss: 81.05, inss_confirmado: true, icms: 1, iss: 5, cbs_ibs: 0,
     });
   });
 
@@ -58,15 +58,15 @@ describe('ano em São Paulo, nunca UTC', () => {
 
   test('o DAS de 31/12 23h30 sai com os números de 2026', () => {
     const ano = M.anoEmSaoPaulo(new Date('2026-12-31T23:30:00-03:00'));
-    expect(calculateMEIDAS('services', ano)).toMatchObject({ ano: 2026, inss: 75.9, total: 80.9, boleto_confirmado: true });
+    expect(calculateMEIDAS('services', ano)).toMatchObject({ ano: 2026, inss: 81.05, total: 86.05, boleto_confirmado: true });
   });
 });
 
 describe('boleto pela atividade', () => {
-  test('2026: comércio 76,90, serviço 80,90, os dois 81,90 (os valores de antes)', () => {
-    expect(M.boletoDoMes(2026, 'comercio')).toMatchObject({ icms: 1, iss: 0, cbs_ibs: 0, total: 76.9, boleto_confirmado: true });
-    expect(M.boletoDoMes(2026, 'servico')).toMatchObject({ icms: 0, iss: 5, total: 80.9 });
-    expect(M.boletoDoMes(2026, 'ambos')).toMatchObject({ icms: 1, iss: 5, total: 81.9 });
+  test('2026: comércio 82,05, serviço 86,05, os dois 87,05', () => {
+    expect(M.boletoDoMes(2026, 'comercio')).toMatchObject({ inss: 81.05, icms: 1, iss: 0, cbs_ibs: 0, total: 82.05, boleto_confirmado: true });
+    expect(M.boletoDoMes(2026, 'servico')).toMatchObject({ icms: 0, iss: 5, total: 86.05 });
+    expect(M.boletoDoMes(2026, 'ambos')).toMatchObject({ icms: 1, iss: 5, total: 87.05 });
   });
 
   test('2027: INSS null, total null, boleto não confirmado; parte conhecida com CBS + IBS', () => {
@@ -82,8 +82,8 @@ describe('boleto pela atividade', () => {
     expect(M.normalizarAtividade('services')).toBe('servico');
     expect(M.normalizarAtividade('both')).toBe('ambos');
     expect(M.normalizarAtividade('xpto')).toBeNull();
-    expect(calculateMEIDAS('commerce', 2026)).toMatchObject({ inss: 75.9, icms: 1, iss: 0, total: 76.9 });
-    expect(calculateMEIDAS('qualquer', 2026)).toMatchObject({ atividade: 'servico', total: 80.9 });
+    expect(calculateMEIDAS('commerce', 2026)).toMatchObject({ inss: 81.05, icms: 1, iss: 0, total: 82.05 });
+    expect(calculateMEIDAS('qualquer', 2026)).toMatchObject({ atividade: 'servico', total: 86.05 });
   });
 
   test('calculateMEIDAS em 2027 avisa sem inventar o INSS', () => {

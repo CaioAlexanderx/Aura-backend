@@ -3,10 +3,11 @@
 //
 // Fonte única do limite de faturamento e do boleto (DAS-MEI) do MEI. Antes
 // os números estavam fixos em cinco pontos do backend (R$ 81.000 e
-// R$ 75,90) e no app. Regra fechada pela Célia (PLANO da reforma, F1-1):
+// R$ 75,90, o INSS de 2025) e no app. Regra fechada pela Célia (PLANO da
+// reforma, F1-1):
 //
 //   Ano   Limite    INSS                     ICMS   ISS    CBS + IBS
-//   2026   81.000   75,90 (5% de 1.518)      1,00   5,00   não há
+//   2026   81.000   81,05 (5% de 1.621)      1,00   5,00   não há
 //   2027  110.000   5% do salário mínimo     1,00   5,00   1,00
 //   2028  140.000   5% do salário mínimo     1,00   5,00   1,00
 //
@@ -43,8 +44,10 @@ const { todayInTimeZone } = require('../utils/birthdayCalc');
 const FUSO = 'America/Sao_Paulo';
 
 // Salário mínimo null = ainda não confirmado (a Célia informa).
+// 2026: R$ 1.621,00 (Decreto 12.797/2025); INSS 81,05 e boleto de 82,05
+// (comércio), 86,05 (serviço) ou 87,05 (os dois).
 const TABELA = Object.freeze({
-  2026: Object.freeze({ limite: 81000, salario_minimo: 1518, cbs_ibs: 0 }),
+  2026: Object.freeze({ limite: 81000, salario_minimo: 1621, cbs_ibs: 0 }),
   2027: Object.freeze({ limite: 110000, salario_minimo: null, cbs_ibs: 1 }),
   2028: Object.freeze({ limite: 140000, salario_minimo: null, cbs_ibs: 1 }),
 });

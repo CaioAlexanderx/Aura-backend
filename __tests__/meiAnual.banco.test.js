@@ -104,7 +104,7 @@ describe('meiAnual — banco real', () => {
       atividade: 'comercio', atividade_origem: 'cnae',
       faturamento_do_ano: 330,
     });
-    expect(r.boleto).toMatchObject({ inss: 75.9, icms: 1, iss: 0, cbs_ibs: 0, total: 76.9, boleto_confirmado: true });
+    expect(r.boleto).toMatchObject({ inss: 81.05, icms: 1, iss: 0, cbs_ibs: 0, total: 82.05, boleto_confirmado: true });
     expect(r.limite).toMatchObject({ valor: 81000, anual: 81000, proporcional: false, tolerancia: 97200 });
     expect(r.situacao).toMatchObject({ faixa: 'dentro_do_limite', alert_level: null });
   });
@@ -113,7 +113,7 @@ describe('meiAnual — banco real', () => {
     const r = await M.meiDaEmpresa(B, { agora: AGORA, client });
     expect(r).toMatchObject({ company_id: B, faturamento_do_ano: 700, atividade: 'servico', atividade_origem: 'padrao' });
     expect(r.limite).toMatchObject({ valor: 40500, proporcional: true, meses_de_atividade: 6 });
-    expect(r.boleto.total).toBe(80.9);
+    expect(r.boleto.total).toBe(86.05);
   });
 
   test('em 2027 o boleto sai sem INSS (null) e não confirmado', async () => {
