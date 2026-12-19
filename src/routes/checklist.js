@@ -63,11 +63,13 @@ function buildChecklistItems(company, refMonth) {
       code:         'NFS_MEI',
       category:     'fiscal',
       // A regra "acima de R$400 para PJ" não existe (PLANO F1-1). Até 2026:
-      // venda para empresa; desde 01/01/2027: toda venda.
-      title:        notaEmTodaVenda ? 'Emitir nota fiscal em toda venda' : 'Emitir nota fiscal nas vendas para empresas',
+      // venda para empresa; desde 01/01/2027: documento fiscal em toda venda
+      // (art. 106-C: na venda para pessoa física a declaração anual pode
+      // valer como documento; por isso "documento", não "nota").
+      title:        notaEmTodaVenda ? 'Documento fiscal em toda venda' : 'Emitir nota fiscal nas vendas para empresas',
       description:  notaEmTodaVenda
-        ? 'Desde 01/01/2027, o MEI precisa de nota fiscal em toda venda, para pessoa física ou empresa. A Aura pode emitir a nota pelo Caixa.'
-        : 'Venda para empresa (CNPJ) precisa de nota fiscal. A partir de 01/01/2027, toda venda vai precisar. A Aura pode emitir a nota pelo Caixa.',
+        ? 'Desde 01/01/2027, toda venda do MEI precisa de documento fiscal, para pessoa física ou empresa. A Aura pode emitir a nota pelo Caixa.'
+        : 'Venda para empresa (CNPJ) precisa de nota fiscal. A partir de 01/01/2027, toda venda vai precisar de documento fiscal. A Aura pode emitir a nota pelo Caixa.',
       due_date:     null,
       applies_to_regime: 'mei',
       is_required:  notaEmTodaVenda,

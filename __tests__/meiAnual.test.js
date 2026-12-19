@@ -179,21 +179,42 @@ describe('checklist do MEI', () => {
     expect(item(itens, 'LIMITE_MEI').description).toMatch(/81\.000,00/);
     const nota = item(itens, 'NFS_MEI');
     expect(nota.title).toBe('Emitir nota fiscal nas vendas para empresas');
+    expect(nota.description).toBe('Venda para empresa (CNPJ) precisa de nota fiscal. A partir de 01/01/2027, toda venda vai precisar de documento fiscal. A Aura pode emitir a nota pelo Caixa.');
     expect(nota.description).not.toMatch(/400/);
     expect(nota.is_required).toBe(false);
   });
 
-  test('2027: limite de R$ 110 mil e nota em toda venda', () => {
+  test('2027: limite de R$ 110 mil e documento fiscal em toda venda (art. 106-C)', () => {
     const itens = buildChecklistItems(mei, new Date(2027, 0, 1));
     expect(item(itens, 'LIMITE_MEI').description).toMatch(/110\.000,00/);
     const nota = item(itens, 'NFS_MEI');
-    expect(nota.title).toBe('Emitir nota fiscal em toda venda');
-    expect(nota.description).toMatch(/01\/01\/2027/);
+    expect(nota.title).toBe('Documento fiscal em toda venda');
+    expect(nota.description).toBe('Desde 01/01/2027, toda venda do MEI precisa de documento fiscal, para pessoa física ou empresa. A Aura pode emitir a nota pelo Caixa.');
     expect(nota.is_required).toBe(true);
   });
 
   test('declaração anual só em maio, prazo 31/05', () => {
     expect(item(buildChecklistItems(mei, new Date(2027, 3, 1)), 'DASN_SIMEI')).toBeUndefined();
     expect(item(buildChecklistItems(mei, new Date(2027, 4, 1)), 'DASN_SIMEI').due_date).toBe('2027-05-31');
+  });
+});
+
+describe('documento fiscal, não "nota em toda venda" (art. 106-C)', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '525_mei_textos_reforma_2027.sql'), 'utf8');
+
+  test('migration 525, NFE_MEI: texto da Célia', () => {
+    expect(sql).toContain("'Até 31/12/2026: nota fiscal nas vendas para empresa (CNPJ). A partir de 01/01/2027: documento fiscal em toda venda, para pessoa física ou empresa.'");
+    expect(sql).not.toMatch(/nota fiscal em toda venda/);
+  });
+
+  test('análise de CNPJ: documento fiscal em toda venda', () => {
+    const { recommendPlan } = require('../src/services/cnpjAnalysis');
+    const mei = recommendPlan('mei', false).pitch_points.join(' | ');
+    expect(mei).toContain('Documento fiscal em toda venda a partir de 01/01/2027; a Aura emite a nota pelo Caixa');
+    expect(mei).not.toMatch(/Nota fiscal em toda venda/i);
+    const me = recommendPlan('simples_nacional', false).pitch_points.join(' | ');
+    expect(me).not.toMatch(/Nota fiscal em toda venda/i);
   });
 });

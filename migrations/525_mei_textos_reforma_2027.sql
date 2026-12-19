@@ -8,8 +8,10 @@
 --              de CBS + IBS. O "QR Code Pix" e um atalho para o portal do
 --              MEI (routes/fiscalObligations.js), nao um Pix direto.
 --   NFE_MEI    "nota automatica em toda venda para PJ": ate 31/12/2026 e a
---              venda para empresa; desde 01/01/2027, toda venda
---              (Res. CGSN 190/2026, art. 106). Texto datado.
+--              venda para empresa; desde 01/01/2027, documento fiscal em
+--              toda venda (Res. CGSN 190/2026, art. 106; pelo art. 106-C a
+--              declaracao anual pode valer como documento na venda para
+--              pessoa fisica, por isso "documento", nao "nota"). Datado.
 --   MEI_LIMIT  "R$ 81 mil/ano" fixo: R$ 81 mil em 2026, R$ 110 mil em 2027
 --              (LC 238/2026); margem de 20% (Res. CGSN 190, art. 115, § 8o).
 --
@@ -26,7 +28,7 @@ WHERE code = 'DAS_MEI';
 
 UPDATE obligations_templates SET
   name_display = 'NF-e / NFS-e — Nota fiscal das vendas',
-  description  = 'Até 31/12/2026: nota fiscal nas vendas para empresa (CNPJ). A partir de 01/01/2027: nota fiscal em toda venda, para pessoa física ou empresa.',
+  description  = 'Até 31/12/2026: nota fiscal nas vendas para empresa (CNPJ). A partir de 01/01/2027: documento fiscal em toda venda, para pessoa física ou empresa.',
   aura_action  = 'Emite a nota fiscal pelo Caixa a cada venda, quando a nota está ativada na loja'
 WHERE code = 'NFE_MEI';
 
