@@ -7,7 +7,7 @@ const b = require('./_base');
 // "Sem frente" (a frente existe, so faltava o rotulo).
 const FRENTE = {
   varejo: 'Varejo', matcon: 'Matcon', otica: 'Ótica', assistencia: 'Assistência', studio: 'Studio',
-  adega: 'Adega', perfumaria: 'Perfumaria', joias: 'Joias', outro: 'Outro',
+  adega: 'Adega', perfumaria: 'Perfumaria', joias: 'Joias', mecanica: 'Mecânica e autopeças', outro: 'Outro',
 };
 
 // O código COMECAR é o do cadastro pelo site: routes/auth.js o trata como
@@ -134,4 +134,4 @@ async function calcular({ hoje, periodo = 30, db = b.pool, empresas } = {}) {
   });
 }
 
-module.exports = { calcular, origemDe };
+module.exports = { calcular, origemDe, FRENTE };

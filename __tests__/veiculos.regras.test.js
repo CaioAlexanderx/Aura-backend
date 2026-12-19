@@ -203,3 +203,17 @@ describe('Sentry: placa, RENAVAM e chassi mascarados', () => {
       .toEqual({ placa: '***', placa_chave: '***', renavam: '***', chassi: '***', km_atual: 1 });
   });
 });
+
+describe('Painel: toda frente tem rotulo', () => {
+  test('cadastros e frentes rotulam todas as SEGMENTS (mecanica = Mecânica e autopeças)', () => {
+    const { SEGMENTS } = require('../src/services/segment');
+    const { FRENTE } = require('../src/services/painelBlocos/cadastros');
+    const { ROTULO } = require('../src/services/painelBlocos/frentes');
+    for (const s of SEGMENTS) {
+      expect(typeof FRENTE[s]).toBe('string');
+      expect(typeof ROTULO[s]).toBe('string');
+    }
+    expect(FRENTE.mecanica).toBe('Mecânica e autopeças');
+    expect(ROTULO.mecanica).toBe('Mecânica e autopeças');
+  });
+});
