@@ -362,7 +362,7 @@ const escaparLike = (s) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
  * Lista (GET / e /me/veiculos). `lojasSql` = fragmento com as lojas; os
  * parametros comecam em $1 (lojas). Linha sem RENAVAM e chassi.
  */
-async function listar(db, { lojasSql, lojasParams, q, customerId, limit }) {
+async function listar(db, { lojasSql, lojasParams, q, customerId, limit, semVoltarMeses }) {
   const params = [...lojasParams];
   const where = [`v.company_id IN ${lojasSql}`, 'v.arquivado_em IS NULL'];
   if (customerId) {
@@ -388,17 +388,109 @@ async function listar(db, { lojasSql, lojasParams, q, customerId, limit }) {
     }
     where.push(`(${ors.join(' OR ')})`);
   }
+  // 522: "Sem voltar ha mais de N meses" = ja veio (ordem nao cancelada) e a
+  // ultima visita e anterior ao corte.
+  const meses = parseInt(semVoltarMeses, 10);
+  if (Number.isInteger(meses) && meses > 0) {
+    params.push(Math.min(meses, 120));
+    where.push(`h.visitas > 0 AND h.ultima_visita < now() - make_interval(months => $${params.length}::int)`);
+  }
   const lim = Math.min(Math.max(parseInt(limit, 10) || 200, 1), 500);
   params.push(lim);
   const { rows } = await db.query(
-    `SELECT ${COLUNAS_DA_LINHA}
+    `SELECT ${COLUNAS_DA_LINHA}, h.ultima_visita, h.visitas
        FROM veiculos v ${JUNTAS}
+       LEFT JOIN LATERAL (
+         SELECT max(so.created_at) AS ultima_visita, count(*)::int AS visitas
+           FROM service_orders so
+          WHERE so.vehicle_id = v.id AND so.status <> 'cancelada'
+       ) h ON true
       WHERE ${where.join(' AND ')}
       ORDER BY v.atualizado_em DESC, v.id
       LIMIT $${params.length}`,
     params
   );
-  return rows.map(linhaPublica);
+  return rows.map((r) => ({ ...linhaPublica(r), ultima_visita: r.ultima_visita || null, visitas: r.visitas || 0 }));
+}
+
+// Lojas do dono a que o usuario tem acesso ($1 = loja pedida, $2 = usuario,
+// $3 = equipe da Aura). O historico mostra as ordens dessas lojas.
+const LOJAS_ACESSIVEIS = `(SELECT c.id FROM companies c
+                             LEFT JOIN company_members cm
+                               ON cm.company_id = c.id AND cm.user_id = $2
+                              AND cm.status = 'active' AND cm.is_active = true
+                            WHERE c.id IN ${LOJAS_DO_DONO}
+                              AND ($3::boolean OR c.owner_id = $2 OR cm.user_id IS NOT NULL)
+                           UNION SELECT $1::uuid)`;
+
+/** Garantia do servico: entrega + dias de garantia. */
+function garantiaAte(entregueEm, dias) {
+  const d = Number(dias);
+  if (!entregueEm || !(d > 0)) return null;
+  return new Date(new Date(entregueEm).getTime() + d * 86400000).toISOString();
+}
+
+/**
+ * Historico do carro: ordens kind='veiculo' nas lojas do dono que o usuario
+ * acessa, mais recentes primeiro. "Dono na epoca" so quando a ordem e de
+ * outro cliente (o carro foi vendido). Uma consulta.
+ */
+async function historico(db, { companyId, vid, customerIdAtual, userId, isStaff }) {
+  const { rows } = await db.query(
+    `SELECT so.id, so.os_number, so.company_id, COALESCE(co.trade_name, co.legal_name) AS loja,
+            so.created_at, so.delivered_at, so.status, so.etapa_veiculo, so.km_entrada,
+            e.name AS tecnico, so.reported_issue, so.diagnosis, so.estimated_amount,
+            so.warranty_days, so.customer_id, cu.name AS cliente,
+            (SELECT json_agg(json_build_object('titulo', j.titulo, 'mecanico', me.name) ORDER BY j.sort_order, j.created_at)
+               FROM service_order_jobs j LEFT JOIN employees me ON me.id = j.mechanic_id
+              WHERE j.service_order_id = so.id) AS servicos,
+            (SELECT json_agg(json_build_object('kind', i.kind, 'descricao', i.description, 'terceiro', i.terceiro)
+                             ORDER BY i.sort_order, i.created_at)
+               FROM service_order_items i
+              WHERE i.service_order_id = so.id AND i.kind <> 'servico') AS linhas
+       FROM service_orders so
+       JOIN companies co ON co.id = so.company_id
+       LEFT JOIN employees e ON e.id = so.technician_id
+       LEFT JOIN customers cu ON cu.id = so.customer_id
+      WHERE so.vehicle_id = $4 AND so.kind = 'veiculo'
+        AND so.company_id IN ${LOJAS_ACESSIVEIS}
+      ORDER BY so.created_at DESC`,
+    [companyId, userId || null, isStaff === true, vid]
+  );
+  const lojas = new Set(rows.map((r) => r.company_id));
+  const itens = rows.map((r) => {
+    const linhas = r.linhas || [];
+    return {
+      id: r.id,
+      os_number: r.os_number,
+      loja: lojas.size > 1 ? r.loja : null,
+      criado_em: r.created_at,
+      entregue_em: r.delivered_at,
+      status: r.status,
+      etapa_veiculo: r.etapa_veiculo,
+      km_entrada: r.km_entrada,
+      tecnico: r.tecnico,
+      reported_issue: r.reported_issue,
+      diagnosis: r.diagnosis,
+      servicos: r.servicos || [],
+      pecas: linhas.filter((l) => l.kind === 'peca').map((l) => l.descricao),
+      pecas_do_cliente: linhas.filter((l) => l.kind === 'peca_do_cliente').map((l) => l.descricao),
+      feito_fora: linhas.filter((l) => l.kind === 'feito_fora').map((l) => ({ descricao: l.descricao, terceiro: l.terceiro })),
+      total: Number(r.estimated_amount) || 0,
+      garantia_ate: garantiaAte(r.delivered_at, r.warranty_days),
+      dono_na_epoca: String(r.customer_id) !== String(customerIdAtual) ? { id: r.customer_id, nome: r.cliente } : null,
+    };
+  });
+  const validas = itens.filter((o) => o.status !== 'cancelada');
+  const primeira = validas.length ? validas[validas.length - 1] : null;
+  return {
+    historico: itens,
+    resumo: {
+      visitas: validas.length,
+      total: Math.round(validas.filter((o) => o.status === 'entregue').reduce((t, o) => t + o.total, 0) * 100) / 100,
+      primeira_visita: primeira ? { em: primeira.criado_em, km: primeira.km_entrada } : null,
+    },
+  };
 }
 
 /** Cria o veiculo para o cliente (do dono). */
@@ -522,10 +614,10 @@ async function arquivar(db, { companyId, vid }) {
 
 /**
  * Ficha do veiculo (a tela da oficina): o veiculo com RENAVAM e chassi, o
- * cliente, a garagem dele e os donos anteriores. O historico de ordens
- * entra com a migration 522 (routes/veiculos.js monta).
+ * cliente, a garagem dele, os donos anteriores e o historico de ordens
+ * (522) nas lojas do dono que o usuario acessa.
  */
-async function ficha(db, { companyId, vid }) {
+async function ficha(db, { companyId, vid, userId, isStaff }) {
   const v = await veiculoDoDono(db, companyId, vid);
   if (!v) return null;
   const [{ rows: cli }, { rows: garagem }, { rows: donos }] = await Promise.all([
@@ -559,6 +651,7 @@ async function ficha(db, { companyId, vid }) {
     },
     cliente: { id: c.id, nome: c.name, telefone: c.phone || null, desde: c.created_at || null },
     garagem: garagem.map(linhaPublica),
+    ...(await historico(db, { companyId, vid: v.id, customerIdAtual: v.customer_id, userId, isStaff })),
     transferencias: donos.map((t) => ({
       id: t.id,
       em: t.criado_em,
@@ -590,6 +683,8 @@ module.exports = {
   clienteDoDono,
   veiculoDoDono,
   listar,
+  historico,
+  garantiaAte,
   criar,
   editar,
   podeEditarClientes,

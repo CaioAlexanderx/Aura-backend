@@ -27,7 +27,7 @@
 //                                todos os defaults, entao a presenca da chave
 //                                nao prova que a loja configurou nada.
 //   assistencia:
-//     primeira_os                service_orders kind='reparo' (qualquer status)
+//     primeira_os                service_orders kind='reparo' ou 'veiculo' (qualquer status)
 //     termo_de_garantia_preenchido  pdv_settings.warranty_terms preenchido
 //                                OU >= 1 garantia emitida (warranties)
 //     pecas_ou_servicos_cadastrados >= 1 produto ativo (proprio ou do grupo)
@@ -38,6 +38,7 @@
 //     primeiro_item_em_producao  pedido na esteira de producao:
 //                                sales/digital_orders com
 //                                studio_production_status preenchido
+//   mecanica: com OS ligada, os da assistencia; sem OS, os do varejo
 //   varejo / adega / outro / NULL:   (adega: mesmos passos do varejo por ora, tq-50)
 //     produtos_cadastrados       >= 1 produto ativo (proprio ou do grupo)
 //     primeira_venda             sales nao cancelada
@@ -77,7 +78,8 @@ const STEPS_BY_SEGMENT = {
     ['entrega_configurada', `EXISTS (SELECT 1 FROM matcon_deliveries WHERE company_id = $1)`],
   ],
   assistencia: [
-    ['primeira_os', `EXISTS (SELECT 1 FROM service_orders WHERE company_id = $1 AND kind = 'reparo')`],
+    // 522: a OS da oficina (kind 'veiculo') tambem conta como a primeira OS.
+    ['primeira_os', `EXISTS (SELECT 1 FROM service_orders WHERE company_id = $1 AND kind IN ('reparo', 'veiculo'))`],
     ['termo_de_garantia_preenchido', `(
       EXISTS (SELECT 1 FROM companies
                WHERE id = $1 AND NULLIF(btrim(pdv_settings->>'warranty_terms'), '') IS NOT NULL)
@@ -103,7 +105,11 @@ const STEPS_BY_SEGMENT = {
 // Adega e bar: mesmos passos do varejo por ora (29/10/2026, tq-50).
 STEPS_BY_SEGMENT.adega = STEPS_BY_SEGMENT.varejo;
 
-function stepsFor(segment) {
+// Mecanica e Autopecas (522): oficina (OS ligada) segue os passos da
+// assistencia (primeira_os conta a OS do veiculo); loja de pecas sem OS,
+// os do varejo.
+function stepsFor(segment, osLigada) {
+  if (segment === 'mecanica') return osLigada ? STEPS_BY_SEGMENT.assistencia : STEPS_BY_SEGMENT.varejo;
   return STEPS_BY_SEGMENT[segment] || STEPS_BY_SEGMENT.varejo; // outro / NULL
 }
 
@@ -111,12 +117,13 @@ function stepsFor(segment) {
 router.get('/first-steps', asyncHandler(async (req, res) => {
   const cid = req.params.id;
   const { rows } = await db.query(
-    'SELECT segment, onboarding_dismissed_at FROM companies WHERE id = $1',
+    `SELECT segment, onboarding_dismissed_at, pdv_settings->>'os_enabled' AS os_enabled
+       FROM companies WHERE id = $1`,
     [cid]
   );
   if (!rows.length) throw new AppError('Empresa nao encontrada', 404);
   const segment = rows[0].segment || null;
-  const steps = stepsFor(segment);
+  const steps = stepsFor(segment, rows[0].os_enabled === 'true');
 
   // Uma consulta so, um EXISTS por coluna (s0, s1, s2). O SQL e fixo do
   // codigo; o unico parametro e o id da empresa.

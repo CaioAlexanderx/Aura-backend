@@ -6,10 +6,10 @@
 // /customers: os mounts de /customers tem requirePlan no prefixo e dariam
 // 403 ao Essencial. Sem requirePlan. Regras em services/veiculos.js.
 //
-//   GET    /                 lista (q, customer_id, limit); sem RENAVAM e chassi
+//   GET    /                 lista (q, customer_id, sem_voltar_meses, limit); sem RENAVAM e chassi
 //   GET    /catalogo         montadoras e modelos (mesmo formato da fase 2)
 //   GET    /:vid             ficha: veiculo (com RENAVAM e chassi), cliente,
-//                            garagem, transferencias
+//                            garagem, historico de ordens (522), resumo, transferencias
 //   POST   /                 cria (409 PLACA_JA_CADASTRADA)
 //   PATCH  /:vid             edita (chave ausente = mantem)
 //   POST   /:vid/transferir  { customer_id }: o carro mudou de dono
@@ -43,6 +43,11 @@ function responderErro(res, err, leitura = false) {
 }
 
 const userId = (req) => (req.user && req.user.id) || null;
+// A ficha: loja, veiculo e quem pede (o historico so mostra as lojas que a
+// pessoa acessa; equipe da Aura ve todas as do dono).
+const quem = (req, vid) => ({
+  companyId: req.params.id, vid, userId: userId(req), isStaff: !!(req.user && req.user.role === 'admin'),
+});
 
 router.get('/', async (req, res) => {
   try {
@@ -52,6 +57,7 @@ router.get('/', async (req, res) => {
       q: req.query.q,
       customerId: req.query.customer_id,
       limit: req.query.limit,
+      semVoltarMeses: req.query.sem_voltar_meses,
     });
     return res.json({ veiculos: lista });
   } catch (err) {
@@ -69,7 +75,7 @@ router.get('/catalogo', async (req, res) => {
 
 router.get('/:vid', async (req, res) => {
   try {
-    const f = await veiculos.ficha(db, { companyId: req.params.id, vid: req.params.vid });
+    const f = await veiculos.ficha(db, quem(req, req.params.vid));
     if (!f) return res.status(404).json({ error: MSG.VEICULO_NAO_ENCONTRADO, code: 'VEICULO_NAO_ENCONTRADO' });
     return res.json(f);
   } catch (err) {
@@ -80,7 +86,7 @@ router.get('/:vid', async (req, res) => {
 router.post('/', async (req, res) => {
   try {
     const id = await veiculos.criar(db, { companyId: req.params.id, userId: userId(req), body: req.body || {} });
-    const f = await veiculos.ficha(db, { companyId: req.params.id, vid: id });
+    const f = await veiculos.ficha(db, quem(req, id));
     return res.status(201).json(f);
   } catch (err) {
     return responderErro(res, err);
@@ -90,7 +96,7 @@ router.post('/', async (req, res) => {
 router.patch('/:vid', async (req, res) => {
   try {
     const id = await veiculos.editar(db, { companyId: req.params.id, vid: req.params.vid, body: req.body || {} });
-    return res.json(await veiculos.ficha(db, { companyId: req.params.id, vid: id }));
+    return res.json(await veiculos.ficha(db, quem(req, id)));
   } catch (err) {
     return responderErro(res, err);
   }
@@ -110,7 +116,7 @@ router.post('/:vid/transferir', async (req, res) => {
       paraCustomerId: req.body && req.body.customer_id,
       userId: userId(req),
     });
-    const f = await veiculos.ficha(db, { companyId: req.params.id, vid: req.params.vid });
+    const f = await veiculos.ficha(db, quem(req, req.params.vid));
     return res.json({ ...f, transferencia: r });
   } catch (err) {
     return responderErro(res, err);

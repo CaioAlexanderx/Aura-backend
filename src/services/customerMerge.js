@@ -434,24 +434,35 @@ async function optionalQuery(client, sql, params) {
 }
 
 /**
- * Migration 521: depois do move, o cliente que fica pode ter dois veiculos
- * ativos com a mesma placa (um de cada cadastro). Fica o mais antigo; os
- * outros sao arquivados na mesma transacao (as ordens continuam apontando
- * para o arquivado e o historico do carro nao some). Sem a tabela: 0.
+ * Migrations 521/522: depois do move, o cliente que fica pode ter dois
+ * veiculos ativos com a mesma placa (um de cada cadastro). Fica o mais
+ * antigo; as ordens dos outros passam para ele e os outros sao arquivados,
+ * na mesma transacao (o historico do carro fica num veiculo so). Sem as
+ * tabelas: 0.
  */
 async function arquivarVeiculosRepetidos(client, targetId) {
   const r = await optionalQuery(client,
     `-- merge:veiculos-repetidos
-     UPDATE veiculos v SET arquivado_em = NOW(), atualizado_em = NOW()
-      WHERE v.customer_id = $1 AND v.arquivado_em IS NULL AND v.placa_chave IS NOT NULL
-        AND EXISTS (
-          SELECT 1 FROM veiculos k
-           WHERE k.customer_id = $1 AND k.arquivado_em IS NULL
-             AND k.placa_chave = v.placa_chave
-             AND (k.criado_em, k.id) < (v.criado_em, v.id))
-      RETURNING v.id`,
+     WITH ativos AS (
+       SELECT v.id, v.placa_chave,
+              first_value(v.id) OVER (PARTITION BY v.placa_chave ORDER BY v.criado_em, v.id) AS fica
+         FROM veiculos v
+        WHERE v.customer_id = $1 AND v.arquivado_em IS NULL AND v.placa_chave IS NOT NULL
+     ), repetidos AS (
+       SELECT id, fica FROM ativos WHERE id <> fica
+     ), ordens AS (
+       UPDATE service_orders so SET vehicle_id = r.fica
+         FROM repetidos r WHERE so.vehicle_id = r.id
+       RETURNING so.id
+     ), arquivados AS (
+       UPDATE veiculos v SET arquivado_em = NOW(), atualizado_em = NOW()
+         FROM repetidos r WHERE v.id = r.id
+       RETURNING v.id
+     )
+     SELECT (SELECT count(*) FROM arquivados)::int AS veiculos,
+            (SELECT count(*) FROM ordens)::int AS ordens`,
     [targetId]);
-  return r && r.rowCount ? r.rowCount : 0;
+  return r && r.rows && r.rows[0] ? r.rows[0].veiculos : 0;
 }
 
 // Estado atual do consentimento = evento mais recente por empresa e

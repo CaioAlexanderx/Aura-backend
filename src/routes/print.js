@@ -460,13 +460,38 @@ router.get('/os/:osId', requireAuth, async (req, res) => {
       }
     }
 
+    // Veiculo (522): job_id e terceiro para agrupar por servico; os servicos
+    // e o resumo do carro (SEM RENAVAM e chassi: nem sao lidos aqui).
+    const ehVeiculo = osRows[0].kind === 'veiculo';
     const { rows: items } = await db.query(
-      `SELECT kind, description, quantity, unit_price, total_price
+      `SELECT kind, description, quantity, unit_price, total_price${ehVeiculo ? ', job_id, terceiro' : ''}
          FROM service_order_items
         WHERE service_order_id = $1
         ORDER BY sort_order, created_at`,
       [req.params.osId]
     );
+    let jobs = [];
+    let veiculo = null;
+    if (ehVeiculo) {
+      ({ rows: jobs } = await db.query(
+        `SELECT j.id, j.titulo, e.name AS mechanic_name
+           FROM service_order_jobs j
+           LEFT JOIN employees e ON e.id = j.mechanic_id
+          WHERE j.service_order_id = $1
+          ORDER BY j.sort_order, j.created_at`,
+        [req.params.osId]
+      ));
+      const { rows } = await db.query(
+        `SELECT v.placa, mt.nome AS montadora, mo.nome AS modelo, v.versao,
+                v.ano_fabricacao, v.ano_modelo
+           FROM veiculos v
+           LEFT JOIN montadoras mt ON mt.id = v.montadora_id
+           LEFT JOIN veiculo_modelos mo ON mo.id = v.modelo_id
+          WHERE v.id = $1`,
+        [osRows[0].vehicle_id]
+      );
+      veiculo = rows[0] || null;
+    }
 
     // Armadilha #2: companies nao tem coluna `name`.
     const { rows: companyRows } = await db.query(
@@ -499,6 +524,8 @@ router.get('/os/:osId', requireAuth, async (req, res) => {
       company: companyRows[0] || {},
       brand,
       autoprint: req.query.autoprint === '1',
+      jobs,
+      veiculo,
     }));
   } catch (err) {
     // 42P01: migration 313 ainda nao aplicada.

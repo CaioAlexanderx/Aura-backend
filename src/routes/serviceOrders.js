@@ -10,6 +10,7 @@
 // PUT    /service-orders/:osId/items                           → {order, items}
 // POST   /service-orders/:osId/approve                         → {order}
 // POST   /service-orders/:osId/status                          → {order}
+// POST   /service-orders/:osId/etapa                           → {order, items, jobs, veiculo, caixa} (so kind='veiculo', 522)
 // POST   /service-orders/:osId/lab                             → {order}   (so kind='otica')
 // POST   /service-orders/:osId/notify-ready                    → {queued, skip_reason, track_url, wa_link}
 // GET    /service-orders/otica-no-caixa?customer_id=           → {orders}  (p-208, faixa do Caixa)
@@ -45,6 +46,10 @@ const creditLedger = require('../services/creditLedger');
 const { getOwnerScopedCompanyIds } = require('../utils/ownerScope');
 // 10/11/2026 (migration 438): NFS-e automatica da OS concluida.
 const nfseAutomatica = require('../services/nfseAutomatica');
+// 18/12/2026 (Mecanica fase 1, migration 522): OS do veiculo (kind='veiculo').
+const osVeiculo = require('../services/osVeiculo');
+const { placaChave } = require('../services/veiculos');
+const { productVisibilityWhere } = require('../utils/companyGroup');
 
 // ─── Gate do modulo ──────────────────────────────────────────
 //
@@ -105,11 +110,21 @@ const STATUS_VALIDOS = Object.keys(TRANSICOES);
 // depois, pelo kind carregado (exigirGate). A ordem "gate, depois OS" e a
 // mesma de sempre — o que mudou e que a leitura do toggle e a decisao
 // deixaram de ser o mesmo passo.
-const KINDS = ['reparo', 'otica'];
+// 'veiculo' (18/12/2026, migration 522): a oficina. Gate = os_enabled E a
+// frente 'mecanica' (companies.segment), lidos do banco na mesma consulta.
+const KINDS = ['reparo', 'otica', 'veiculo'];
 
 async function gateParaKind(companyId, kind) {
   if (kind === 'otica') return assertOticaEnabled(companyId);
+  if (kind === 'veiculo') return exigirGate(await lerFlagsDoModulo(companyId), 'veiculo');
   return assertOsEnabled(companyId);
+}
+
+function erroVeiculoDesligada() {
+  const err = new Error(osVeiculo.MSG.OS_VEICULO_DESLIGADA);
+  err.status = 403;
+  err.code = 'OS_VEICULO_DESLIGADA';
+  return err;
 }
 
 // Alias `enabled` = os_enabled de proposito: e o nome que assertOsEnabled
@@ -117,7 +132,8 @@ async function gateParaKind(companyId, kind) {
 async function lerFlagsDoModulo(companyId) {
   const { rows } = await db.query(
     `SELECT pdv_settings->>'os_enabled'    AS enabled,
-            pdv_settings->>'otica_enabled' AS otica_enabled
+            pdv_settings->>'otica_enabled' AS otica_enabled,
+            segment
        FROM companies WHERE id = $1`,
     [companyId]
   );
@@ -132,6 +148,10 @@ async function lerFlagsDoModulo(companyId) {
 function exigirGate(flags, kind) {
   if (kind === 'otica') {
     if (flags.otica_enabled !== 'true') throw erroOticaDesligada();
+    return;
+  }
+  if (kind === 'veiculo') {
+    if (flags.enabled !== 'true' || flags.segment !== 'mecanica') throw erroVeiculoDesligada();
     return;
   }
   if (flags.enabled !== 'true') throw erroOsDesligada();
@@ -256,27 +276,26 @@ async function validarRefsOtica(cid, { lab_id, deposit_sale_id, prescription_id,
   return { lab };
 }
 
-function somaItens(items) {
-  return items.reduce((acc, it) => {
-    const q = parseFloat(it.quantity);
-    const p = parseFloat(it.unit_price);
-    return acc + (Number.isFinite(q) ? q : 0) * (Number.isFinite(p) ? p : 0);
-  }, 0);
-}
+// A peca trazida pelo cliente (so veiculo) nao soma: regra em osVeiculo.
+const somaItens = osVeiculo.somaItens;
 
-function validarItens(items) {
+// Reparo e otica. `aceitaTiposNovos`: so a pre-checagem do PUT /items, que
+// ainda nao sabe o kind da OS (veiculo aceita peca_do_cliente e feito_fora).
+function validarItens(items, { aceitaTiposNovos = false } = {}) {
   if (!Array.isArray(items)) return 'items deve ser array';
+  const tipos = aceitaTiposNovos ? osVeiculo.TIPOS_DE_LINHA : ['servico', 'peca'];
   for (const [i, it] of items.entries()) {
     if (!it || !String(it.description || '').trim()) {
       return `items[${i}].description obrigatorio`;
     }
-    if (it.kind != null && !['servico', 'peca'].includes(it.kind)) {
+    if (it.kind != null && !tipos.includes(it.kind)) {
       return `items[${i}].kind deve ser 'servico' ou 'peca'`;
     }
     if (!(parseFloat(it.quantity) > 0)) {
       return `items[${i}].quantity deve ser > 0`;
     }
-    if (!(parseFloat(it.unit_price) >= 0)) {
+    // A peca do cliente nao tem preco (o servidor grava 0).
+    if (it.kind !== 'peca_do_cliente' && !(parseFloat(it.unit_price) >= 0)) {
       return `items[${i}].unit_price deve ser >= 0`;
     }
   }
@@ -434,10 +453,15 @@ async function avisarOculosProntos(os, cid) {
   return { queued, skip_reason, track_url, wa_link };
 }
 
+// job_id e terceiro: 522 (veiculo). unit_cost so sai na linha feita fora (o
+// que a oficina pagou, digitado na propria OS); o custo da peca do estoque
+// fica gravado e nao vai na resposta (quem nao ve custo tambem abre a OS).
 async function carregarItens(osId) {
   const { rows } = await db.query(
     `SELECT id, service_order_id, kind, description, product_id,
-            quantity, unit_price, total_price, sort_order, created_at
+            quantity, unit_price, total_price, sort_order, created_at,
+            job_id, terceiro,
+            CASE WHEN kind = 'feito_fora' THEN unit_cost END AS unit_cost
        FROM service_order_items
       WHERE service_order_id = $1
       ORDER BY sort_order, created_at`,
@@ -446,19 +470,263 @@ async function carregarItens(osId) {
   return rows;
 }
 
+// Erro de dado do Postgres (22xxx: "invalid input syntax ... \"ABC1D23\"")
+// traz o valor recebido na mensagem: o log leva so o codigo. Dado pessoal
+// (placa, RENAVAM, chassi) nunca vai para o log.
+function mensagemParaLog(err) {
+  if (!err) return '';
+  if (String(err.code || '').startsWith('22')) return `erro de dado ${err.code}`;
+  return err.message;
+}
+
 function falhar(res, err, contexto) {
   if (err && err.status) {
-    return res.status(err.status).json({ error: err.message, code: err.code });
+    return res.status(err.status).json({ error: err.message, code: err.code, ...(err.extra || {}) });
   }
-  console.error(`[service-orders:${contexto}]`, err.message);
+  console.error(`[service-orders:${contexto}]`, mensagemParaLog(err));
   return res.status(500).json({ error: 'Erro ao processar ordem de servico' });
+}
+
+// ─── Veiculo (Mecanica fase 1, migration 522) ────────────────
+//
+// Regras puras em services/osVeiculo.js. Aqui o banco: o carro do cliente,
+// os mecanicos, o custo do dia da peca, os servicos (jobs) e as linhas.
+// RENAVAM e chassi nunca sao lidos nestas consultas: a OS mostra so o
+// resumo do veiculo (a ficha completa e GET /veiculos/:vid).
+
+function erroOs(status, code, mensagem, extra) {
+  const err = new Error(mensagem);
+  err.status = status;
+  err.code = code;
+  if (extra) err.extra = extra;
+  return err;
+}
+
+// O veiculo nas lojas do dono, nao arquivado, com o que a OS usa.
+async function carregarVeiculoDaOs(vehicleId, lojasDoDono) {
+  if (!UUID_RE.test(String(vehicleId || ''))) return null;
+  const { rows } = await db.query(
+    `SELECT v.id, v.customer_id, v.tipo, v.placa, v.km_atual, v.versao, v.ano_modelo,
+            mt.nome AS montadora, mo.nome AS modelo
+       FROM veiculos v
+       LEFT JOIN montadoras mt ON mt.id = v.montadora_id
+       LEFT JOIN veiculo_modelos mo ON mo.id = v.modelo_id
+      WHERE v.id = $1 AND v.company_id = ANY($2) AND v.arquivado_em IS NULL`,
+    [vehicleId, lojasDoDono]
+  );
+  return rows[0] || null;
+}
+
+// Mecanicos (desta loja) e pecas (que a loja ve) das linhas; devolve o
+// custo do dia por produto. 404 com texto quando algum nao e daqui.
+async function conferirMecanicosEPecas(cid, { jobs, linhas }) {
+  const mecanicos = [...new Set(jobs.map((j) => j.mechanic_id).filter(Boolean))];
+  if (mecanicos.length) {
+    if (mecanicos.some((m) => !UUID_RE.test(m))) {
+      throw erroOs(404, 'MECANICO_NAO_ENCONTRADO', osVeiculo.MSG.MECANICO_NAO_ENCONTRADO);
+    }
+    const { rows } = await db.query(
+      'SELECT id FROM employees WHERE id = ANY($1::uuid[]) AND company_id = $2',
+      [mecanicos, cid]
+    );
+    if (rows.length !== mecanicos.length) {
+      throw erroOs(404, 'MECANICO_NAO_ENCONTRADO', osVeiculo.MSG.MECANICO_NAO_ENCONTRADO);
+    }
+  }
+  const produtos = [...new Set(linhas.map((l) => l.product_id).filter(Boolean))];
+  const custo = new Map();
+  if (produtos.length) {
+    const { rows } = await db.query(
+      `SELECT id, cost_price FROM products
+        WHERE id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2')}`,
+      [produtos, cid]
+    );
+    if (rows.length !== produtos.length) {
+      throw erroOs(404, 'PECA_NAO_ENCONTRADA', osVeiculo.MSG.PECA_NAO_ENCONTRADA);
+    }
+    for (const r of rows) custo.set(r.id, r.cost_price == null ? null : Number(r.cost_price));
+  }
+  return custo;
+}
+
+// Grava servicos e linhas (dentro da transacao de quem chama).
+async function gravarServicosELinhas(client, osId, { jobs, linhas }, custo) {
+  const idDoJob = [];
+  for (const j of jobs) {
+    const { rows } = await client.query(
+      `INSERT INTO service_order_jobs (service_order_id, titulo, mechanic_id, sort_order)
+       VALUES ($1, $2, $3, $4) RETURNING id`,
+      [osId, j.titulo, j.mechanic_id, j.sort_order]
+    );
+    idDoJob.push(rows[0].id);
+  }
+  for (const l of linhas) {
+    const unitCost = l.kind === 'peca' && l.product_id ? custo.get(l.product_id) : l.unit_cost;
+    await client.query(
+      `INSERT INTO service_order_items
+         (service_order_id, kind, description, product_id,
+          quantity, unit_price, total_price, sort_order, job_id, unit_cost, terceiro)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [
+        osId, l.kind, l.description, l.product_id, l.quantity, l.unit_price,
+        (l.quantity * l.unit_price).toFixed(2), l.sort_order,
+        l.job == null ? null : idDoJob[l.job],
+        unitCost == null ? null : unitCost, l.terceiro,
+      ]
+    );
+  }
+}
+
+// O resto da resposta da OS de veiculo: servicos, resumo do veiculo (sem
+// RENAVAM e chassi), o que vai ao Caixa e o rotulo da etapa.
+// NCM das pecas do estoque da ordem (aviso antes do Caixa). Sem a coluna
+// (banco sem o fiscal): Map vazio, sem aviso.
+async function ncmDasPecas(cid, items) {
+  const ids = [...new Set(items.filter((i) => i.kind === 'peca' && i.product_id).map((i) => i.product_id))];
+  if (!ids.length) return new Map();
+  try {
+    const { rows } = await db.query(
+      `SELECT id, ncm FROM products WHERE id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2')}`,
+      [ids, cid]
+    );
+    return new Map(rows.map((r) => [r.id, r.ncm]));
+  } catch (err) {
+    if (err.code === '42703' || err.code === '42P01') return new Map();
+    throw err;
+  }
+}
+
+async function extrasDoVeiculo(os, items) {
+  const [{ rows: jobs }, { rows: veiculo }, ncm] = await Promise.all([
+    db.query(
+      `SELECT j.id, j.titulo, j.mechanic_id, e.name AS mechanic_name, j.sort_order
+         FROM service_order_jobs j
+         LEFT JOIN employees e ON e.id = j.mechanic_id
+        WHERE j.service_order_id = $1
+        ORDER BY j.sort_order, j.created_at`,
+      [os.id]
+    ),
+    db.query(
+      `SELECT v.id, v.customer_id, v.tipo, v.placa, mt.nome AS montadora, mo.nome AS modelo,
+              v.versao, v.ano_fabricacao, v.ano_modelo, v.motor, v.combustivel, v.km_atual,
+              (v.arquivado_em IS NOT NULL) AS arquivado
+         FROM veiculos v
+         LEFT JOIN montadoras mt ON mt.id = v.montadora_id
+         LEFT JOIN veiculo_modelos mo ON mo.id = v.modelo_id
+        WHERE v.id = $1`,
+      [os.vehicle_id]
+    ),
+    ncmDasPecas(os.company_id, items),
+  ]);
+  return {
+    jobs,
+    veiculo: veiculo[0] || null,
+    caixa: osVeiculo.linhasDoCaixa(items, ncm),
+    etapa_label: osVeiculo.ETAPA_LABEL[os.etapa_veiculo] || null,
+  };
+}
+
+// { order, items } de sempre; veiculo ganha jobs, veiculo, caixa e etapa_label.
+async function respostaDaOs(osId, cid) {
+  const order = await carregarOs(osId, cid);
+  const items = await carregarItens(osId);
+  if (!order || order.kind !== 'veiculo') return { order, items };
+  return { order, items, ...(await extrasDoVeiculo(order, items)) };
+}
+
+// POST /service-orders com kind='veiculo'.
+async function criarOsVeiculo(req, res) {
+  const cid = req.params.id;
+  const body = req.body || {};
+  const { customer_id, vehicle_id, technician_id, notes, promised_at } = body;
+  let client;
+  try {
+    const reported = String(body.reported_issue || '').trim();
+    if (!reported) return res.status(400).json({ error: 'reported_issue obrigatorio' });
+    const wDays = body.warranty_days == null ? 0 : parseInt(body.warranty_days, 10);
+    if (!Number.isFinite(wDays) || wDays < 0) {
+      return res.status(400).json({ error: 'warranty_days deve ser inteiro >= 0' });
+    }
+    if (!vehicle_id) {
+      return res.status(400).json({ error: osVeiculo.MSG.VEICULO_OBRIGATORIO, code: 'VEICULO_OBRIGATORIO' });
+    }
+    const km = osVeiculo.lerKm(body.km_entrada);
+    const linhas = osVeiculo.lerLinhas(body, { veiculo: true });
+
+    await gateParaKind(cid, 'veiculo');
+
+    const lojasDoDono = await getOwnerScopedCompanyIds(cid);
+    const cust = await db.query(
+      'SELECT id FROM customers WHERE id = $1 AND company_id = ANY($2)',
+      [customer_id, lojasDoDono]
+    );
+    if (!cust.rows.length) {
+      return res.status(404).json({ error: 'Cliente nao encontrado nesta empresa' });
+    }
+    const v = await carregarVeiculoDaOs(vehicle_id, lojasDoDono);
+    if (!v) return res.status(404).json({ error: osVeiculo.MSG.VEICULO_NAO_ENCONTRADO, code: 'VEICULO_NAO_ENCONTRADO' });
+    if (String(v.customer_id) !== String(customer_id)) {
+      return res.status(409).json({ error: osVeiculo.MSG.VEICULO_DE_OUTRO_CLIENTE, code: 'VEICULO_DE_OUTRO_CLIENTE' });
+    }
+    const confirmado = body.confirmar_km_menor === true;
+    if (km != null && v.km_atual != null && km < v.km_atual && !confirmado) {
+      return res.status(409).json({
+        error: osVeiculo.MSG.KM_MENOR(v.km_atual), code: 'KM_MENOR', km_atual: v.km_atual,
+      });
+    }
+    if (technician_id) {
+      const tec = await db.query(
+        'SELECT id FROM employees WHERE id = $1 AND company_id = $2',
+        [technician_id, cid]
+      );
+      if (!tec.rows.length) {
+        return res.status(404).json({ error: 'Tecnico nao encontrado nesta empresa' });
+      }
+    }
+    const custo = await conferirMecanicosEPecas(cid, linhas);
+
+    client = await db.connect();
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `INSERT INTO service_orders
+         (company_id, customer_id, status, reported_issue,
+          equipment_type, equipment_brand, equipment_model, equipment_serial,
+          technician_id, promised_at, warranty_days, notes,
+          estimated_amount, created_by,
+          kind, vehicle_id, km_entrada, etapa_veiculo)
+       VALUES ($1,$2,'aberta',$3,'veiculo',$4,$5,$6,$7,$8,$9,$10,$11,$12,
+               'veiculo',$13,$14,'recebido')
+       RETURNING id`,
+      [
+        cid, customer_id, reported,
+        v.montadora || null, osVeiculo.descricaoDoModelo(v), v.placa || null,
+        technician_id || null, promised_at || null, wDays, notes || null,
+        somaItens(linhas.linhas).toFixed(2), req.user?.id || null,
+        v.id, km,
+      ]
+    );
+    const osId = rows[0].id;
+    await gravarServicosELinhas(client, osId, linhas, custo);
+    // O km da entrada vira o km do carro quando e maior (ou o painel foi
+    // trocado e a loja confirmou o menor).
+    if (km != null && (v.km_atual == null || km > v.km_atual || (km < v.km_atual && confirmado))) {
+      await client.query('UPDATE veiculos SET km_atual = $2, atualizado_em = NOW() WHERE id = $1', [v.id, km]);
+    }
+    await client.query('COMMIT');
+    res.status(201).json(await respostaDaOs(osId, cid));
+  } catch (err) {
+    if (client) { try { await client.query('ROLLBACK'); } catch {} }
+    falhar(res, err, 'POST:veiculo');
+  } finally {
+    if (client) client.release();
+  }
 }
 
 // ─── GET /service-orders ─────────────────────────────────────
 // Sem gate: ver assertOsEnabled().
 router.get('/', async function (req, res) {
   const cid = req.params.id;
-  const { status, customer_id, q, kind, lab_status } = req.query;
+  const { status, customer_id, q, kind, lab_status, vehicle_id } = req.query;
   const limit = Math.min(parseInt(req.query.limit, 10) || 100, 500);
   const days  = Math.min(parseInt(req.query.days, 10) || 180, 730);
 
@@ -491,6 +759,11 @@ router.get('/', async function (req, res) {
       params.push(lab_status);
       where += ` AND so.lab_status = $${params.length}`;
     }
+    // 522: as ordens de um veiculo (ficha do veiculo, "Ver a ficha").
+    if (comOtica && vehicle_id) {
+      params.push(UUID_RE.test(String(vehicle_id)) ? String(vehicle_id) : null);
+      where += ` AND so.vehicle_id = $${params.length}::uuid`;
+    }
     if (customer_id) {
       params.push(customer_id);
       where += ` AND so.customer_id = $${params.length}`;
@@ -508,11 +781,19 @@ router.get('/', async function (req, res) {
       const pLike = `$${params.length}`;
       params.push(termo);
       const pRaw = `$${params.length}`;
+      // 522: a placa do veiculo casa nas duas formas (ABC1234 = ABC1C34).
+      let placa = '';
+      const alnum = termo.toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (comOtica && alnum.length >= 3) {
+        params.push(`%${placaChave(alnum)}%`);
+        placa = ` OR EXISTS (SELECT 1 FROM veiculos vq
+                              WHERE vq.id = so.vehicle_id AND vq.placa_chave LIKE $${params.length})`;
+      }
       where += ` AND (c.name ILIKE ${pLike}
                    OR so.equipment_brand ILIKE ${pLike}
                    OR so.equipment_model ILIKE ${pLike}
                    OR so.equipment_serial ILIKE ${pLike}
-                   OR CAST(so.os_number AS TEXT) = ${pRaw})`;
+                   OR CAST(so.os_number AS TEXT) = ${pRaw}${placa})`;
     }
 
     params.push(String(days));
@@ -567,6 +848,16 @@ router.post('/', async function (req, res) {
   }
   if (!customer_id) {
     return res.status(400).json({ error: 'customer_id obrigatorio: sem cliente nao ha pra quem devolver o aparelho' });
+  }
+  if (kind === 'veiculo') return criarOsVeiculo(req, res);
+  // Servicos com mecanico e os tipos de linha da oficina so no veiculo.
+  try {
+    osVeiculo.lerLinhas({ items: Array.isArray(items) ? items : [], jobs: req.body.jobs }, { veiculo: false });
+  } catch (e) {
+    if (e instanceof osVeiculo.ErroOsVeiculo
+        && (e.code === 'TIPO_DE_LINHA_SO_VEICULO' || e.code === 'JOBS_SO_VEICULO')) {
+      return res.status(400).json({ error: e.message, code: e.code });
+    }
   }
 
   if (kind === 'otica') {
@@ -812,7 +1103,9 @@ router.get('/:osId', async function (req, res) {
   try {
     const os = await carregarOs(req.params.osId, req.params.id);
     if (!os) return res.status(404).json({ error: 'Ordem de servico nao encontrada' });
-    res.json({ order: os, items: await carregarItens(os.id) });
+    const items = await carregarItens(os.id);
+    if (os.kind !== 'veiculo') return res.json({ order: os, items });
+    res.json({ order: os, items, ...(await extrasDoVeiculo(os, items)) });
   } catch (err) {
     falhar(res, err, 'GET:id');
   }
@@ -924,10 +1217,16 @@ router.patch('/:osId', async function (req, res) {
 // Substitui a lista inteira e recalcula estimated_amount.
 router.put('/:osId/items', async function (req, res) {
   const cid = req.params.id;
-  const { items } = req.body || {};
+  const body = req.body || {};
+  const { items } = body;
 
-  const erroItens = validarItens(items);
-  if (erroItens) return res.status(400).json({ error: erroItens });
+  // O kind da OS ainda nao e conhecido: os tipos de linha do veiculo passam
+  // aqui e sao conferidos depois de carregar a OS. Corpo so com `jobs`
+  // (veiculo) tambem passa.
+  if (body.jobs === undefined) {
+    const erroItens = validarItens(items, { aceitaTiposNovos: true });
+    if (erroItens) return res.status(400).json({ error: erroItens });
+  }
 
   let client;
   try {
@@ -935,6 +1234,12 @@ router.put('/:osId/items', async function (req, res) {
     const os = await carregarOs(req.params.osId, cid);
     if (!os) return res.status(404).json({ error: 'Ordem de servico nao encontrada' });
     exigirGate(flags, os.kind);
+    // Veiculo: servicos + linhas (osVeiculo.lerLinhas). Reparo e otica: a
+    // lista de sempre, sem os tipos da oficina.
+    const linhas = osVeiculo.lerLinhas(body, { veiculo: os.kind === 'veiculo' });
+    if (os.kind !== 'veiculo' && !Array.isArray(items)) {
+      return res.status(400).json({ error: 'items deve ser array' });
+    }
 
     if (os.status === 'entregue' || os.status === 'cancelada') {
       return res.status(409).json({ error: `OS ${os.status} nao pode mais ser editada`, code: 'OS_FECHADA' });
@@ -947,6 +1252,21 @@ router.put('/:osId/items', async function (req, res) {
         error: 'Orcamento ja aprovado pelo cliente. Reabra a aprovacao antes de alterar os itens.',
         code: 'ORCAMENTO_APROVADO',
       });
+    }
+
+    if (os.kind === 'veiculo') {
+      const custo = await conferirMecanicosEPecas(cid, linhas);
+      client = await db.connect();
+      await client.query('BEGIN');
+      await client.query('DELETE FROM service_order_items WHERE service_order_id = $1', [os.id]);
+      await client.query('DELETE FROM service_order_jobs WHERE service_order_id = $1', [os.id]);
+      await gravarServicosELinhas(client, os.id, linhas, custo);
+      await client.query(
+        'UPDATE service_orders SET estimated_amount = $1 WHERE id = $2',
+        [somaItens(linhas.linhas).toFixed(2), os.id]
+      );
+      await client.query('COMMIT');
+      return res.json(await respostaDaOs(os.id, cid));
     }
 
     client = await db.connect();
@@ -1031,6 +1351,17 @@ router.post('/:osId/status', async function (req, res) {
     if (!os) return res.status(404).json({ error: 'Ordem de servico nao encontrada' });
     exigirGate(flags, os.kind);
 
+    // Veiculo: o andamento e pela etapa (POST /:osId/etapa). Aqui so a
+    // entrega (Caixa / OsActions, com o carro liberado para retirada) e o
+    // cancelamento.
+    if (os.kind === 'veiculo' && status !== os.status) {
+      if (status !== 'entregue' && status !== 'cancelada') {
+        return res.status(409).json({ error: osVeiculo.MSG.USE_A_ETAPA, code: 'USE_A_ETAPA' });
+      }
+      if (status === 'entregue' && os.etapa_veiculo !== 'pronto_retirada') {
+        return res.status(409).json({ error: osVeiculo.MSG.NAO_PRONTO, code: 'VEICULO_NAO_PRONTO' });
+      }
+    }
     if (status === os.status) {
       return res.json({ order: os, items: await carregarItens(os.id) });
     }
@@ -1086,6 +1417,13 @@ router.post('/:osId/status', async function (req, res) {
               code: 'VENDA_DE_OUTRO_CLIENTE',
             });
           }
+        }
+        // Veiculo (522): a venda do Caixa tem de ser do cliente da ordem.
+        if (os.kind === 'veiculo' && String(venda.rows[0].customer_id || '') !== String(os.customer_id)) {
+          return res.status(409).json({
+            error: 'A venda é de outro cliente. Escolha o cliente da OS na venda.',
+            code: 'VENDA_DE_OUTRO_CLIENTE',
+          });
         }
         params.push(sale_id);
         sets.push(`sale_id = $${params.length}`);
@@ -1146,6 +1484,63 @@ router.post('/:osId/status', async function (req, res) {
     res.json({ order: atualizada, items: await carregarItens(os.id) });
   } catch (err) {
     falhar(res, err, 'POST:status');
+  }
+});
+
+// ─── POST /service-orders/:osId/etapa ────────────────────────
+// Etapa da oficina (so kind='veiculo', migration 522). A etapa manda e o
+// status acompanha na MESMA UPDATE (osVeiculo.STATUS_DA_ETAPA). Comecar o
+// servico exige a aprovacao do orcamento (decisao 1 do contrato).
+router.post('/:osId/etapa', async function (req, res) {
+  const cid = req.params.id;
+  const { etapa } = req.body || {};
+  if (!osVeiculo.ETAPAS.includes(etapa)) {
+    return res.status(400).json({ error: `etapa deve ser uma de: ${osVeiculo.ETAPAS.join(', ')}`, code: 'ETAPA_DESCONHECIDA' });
+  }
+  try {
+    const flags = await lerFlagsDoModulo(cid);
+    const os = await carregarOs(req.params.osId, cid);
+    if (!os) return res.status(404).json({ error: 'Ordem de servico nao encontrada' });
+    if (os.kind !== 'veiculo') {
+      return res.status(400).json({ error: osVeiculo.MSG.OS_NAO_E_VEICULO, code: 'OS_NAO_E_VEICULO' });
+    }
+    exigirGate(flags, 'veiculo');
+    if (os.status === 'entregue' || os.status === 'cancelada') {
+      return res.status(409).json({ error: `OS ${os.status} nao pode mais ser editada`, code: 'OS_FECHADA' });
+    }
+    const atual = os.etapa_veiculo;
+    if (etapa === atual) return res.json(await respostaDaOs(os.id, cid));
+    const permitidas = osVeiculo.ETAPA_TRANSICOES[atual] || [];
+    if (!permitidas.includes(etapa)) {
+      return res.status(409).json({ error: osVeiculo.MSG.ETAPA_INVALIDA, code: 'ETAPA_INVALIDA', permitidas });
+    }
+    if (etapa === 'em_execucao' && !os.approved_at) {
+      return res.status(409).json({ error: osVeiculo.MSG.ORCAMENTO_NAO_APROVADO, code: 'ORCAMENTO_NAO_APROVADO' });
+    }
+    const sets = ['etapa_veiculo = $1', 'status = $2'];
+    // Retrabalho: voltar de "pronto" limpa a entrega anterior (como /status).
+    if (atual === 'pronto_retirada') sets.push('delivered_at = NULL');
+    const { rowCount } = await db.query(
+      `UPDATE service_orders SET ${sets.join(', ')}
+        WHERE id = $3 AND company_id = $4 AND etapa_veiculo = $5
+          AND status NOT IN ('entregue', 'cancelada')`,
+      [etapa, osVeiculo.STATUS_DA_ETAPA[etapa], os.id, cid, atual]
+    );
+    if (!rowCount) {
+      // Outra tela entregou ou cancelou entre a leitura e aqui: a ordem
+      // fechada nao volta pela etapa.
+      const agora = await carregarOs(os.id, cid);
+      if (agora && (agora.status === 'entregue' || agora.status === 'cancelada')) {
+        return res.status(409).json({
+          error: `Esta ordem já foi ${agora.status === 'entregue' ? 'entregue' : 'cancelada'} e não muda mais de etapa.`,
+          code: 'OS_FECHADA',
+        });
+      }
+      return res.status(409).json({ error: 'A ordem mudou enquanto você mexia. Abra de novo.', code: 'OS_MUDOU' });
+    }
+    res.json(await respostaDaOs(os.id, cid));
+  } catch (err) {
+    falhar(res, err, 'POST:etapa');
   }
 });
 

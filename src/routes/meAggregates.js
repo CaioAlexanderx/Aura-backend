@@ -623,6 +623,7 @@ router.get('/veiculos', async (req, res) => {
       q: req.query.q,
       customerId: req.query.customer_id,
       limit: req.query.limit,
+      semVoltarMeses: req.query.sem_voltar_meses,
     });
     return res.json({
       veiculos: lista.map((v) => ({ ...v, loja: nomes.get(v.company_id) || null })),

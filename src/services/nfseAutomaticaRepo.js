@@ -167,6 +167,8 @@ async function itensDaOs(companyId, osId) {
       FROM service_order_items i
       LEFT JOIN products p ON p.id = i.product_id AND ${productVisibilityWhere('$2', 'p.')}
      WHERE i.service_order_id = $1
+       -- 522: a peca trazida pelo cliente nao tem valor e nunca vai em nota.
+       AND i.kind <> 'peca_do_cliente'
      ORDER BY i.sort_order, i.created_at`, [osId, companyId]);
 }
 
