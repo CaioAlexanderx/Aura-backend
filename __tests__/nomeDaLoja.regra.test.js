@@ -258,6 +258,7 @@ describe('4. trava: razao social na frente so onde a lei ou o contrato pedem', (
     'src/services/obligationsCalendar.js',
     'src/services/asaasCustomer.js',
     'src/services/dojoSaasCheckout.js',
+    'src/services/sync/nfceSerieAparelho.js', // ap-54a: termo no livro fiscal RUDFTO (razão social)
     'src/utils/nomeDaLoja.js',
   ]);
   const RAZAO_NA_FRENTE = /legal_name\s*\|\|[^;\n]*trade_name|COALESCE\(\s*(\w+\.)?legal_name\s*,\s*(\w+\.)?trade_name|legal_name AS name\b/;

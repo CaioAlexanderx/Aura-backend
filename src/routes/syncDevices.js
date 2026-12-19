@@ -7,6 +7,13 @@
 // POST   /companies/:id/sync/devices/:deviceId/renovar — renova a licença (7 dias)
 // DELETE /companies/:id/sync/devices/:deviceId        — bloqueia (dono ou admin)
 //
+// ap-54a (série de NFC-e por computador, migration 526):
+// GET    /companies/:id/sync/devices/nfce/guia-rudfto  — guia do termo no RUDFTO
+// POST   /companies/:id/sync/devices/:deviceId/nfce-serie   — atribui a série
+//                                                       (dono ou admin)
+// POST   /companies/:id/sync/devices/:deviceId/nfce-numeros — reserva um bloco
+//                                                       de números (o próprio aparelho)
+//
 // Contrato: docs/CONTRACT_SYNC_OFFLINE.md, seção 1. Regras em
 // services/sync/aparelhos.js.
 //
@@ -23,6 +30,7 @@ const router = require('express').Router({ mergeParams: true });
 const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const aparelhos = require('../services/sync/aparelhos');
+const nfceSerie = require('../services/sync/nfceSerieAparelho');
 const { exigirVersaoMinima, exigirSyncLigada } = require('../middleware/freioDaSync');
 
 const DEVICE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -44,7 +52,44 @@ router.post('/', exigirSyncLigada(), asyncHandler(async (req, res) => {
 // última sincronização, pendências e rejeições). Os outros, a lista de antes.
 router.get('/', asyncHandler(async (req, res) => {
   const comSaude = ['owner', 'admin'].includes(req.companyRole);
-  res.json({ aparelhos: await aparelhos.listar(req.params.id, { comSaude }) });
+  const [lista, emite] = await Promise.all([
+    aparelhos.listar(req.params.id, { comSaude }),
+    nfceSerie.emiteNfce(req.params.id).catch(() => false),
+  ]);
+  res.json({ aparelhos: lista, nfce: { emite_nfce: emite } });
+}));
+
+// ap-54a: guia do termo no livro RUDFTO, já com os dados da loja. Leitura:
+// qualquer pessoa da loja (vem antes de /:deviceId).
+router.get('/nfce/guia-rudfto', asyncHandler(async (req, res) => {
+  res.json(await nfceSerie.guiaRudfto(req.params.id));
+}));
+
+// ap-54a: dono ou admin atribui a série do computador. Sem `serie` no corpo,
+// a menor livre (3 a 889). Repetir devolve a mesma; a série nunca muda.
+router.post('/:deviceId/nfce-serie', asyncHandler(async (req, res) => {
+  if (!['owner', 'admin'].includes(req.companyRole)) {
+    throw new AppError('Só o dono da loja (ou um admin) define a série de um computador.', 403, { code: 'SOMENTE_DONO' });
+  }
+  const deviceId = deviceIdDaRota(req);
+  const bruta = req.body && req.body.serie;
+  let serie = null;
+  if (bruta !== undefined && bruta !== null && bruta !== '') {
+    serie = Number(bruta);
+    if (!Number.isInteger(serie)) throw new AppError('Série inválida.', 400, { code: 'SERIE_INVALIDA' });
+  }
+  const r = await nfceSerie.atribuir(req.params.id, deviceId, req.user.id, serie);
+  res.json({ device_id: deviceId, nfce_serie: r.serie, nfce: r });
+}));
+
+// ap-54a: o próprio computador (X-Aura-Device igual ao da rota) reserva o
+// próximo bloco de números da série dele, enquanto está online.
+router.post('/:deviceId/nfce-numeros', exigirSyncLigada(), asyncHandler(async (req, res) => {
+  const deviceId = deviceIdDaRota(req);
+  if (String(req.get('X-Aura-Device') || '') !== deviceId) {
+    throw new AppError('Só o próprio computador reserva números da série dele.', 403, { code: 'DEVICE_MISMATCH' });
+  }
+  res.json(await nfceSerie.reservar(req.params.id, deviceId, req.body || {}));
 }));
 
 router.post('/:deviceId/renovar', exigirSyncLigada(), asyncHandler(async (req, res) => {
