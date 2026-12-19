@@ -61,6 +61,16 @@ describe('GET /companies/:id/obligations/mei', () => {
     expect(resultado.resultadoDoPeriodo).not.toHaveBeenCalled();
   });
 
+  test('atividade não confirmada (CNAE 56, alimentação): serviço, com o sinal para o app', async () => {
+    empresa = { ...empresa, cnae_principal: '5611201' };
+    const res = await request(app).get('/api/v1/companies/c1/obligations/mei').set(auth);
+    expect(res.body).toMatchObject({ atividade: 'servico', atividade_confirmada: false });
+    expect(res.body.boleto).toMatchObject({ atividade: 'servico', atividade_confirmada: false });
+    empresa = { ...empresa, cnae_principal: '4781400' };
+    const ok = await request(app).get('/api/v1/companies/c1/obligations/mei').set(auth);
+    expect(ok.body).toMatchObject({ atividade: 'comercio', atividade_confirmada: true });
+  });
+
   test('404: empresa não encontrada', async () => {
     empresa = null;
     const res = await request(app).get('/api/v1/companies/c1/obligations/mei').set(auth);
@@ -78,7 +88,16 @@ describe('GET /companies/:id/obligations/das/preview (MEI)', () => {
 
   test('activity_type do app continua mandando na atividade', async () => {
     const res = await request(app).get('/api/v1/companies/c1/obligations/das/preview?activity_type=both').set(auth);
-    expect(res.body.das).toMatchObject({ atividade: 'ambos', icms: 1, iss: 5 });
+    expect(res.body.das).toMatchObject({ atividade: 'ambos', icms: 1, iss: 5, atividade_confirmada: true });
+  });
+
+  test('CNAE incerto: das/preview e auto-preview avisam (atividade_confirmada false)', async () => {
+    empresa = { ...empresa, cnae_principal: '1091102' };
+    const res = await request(app).get('/api/v1/companies/c1/obligations/das/preview').set(auth);
+    expect(res.body.das).toMatchObject({ atividade: 'servico', atividade_confirmada: false });
+    const auto = await request(app).get('/api/v1/companies/c1/obligations/das/auto-preview').set(auth);
+    expect(auto.body.das).toMatchObject({ atividade: 'servico', atividade_confirmada: false });
+    expect(auto.body.das.aviso_atividade).toBe('O valor de ICMS ou ISS depende da atividade da loja. Confira no portal do MEI antes de pagar.');
   });
 });
 

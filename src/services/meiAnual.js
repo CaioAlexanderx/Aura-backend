@@ -136,8 +136,10 @@ function atividadeLegado(atividade) {
 }
 
 // Divisões do CNAE que a Aura não classifica sozinha (indústria, veículos,
-// transporte e alimentação têm ocupação de ICMS e de ISS na mesma divisão).
-// Ficam como "desconhecida" e caem no padrão. Pergunta aberta para a Célia.
+// transporte e alimentação têm ocupação de ICMS e de ISS na mesma divisão:
+// a tabela oficial, Anexo XI, é por CNAE completo). Ficam como "desconhecida",
+// caem no padrão e a atividade sai `confirmada: false`. A Célia vai entregar
+// o Anexo XI como dado (fora da F1-1).
 function divisaoIncerta(div) {
   return (div >= 10 && div <= 33) || div === 45 || div === 49 || div === 56;
 }
@@ -174,17 +176,42 @@ function cnaesDaLoja(company) {
 
 /**
  * Atividade da loja para o boleto. Sem CNAE classificável, o padrão de
- * antes (serviço), com `origem: 'padrao'`.
+ * antes (serviço), com `origem: 'padrao'`. `confirmada` é false quando a
+ * loja não tem CNAE classificável ou tem algum CNAE incerto (a divisão
+ * entre ICMS e ISS do boleto pode mudar): o app mostra o boleto com aviso.
  */
 function atividadeDaLoja(company) {
-  const classes = new Set(cnaesDaLoja(company).map(classificarCnae).filter(Boolean));
+  const lidas = cnaesDaLoja(company).map(classificarCnae);
+  const algumIncerto = lidas.some((c) => c === null);
+  const classes = new Set(lidas.filter(Boolean));
   let atividade = null;
   if (classes.has('comercio') && classes.has('servico')) atividade = 'ambos';
   else if (classes.has('comercio')) atividade = 'comercio';
   else if (classes.has('servico')) atividade = 'servico';
   return atividade
-    ? { atividade, origem: 'cnae' }
-    : { atividade: 'servico', origem: 'padrao' };
+    ? { atividade, origem: 'cnae', confirmada: !algumIncerto }
+    : { atividade: 'servico', origem: 'padrao', confirmada: false };
+}
+
+// Aviso quando a atividade não está confirmada (texto curto, igual no app).
+const AVISO_ATIVIDADE = 'O valor de ICMS ou ISS depende da atividade da loja. Confira no portal do MEI antes de pagar.';
+
+/**
+ * Atividade de um pedido: a que o app manda (?activity=) vale como
+ * confirmada; senão a da loja pelo CNAE.
+ */
+function atividadeDoPedido(pedida, company) {
+  const a = normalizarAtividade(pedida);
+  if (a) return { atividade: a, confirmada: true };
+  const l = atividadeDaLoja(company);
+  return { atividade: l.atividade, confirmada: l.confirmada };
+}
+
+/** Marca o boleto (DAS) com o sinal da atividade e o aviso quando falta. */
+function marcarAtividade(das, confirmada) {
+  const out = { ...das, atividade_confirmada: confirmada === true };
+  if (!out.atividade_confirmada) out.aviso_atividade = AVISO_ATIVIDADE;
+  return out;
 }
 
 // ── Boleto do mês ──────────────────────────────────────────────
@@ -342,7 +369,7 @@ async function meiDaEmpresa(companyId, { agora = new Date(), client, company } =
   const hoje = hojeEmSaoPaulo(agora);
   const ano = parseInt(hoje.slice(0, 4), 10);
   const numeros = numerosDoAno(ano);
-  const { atividade, origem } = atividadeDaLoja(c);
+  const { atividade, origem, confirmada } = atividadeDaLoja(c);
   const lim = limiteDoAno(ano, c.opening_date);
   const eMei = c.tax_regime === 'mei';
 
@@ -362,7 +389,8 @@ async function meiDaEmpresa(companyId, { agora = new Date(), client, company } =
     numeros,
     atividade,
     atividade_origem: origem,
-    boleto: boletoDoMes(ano, atividade),
+    atividade_confirmada: confirmada,
+    boleto: marcarAtividade(boletoDoMes(ano, atividade), confirmada),
     limite: {
       valor: lim.limite,
       anual: lim.anual,
@@ -393,6 +421,9 @@ module.exports = {
   atividadeLegado,
   classificarCnae,
   atividadeDaLoja,
+  atividadeDoPedido,
+  marcarAtividade,
+  AVISO_ATIVIDADE,
   boletoDoMes,
   limiteDoAno,
   situacaoDoLimite,

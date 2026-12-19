@@ -109,18 +109,27 @@ describe('atividade da loja pelo CNAE', () => {
 
   test('loja com CNAE de comércio e de serviço paga os dois', () => {
     const loja = { cnae_principal: '4781400', cnaes: { principal: { code: '4781400' }, secundarios: [{ code: '9602501' }] } };
-    expect(M.atividadeDaLoja(loja)).toEqual({ atividade: 'ambos', origem: 'cnae' });
+    expect(M.atividadeDaLoja(loja)).toEqual({ atividade: 'ambos', origem: 'cnae', confirmada: true });
   });
 
   test('cnaes como texto JSON também é lido', () => {
     const loja = { cnaes: JSON.stringify({ principal: { code: '4781400' }, secundarios: [] }) };
-    expect(M.atividadeDaLoja(loja)).toEqual({ atividade: 'comercio', origem: 'cnae' });
+    expect(M.atividadeDaLoja(loja)).toEqual({ atividade: 'comercio', origem: 'cnae', confirmada: true });
   });
 
-  test('sem CNAE classificável: o comportamento de antes (serviço), origem padrão', () => {
-    expect(M.atividadeDaLoja({})).toEqual({ atividade: 'servico', origem: 'padrao' });
-    expect(M.atividadeDaLoja({ cnae_principal: '5611201' })).toEqual({ atividade: 'servico', origem: 'padrao' });
-    expect(M.atividadeDaLoja(null)).toEqual({ atividade: 'servico', origem: 'padrao' });
+  test('sem CNAE classificável: o comportamento de antes (serviço), não confirmada', () => {
+    expect(M.atividadeDaLoja({})).toEqual({ atividade: 'servico', origem: 'padrao', confirmada: false });
+    expect(M.atividadeDaLoja({ cnae_principal: '5611201' })).toEqual({ atividade: 'servico', origem: 'padrao', confirmada: false });
+    expect(M.atividadeDaLoja(null)).toEqual({ atividade: 'servico', origem: 'padrao', confirmada: false });
+  });
+
+  test('indústria, 45, 49 e 56 dependem do CNAE completo (Anexo XI): não confirmada', () => {
+    for (const c of ['1091102', '4520001', '4930201', '5611201']) {
+      expect(M.atividadeDaLoja({ cnae_principal: c })).toMatchObject({ atividade: 'servico', confirmada: false });
+    }
+    // Comércio confirmado, mas um secundário incerto pode somar ICMS ou ISS.
+    const loja = { cnae_principal: '4781400', cnaes: { secundarios: [{ code: '1412601' }] } };
+    expect(M.atividadeDaLoja(loja)).toEqual({ atividade: 'comercio', origem: 'cnae', confirmada: false });
   });
 });
 

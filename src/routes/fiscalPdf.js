@@ -104,9 +104,10 @@ function linhasDoBoleto(das) {
   return { rows, totals: [['DAS-MEI Total', das.total == null ? A_CONFIRMAR : BRL(das.total)]] };
 }
 
-// Atividade: ?activity= quando vem (commerce|services|both); senao a da loja (CNAE).
+// Atividade: ?activity= quando vem (commerce|services|both); senao a da loja
+// (CNAE). { atividade, confirmada }: CNAE incerto sai confirmada false.
 function atividadeDoPedido(req, company) {
-  return meiAnual.normalizarAtividade(req.query.activity) || meiAnual.atividadeDaLoja(company).atividade;
+  return meiAnual.atividadeDoPedido(req.query.activity, company);
 }
 
 // C1-01: PDF DAS-MEI
@@ -115,8 +116,9 @@ router.get('/das-mei/pdf', requireAuth, async (req, res) => {
     const company = await getCompany(req.params.id);
     if (company.tax_regime !== 'mei') return res.status(400).json({ error: 'Disponivel apenas para MEI' });
     const ano = meiAnual.anoEmSaoPaulo();
-    const activity = atividadeDoPedido(req, company);
-    const das = calculateMEIDAS(activity, ano);
+    const pedido = atividadeDoPedido(req, company);
+    const activity = pedido.atividade;
+    const das = meiAnual.marcarAtividade(calculateMEIDAS(activity, ano), pedido.confirmada);
     const now = new Date(); const refMonth = MONTH_NAMES[now.getMonth()];
     const dueDate = new Date(now.getFullYear(), now.getMonth(), 20); const duePast = dueDate < now;
     const actLabel = activity === 'comercio' ? 'Comercio' : activity === 'ambos' ? 'Comercio e Servicos' : 'Servicos';
@@ -128,6 +130,7 @@ router.get('/das-mei/pdf', requireAuth, async (req, res) => {
       { type: 'info', title: 'Dados do DAS', items: [{ label: 'Competencia', value: `${refMonth}/${now.getFullYear()}` },{ label: 'Atividade', value: actLabel },{ label: 'Vencimento', value: DATE_BR(dueDate) },{ label: 'Situacao', value: duePast ? 'VENCIDO' : 'A vencer' }]},
       { type: 'table', title: 'Composicao do valor', headers: ['Tributo', 'Valor (R$)'], rows: boleto.rows, totals: boleto.totals },
       das.boleto_confirmado ? null : { type: 'alert', level: 'info', text: das.disclaimer },
+      das.atividade_confirmada ? null : { type: 'alert', level: 'info', text: das.aviso_atividade },
       duePast ? { type: 'alert', level: 'critical', text: `ATENCAO: DAS vencido em ${DATE_BR(dueDate)}.` } : { type: 'alert', level: 'ok', text: `DAS dentro do prazo. Vence em ${DATE_BR(dueDate)}.` },
       { type: 'info', title: 'Monitor faturamento anual', items: [{ label: 'Vendas do ano', value: BRL(annualRev) },{ label: limit.proporcional ? 'Limite MEI (proporcional)' : 'Limite MEI', value: BRL(limit.annual_limit) },{ label: 'Utilizado', value: limit.used_pct.toFixed(1)+'%' },{ label: 'Disponivel', value: BRL(limit.remaining) }]},
       limit.alert_level ? { type: 'alert', level: limit.alert_level === 'critical' ? 'critical' : 'warning', text: limit.alert_message } : null,
@@ -187,7 +190,8 @@ router.get('/das/auto-preview', requireAuth, async (req, res) => {
     const company = await getCompany(req.params.id); const now = new Date(); const y = now.getFullYear(); const m = now.getMonth()+1;
     if (company.tax_regime === 'mei') {
       const ano = meiAnual.anoEmSaoPaulo();
-      const das = calculateMEIDAS(atividadeDoPedido(req, company), ano);
+      const pedido = atividadeDoPedido(req, company);
+      const das = meiAnual.marcarAtividade(calculateMEIDAS(pedido.atividade, ano), pedido.confirmada);
       const { faturamento } = await meiAnual.faturamentoDoAno(req.params.id, { ano });
       return res.json({ regime: 'mei', das, limit_check: checkMEILimit(faturamento, { ano, abertura: company.opening_date }), due_date: `${y}-${String(m).padStart(2,'0')}-20` });
     }

@@ -100,8 +100,8 @@ router.get('/das/preview', async (req, res) => {
       // F1-1: atividade da loja (CNAE) quando o app n\u00e3o manda; limite contra
       // as vendas do ano-calend\u00e1rio (antes: companies.annual_revenue, parado).
       const ano = meiAnual.anoEmSaoPaulo();
-      const atividade = meiAnual.normalizarAtividade(activity_type) || meiAnual.atividadeDaLoja(rows[0]).atividade;
-      const das = calculateMEIDAS(atividade, ano);
+      const { atividade, confirmada } = meiAnual.atividadeDoPedido(activity_type, rows[0]);
+      const das = meiAnual.marcarAtividade(calculateMEIDAS(atividade, ano), confirmada);
       const { faturamento } = await meiAnual.faturamentoDoAno(companyId, { ano });
       const limitCheck = checkMEILimit(faturamento, { ano, abertura: rows[0].opening_date });
       return res.json({ regime: 'mei', das, limit_check: limitCheck });
