@@ -34,6 +34,9 @@ const { ErroVeiculo, MSG } = veiculos;
 
 function responderErro(res, err, leitura = false) {
   if (err instanceof ErroVeiculo) return res.status(err.status).json(err.body);
+  // Montadora/modelo pelas regras da fase 2 (nome vazio depois de limpo, 503
+  // sem a tabela): o status e o texto delas, nunca 500.
+  if (err instanceof aplicacoes.ErroAplicacao) return res.status(err.status).json(err.body);
   // Sem err.message/err.detail: a mensagem do Postgres pode trazer a placa.
   console.error('[veiculos] erro:', (err && err.code) || 'sem_codigo', (err && err.constraint) || '');
   return res.status(500).json({ error: leitura ? MSG.ERRO_LEITURA : MSG.ERRO, code: 'VEICULO_ERRO' });

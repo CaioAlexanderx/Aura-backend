@@ -529,3 +529,21 @@ describe('9. frente no CHECK (521)', () => {
     await q('ROLLBACK TO SAVEPOINT ck');
   });
 });
+
+describe('10. 400 que nao vira 500', () => {
+  test('montadora_nome so com caracteres de controle: 400 com o texto (ErroAplicacao)', async () => {
+    const r = await request(app).post(base()).send({ customer_id: C.um, placa: 'TST9Z99', montadora_nome: '\u0001\u0002', modelo_nome: 'Gol' });
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('APLICACAO_INVALIDA');
+    expect(r.body.error).toMatch(/montadora/i);
+  });
+
+  test('?customer_id[]= (lista): 400, na loja e em /me/veiculos', async () => {
+    let r = await request(app).get(`${base()}?customer_id[]=${C.um}`);
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('PARAMETRO_INVALIDO');
+    r = await request(app).get(`/me/veiculos?customer_id[]=${C.um}`);
+    expect(r.status).toBe(400);
+    expect(r.body.code).toBe('PARAMETRO_INVALIDO');
+  });
+});
