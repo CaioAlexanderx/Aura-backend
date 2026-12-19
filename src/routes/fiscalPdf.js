@@ -118,16 +118,20 @@ router.get('/das-mei/pdf', requireAuth, async (req, res) => {
     const ano = meiAnual.anoEmSaoPaulo();
     const pedido = atividadeDoPedido(req, company);
     const activity = pedido.atividade;
-    const das = meiAnual.marcarAtividade(calculateMEIDAS(activity, ano), pedido.confirmada);
-    const now = new Date(); const refMonth = MONTH_NAMES[now.getMonth()];
-    const dueDate = new Date(now.getFullYear(), now.getMonth(), 20); const duePast = dueDate < now;
+    // Boleto do mes: vence em 20 deste mes e e da competencia do mes anterior
+    // (o de 20/01/2027 e de dez/2026, com os numeros de 2026).
+    const comp = meiAnual.competenciaDoBoleto();
+    const das = meiAnual.marcarAtividade(calculateMEIDAS(activity, comp.ano), pedido.confirmada);
+    const now = new Date(); const refMonth = MONTH_NAMES[comp.mes - 1];
+    const [vy, vm] = comp.vencimento.split('-').map(Number);
+    const dueDate = new Date(vy, vm - 1, 20, 12); const duePast = meiAnual.hojeEmSaoPaulo(now) > comp.vencimento;
     const actLabel = activity === 'comercio' ? 'Comercio' : activity === 'ambos' ? 'Comercio e Servicos' : 'Servicos';
     // Limite contra as vendas do ano-calendario (mesmo Faturamento da aba Receitas).
     const { faturamento: annualRev } = await meiAnual.faturamentoDoAno(req.params.id, { ano });
     const limit = checkMEILimit(annualRev, { ano, abertura: company.opening_date });
     const boleto = linhasDoBoleto(das);
-    const html = fiscalPdfHtml({ title: 'Resumo DAS-MEI', subtitle: `Competencia: ${refMonth} ${now.getFullYear()} | Vencimento: ${DATE_BR(dueDate)}`, company, sections: [
-      { type: 'info', title: 'Dados do DAS', items: [{ label: 'Competencia', value: `${refMonth}/${now.getFullYear()}` },{ label: 'Atividade', value: actLabel },{ label: 'Vencimento', value: DATE_BR(dueDate) },{ label: 'Situacao', value: duePast ? 'VENCIDO' : 'A vencer' }]},
+    const html = fiscalPdfHtml({ title: 'Resumo DAS-MEI', subtitle: `Competencia: ${refMonth} ${comp.ano} | Vencimento: ${DATE_BR(dueDate)}`, company, sections: [
+      { type: 'info', title: 'Dados do DAS', items: [{ label: 'Competencia', value: `${refMonth}/${comp.ano}` },{ label: 'Atividade', value: actLabel },{ label: 'Vencimento', value: DATE_BR(dueDate) },{ label: 'Situacao', value: duePast ? 'VENCIDO' : 'A vencer' }]},
       { type: 'table', title: 'Composicao do valor', headers: ['Tributo', 'Valor (R$)'], rows: boleto.rows, totals: boleto.totals },
       das.boleto_confirmado ? null : { type: 'alert', level: 'info', text: das.disclaimer },
       das.atividade_confirmada ? null : { type: 'alert', level: 'info', text: das.aviso_atividade },
@@ -191,9 +195,10 @@ router.get('/das/auto-preview', requireAuth, async (req, res) => {
     if (company.tax_regime === 'mei') {
       const ano = meiAnual.anoEmSaoPaulo();
       const pedido = atividadeDoPedido(req, company);
-      const das = meiAnual.marcarAtividade(calculateMEIDAS(pedido.atividade, ano), pedido.confirmada);
+      const comp = meiAnual.competenciaDoBoleto();
+      const das = meiAnual.marcarAtividade(calculateMEIDAS(pedido.atividade, comp.ano), pedido.confirmada);
       const { faturamento } = await meiAnual.faturamentoDoAno(req.params.id, { ano });
-      return res.json({ regime: 'mei', das, limit_check: checkMEILimit(faturamento, { ano, abertura: company.opening_date }), due_date: `${y}-${String(m).padStart(2,'0')}-20` });
+      return res.json({ regime: 'mei', das, competencia: { ano: comp.ano, mes: comp.mes }, limit_check: checkMEILimit(faturamento, { ano, abertura: company.opening_date }), due_date: comp.vencimento });
     }
     if (company.tax_regime === 'simples_nacional') {
       const { rows: curR } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date >= $2::date AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date < $3::date`, [req.params.id, `${y}-${String(m).padStart(2,'0')}-01`, m===12?`${y+1}-01-01`:`${y}-${String(m+1).padStart(2,'0')}-01`]);

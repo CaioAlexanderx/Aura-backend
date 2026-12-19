@@ -116,11 +116,17 @@ describe('meiAnual — banco real', () => {
     expect(r.boleto.total).toBe(86.05);
   });
 
-  test('em 2027 o boleto sai sem INSS (null) e não confirmado', async () => {
+  test('01/01/2027: limite e vendas de 2027; o boleto do mês ainda é de dez/2026 (competência)', async () => {
     const r = await M.meiDaEmpresa(A, { agora: new Date('2027-01-01T00:30:00-03:00'), client });
     expect(r.ano).toBe(2027);
-    expect(r.boleto).toMatchObject({ inss: null, total: null, boleto_confirmado: false, cbs_ibs: 1, parte_conhecida: 2 });
+    expect(r.competencia).toEqual({ ano: 2026, mes: 12, vencimento: '2027-01-20' });
+    expect(r.boleto).toMatchObject({ ano: 2026, inss: 81.05, total: 82.05, boleto_confirmado: true, cbs_ibs: 0 });
     expect(r.limite.valor).toBe(110000);
     expect(r.faturamento_do_ano).toBe(5000);
+  });
+
+  test('em fevereiro de 2027 o boleto (competência jan/2027) sai sem INSS e não confirmado', async () => {
+    const r = await M.meiDaEmpresa(A, { agora: new Date('2027-02-10T12:00:00-03:00'), client });
+    expect(r.boleto).toMatchObject({ ano: 2027, inss: null, total: null, boleto_confirmado: false, cbs_ibs: 1, parte_conhecida: 2 });
   });
 });

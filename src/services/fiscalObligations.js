@@ -34,10 +34,11 @@ const SN_ANEXO_V = [
 ];
 
 // activityType: 'commerce' | 'services' | 'both' (ou comercio/servico/ambos).
-// ano: ano da competencia (padrao: ano corrente em Sao Paulo).
+// ano: ano da COMPETENCIA (padrao: a do boleto que vence neste mes, o mes
+// anterior em Sao Paulo; o boleto de 20/01/2027 e de dez/2026).
 // INSS desconhecido no ano (salario minimo ainda nao confirmado): inss e
 // total saem null e boleto_confirmado false; nunca um valor chutado.
-function calculateMEIDAS(activityType = 'services', ano = meiAnual.anoEmSaoPaulo()) {
+function calculateMEIDAS(activityType = 'services', ano = meiAnual.competenciaDoBoleto().ano) {
   const b = meiAnual.boletoDoMes(ano, meiAnual.normalizarAtividade(activityType) || 'servico');
   return {
     ano:     b.ano,
@@ -178,7 +179,9 @@ async function generateMonthlyObligations(companyId, referenceMonth) {
     const dueDate = new Date(year, month - 1, 20);
     // Boleto pela atividade da loja (CNAE); sem CNAE, servico (como antes).
     const { atividade } = meiAnual.atividadeDaLoja(companyRows[0]);
-    const das = calculateMEIDAS(atividade, year);
+    // O DAS que vence em 20/mes e da competencia do mes anterior (Celia, D1):
+    // o de jan/2027 ainda tem os numeros de 2026.
+    const das = calculateMEIDAS(atividade, meiAnual.competenciaDoVencimento(year, month).ano);
     obligations.push({
       code: 'DAS_MEI', description: 'Apoio contabil — DAS-MEI',
       due_date: dueDate, reference_period: `${year}-${String(month).padStart(2,'0')}`,

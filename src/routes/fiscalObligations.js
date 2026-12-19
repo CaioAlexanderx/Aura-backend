@@ -101,7 +101,8 @@ router.get('/das/preview', async (req, res) => {
       // as vendas do ano-calend\u00e1rio (antes: companies.annual_revenue, parado).
       const ano = meiAnual.anoEmSaoPaulo();
       const { atividade, confirmada } = meiAnual.atividadeDoPedido(activity_type, rows[0]);
-      const das = meiAnual.marcarAtividade(calculateMEIDAS(atividade, ano), confirmada);
+      // Boleto pelo ano da compet\u00eancia (o de 20/01/2027 \u00e9 de dez/2026).
+      const das = meiAnual.marcarAtividade(calculateMEIDAS(atividade, meiAnual.competenciaDoBoleto().ano), confirmada);
       const { faturamento } = await meiAnual.faturamentoDoAno(companyId, { ano });
       const limitCheck = checkMEILimit(faturamento, { ano, abertura: rows[0].opening_date });
       return res.json({ regime: 'mei', das, limit_check: limitCheck });

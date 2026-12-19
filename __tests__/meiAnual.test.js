@@ -316,3 +316,28 @@ describe('percentual e nível concordam (revisão M3)', () => {
     expect(M.situacaoDoLimite(48599.99, 81000)).toMatchObject({ used_pct: 59.9, alert_level: null });
   });
 });
+
+describe('ano do boleto pela competência (Célia, D1)', () => {
+  test('hoje 10/01/2027: boleto que vence em 20/01/2027 é a competência dez/2026', () => {
+    expect(M.competenciaDoBoleto(new Date('2027-01-10T12:00:00-03:00'))).toEqual({ ano: 2026, mes: 12, vencimento: '2027-01-20' });
+    expect(M.competenciaDoBoleto(new Date('2027-02-10T12:00:00-03:00'))).toEqual({ ano: 2027, mes: 1, vencimento: '2027-02-20' });
+    // 31/12 23h30 em São Paulo (já 01/01 em UTC): competência nov/2026.
+    expect(M.competenciaDoBoleto(new Date('2026-12-31T23:30:00-03:00'))).toEqual({ ano: 2026, mes: 11, vencimento: '2026-12-20' });
+  });
+
+  test('vencimento em jan/2027 = competência dez/2026: valores de 2026 (82,05 / 86,05 / 87,05)', () => {
+    expect(M.competenciaDoVencimento(2027, 1)).toEqual({ ano: 2026, mes: 12 });
+    expect(M.competenciaDoVencimento(2027, 2)).toEqual({ ano: 2027, mes: 1 });
+  });
+
+  test('calculateMEIDAS sem ano usa a competência do boleto do mês', () => {
+    jest.useFakeTimers({ now: new Date('2027-01-10T12:00:00-03:00') });
+    try {
+      expect(calculateMEIDAS('services')).toMatchObject({ ano: 2026, inss: 81.05, cbs_ibs: 0, total: 86.05, boleto_confirmado: true });
+      expect(calculateMEIDAS('commerce')).toMatchObject({ total: 82.05 });
+      expect(calculateMEIDAS('both')).toMatchObject({ total: 87.05 });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});

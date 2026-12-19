@@ -136,6 +136,35 @@ describe('virada do ano pelo relógio (São Paulo)', () => {
     expect(args).toMatchObject({ de: '2026-01-01', ate: '2026-12-31' });
   });
 
+  test('10/01/2027: boleto da competência dez/2026 (valores de 2026); limite pelo ano-calendário de 2027', async () => {
+    jest.useFakeTimers({ now: new Date('2027-01-10T12:00:00-03:00'), doNotFake: SO_DATE });
+    const mei = await request(app).get('/api/v1/companies/c1/obligations/mei').set(authAgora());
+    expect(mei.body.competencia).toEqual({ ano: 2026, mes: 12, vencimento: '2027-01-20' });
+    expect(mei.body.boleto).toMatchObject({ ano: 2026, inss: 81.05, cbs_ibs: 0, total: 82.05, boleto_confirmado: true });
+    expect(mei.body.limite.valor).toBe(110000);
+    const prev = await request(app).get('/api/v1/companies/c1/obligations/das/preview').set(authAgora());
+    expect(prev.body.das).toMatchObject({ ano: 2026, total: 82.05 });
+    expect(prev.body.limit_check.annual_limit).toBe(110000);
+    const auto = await request(app).get('/api/v1/companies/c1/obligations/das/auto-preview').set(authAgora());
+    expect(auto.body.das).toMatchObject({ ano: 2026, total: 82.05 });
+    expect(auto.body.due_date).toBe('2027-01-20');
+  });
+
+  test('10/02/2027: competência jan/2027, INSS a confirmar e CBS + IBS de R$ 1', async () => {
+    jest.useFakeTimers({ now: new Date('2027-02-10T12:00:00-03:00'), doNotFake: SO_DATE });
+    const mei = await request(app).get('/api/v1/companies/c1/obligations/mei').set(authAgora());
+    expect(mei.body.boleto).toMatchObject({ ano: 2027, inss: null, cbs_ibs: 1, total: null, boleto_confirmado: false });
+  });
+
+  test('obrigação mensal que vence em jan/2027 sai com o boleto de 2026', async () => {
+    empresa = { ...empresa, cnae_principal: '9602501' };
+    const { generateMonthlyObligations } = require('../src/services/fiscalObligations');
+    const obs = await generateMonthlyObligations('c1', '2027-01-15T12:00:00-03:00');
+    expect(obs.find((o) => o.code === 'DAS_MEI').estimated_amount).toBe(86.05);
+    const fev = await generateMonthlyObligations('c1', '2027-02-15T12:00:00-03:00');
+    expect(fev.find((o) => o.code === 'DAS_MEI').estimated_amount).toBeNull();
+  });
+
   test('01/01/2027 00h10 em São Paulo: ano de 2027, limite de R$ 110 mil', async () => {
     jest.useFakeTimers({ now: new Date('2027-01-01T00:10:00-03:00'), doNotFake: SO_DATE });
     const res = await request(app).get('/api/v1/companies/c1/obligations/mei').set(authAgora());

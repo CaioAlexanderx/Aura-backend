@@ -188,10 +188,10 @@ async function pgdas_d(companyId) {
 async function das_mei(companyId) {
   const c = await getCompanyContext(companyId);
   const today = new Date();
-  // Boleto do ano (Sao Paulo) pela atividade da loja. INSS desconhecido no
-  // ano: o valor sai "a confirmar", nunca chutado.
-  const ano = meiAnual.anoEmSaoPaulo(today);
-  const mes = parseInt(meiAnual.hojeEmSaoPaulo(today).slice(5, 7), 10);
+  // Boleto do mes pela atividade da loja, no ano da COMPETENCIA (vence em 20
+  // deste mes e e do mes anterior: o de 20/01/2027 e de dez/2026). INSS
+  // desconhecido no ano: o valor sai "a confirmar", nunca chutado.
+  const { ano, mes } = meiAnual.competenciaDoBoleto(today);
   const loja = await meiAnual.empresaParaMei(companyId);
   const b = meiAnual.boletoDoMes(ano, meiAnual.atividadeDaLoja(loja).atividade);
   const valorTxt = b.total == null

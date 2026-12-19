@@ -87,6 +87,32 @@ function anoEmSaoPaulo(agora = new Date()) {
   return parseInt(hojeEmSaoPaulo(agora).slice(0, 4), 10);
 }
 
+// ── Competência do boleto ──────────────────────────────────────
+// O ano do boleto segue a COMPETÊNCIA, não o dia de hoje (Célia, D1). O
+// boleto que vence em 20/01/2027 é da competência dez/2026: salário mínimo
+// de 2026 e sem CBS + IBS. Os números de 2027 entram na competência
+// jan/2027, que vence em 20/02/2027. O limite de faturamento NÃO muda: segue
+// as vendas do ano-calendário.
+
+/** Competência do boleto que vence em (ano, mês): o mês anterior. */
+function competenciaDoVencimento(ano, mes) {
+  const a = parseInt(ano, 10);
+  const m = parseInt(mes, 10);
+  return m === 1 ? { ano: a - 1, mes: 12 } : { ano: a, mes: m - 1 };
+}
+
+/**
+ * Boleto do mês corrente (São Paulo): vence no dia 20 deste mês e é da
+ * competência do mês anterior.
+ */
+function competenciaDoBoleto(agora = new Date()) {
+  const hoje = hojeEmSaoPaulo(agora);
+  const ano = parseInt(hoje.slice(0, 4), 10);
+  const mes = parseInt(hoje.slice(5, 7), 10);
+  const c = competenciaDoVencimento(ano, mes);
+  return { ano: c.ano, mes: c.mes, vencimento: `${hoje.slice(0, 7)}-20` };
+}
+
 // ── Tabela por ano ─────────────────────────────────────────────
 
 const ANOS = Object.keys(TABELA).map(Number).sort((a, b) => a - b);
@@ -395,6 +421,7 @@ async function meiDaEmpresa(companyId, { agora = new Date(), client, company } =
   const hoje = hojeEmSaoPaulo(agora);
   const ano = parseInt(hoje.slice(0, 4), 10);
   const numeros = numerosDoAno(ano);
+  const competencia = competenciaDoBoleto(agora);
   const { atividade, origem, confirmada } = atividadeDaLoja(c);
   const lim = limiteDoAno(ano, c.opening_date);
   const eMei = c.tax_regime === 'mei';
@@ -416,7 +443,9 @@ async function meiDaEmpresa(companyId, { agora = new Date(), client, company } =
     atividade,
     atividade_origem: origem,
     atividade_confirmada: confirmada,
-    boleto: marcarAtividade(boletoDoMes(ano, atividade), confirmada),
+    // Boleto do mês: ano da competência (vence em 20 deste mês).
+    competencia,
+    boleto: marcarAtividade(boletoDoMes(competencia.ano, atividade), confirmada),
     limite: {
       valor: lim.limite,
       anual: lim.anual,
@@ -441,6 +470,8 @@ module.exports = {
   NOTA_EM_TODA_VENDA_DESDE,
   hojeEmSaoPaulo,
   anoEmSaoPaulo,
+  competenciaDoBoleto,
+  competenciaDoVencimento,
   anoDaTabela,
   numerosDoAno,
   normalizarAtividade,
