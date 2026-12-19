@@ -7,6 +7,7 @@ const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 const { requireAuth } = require('../middleware/auth');
 const { nomeDaLoja } = require('../utils/nomeDaLoja');
+const meiAnual = require('../services/meiAnual');
 
 // ── Templates de itens por regime/vertical ────────────────────
 // due_day: dia do mês do vencimento (null = sem vencimento fixo)
@@ -22,6 +23,9 @@ function buildChecklistItems(company, refMonth) {
 
   // ── MEI ────────────────────────────────────────────────────
   if (tax_regime === 'mei') {
+    // Reforma 2027 (F1-1): limite do ano da competência (services/meiAnual).
+    const limiteAno = meiAnual.numerosDoAno(year).limite;
+    const notaEmTodaVenda = year >= meiAnual.NOTA_EM_TODA_VENDA_DESDE;
     items.push({
       code:         'DAS_MEI',
       category:     'fiscal',
@@ -36,14 +40,14 @@ function buildChecklistItems(company, refMonth) {
       code:         'LIMITE_MEI',
       category:     'fiscal',
       title:        'Verificar limite de faturamento MEI',
-      description:  'Acompanhe o faturamento acumulado. Limite anual: R$81.000. Se ultrapassar 20%, você pode precisar desenquadrar.',
+      description:  `Acompanhe as vendas do ano. Limite de ${year}: ${meiAnual.fmtBRL(limiteAno)}. Até 20% acima, a diferença é paga em janeiro; acima disso, a loja sai do MEI desde o início do ano.`,
       due_date:     null,
       applies_to_regime: 'mei',
       is_required:  true,
       sort_order:   order++,
     });
-    // DASN-SIMEI só em maio
-    if (month === 5) {
+    // DASN-SIMEI no mês do prazo (31/05), igual a services/fiscalObligations.
+    if (month === meiAnual.DASN_SIMEI.mes) {
       items.push({
         code:         'DASN_SIMEI',
         category:     'fiscal',
@@ -58,11 +62,15 @@ function buildChecklistItems(company, refMonth) {
     items.push({
       code:         'NFS_MEI',
       category:     'fiscal',
-      title:        'Emitir notas fiscais das vendas para PJ',
-      description:  'Para vendas acima de R$400 para pessoa jurídica, a emissão de NFS-e é obrigatória. A Aura pode emitir automaticamente.',
+      // A regra "acima de R$400 para PJ" não existe (PLANO F1-1). Até 2026:
+      // venda para empresa; desde 01/01/2027: toda venda.
+      title:        notaEmTodaVenda ? 'Emitir nota fiscal em toda venda' : 'Emitir nota fiscal nas vendas para empresas',
+      description:  notaEmTodaVenda
+        ? 'Desde 01/01/2027, o MEI precisa de nota fiscal em toda venda, para pessoa física ou empresa. A Aura pode emitir a nota pelo Caixa.'
+        : 'Venda para empresa (CNPJ) precisa de nota fiscal. A partir de 01/01/2027, toda venda vai precisar. A Aura pode emitir a nota pelo Caixa.',
       due_date:     null,
       applies_to_regime: 'mei',
-      is_required:  false,
+      is_required:  notaEmTodaVenda,
       sort_order:   order++,
     });
   }
@@ -465,4 +473,4 @@ router.get('/today', requireAuth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-module.exports = { checklistRouter: router, generateChecklist: _generateChecklist };
+module.exports = { checklistRouter: router, generateChecklist: _generateChecklist, buildChecklistItems };

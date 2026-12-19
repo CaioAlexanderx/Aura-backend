@@ -13,6 +13,7 @@ const {
   generateMonthlyObligations, getObligations, updateCheckpoint,
 } = require('../services/fiscalObligations');
 const { getPersonalizedCalendar } = require('../services/obligationsCalendar');
+const meiAnual = require('../services/meiAnual');
 const db = require('../config/database');
 
 // \u2500\u2500 GET /obligations \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
@@ -24,6 +25,22 @@ router.get('/', async (req, res) => {
   } catch (err) {
     console.error('Erro em GET /obligations:', err.message);
     res.status(500).json({ error: 'Erro ao buscar obriga\u00e7\u00f5es' });
+  }
+});
+
+// \u2500\u2500 GET /obligations/mei \u2500\u2500
+// Reforma 2027 (F1-1): limite, boleto e faturamento do ano do MEI desta
+// empresa (fonte: services/meiAnual). Multi-CNPJ: cada empresa tem os seus
+// n\u00fameros; o app chama por empresa. Responde tamb\u00e9m para loja fora do
+// MEI (e_mei false, sem faturamento): o app decide se mostra.
+router.get('/mei', async (req, res) => {
+  try {
+    const data = await meiAnual.meiDaEmpresa(req.params.id);
+    if (!data) return res.status(404).json({ error: 'Empresa n\u00e3o encontrada' });
+    res.json(data);
+  } catch (err) {
+    console.error('Erro em GET /obligations/mei:', err.message);
+    res.status(500).json({ error: 'Erro ao calcular os n\u00fameros do MEI' });
   }
 });
 
@@ -76,12 +93,17 @@ router.get('/das/preview', async (req, res) => {
   try {
     const companyId = req.params.id;
     const { activity_type, current_revenue, revenue_12m } = req.query;
-    const { rows } = await db.query('SELECT tax_regime, annual_revenue FROM companies WHERE id = $1', [companyId]);
+    const { rows } = await db.query('SELECT tax_regime, cnae_principal, cnaes, opening_date FROM companies WHERE id = $1', [companyId]);
     if (!rows.length) return res.status(404).json({ error: 'Empresa n\u00e3o encontrada' });
-    const { tax_regime, annual_revenue } = rows[0];
+    const { tax_regime } = rows[0];
     if (tax_regime === 'mei') {
-      const das = calculateMEIDAS(activity_type || 'services');
-      const limitCheck = checkMEILimit(parseFloat(annual_revenue));
+      // F1-1: atividade da loja (CNAE) quando o app n\u00e3o manda; limite contra
+      // as vendas do ano-calend\u00e1rio (antes: companies.annual_revenue, parado).
+      const ano = meiAnual.anoEmSaoPaulo();
+      const atividade = meiAnual.normalizarAtividade(activity_type) || meiAnual.atividadeDaLoja(rows[0]).atividade;
+      const das = calculateMEIDAS(atividade, ano);
+      const { faturamento } = await meiAnual.faturamentoDoAno(companyId, { ano });
+      const limitCheck = checkMEILimit(faturamento, { ano, abertura: rows[0].opening_date });
       return res.json({ regime: 'mei', das, limit_check: limitCheck });
     }
     if (tax_regime === 'simples_nacional') {

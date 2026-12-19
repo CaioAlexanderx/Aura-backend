@@ -10,6 +10,7 @@
 const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 const { requireAuth, requirePlan } = require('../middleware/auth');
+const meiAnual = require('../services/meiAnual');
 
 const guard = [requireAuth, requirePlan(['negocio','expansao'])];
 
@@ -281,7 +282,7 @@ router.get('/distribution', guard, async (req, res) => {
 
     // Estima impostos do mês (usa DAS preview simples)
     const { rows: comp } = await db.query(
-      `SELECT tax_regime, annual_revenue FROM companies WHERE id=$1`, [req.params.id]
+      `SELECT tax_regime, cnae_principal, cnaes FROM companies WHERE id=$1`, [req.params.id]
     );
     const regime = comp[0]?.tax_regime || 'mei';
     const gross  = parseFloat(flows[0].gross_revenue);
@@ -289,7 +290,15 @@ router.get('/distribution', guard, async (req, res) => {
 
     // Estimativa de imposto simplificada
     let estimated_tax = 0;
-    if (regime === 'mei')                estimated_tax = regime === 'mei' ? 66 : 0; // DAS MEI fixo ~R$66
+    let estimated_tax_confirmed = true;
+    if (regime === 'mei') {
+      // F1-1: boleto do MEI do ano do mês pela atividade da loja (antes "~R$66",
+      // valor errado). INSS ainda desconhecido no ano: entra só a parte
+      // conhecida (ICMS/ISS/CBS+IBS) e a resposta avisa, sem chutar o INSS.
+      const b = meiAnual.boletoDoMes(dateFrom.getFullYear(), meiAnual.atividadeDaLoja(comp[0]).atividade);
+      estimated_tax = b.total == null ? b.parte_conhecida : b.total;
+      estimated_tax_confirmed = b.boleto_confirmado;
+    }
     if (regime === 'simples_nacional')   estimated_tax = parseFloat((gross * 0.06).toFixed(2)); // ~6% Anexo III
     if (regime === 'lucro_presumido')    estimated_tax = parseFloat((gross * 0.115).toFixed(2));
 
@@ -313,6 +322,7 @@ router.get('/distribution', guard, async (req, res) => {
         prolabore:            prolabore,
         prolabore_inss:       prolabore_inss,
         estimated_tax:        reserva_impostos,
+        estimated_tax_confirmed,
         reserva_capital_giro: reserva_capital,
         reserva_emergencia:   reserva_emergencia,
         available_distribution: available,

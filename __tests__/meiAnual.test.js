@@ -1,0 +1,199 @@
+// ============================================================
+// AURA. — Números do MEI por ano (F1-1, reforma 2027) — testes puros
+//
+// Tabela por ano, virada do ano em São Paulo, INSS desconhecido em 2027,
+// faixas da margem de 20%, atividade → partes do boleto, limite
+// proporcional de quem abre no ano, e os pontos que antes tinham o número
+// fixo (calculateMEIDAS, checkMEILimit, checklist).
+// ============================================================
+'use strict';
+
+const M = require('../src/services/meiAnual');
+const { calculateMEIDAS, checkMEILimit } = require('../src/services/fiscalObligations');
+const { buildChecklistItems } = require('../src/routes/checklist');
+
+describe('tabela por ano', () => {
+  test('2026: limite 81.000, INSS 75,90 (5% de 1.518), sem CBS + IBS', () => {
+    const n = M.numerosDoAno(2026);
+    expect(n).toMatchObject({
+      ano: 2026, ano_da_tabela: 2026, limite: 81000, limite_tolerancia: 97200,
+      salario_minimo: 1518, inss: 75.9, inss_confirmado: true, icms: 1, iss: 5, cbs_ibs: 0,
+    });
+  });
+
+  test('2027: limite 110.000, INSS desconhecido (null), CBS + IBS 1,00', () => {
+    const n = M.numerosDoAno(2027);
+    expect(n).toMatchObject({
+      ano: 2027, limite: 110000, limite_tolerancia: 132000,
+      salario_minimo: null, inss: null, inss_confirmado: false, cbs_ibs: 1,
+    });
+  });
+
+  test('2028: limite 140.000, INSS desconhecido, CBS + IBS 1,00', () => {
+    expect(M.numerosDoAno(2028)).toMatchObject({ limite: 140000, inss: null, cbs_ibs: 1 });
+  });
+
+  test('ano depois da tabela usa o último ano conhecido; antes, o primeiro', () => {
+    expect(M.numerosDoAno(2031)).toMatchObject({ ano: 2031, ano_da_tabela: 2028, limite: 140000 });
+    expect(M.numerosDoAno(2024)).toMatchObject({ ano: 2024, ano_da_tabela: 2026, limite: 81000 });
+  });
+
+  test('INSS é 5% do salário mínimo: quando a Célia informar, uma linha muda', () => {
+    expect(M.INSS_PCT).toBe(0.05);
+    expect(Object.keys(M.TABELA)).toEqual(['2026', '2027', '2028']);
+  });
+});
+
+describe('ano em São Paulo, nunca UTC', () => {
+  test('31/12 23h30 em São Paulo (já 01/01 em UTC) ainda é o ano que acaba', () => {
+    const agora = new Date('2026-12-31T23:30:00-03:00');
+    expect(agora.getUTCFullYear()).toBe(2027);
+    expect(M.anoEmSaoPaulo(agora)).toBe(2026);
+    expect(M.hojeEmSaoPaulo(agora)).toBe('2026-12-31');
+  });
+
+  test('01/01 00h10 em São Paulo já é o ano novo', () => {
+    expect(M.anoEmSaoPaulo(new Date('2027-01-01T00:10:00-03:00'))).toBe(2027);
+  });
+
+  test('o DAS de 31/12 23h30 sai com os números de 2026', () => {
+    const ano = M.anoEmSaoPaulo(new Date('2026-12-31T23:30:00-03:00'));
+    expect(calculateMEIDAS('services', ano)).toMatchObject({ ano: 2026, inss: 75.9, total: 80.9, boleto_confirmado: true });
+  });
+});
+
+describe('boleto pela atividade', () => {
+  test('2026: comércio 76,90, serviço 80,90, os dois 81,90 (os valores de antes)', () => {
+    expect(M.boletoDoMes(2026, 'comercio')).toMatchObject({ icms: 1, iss: 0, cbs_ibs: 0, total: 76.9, boleto_confirmado: true });
+    expect(M.boletoDoMes(2026, 'servico')).toMatchObject({ icms: 0, iss: 5, total: 80.9 });
+    expect(M.boletoDoMes(2026, 'ambos')).toMatchObject({ icms: 1, iss: 5, total: 81.9 });
+  });
+
+  test('2027: INSS null, total null, boleto não confirmado; parte conhecida com CBS + IBS', () => {
+    expect(M.boletoDoMes(2027, 'comercio')).toMatchObject({
+      inss: null, icms: 1, iss: 0, cbs_ibs: 1, parte_conhecida: 2, total: null, boleto_confirmado: false,
+    });
+    expect(M.boletoDoMes(2027, 'servico')).toMatchObject({ iss: 5, parte_conhecida: 6, total: null });
+    expect(M.boletoDoMes(2027, 'ambos')).toMatchObject({ parte_conhecida: 7, total: null });
+  });
+
+  test('códigos antigos (commerce/services/both) continuam valendo', () => {
+    expect(M.normalizarAtividade('commerce')).toBe('comercio');
+    expect(M.normalizarAtividade('services')).toBe('servico');
+    expect(M.normalizarAtividade('both')).toBe('ambos');
+    expect(M.normalizarAtividade('xpto')).toBeNull();
+    expect(calculateMEIDAS('commerce', 2026)).toMatchObject({ inss: 75.9, icms: 1, iss: 0, total: 76.9 });
+    expect(calculateMEIDAS('qualquer', 2026)).toMatchObject({ atividade: 'servico', total: 80.9 });
+  });
+
+  test('calculateMEIDAS em 2027 avisa sem inventar o INSS', () => {
+    const d = calculateMEIDAS('services', 2027);
+    expect(d).toMatchObject({ inss: null, total: null, cbs_ibs: 1, boleto_confirmado: false });
+    expect(d.disclaimer).toMatch(/salário mínimo/);
+  });
+});
+
+describe('atividade da loja pelo CNAE', () => {
+  test('46/47 é comércio; demais divisões conhecidas são serviço', () => {
+    expect(M.classificarCnae('4781-4/00')).toBe('comercio');
+    expect(M.classificarCnae('4635499')).toBe('comercio');
+    expect(M.classificarCnae('9602501')).toBe('servico');
+    expect(M.classificarCnae('7319002')).toBe('servico');
+  });
+
+  test('divisões incertas (indústria, 45, 49, 56) e vazio ficam sem classificação', () => {
+    ['1091102', '4520001', '4930201', '5611201', '', null, '4'].forEach((c) => {
+      expect(M.classificarCnae(c)).toBeNull();
+    });
+  });
+
+  test('loja com CNAE de comércio e de serviço paga os dois', () => {
+    const loja = { cnae_principal: '4781400', cnaes: { principal: { code: '4781400' }, secundarios: [{ code: '9602501' }] } };
+    expect(M.atividadeDaLoja(loja)).toEqual({ atividade: 'ambos', origem: 'cnae' });
+  });
+
+  test('cnaes como texto JSON também é lido', () => {
+    const loja = { cnaes: JSON.stringify({ principal: { code: '4781400' }, secundarios: [] }) };
+    expect(M.atividadeDaLoja(loja)).toEqual({ atividade: 'comercio', origem: 'cnae' });
+  });
+
+  test('sem CNAE classificável: o comportamento de antes (serviço), origem padrão', () => {
+    expect(M.atividadeDaLoja({})).toEqual({ atividade: 'servico', origem: 'padrao' });
+    expect(M.atividadeDaLoja({ cnae_principal: '5611201' })).toEqual({ atividade: 'servico', origem: 'padrao' });
+    expect(M.atividadeDaLoja(null)).toEqual({ atividade: 'servico', origem: 'padrao' });
+  });
+});
+
+describe('limite e margem de 20%', () => {
+  test('faixas em 2027: dentro, paga a diferença em janeiro, sai do MEI', () => {
+    expect(M.situacaoDoLimite(110000, 110000).faixa).toBe('dentro_do_limite');
+    expect(M.situacaoDoLimite(110000.01, 110000).faixa).toBe('paga_diferenca_em_janeiro');
+    expect(M.situacaoDoLimite(132000, 110000).faixa).toBe('paga_diferenca_em_janeiro');
+    expect(M.situacaoDoLimite(132000.01, 110000).faixa).toBe('sai_do_mei');
+  });
+
+  test('alertas em 60, 80 e 100%', () => {
+    expect(M.situacaoDoLimite(48599, 81000).alert_level).toBeNull();
+    expect(M.situacaoDoLimite(48600, 81000).alert_level).toBe('info');
+    expect(M.situacaoDoLimite(64800, 81000).alert_level).toBe('warning');
+    expect(M.situacaoDoLimite(81000, 81000).alert_level).toBe('critical');
+    expect(M.ALERTAS_PCT).toEqual([60, 80, 100]);
+  });
+
+  test('mensagens: gentis e com o próximo passo', () => {
+    expect(M.situacaoDoLimite(10000, 81000).mensagem).toBeNull();
+    expect(M.situacaoDoLimite(66000, 81000).mensagem).toMatch(/81% do limite/);
+    expect(M.situacaoDoLimite(90000, 81000).mensagem).toMatch(/diferença é paga em janeiro/);
+    expect(M.situacaoDoLimite(98000, 81000).mensagem).toMatch(/desde o início do ano/);
+    expect(M.situacaoDoLimite(98000, 81000, { proporcional: true }).mensagem).toMatch(/desde a abertura/);
+  });
+
+  test('saldo e percentual', () => {
+    expect(M.situacaoDoLimite(55000, 110000)).toMatchObject({ used_pct: 50, remaining: 55000, limite_tolerancia: 132000 });
+    expect(M.situacaoDoLimite(120000, 110000).remaining).toBe(0);
+  });
+
+  test('MEI aberto no ano: limite ÷ 12 por mês de atividade (o mês da abertura conta)', () => {
+    expect(M.limiteDoAno(2027, '2027-01-15')).toMatchObject({ limite: 110000, proporcional: true, meses_de_atividade: 12 });
+    expect(M.limiteDoAno(2027, '2027-07-01')).toMatchObject({ limite: 55000, meses_de_atividade: 6 });
+    expect(M.limiteDoAno(2027, '2027-12-20')).toMatchObject({ limite: 9166.67, meses_de_atividade: 1 });
+    expect(M.limiteDoAno(2027, '2020-03-01')).toMatchObject({ limite: 110000, proporcional: false });
+    expect(M.limiteDoAno(2027, null)).toMatchObject({ limite: 110000, proporcional: false });
+  });
+
+  test('checkMEILimit compara com o limite do ano pedido', () => {
+    const c26 = checkMEILimit(90000, { ano: 2026 });
+    expect(c26).toMatchObject({ annual_limit: 81000, faixa: 'paga_diferenca_em_janeiro', alert_level: 'critical' });
+    const c27 = checkMEILimit(90000, { ano: 2027 });
+    expect(c27).toMatchObject({ annual_limit: 110000, faixa: 'dentro_do_limite', alert_level: 'warning', used_pct: 81.8 });
+    expect(checkMEILimit(30000, { ano: 2027, abertura: '2027-07-10' })).toMatchObject({ annual_limit: 55000, proporcional: true });
+  });
+});
+
+describe('checklist do MEI', () => {
+  const mei = { tax_regime: 'mei', vertical_active: null };
+  const item = (itens, code) => itens.find((i) => i.code === code);
+
+  test('2026: limite de R$ 81 mil e nota nas vendas para empresa; sem a regra dos R$ 400', () => {
+    const itens = buildChecklistItems(mei, new Date(2026, 11, 1));
+    expect(item(itens, 'LIMITE_MEI').description).toMatch(/81\.000,00/);
+    const nota = item(itens, 'NFS_MEI');
+    expect(nota.title).toBe('Emitir nota fiscal nas vendas para empresas');
+    expect(nota.description).not.toMatch(/400/);
+    expect(nota.is_required).toBe(false);
+  });
+
+  test('2027: limite de R$ 110 mil e nota em toda venda', () => {
+    const itens = buildChecklistItems(mei, new Date(2027, 0, 1));
+    expect(item(itens, 'LIMITE_MEI').description).toMatch(/110\.000,00/);
+    const nota = item(itens, 'NFS_MEI');
+    expect(nota.title).toBe('Emitir nota fiscal em toda venda');
+    expect(nota.description).toMatch(/01\/01\/2027/);
+    expect(nota.is_required).toBe(true);
+  });
+
+  test('declaração anual só em maio, prazo 31/05', () => {
+    expect(item(buildChecklistItems(mei, new Date(2027, 3, 1)), 'DASN_SIMEI')).toBeUndefined();
+    expect(item(buildChecklistItems(mei, new Date(2027, 4, 1)), 'DASN_SIMEI').due_date).toBe('2027-05-31');
+  });
+});

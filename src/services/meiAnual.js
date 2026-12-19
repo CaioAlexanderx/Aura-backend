@@ -1,0 +1,379 @@
+// ============================================================
+// AURA. — Números do MEI por ano (reforma 2027, entrega F1-1, 19/12/2026)
+//
+// Fonte única do limite de faturamento e do boleto (DAS-MEI) do MEI. Antes
+// os números estavam fixos em cinco pontos do backend (R$ 81.000 e
+// R$ 75,90) e no app. Regra fechada pela Célia (PLANO da reforma, F1-1):
+//
+//   Ano   Limite    INSS                     ICMS   ISS    CBS + IBS
+//   2026   81.000   75,90 (5% de 1.518)      1,00   5,00   não há
+//   2027  110.000   5% do salário mínimo     1,00   5,00   1,00
+//   2028  140.000   5% do salário mínimo     1,00   5,00   1,00
+//
+// - Salário mínimo de 2027 e 2028: ainda não confirmado. Enquanto for null,
+//   o INSS do ano sai null e o boleto sai com `boleto_confirmado: false`
+//   (nunca um valor chutado). Quando a Célia informar, é UMA linha na TABELA.
+// - Ano depois do último da tabela: usa o último ano conhecido. Ano antes do
+//   primeiro: usa o primeiro.
+// - O ano é sempre o de São Paulo (America/Sao_Paulo), nunca o UTC: às
+//   23h30 de 31/12 em São Paulo ainda é o ano que está acabando.
+//
+// Limite (LC 238/2026; Res. CGSN 190, art. 115, § 8º):
+// - Comparado com as vendas do ANO-CALENDÁRIO (1º de janeiro até hoje, dia
+//   de São Paulo), pelo mesmo Faturamento da aba Receitas do Financeiro
+//   (services/resultadoDoPeriodo.js: vendas concluídas não canceladas +
+//   trocas). Nada de companies.annual_revenue (campo parado) nem de janela
+//   móvel de 12 meses.
+// - Tolerância de 20%: até limite × 1,2 a loja paga a diferença em janeiro;
+//   acima disso sai do MEI desde o início do ano.
+// - MEI aberto no ano: limite proporcional, limite ÷ 12 por mês de atividade
+//   (levantamento da Célia, seção 8: R$ 9.166,67 por mês em 2027). O mês da
+//   abertura conta como mês de atividade. A margem de 20% vale sobre o
+//   limite proporcional (a confirmar com a Célia).
+//
+// Boleto pela atividade da loja: comércio paga ICMS, serviço paga ISS, os
+// dois pagam os dois. A atividade vem do CNAE gravado (companies.
+// cnae_principal, migration 366, e companies.cnaes, migration 015). Sem CNAE
+// que a Aura saiba classificar, fica o comportamento de antes: serviço.
+// ============================================================
+'use strict';
+
+const { todayInTimeZone } = require('../utils/birthdayCalc');
+
+const FUSO = 'America/Sao_Paulo';
+
+// Salário mínimo null = ainda não confirmado (a Célia informa).
+const TABELA = Object.freeze({
+  2026: Object.freeze({ limite: 81000, salario_minimo: 1518, cbs_ibs: 0 }),
+  2027: Object.freeze({ limite: 110000, salario_minimo: null, cbs_ibs: 1 }),
+  2028: Object.freeze({ limite: 140000, salario_minimo: null, cbs_ibs: 1 }),
+});
+
+const INSS_PCT = 0.05;
+const ICMS = 1.0;
+const ISS = 5.0;
+const TOLERANCIA = 0.2;
+const ALERTAS_PCT = Object.freeze([60, 80, 100]);
+
+// Declaração anual (DASN-SIMEI): prazo 31 de maio, lembrete no mês do prazo.
+const DASN_SIMEI = Object.freeze({ mes: 5, dia: 31 });
+
+// Documento fiscal em toda venda do MEI (Res. CGSN 190/2026, art. 106):
+// desde 01/01/2027. Antes, só a venda para empresa (CNPJ).
+const NOTA_EM_TODA_VENDA_DESDE = 2027;
+
+const ATIVIDADES = ['comercio', 'servico', 'ambos'];
+// Códigos antigos do backend (calculateMEIDAS, ?activity= do PDF).
+const DE_LEGADO = { commerce: 'comercio', services: 'servico', both: 'ambos' };
+const PARA_LEGADO = { comercio: 'commerce', servico: 'services', ambos: 'both' };
+
+function centavos(n) {
+  return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+}
+
+// ── Data em São Paulo ──────────────────────────────────────────
+
+/** 'AAAA-MM-DD' de hoje em São Paulo. */
+function hojeEmSaoPaulo(agora = new Date()) {
+  return todayInTimeZone(FUSO, agora);
+}
+
+/** Ano corrente em São Paulo. */
+function anoEmSaoPaulo(agora = new Date()) {
+  return parseInt(hojeEmSaoPaulo(agora).slice(0, 4), 10);
+}
+
+// ── Tabela por ano ─────────────────────────────────────────────
+
+const ANOS = Object.keys(TABELA).map(Number).sort((a, b) => a - b);
+
+/** Ano da tabela que vale para `ano` (último conhecido depois da tabela). */
+function anoDaTabela(ano) {
+  const a = parseInt(ano, 10);
+  if (!Number.isFinite(a) || a <= ANOS[0]) return ANOS[0];
+  let escolhido = ANOS[0];
+  for (const x of ANOS) if (x <= a) escolhido = x;
+  return escolhido;
+}
+
+/** Números do ano: limite, salário mínimo, INSS e as partes fixas do boleto. */
+function numerosDoAno(ano) {
+  const pedido = parseInt(ano, 10);
+  const base = anoDaTabela(pedido);
+  const t = TABELA[base];
+  const inss = t.salario_minimo == null ? null : centavos(t.salario_minimo * INSS_PCT);
+  return {
+    ano: Number.isFinite(pedido) ? pedido : base,
+    ano_da_tabela: base,
+    limite: t.limite,
+    limite_tolerancia: centavos(t.limite * (1 + TOLERANCIA)),
+    tolerancia_pct: Math.round(TOLERANCIA * 100),
+    salario_minimo: t.salario_minimo,
+    inss,
+    inss_confirmado: inss !== null,
+    icms: ICMS,
+    iss: ISS,
+    cbs_ibs: t.cbs_ibs,
+  };
+}
+
+// ── Atividade da loja ──────────────────────────────────────────
+
+/** 'comercio' | 'servico' | 'ambos' a partir do código novo ou do antigo. */
+function normalizarAtividade(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (ATIVIDADES.includes(s)) return s;
+  if (DE_LEGADO[s]) return DE_LEGADO[s];
+  return null;
+}
+
+function atividadeLegado(atividade) {
+  return PARA_LEGADO[normalizarAtividade(atividade)] || 'services';
+}
+
+// Divisões do CNAE que a Aura não classifica sozinha (indústria, veículos,
+// transporte e alimentação têm ocupação de ICMS e de ISS na mesma divisão).
+// Ficam como "desconhecida" e caem no padrão. Pergunta aberta para a Célia.
+function divisaoIncerta(div) {
+  return (div >= 10 && div <= 33) || div === 45 || div === 49 || div === 56;
+}
+
+/** Classifica um CNAE: 'comercio' | 'servico' | null (não sei). */
+function classificarCnae(cnae) {
+  const d = String(cnae || '').replace(/\D/g, '');
+  if (d.length < 2) return null;
+  const div = parseInt(d.slice(0, 2), 10);
+  // Comércio atacadista e varejista: a mesma regra de obligationsCalendar e
+  // cnpjAnalysis (prefixo 46/47 = ICMS).
+  if (div === 46 || div === 47) return 'comercio';
+  if (divisaoIncerta(div)) return null;
+  return 'servico';
+}
+
+function cnaesDaLoja(company) {
+  const out = [];
+  if (!company) return out;
+  if (company.cnae_principal) out.push(company.cnae_principal);
+  let j = company.cnaes;
+  if (typeof j === 'string') {
+    try { j = JSON.parse(j); } catch (_) { j = null; }
+  }
+  if (j && typeof j === 'object') {
+    const p = j.principal;
+    if (p) out.push(typeof p === 'object' ? (p.code || p.codigo) : p);
+    for (const s of Array.isArray(j.secundarios) ? j.secundarios : []) {
+      if (s) out.push(typeof s === 'object' ? (s.code || s.codigo) : s);
+    }
+  }
+  return out.filter(Boolean);
+}
+
+/**
+ * Atividade da loja para o boleto. Sem CNAE classificável, o padrão de
+ * antes (serviço), com `origem: 'padrao'`.
+ */
+function atividadeDaLoja(company) {
+  const classes = new Set(cnaesDaLoja(company).map(classificarCnae).filter(Boolean));
+  let atividade = null;
+  if (classes.has('comercio') && classes.has('servico')) atividade = 'ambos';
+  else if (classes.has('comercio')) atividade = 'comercio';
+  else if (classes.has('servico')) atividade = 'servico';
+  return atividade
+    ? { atividade, origem: 'cnae' }
+    : { atividade: 'servico', origem: 'padrao' };
+}
+
+// ── Boleto do mês ──────────────────────────────────────────────
+
+/**
+ * Partes do boleto do ano para a atividade. Com o INSS desconhecido, `inss`
+ * e `total` saem null e `boleto_confirmado` false; `parte_conhecida` soma o
+ * que já se sabe (ICMS, ISS, CBS + IBS).
+ */
+function boletoDoMes(ano, atividade) {
+  const n = numerosDoAno(ano);
+  const a = normalizarAtividade(atividade) || 'servico';
+  const icms = a === 'comercio' || a === 'ambos' ? n.icms : 0;
+  const iss = a === 'servico' || a === 'ambos' ? n.iss : 0;
+  const parte = centavos(icms + iss + n.cbs_ibs);
+  return {
+    ano: n.ano,
+    atividade: a,
+    inss: n.inss,
+    icms,
+    iss,
+    cbs_ibs: n.cbs_ibs,
+    parte_conhecida: parte,
+    total: n.inss === null ? null : centavos(n.inss + parte),
+    boleto_confirmado: n.inss !== null,
+  };
+}
+
+// ── Limite ─────────────────────────────────────────────────────
+
+function dataIso(v) {
+  if (!v) return null;
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : hojeEmSaoPaulo(v);
+  const s = String(v).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
+/**
+ * Limite do ano. MEI aberto no próprio ano: limite ÷ 12 × meses de
+ * atividade (o mês da abertura conta).
+ */
+function limiteDoAno(ano, abertura) {
+  const n = numerosDoAno(ano);
+  const iso = dataIso(abertura);
+  if (iso && parseInt(iso.slice(0, 4), 10) === n.ano) {
+    const mes = parseInt(iso.slice(5, 7), 10);
+    const meses = 12 - mes + 1;
+    return { limite: centavos((n.limite / 12) * meses), anual: n.limite, proporcional: true, meses_de_atividade: meses };
+  }
+  return { limite: n.limite, anual: n.limite, proporcional: false, meses_de_atividade: 12 };
+}
+
+function fmtBRL(v) {
+  return 'R$ ' + Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+/**
+ * Situação do faturamento contra o limite. Alertas em 60, 80 e 100%.
+ * faixa: dentro_do_limite | paga_diferenca_em_janeiro | sai_do_mei
+ */
+function situacaoDoLimite(faturamento, limite, { proporcional = false } = {}) {
+  const fat = centavos(faturamento || 0);
+  const lim = Number(limite) || 0;
+  const pct = lim > 0 ? (fat / lim) * 100 : 0;
+  const tolerancia = centavos(lim * (1 + TOLERANCIA));
+  let faixa = 'dentro_do_limite';
+  if (fat > lim) faixa = fat <= tolerancia ? 'paga_diferenca_em_janeiro' : 'sai_do_mei';
+
+  const pctTxt = pct.toFixed(0);
+  let mensagem = null;
+  if (faixa === 'sai_do_mei') {
+    mensagem = proporcional
+      ? 'As vendas passaram mais de 20% do limite do MEI para o primeiro ano. Nesse caso a loja sai do MEI desde a abertura. Fale com seu contador o quanto antes.'
+      : 'As vendas do ano passaram mais de 20% do limite do MEI. Nesse caso a loja sai do MEI desde o início do ano. Fale com seu contador o quanto antes.';
+  } else if (faixa === 'paga_diferenca_em_janeiro') {
+    mensagem = 'As vendas passaram o limite do MEI, mas ficaram dentro da margem de 20%. Nesse caso a diferença é paga em janeiro. Fale com seu contador.';
+  } else if (pct >= 100) {
+    mensagem = 'Você chegou ao limite do MEI deste ano. Fale com seu contador.';
+  } else if (pct >= 80) {
+    mensagem = `Você já usou ${pctTxt}% do limite do MEI deste ano. Vale conversar com seu contador.`;
+  } else if (pct >= 60) {
+    mensagem = `Você já usou ${pctTxt}% do limite do MEI deste ano.`;
+  }
+
+  return {
+    faturamento: fat,
+    limite: lim,
+    limite_tolerancia: tolerancia,
+    used_pct: parseFloat(pct.toFixed(1)),
+    remaining: centavos(Math.max(lim - fat, 0)),
+    alert_level: pct >= 100 ? 'critical' : pct >= 80 ? 'warning' : pct >= 60 ? 'info' : null,
+    faixa,
+    mensagem,
+  };
+}
+
+// ── Faturamento do ano (banco) ─────────────────────────────────
+
+/**
+ * Faturamento do ano-calendário da loja: 1º de janeiro até hoje (ou até 31/12
+ * para ano passado), dia de São Paulo. Mesmo número da aba Receitas.
+ */
+async function faturamentoDoAno(companyId, { ano, agora = new Date(), client } = {}) {
+  const { resultadoDoPeriodo } = require('./resultadoDoPeriodo');
+  const hoje = hojeEmSaoPaulo(agora);
+  const a = parseInt(ano, 10) || parseInt(hoje.slice(0, 4), 10);
+  const anoAtual = parseInt(hoje.slice(0, 4), 10);
+  const de = `${a}-01-01`;
+  const ate = a === anoAtual ? hoje : `${a}-12-31`;
+  if (a > anoAtual) return { ano: a, de, ate: de, faturamento: 0 };
+  const opts = { empresas: [companyId], de, ate, comProdutos: false };
+  if (client) opts.client = client;
+  const r = await resultadoDoPeriodo(opts);
+  return { ano: a, de, ate, faturamento: centavos(r.faturamento || 0) };
+}
+
+/** Linha da empresa com o que os números precisam. */
+async function empresaParaMei(companyId, client) {
+  const db = client || require('../config/database');
+  const { rows } = await db.query(
+    `SELECT id, tax_regime, cnae_principal, cnaes, opening_date
+       FROM companies WHERE id = $1`,
+    [companyId]
+  );
+  return rows[0] || null;
+}
+
+/**
+ * Tudo que o app mostra do MEI de UMA empresa (multi-CNPJ: cada empresa tem
+ * o seu limite e o seu boleto; o app chama por empresa).
+ */
+async function meiDaEmpresa(companyId, { agora = new Date(), client, company } = {}) {
+  const c = company || await empresaParaMei(companyId, client);
+  if (!c) return null;
+  const hoje = hojeEmSaoPaulo(agora);
+  const ano = parseInt(hoje.slice(0, 4), 10);
+  const numeros = numerosDoAno(ano);
+  const { atividade, origem } = atividadeDaLoja(c);
+  const lim = limiteDoAno(ano, c.opening_date);
+  const eMei = c.tax_regime === 'mei';
+
+  let faturamento = null;
+  let situacao = null;
+  if (eMei) {
+    faturamento = (await faturamentoDoAno(companyId, { ano, agora, client })).faturamento;
+    situacao = situacaoDoLimite(faturamento, lim.limite, { proporcional: lim.proporcional });
+  }
+
+  return {
+    company_id: c.id || companyId,
+    regime: c.tax_regime || null,
+    e_mei: eMei,
+    ano,
+    hoje,
+    numeros,
+    atividade,
+    atividade_origem: origem,
+    boleto: boletoDoMes(ano, atividade),
+    limite: {
+      valor: lim.limite,
+      anual: lim.anual,
+      tolerancia: centavos(lim.limite * (1 + TOLERANCIA)),
+      proporcional: lim.proporcional,
+      meses_de_atividade: lim.meses_de_atividade,
+      alertas_pct: ALERTAS_PCT,
+    },
+    faturamento_do_ano: faturamento,
+    situacao,
+    declaracao_anual: { prazo: `${ano}-${String(DASN_SIMEI.mes).padStart(2, '0')}-${DASN_SIMEI.dia}` },
+    fonte: 'Vendas concluídas do ano, de 1º de janeiro até hoje (horário de Brasília), sem as canceladas.',
+  };
+}
+
+module.exports = {
+  TABELA,
+  INSS_PCT,
+  TOLERANCIA,
+  ALERTAS_PCT,
+  DASN_SIMEI,
+  NOTA_EM_TODA_VENDA_DESDE,
+  hojeEmSaoPaulo,
+  anoEmSaoPaulo,
+  anoDaTabela,
+  numerosDoAno,
+  normalizarAtividade,
+  atividadeLegado,
+  classificarCnae,
+  atividadeDaLoja,
+  boletoDoMes,
+  limiteDoAno,
+  situacaoDoLimite,
+  faturamentoDoAno,
+  empresaParaMei,
+  meiDaEmpresa,
+  fmtBRL,
+};
