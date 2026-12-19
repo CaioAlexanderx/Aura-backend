@@ -293,3 +293,25 @@ describe('abertura como DATE do pg (meia-noite no fuso do servidor)', () => {
     expect(M.limiteDoAno(2027, '2027-02-01').limite).toBe(100833.37);
   });
 });
+
+describe('percentual e nível concordam (revisão M3)', () => {
+  test('99,96% não aparece como 100% com nível de aviso de 80%', () => {
+    const s = M.situacaoDoLimite(80967.6, 81000);
+    expect(s.alert_level).toBe('warning');
+    expect(s.used_pct).toBeLessThan(100);
+    expect(s.used_pct).toBe(99.9);
+    expect(s.mensagem).toBe('Você já usou 99% do limite do MEI deste ano. Vale conversar com seu contador.');
+  });
+  test('79,96% fica no nível de 60%, com 79% no texto', () => {
+    const s = M.situacaoDoLimite(64767.6, 81000);
+    expect(s.alert_level).toBe('info');
+    expect(s.used_pct).toBe(79.9);
+    expect(s.mensagem).toBe('Você já usou 79% do limite do MEI deste ano.');
+  });
+  test('exatos 100%, 80% e 60% em centavos', () => {
+    expect(M.situacaoDoLimite(81000, 81000)).toMatchObject({ used_pct: 100, alert_level: 'critical' });
+    expect(M.situacaoDoLimite(64800, 81000)).toMatchObject({ used_pct: 80, alert_level: 'warning' });
+    expect(M.situacaoDoLimite(48600, 81000)).toMatchObject({ used_pct: 60, alert_level: 'info' });
+    expect(M.situacaoDoLimite(48599.99, 81000)).toMatchObject({ used_pct: 59.9, alert_level: null });
+  });
+});

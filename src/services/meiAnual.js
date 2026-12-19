@@ -316,22 +316,29 @@ function mensagemAcima20(proporcional) {
 function situacaoDoLimite(faturamento, limite, { proporcional = false } = {}) {
   const fat = centavos(faturamento || 0);
   const lim = Number(limite) || 0;
-  const pct = lim > 0 ? (fat / lim) * 100 : 0;
   const tolerancia = centavos(lim * (1 + TOLERANCIA));
+  // Comparações em centavos inteiros e percentual truncado (nunca para
+  // cima): 99,96% mostra 99,9% com o nível de 80%, não "100%" com aviso de
+  // 80%. O texto, o número e o nível dizem a mesma coisa.
+  const fatC = Math.round(fat * 100);
+  const limC = Math.round(lim * 100);
+  const atinge = (p) => limC > 0 && fatC * 100 >= limC * p;
+  const pct = limC > 0 ? (fatC / limC) * 100 : 0;
+  const pctExibido = Math.floor(pct * 10 + 1e-9) / 10;
   let faixa = 'dentro_do_limite';
-  if (fat > lim) faixa = fat <= tolerancia ? 'paga_diferenca_em_janeiro' : 'sai_do_mei';
+  if (fatC > limC) faixa = fatC <= Math.round(tolerancia * 100) ? 'paga_diferenca_em_janeiro' : 'sai_do_mei';
 
-  const pctTxt = pct.toFixed(0);
+  const pctTxt = String(Math.floor(pctExibido));
   let mensagem = null;
   if (faixa === 'sai_do_mei') {
     mensagem = mensagemAcima20(proporcional);
   } else if (faixa === 'paga_diferenca_em_janeiro') {
     mensagem = mensagemAte20(tolerancia);
-  } else if (pct >= 100) {
+  } else if (atinge(100)) {
     mensagem = 'Você chegou ao limite do MEI deste ano. Fale com seu contador.';
-  } else if (pct >= 80) {
+  } else if (atinge(80)) {
     mensagem = `Você já usou ${pctTxt}% do limite do MEI deste ano. Vale conversar com seu contador.`;
-  } else if (pct >= 60) {
+  } else if (atinge(60)) {
     mensagem = `Você já usou ${pctTxt}% do limite do MEI deste ano.`;
   }
 
@@ -339,9 +346,9 @@ function situacaoDoLimite(faturamento, limite, { proporcional = false } = {}) {
     faturamento: fat,
     limite: lim,
     limite_tolerancia: tolerancia,
-    used_pct: parseFloat(pct.toFixed(1)),
+    used_pct: pctExibido,
     remaining: centavos(Math.max(lim - fat, 0)),
-    alert_level: pct >= 100 ? 'critical' : pct >= 80 ? 'warning' : pct >= 60 ? 'info' : null,
+    alert_level: atinge(100) ? 'critical' : atinge(80) ? 'warning' : atinge(60) ? 'info' : null,
     faixa,
     mensagem,
   };
