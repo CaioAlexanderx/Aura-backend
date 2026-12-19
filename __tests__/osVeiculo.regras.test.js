@@ -116,6 +116,18 @@ describe('4. o que vai ao Caixa', () => {
     expect(servicos.map((i) => i.item_id)).toEqual(['a', 'c']);
   });
 
+  test('peca cadastrada sem NCM (ou 00000000): aviso PECA_SEM_NCM; NCM desconhecido nao avisa', () => {
+    const ncm = new Map([[PROD, null]]);
+    let c = ov.linhasDoCaixa(itens, ncm);
+    expect(c.nfce_vai_recusar).toBe(true);
+    expect(c.avisos).toEqual([{ code: 'PECA_SEM_NCM', texto: ov.MSG.PECA_SEM_NCM, linhas: 1 }]);
+    c = ov.linhasDoCaixa(itens, new Map([[PROD, '00000000']]));
+    expect(c.avisos.map((a) => a.code)).toEqual(['PECA_SEM_NCM']);
+    c = ov.linhasDoCaixa(itens, new Map([[PROD, '87083090']]));
+    expect(c.nfce_vai_recusar).toBe(false);
+    expect(ov.linhasDoCaixa(itens).nfce_vai_recusar).toBe(false);
+  });
+
   test('peca digitada: vai na NFC-e e sai o aviso antes de cobrar', () => {
     const c = ov.linhasDoCaixa([...itens, { id: 'e', kind: 'peca', description: 'Parafuso', quantity: '2', unit_price: '5' }]);
     expect(c.itens.find((i) => i.item_id === 'e')).toEqual(expect.objectContaining({ product_id: null, sem_cadastro: true, nota: 'nfce' }));

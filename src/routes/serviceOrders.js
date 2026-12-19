@@ -579,8 +579,25 @@ async function gravarServicosELinhas(client, osId, { jobs, linhas }, custo) {
 
 // O resto da resposta da OS de veiculo: servicos, resumo do veiculo (sem
 // RENAVAM e chassi), o que vai ao Caixa e o rotulo da etapa.
+// NCM das pecas do estoque da ordem (aviso antes do Caixa). Sem a coluna
+// (banco sem o fiscal): Map vazio, sem aviso.
+async function ncmDasPecas(cid, items) {
+  const ids = [...new Set(items.filter((i) => i.kind === 'peca' && i.product_id).map((i) => i.product_id))];
+  if (!ids.length) return new Map();
+  try {
+    const { rows } = await db.query(
+      `SELECT id, ncm FROM products WHERE id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2')}`,
+      [ids, cid]
+    );
+    return new Map(rows.map((r) => [r.id, r.ncm]));
+  } catch (err) {
+    if (err.code === '42703' || err.code === '42P01') return new Map();
+    throw err;
+  }
+}
+
 async function extrasDoVeiculo(os, items) {
-  const [{ rows: jobs }, { rows: veiculo }] = await Promise.all([
+  const [{ rows: jobs }, { rows: veiculo }, ncm] = await Promise.all([
     db.query(
       `SELECT j.id, j.titulo, j.mechanic_id, e.name AS mechanic_name, j.sort_order
          FROM service_order_jobs j
@@ -599,11 +616,12 @@ async function extrasDoVeiculo(os, items) {
         WHERE v.id = $1`,
       [os.vehicle_id]
     ),
+    ncmDasPecas(os.company_id, items),
   ]);
   return {
     jobs,
     veiculo: veiculo[0] || null,
-    caixa: osVeiculo.linhasDoCaixa(items),
+    caixa: osVeiculo.linhasDoCaixa(items, ncm),
     etapa_label: osVeiculo.ETAPA_LABEL[os.etapa_veiculo] || null,
   };
 }

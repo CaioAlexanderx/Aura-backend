@@ -548,6 +548,20 @@ describe('7. fiscal ponta a ponta', () => {
   });
 });
 
+describe('7b. peca cadastrada sem NCM', () => {
+  test('aviso PECA_SEM_NCM antes do Caixa (a NFC-e sairia com 00000000)', async () => {
+    const semNcm = (await um(
+      `INSERT INTO products (company_id, name, price, cost_price, stock_qty, unit, ncm, is_active)
+       VALUES ($1, 'Junta sem NCM fixture', 30, 10, 5, 'UN', NULL, true) RETURNING id`, [loja])).id;
+    const r = await request(app).post(so()).send(corpo({
+      jobs: [], items: [{ kind: 'peca', description: 'Junta sem NCM fixture', product_id: semNcm, quantity: 1, unit_price: 30 }],
+    }));
+    expect(r.status).toBe(201);
+    expect(r.body.caixa.nfce_vai_recusar).toBe(true);
+    expect(r.body.caixa.avisos.map((a) => a.code)).toEqual(['PECA_SEM_NCM']);
+  });
+});
+
 describe('8. primeiros passos', () => {
   test('mecanica com OS: passos da assistencia e a OS do veiculo conta', async () => {
     const r = await request(app).get(`/companies/${loja}/onboarding/first-steps`);

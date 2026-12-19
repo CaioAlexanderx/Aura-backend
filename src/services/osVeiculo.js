@@ -73,6 +73,7 @@ const MSG = {
   TITULO_OBRIGATORIO: 'Dê um nome ao serviço (ex.: Pastilhas e discos dianteiros).',
   MECANICO_NAO_ENCONTRADO: 'Mecânico não encontrado nesta loja.',
   PECA_NAO_ENCONTRADA: 'Peça não encontrada no estoque desta loja.',
+  PECA_SEM_NCM: 'Peça do estoque sem NCM no cadastro: a nota fiscal sai sem NCM e a Sefaz recusa. Preencha o NCM no cadastro da peça antes de cobrar no Caixa.',
   PECA_DIGITADA_SEM_NCM: 'Peça digitada sem cadastro no estoque vai na nota fiscal sem NCM e a Sefaz recusa a nota. Cadastre a peça no estoque (com NCM) antes de cobrar no Caixa.',
 };
 
@@ -196,11 +197,17 @@ function somaItens(items) {
  *     NFC-e com NCM 00000000 (routes/nfce.js) e a Sefaz recusa (rejeicao
  *     778) depois de reservar o numero: o aviso PECA_DIGITADA_SEM_NCM sai
  *     antes, para a tela;
+ *   - peca do estoque sem NCM no cadastro (ou 00000000): o /nfce/emit cai
+ *     no mesmo 00000000 -> aviso PECA_SEM_NCM. `ncmPorProduto` (Map
+ *     product_id -> ncm) vem do banco; produto fora do Map = nao sabido,
+ *     sem aviso;
  *   - peca do cliente: nao vai.
  */
-function linhasDoCaixa(items) {
+function linhasDoCaixa(items, ncmPorProduto) {
   const itens = [];
   let semNcm = 0;
+  let cadastradaSemNcm = 0;
+  const ncmVazio = (n) => !n || !String(n).trim() || String(n).trim() === '00000000';
   for (const it of items || []) {
     if (it.kind === 'peca_do_cliente') continue;
     const base = {
@@ -212,16 +219,17 @@ function linhasDoCaixa(items) {
     if (it.kind === 'servico' || it.kind === 'feito_fora') {
       itens.push({ ...base, product_id: null, unit: 'srv', nota_fiscal: 'nfse', nota: 'nfse' });
     } else if (it.product_id) {
+      if (ncmPorProduto && ncmPorProduto.has(it.product_id) && ncmVazio(ncmPorProduto.get(it.product_id))) cadastradaSemNcm += 1;
       itens.push({ ...base, product_id: it.product_id, nota: 'nfce' });
     } else {
       semNcm += 1;
       itens.push({ ...base, product_id: null, unit: 'un', nota: 'nfce', sem_cadastro: true });
     }
   }
-  const avisos = semNcm
-    ? [{ code: 'PECA_DIGITADA_SEM_NCM', texto: MSG.PECA_DIGITADA_SEM_NCM, linhas: semNcm }]
-    : [];
-  return { itens, avisos, nfce_vai_recusar: semNcm > 0 };
+  const avisos = [];
+  if (cadastradaSemNcm) avisos.push({ code: 'PECA_SEM_NCM', texto: MSG.PECA_SEM_NCM, linhas: cadastradaSemNcm });
+  if (semNcm) avisos.push({ code: 'PECA_DIGITADA_SEM_NCM', texto: MSG.PECA_DIGITADA_SEM_NCM, linhas: semNcm });
+  return { itens, avisos, nfce_vai_recusar: semNcm + cadastradaSemNcm > 0 };
 }
 
 /** "Gol Trendline 2020" — o que vai em equipment_model (busca, A4, Caixa). */
