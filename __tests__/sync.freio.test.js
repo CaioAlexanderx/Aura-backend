@@ -168,7 +168,7 @@ describe('6. rotas de aparelhos', () => {
     db.query.mockResolvedValueOnce({ rows: [] });
     const res = await request(appAparelhos()).get(base);
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ aparelhos: [] });
+    expect(res.body.aparelhos).toEqual([]); // ap-54a: + nfce { emite_nfce }
   });
 
   test('SYNC_ENABLED=false: cadastro e renovação 423; listar segue', async () => {

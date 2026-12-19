@@ -688,6 +688,10 @@ router.put('/:companyId/fiscal', async (req, res) => {
         if (e.code === '42703') {
           return res.status(400).json({ error: 'Colunas de configuração ausentes no banco (migration 237 pendente).' });
         }
+        // ap-54a (migration 526): a série é de um computador do modo offline.
+        if (e.code === 'P0001' && e.message === 'SERIE_DE_APARELHO') {
+          return res.status(409).json({ code: 'SERIE_DE_APARELHO', error: 'Esta série já é de um computador do caixa (modo offline). Escolha outra.' });
+        }
         throw e;
       }
     }

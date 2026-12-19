@@ -502,7 +502,13 @@ router.post('/config', requireAuth, requireRole('client','analyst','admin'), asy
       config: config ? { ...config, ...(regimeAtual ? { regime: regimeAtual } : {}) } : null,
       ...(regimeAtual ? { regime: regimeAtual } : {}),
     });
-  } catch (err) { res.status(500).json({ error: 'Erro ao salvar config' }); }
+  } catch (err) {
+    // ap-54a (migration 526): gatilho recusa a série de um computador do modo offline.
+    if (err && err.code === 'P0001' && err.message === 'SERIE_DE_APARELHO') {
+      return res.status(409).json({ code: 'SERIE_DE_APARELHO', error: 'Esta série já é de um computador do caixa (modo offline). Escolha outra.' });
+    }
+    res.status(500).json({ error: 'Erro ao salvar config' });
+  }
 });
 
 // ─── Matcon: NF-e a partir da entrega ────────────────────────

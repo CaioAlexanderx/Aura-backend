@@ -716,3 +716,76 @@ idade do último pull e pendências abertas. É o painel de suporte do piloto (a
 2. `rejeitada` vai para uma lista "Não enviadas" no aparelho. Basta, ou o servidor também guarda a operação crua para o suporte?
 3. Crediário offline com parcelas geradas no aparelho ou no servidor? Proposta: o aparelho manda só `parcelas`, `primeiro_vencimento` e `juros_pct`; o servidor gera as parcelas com `createCreditSale` como hoje.
 4. Promoção: o aparelho manda o id e a validade que viu. O servidor confia no `feito_em` ou no `recebido_em` para decidir `PROMOCAO_VENCIDA`?
+
+## 8. Série de NFC-e por computador (ap-54a, migration 526)
+
+Fase 5, primeiro passo. Parecer do contador (Caio, 09/12): loja que emite NFC-e, sem internet,
+emite em **contingência offline** (`tpEmis=9`) assinada no próprio computador, imprime o DANFE na
+hora e transmite até o próximo dia útil (SP: Portaria SRE 40/2024). A Resolução Conjunta SEFAZ-SP
+32.727/2025 permite **uma série por ponto de venda**, com termo no livro RUDFTO da loja. Este card
+só prepara a numeração: cada computador ganha uma série só dele, com contador próprio, para dois
+computadores offline nunca gerarem a mesma série+número. Certificado no cofre (ap-54b), assinatura
+do XML no aparelho (ap-55a), emissão em contingência (ap-55b) e transmissão (ap-55c) vêm depois.
+
+**A emissão online não muda:** segue com `nfce_config.serie_nfce`/`next_number` e
+`serie_sefaz_sp`/`next_number_sefaz_sp`, por empresa.
+
+### Regras (no banco, funções da migration 526)
+
+| Regra | Como |
+| --- | --- |
+| Uma série por computador, para sempre | `nfce_series_aparelho` (PK `device_id`, `UNIQUE (company_id, serie)`). A série de um computador não muda. |
+| Faixa | 3 a 889. **1 e 2 ficam sempre com a emissão online** (defaults de `serie_nfce` e `serie_sefaz_sp`). |
+| Nunca colide com a online | A automática pula a série atual da online (`serie_nfce`, `serie_sefaz_sp`) e toda série que já apareceu numa NFC-e da empresa (`nfce_emissions`, tipos que não são NF-e 55; NF-e 55 tem numeração própria por modelo). |
+| Nunca reaproveita | Computador bloqueado mantém a linha e a série. Reinstalar o app = computador novo = série nova. |
+| Caminho inverso travado | Gatilho em `nfce_config` (só em INSERT ou UPDATE das colunas de série): mudar `serie_nfce`/`serie_sefaz_sp` para a série de um computador dá erro `SERIE_DE_APARELHO` (as rotas `POST /nfce/config` e `PUT /admin/aura-notas/:id/fiscal` respondem 409). O incremento do contador online não passa pelo gatilho. |
+| Sem corrida | Atribuir e mudar a série online tomam o mesmo advisory lock da empresa; reservar números trava a linha da série (`FOR UPDATE`). |
+
+**Quando a série é dada:** no cadastro (`POST /sync/devices`) se a empresa emite NFC-e
+(`nfce_config.is_active`); se a empresa passa a emitir depois, na próxima renovação da licença
+(`/renovar`, push e pull). O dono/admin também pode atribuir à mão. Nada disso derruba o cadastro
+ou a renovação: sem a 526 ou com erro, `nfce_serie: null`.
+
+### Números: blocos reservados no servidor
+
+O design mais simples que é seguro: a série é **exclusiva** do computador, então só ele numera
+nela. O servidor guarda a marca d'água (`proximo_numero`) e entrega **blocos** `[inicio, fim]`;
+o computador usa os números do bloco em ordem e pede o próximo bloco enquanto está online, antes
+de acabar (proposta: pedir quando sobrarem menos de 50). Um número nunca é entregue duas vezes.
+Blocos ficam em `nfce_series_aparelho_reservas` (auditoria e, no futuro, inutilização da sobra).
+
+### Rotas (sob `/companies/:id/sync/devices`)
+
+| Rota | Quem | Resposta |
+| --- | --- | --- |
+| `GET /` | qualquer membro | Cada aparelho ganha `nfce_serie` (número ou `null`) e `nfce: { serie, proximo_numero_livre, ultimo_informado, atribuida_em }` ou `null`. A lista ganha `nfce: { emite_nfce }`. |
+| `POST /` e `POST /:deviceId/renovar` | como antes | + `nfce_serie` (número ou `null`). A série **não** vai no payload assinado da licença (v1 não muda). |
+| `POST /:deviceId/nfce-serie` `{ "serie": 7 }` (ou `{}` = a menor livre) | dono ou admin | `{ device_id, nfce_serie, nfce }`. Repetir devolve a mesma. |
+| `POST /:deviceId/nfce-numeros` `{ "pedido_id": "<uuid>", "quantidade": 200, "ultimo_usado": 120 }` | o próprio computador (`X-Aura-Device` = `:deviceId`); passa pelo freio (426/423) | `{ device_id, serie, inicio, fim, repetido }`. `quantidade` 1–1000 (padrão 200). **Mesmo `pedido_id` = mesmo bloco** (`repetido: true`): resposta perdida não queima números. `ultimo_usado` (opcional) guarda o maior número que o computador já usou (informativo; a verdade fiscal são as notas transmitidas, ap-55c). |
+| `GET /nfce/guia-rudfto` | qualquer membro | Guia do termo no livro RUDFTO, já com os dados da loja (abaixo). |
+
+Erros (`code`): `SOMENTE_DONO` (403), `DEVICE_MISMATCH` (403), `DEVICE_REVOKED` (403),
+`DEVICE_NOT_FOUND` (404), `SERIE_INVALIDA` (400, fora de 3–889), `SERIE_EM_USO` (409),
+`SERIE_JA_ATRIBUIDA` (409, com `serie` atual), `SEM_SERIE_LIVRE` (409), `SEM_SERIE` (409, reservar
+sem série), `QUANTIDADE_INVALIDA` / `PEDIDO_ID_INVALIDO` / `ULTIMO_USADO_INVALIDO` (400),
+`SERIE_ESGOTADA` (409, passaria de 999.999.999), `MIGRATION_PENDENTE` (503, sem a 526).
+
+### Guia do termo no RUDFTO
+
+`GET /nfce/guia-rudfto` devolve `{ titulo, uf, confirmado_para_uf, introducao[], passos[], termo,
+avisos[], aparelhos[] }`. `termo` é um modelo pronto para copiar, com data, razão social, CNPJ,
+inscrição estadual e, por computador, a série, o nome, a identificação na Aura (`device_id`) e o
+número inicial; computadores bloqueados aparecem com "esta série não será usada de novo". Cita a
+Resolução Conjunta SEFAZ-SP 32.727/2025 e sempre avisa: **confirmar a redação com o contador**.
+Só as regras de SP estão confirmadas: com `nfce_config.uf` diferente de SP, `confirmado_para_uf`
+é `false` e o aviso diz "confirmar com o contador". Nunca leva CSC nem certificado.
+
+### Em aberto (para o Caio e o contador)
+
+1. Texto do termo: o modelo basta, ou o contador quer outra redação (ou um termo por computador)?
+2. Faixa 3–889: confirmar que a NFC-e (modelo 65) não tem faixa reservada abaixo de 890 em SP.
+3. Sobra de bloco de computador bloqueado/aposentado: inutilizar a faixa (card futuro) ou basta o
+   termo de encerramento no RUDFTO?
+4. Homologação e produção usam o mesmo contador da série (conservador: um número nunca se repete
+   em nenhum dos dois ambientes).
+5. Outros estados: série por ponto de venda e contingência offline a confirmar, UF por UF.

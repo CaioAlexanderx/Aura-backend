@@ -15,6 +15,7 @@ const db = require('../../config/database');
 const AppError = require('../../errors/AppError');
 const { getVisibleModules } = require('../modules');
 const saudeAparelhos = require('./saudeAparelhos');
+const nfceSerie = require('./nfceSerieAparelho');
 const { assinarLicenca, chavePublicaTexto, isoSaoPaulo, LicencaNaoConfigurada, carregarChaveDoBanco } = require('./licencaOffline');
 
 const PLATAFORMAS = ['windows', 'mac', 'linux', 'ios', 'android'];
@@ -89,7 +90,9 @@ async function cadastrar(companyId, userId, body, { agora = new Date() } = {}) {
     [deviceId, companyId, dados.nome, dados.plataforma, dados.app_version, dados.public_key_cliente,
       userId, assinada.emitida, assinada.expira]
   );
-  return { device_id: deviceId, ...respostaDaLicenca(assinada) };
+  // ap-54a: empresa que emite NFC-e → o computador já sai com a série dele.
+  const nfce = await nfceSerie.garantirSeEmite(companyId, deviceId, userId);
+  return { device_id: deviceId, ...respostaDaLicenca(assinada), nfce_serie: nfce ? nfce.serie : null };
 }
 
 async function buscar(companyId, deviceId) {
@@ -118,7 +121,10 @@ async function renovar(companyId, deviceId, userId, { agora = new Date(), app_ve
       WHERE id = $1 AND company_id = $2`,
     [deviceId, companyId, assinada.emitida, assinada.expira, app_version == null ? null : String(app_version).slice(0, 40)]
   );
-  return { device_id: deviceId, ...respostaDaLicenca(assinada) };
+  // ap-54a: a empresa passou a emitir NFC-e depois do cadastro → a série
+  // chega na próxima renovação. Nunca derruba a renovação.
+  const nfce = await nfceSerie.garantirSeEmite(companyId, deviceId, userId);
+  return { device_id: deviceId, ...respostaDaLicenca(assinada), nfce_serie: nfce ? nfce.serie : null };
 }
 
 // Tela Aparelhos (ap-35). Leitura nunca é bloqueada por plano (armadilha 3).
@@ -137,6 +143,8 @@ async function listar(companyId, { comSaude = false } = {}) {
     [companyId]
   );
   const saude = comSaude && rows.length ? await saudeAparelhos.saudeDosAparelhos(companyId) : null;
+  // ap-54a: série de NFC-e de cada computador (null sem série ou sem a 526).
+  const series = rows.length ? await nfceSerie.seriesDaEmpresa(companyId) : new Map();
   return rows.map((r) => ({
     device_id: r.id,
     nome: r.nome,
@@ -148,6 +156,8 @@ async function listar(companyId, { comSaude = false } = {}) {
     licenca_expira_em: r.licenca_expira_em ? isoSaoPaulo(new Date(r.licenca_expira_em)) : null,
     bloqueado: !!r.revogado_em,
     bloqueado_em: r.revogado_em,
+    nfce_serie: series.has(r.id) ? series.get(r.id).serie : null,
+    nfce: series.get(r.id) || null,
     ...(saude ? { saude: saude.get(r.id) || saudeAparelhos.saudeVazia() } : null),
   }));
 }
