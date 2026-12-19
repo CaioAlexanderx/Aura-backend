@@ -153,9 +153,11 @@ describe('limite e margem de 20%', () => {
     expect(M.situacaoDoLimite(120000, 110000).remaining).toBe(0);
   });
 
-  test('MEI aberto no ano: limite ÷ 12 por mês de atividade (o mês da abertura conta)', () => {
+  test('MEI aberto no ano: R$ 9.166,67 (valor do mês, em centavos) × meses; o mês da abertura conta', () => {
+    // 12 × 9.166,67 daria 110.000,04: nunca passa do limite do ano.
     expect(M.limiteDoAno(2027, '2027-01-15')).toMatchObject({ limite: 110000, proporcional: true, meses_de_atividade: 12 });
-    expect(M.limiteDoAno(2027, '2027-07-01')).toMatchObject({ limite: 55000, meses_de_atividade: 6 });
+    expect(M.limiteDoAno(2027, '2027-07-01')).toMatchObject({ limite: 55000.02, meses_de_atividade: 6 });
+    expect(M.limiteDoAno(2027, '2027-10-31')).toMatchObject({ limite: 27500.01, meses_de_atividade: 3 });
     expect(M.limiteDoAno(2027, '2027-12-20')).toMatchObject({ limite: 9166.67, meses_de_atividade: 1 });
     expect(M.limiteDoAno(2027, '2020-03-01')).toMatchObject({ limite: 110000, proporcional: false });
     expect(M.limiteDoAno(2027, null)).toMatchObject({ limite: 110000, proporcional: false });
@@ -166,7 +168,7 @@ describe('limite e margem de 20%', () => {
     expect(c26).toMatchObject({ annual_limit: 81000, faixa: 'paga_diferenca_em_janeiro', alert_level: 'critical' });
     const c27 = checkMEILimit(90000, { ano: 2027 });
     expect(c27).toMatchObject({ annual_limit: 110000, faixa: 'dentro_do_limite', alert_level: 'warning', used_pct: 81.8 });
-    expect(checkMEILimit(30000, { ano: 2027, abertura: '2027-07-10' })).toMatchObject({ annual_limit: 55000, proporcional: true });
+    expect(checkMEILimit(30000, { ano: 2027, abertura: '2027-07-10' })).toMatchObject({ annual_limit: 55000.02, proporcional: true });
   });
 });
 
@@ -243,6 +245,8 @@ describe('margem de 20%: a mesma frase em toda parte (portão fiscal, item 3)', 
     expect(r.proporcional).toBe(true);
     const x = 'R$ ' + r.limite_tolerancia.toLocaleString('pt-BR', { minimumFractionDigits: Number.isInteger(r.limite_tolerancia) ? 0 : 2, maximumFractionDigits: 2 });
     expect(r.alert_message).toBe(ATE_20(x));
+    // 6 × 9.166,67 = 55.000,02; margem de 20% sobre ele: 66.000,02.
+    expect(r.alert_message).toBe(ATE_20('R$ 66.000,02'));
     expect(checkMEILimit(70000, { ano: 2027, abertura: '2027-07-10' }).alert_message).toBe(ACIMA_ABERTURA);
   });
 

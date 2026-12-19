@@ -28,10 +28,10 @@
 // - Tolerância de 20%: até limite × 1,2 a loja paga a diferença em janeiro
 //   e deixa o MEI no ano seguinte; acima disso sai do MEI desde o início do
 //   ano (no ano da abertura, desde a abertura).
-// - MEI aberto no ano: limite proporcional, limite ÷ 12 por mês de atividade
-//   (levantamento da Célia, seção 8: R$ 9.166,67 por mês em 2027). O mês da
-//   abertura conta como mês de atividade. A margem de 20% vale sobre o
-//   limite proporcional (a confirmar com a Célia).
+// - MEI aberto no ano: limite proporcional, o valor do mês em centavos vezes
+//   os meses de atividade (levantamento da Célia, seção 8: R$ 9.166,67 por
+//   mês em 2027). O mês da abertura conta inteiro e a margem de 20% vale
+//   sobre o limite proporcional (confirmado pela Célia em 19/12/2026).
 //
 // Boleto pela atividade da loja: comércio paga ICMS, serviço paga ISS, os
 // dois pagam os dois. A atividade vem do CNAE gravado (companies.
@@ -223,8 +223,10 @@ function dataIso(v) {
 }
 
 /**
- * Limite do ano. MEI aberto no próprio ano: limite ÷ 12 × meses de
- * atividade (o mês da abertura conta).
+ * Limite do ano. MEI aberto no próprio ano: o valor do mês arredondado em
+ * centavos (R$ 9.166,67 em 2027) × meses de atividade; o mês da abertura
+ * conta inteiro (Célia, portão fiscal de 19/12/2026). Nunca passa do limite
+ * do ano (12 × 9.166,67 = 110.000,04 fica em 110.000).
  */
 function limiteDoAno(ano, abertura) {
   const n = numerosDoAno(ano);
@@ -232,7 +234,9 @@ function limiteDoAno(ano, abertura) {
   if (iso && parseInt(iso.slice(0, 4), 10) === n.ano) {
     const mes = parseInt(iso.slice(5, 7), 10);
     const meses = 12 - mes + 1;
-    return { limite: centavos((n.limite / 12) * meses), anual: n.limite, proporcional: true, meses_de_atividade: meses };
+    const mensal = centavos(n.limite / 12);
+    const limite = Math.min(centavos(mensal * meses), n.limite);
+    return { limite, mensal, anual: n.limite, proporcional: true, meses_de_atividade: meses };
   }
   return { limite: n.limite, anual: n.limite, proporcional: false, meses_de_atividade: 12 };
 }
