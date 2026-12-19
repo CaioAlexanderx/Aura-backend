@@ -1041,4 +1041,8 @@ module.exports = {
   desfazer,
   descartar,
   conferirConferenciaDaTransferencia,
+  // ap-13b (estoque.ajuste offline): o mesmo ajuste sem piso da conferência.
+  travarLinhas,
+  somarNoEstoque,
+  lancarMovimentos,
 };

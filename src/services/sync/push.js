@@ -13,10 +13,11 @@
 // venda (services/sync/vendaOffline.js); dois envios simultâneos da mesma
 // venda batem no sales_pkey (sale_id) e o segundo vira repetida.
 //
-// Aplicadas: venda.criar (ap-12a) e cliente.criar (ap-13a, clienteOffline.js,
-// com a mesma idempotência: sync_ops na transação do cadastro). Os outros
-// tipos do contrato ficam na fila com `adiar` TIPO_AINDA_NAO_SUPORTADO até o
-// card deles subir.
+// Aplicadas: venda.criar (ap-12a), cliente.criar (ap-13a, clienteOffline.js,
+// com a mesma idempotência: sync_ops na transação do cadastro) e, desde o
+// ap-13b, caixa.abrir / caixa.sangria / caixa.suprimento (caixaOffline.js) e
+// estoque.entrada / estoque.ajuste (estoqueOffline.js), no mesmo molde
+// (transacaoDaOp.js). caixa.fechar não existe na fila (D7): TIPO_DESCONHECIDO.
 // ============================================================
 'use strict';
 
@@ -26,19 +27,26 @@ const AppError = require('../../errors/AppError');
 const aparelhos = require('./aparelhos');
 const vendaOffline = require('./vendaOffline');
 const clienteOffline = require('./clienteOffline');
+const caixaOffline = require('./caixaOffline');
+const estoqueOffline = require('./estoqueOffline');
 
 const DEVICE_ID = /^dev_[0-9A-HJKMNP-TV-Z]{26}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_OPS = 100;
 const MAX_BYTES = 1024 * 1024;
-// Tipos do contrato (seção 3) que ainda não têm card no ar.
-// cliente.criar saiu daqui no ap-13a (não trava mais a fila).
-const TIPOS_FUTUROS = {
-  'caixa.abrir': 'ap-13b',
-  'caixa.sangria': 'ap-13b',
-  'caixa.suprimento': 'ap-13b',
-  'estoque.entrada': 'ap-36',
-  'estoque.ajuste': 'ap-36',
+// Tipos do contrato (seção 3) que ainda não têm card no ar (`adiar` 3600 s).
+// cliente.criar saiu daqui no ap-13a; caixa.* e estoque.* no ap-13b. Vazio
+// hoje: fica o mecanismo para o próximo tipo do contrato.
+const TIPOS_FUTUROS = {};
+
+// ap-13b: tipos aplicados numa transação só (sync_ops junto), com o
+// `registrar` e a resposta de envio simultâneo iguais aos do cliente.criar.
+const APLICADORES = {
+  'caixa.abrir': (ctx, op, o) => caixaOffline.abrir(ctx, op, o),
+  'caixa.sangria': (ctx, op, o) => caixaOffline.movimentar(ctx, op, 'sangria', o),
+  'caixa.suprimento': (ctx, op, o) => caixaOffline.movimentar(ctx, op, 'suprimento', o),
+  'estoque.entrada': (ctx, op, o) => estoqueOffline.entrada(ctx, op, o),
+  'estoque.ajuste': (ctx, op, o) => estoqueOffline.ajuste(ctx, op, o),
 };
 
 // ── migration 500 presente? (armadilha 1: o backend sobe antes dela) ──
@@ -248,10 +256,11 @@ async function processarOp(ctx, op) {
     }
     // aplicada/pendente: sync_ops já foi gravada dentro da transação da venda.
     if (r.status === 'aplicada' || r.status === 'pendente') return r;
-  } else if (op.tipo === 'cliente.criar') {
-    r = await clienteOffline.aplicar(ctx, op, {
-      registrar: (client, resultado) => registrar(client, ctx, op, hash, resultado),
-    });
+  } else if (op.tipo === 'cliente.criar' || Object.prototype.hasOwnProperty.call(APLICADORES, op.tipo)) {
+    const opcoes = { registrar: (client, resultado) => registrar(client, ctx, op, hash, resultado) };
+    r = op.tipo === 'cliente.criar'
+      ? await clienteOffline.aplicar(ctx, op, opcoes)
+      : await APLICADORES[op.tipo](ctx, op, opcoes);
     if (r.concorrente) {
       // Outro envio simultâneo gravou este op_id: responde o que ele gravou.
       const g = await opGuardada(ctx.companyId, op.op_id);
@@ -259,7 +268,7 @@ async function processarOp(ctx, op) {
       await avancarSeq(db, ctx, op.device_seq);
       return resultadoGuardado(g, hash);
     }
-    // aplicada/pendente: sync_ops já foi gravada dentro da transação do cadastro.
+    // aplicada/pendente: sync_ops já foi gravada dentro da transação da operação.
     if (r.status === 'aplicada' || r.status === 'pendente') return r;
   } else if (typeof op.tipo === 'string' && Object.prototype.hasOwnProperty.call(TIPOS_FUTUROS, op.tipo)) {
     r = {
