@@ -569,3 +569,25 @@ describe('8. primeiros passos', () => {
     expect(r.body.steps[0]).toEqual({ key: 'primeira_os', done: true });
   });
 });
+
+describe('9. mesclagem de clientes leva as ordens do carro repetido', () => {
+  test('a ordem do veiculo arquivado passa para o que fica', async () => {
+    const merge = require('../src/services/customerMerge');
+    const fica = (await um(`INSERT INTO customers (company_id, name) VALUES ($1, 'Cliente Fixture Fica') RETURNING id`, [loja])).id;
+    const sai = (await um(`INSERT INTO customers (company_id, name) VALUES ($1, 'Cliente Fixture Sai') RETURNING id`, [filial])).id;
+    const velho = (await um(`INSERT INTO veiculos (company_id, customer_id, placa, placa_chave, criado_em)
+      VALUES ($1, $2, 'TST5E67', 'TST5E67', now() - interval '1 day') RETURNING id`, [loja, fica])).id;
+    // A mesma placa na filial (corrida que a API nao deixa passar).
+    const novo = (await um(`INSERT INTO veiculos (company_id, customer_id, placa, placa_chave)
+      VALUES ($1, $2, 'TST5467', 'TST5E67') RETURNING id`, [filial, sai])).id;
+    const ordem = (await um(`INSERT INTO service_orders (company_id, customer_id, status, reported_issue, kind, vehicle_id, etapa_veiculo)
+      VALUES ($1, $2, 'aberta', 'Revisao', 'veiculo', $3, 'recebido') RETURNING id`, [filial, sai, novo])).id;
+
+    const r = await merge.executeMerge({ ownerCompanyIds: [loja, filial], targetId: fica, sourceId: sai, fields: {}, user: { id: donoId } });
+    expect(r.merged).toBe(true);
+    expect(r.veiculos_arquivados).toBe(1);
+    expect(await um('SELECT customer_id, vehicle_id FROM service_orders WHERE id = $1', [ordem]))
+      .toEqual({ customer_id: fica, vehicle_id: velho });
+    expect((await um('SELECT arquivado_em IS NOT NULL AS a FROM veiculos WHERE id = $1', [novo])).a).toBe(true);
+  });
+});
