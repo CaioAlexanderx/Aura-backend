@@ -493,6 +493,13 @@ Sempre delta. `nome` (opcional) é o nome que o aparelho mostrou, para a pendên
   com uma pendência que diz o que não foi aplicado (`operacao`, `delta`): `PRODUTO_APAGADO`, `PRODUTO_INDISPONIVEL`,
   `VARIANTE_APAGADA` (mesma conferência da venda), `VARIANTE_INATIVA`, `GRADE_DIVERGENTE` (o produto ganhou ou
   perdeu cor/tamanho), `PRODUTO_DE_OUTRA_LOJA`, `SERVICO_SEM_ESTOQUE`.
+- **Acesso:** o push não dá ao login mais do que ele tem online. Vale **quem fez o push** (o token; `user_id` da
+  operação é só atribuição e o PIN não é login), com as regras das rotas online: "estoque só consulta" não dá
+  entrada; ajuste só de quem mexe no estoque (dono, admin, ou membro sem `estoque_consulta` e sem `estoque: false`).
+  Sem acesso a operação não é recusada: fica `pendente`, **sem mexer no estoque** e sem `server_id`, com
+  `SEM_PERMISSAO_ESTOQUE` (`operacao`, `delta`). Quem não vê custo não grava custo (como online): a entrada entra
+  sem o `custo_unit`, com `CUSTO_NAO_APLICADO` (sem o valor). O app não deve oferecer entrada/ajuste offline a
+  quem não tem o acesso.
 - `rejeitada`: payload torto (`PAYLOAD_INVALIDO`), produto de outro dono (`PRODUTO_INVALIDO`), variante de outro
   produto (`VARIANTE_INVALIDA`).
 
@@ -728,6 +735,7 @@ copiado não confere em outro aparelho nem revela o hash do servidor.
 | `SANGRIA_ACIMA_DO_CAIXA` | Sangria offline maior que o dinheiro que o sistema via na gaveta (ap-13b). |
 | `SESSAO_LOCAL_DESCONHECIDA` / `MOVIMENTO_SEM_SESSAO` | Sangria/suprimento de sessão que o servidor não conhece: na sessão aberta / não gravada (ap-13b). |
 | `GRADE_DIVERGENTE`, `VARIANTE_INATIVA`, `PRODUTO_DE_OUTRA_LOJA`, `SERVICO_SEM_ESTOQUE`, `FORNECEDOR_APAGADO` | Entrada/ajuste de estoque offline não aplicado (ou sem fornecedor) porque o cadastro mudou (ap-13b). |
+| `SEM_PERMISSAO_ESTOQUE` / `CUSTO_NAO_APLICADO` | Entrada/ajuste offline enviado por login que não grava estoque online: não aplicado / entrada aplicada sem o custo (ap-13b). |
 | `RELOGIO` | `feito_em` incoerente com a hora do servidor. |
 | `REJEITADA` | Operação que o servidor não pôde gravar, com o motivo. |
 

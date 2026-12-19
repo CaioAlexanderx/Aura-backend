@@ -111,7 +111,7 @@ beforeAll(async () => {
 
   app = express();
   app.use(express.json());
-  app.use((req, _res, next) => { req.user = { id: dona }; req.companyRole = 'owner'; next(); });
+  app.use((req, _res, next) => { req.user = { id: quemEnvia || dona }; req.companyRole = quemEnvia ? 'employee' : 'owner'; next(); });
   app.use('/companies/:id/sync/push', require('../src/routes/syncPush'));
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => res.status(err.statusCode || 500).json({ error: err.message }));
@@ -153,6 +153,8 @@ const LA = 'local-A-' + uuid();
 const LB = 'local-B-' + uuid();
 let sessao;
 let abrirA;
+// Quem faz o push (null = a dona). Teste 13: funcionárias com acesso menor.
+let quemEnvia = null;
 
 test('1. PC A abre o caixa offline: sessão com a hora real; venda dele entra nela', async () => {
   const feito = iso(6 * H);
@@ -348,4 +350,70 @@ test('12. grade, variante, apagado, outro dono e loja irmã', async () => {
   expect(irmaAj.status).toBe('pendente');
   expect(irmaAj.pendencias).toEqual([expect.objectContaining({ tipo: 'PRODUTO_DE_OUTRA_LOJA', loja_dona: irma })]);
   expect(await saldo(daIrma)).toBe(4);
+});
+
+test('13. o push não dá mais acesso ao estoque do que o login tem online', async () => {
+  const soConsulta = uuid();
+  const semEstoque = uuid();
+  const semCusto = uuid();
+  for (const u of [soConsulta, semEstoque, semCusto]) {
+    await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Funcionária')`,
+      [u, `fixture-${u}@example.test`]);
+  }
+  await q(`INSERT INTO company_members (company_id, user_id, role_label, permissions) VALUES
+             ($1, $2, 'employee', '{"pdv": true, "estoque_consulta": true}'::jsonb),
+             ($1, $3, 'employee', '{"pdv": true, "estoque": false}'::jsonb),
+             ($1, $4, 'employee', '{"pdv": true, "estoque": true, "painel": false}'::jsonb)`,
+    [empresa, soConsulta, semEstoque, semCusto]);
+  await q('UPDATE products SET stock_qty = 10, cost_price = 10, weighted_avg_cost = 10 WHERE id = $1', [produto]);
+  const custo = async () => (await q(
+    'SELECT cost_price::float AS c, weighted_avg_cost::float AS m FROM products WHERE id = $1', [produto])).rows[0];
+  const movs = async (opId) => (await q('SELECT 1 FROM stock_movements WHERE reference_id = $1', [opId])).rows.length;
+
+  try {
+    // "Estoque só consulta": online é 403 na entrada e no ajuste. Aqui a
+    // operação fica guardada como pendente e o estoque não muda.
+    quemEnvia = soConsulta;
+    const e1 = op(pcA, 'estoque.entrada', { product_id: produto, delta: 50, custo_unit: 999, nome: 'Vestido' });
+    const r1 = await um(pcA, e1);
+    expect(r1).toMatchObject({ status: 'pendente', server_id: null });
+    expect(r1.pendencias).toEqual([expect.objectContaining({ tipo: 'SEM_PERMISSAO_ESTOQUE', operacao: 'estoque.entrada', product_id: produto, delta: 50 })]);
+    const a1 = op(pcA, 'estoque.ajuste', { product_id: produto, delta: -7 });
+    const r2 = await um(pcA, a1);
+    expect(r2).toMatchObject({ status: 'pendente', server_id: null });
+    expect(r2.pendencias).toEqual([expect.objectContaining({ tipo: 'SEM_PERMISSAO_ESTOQUE', operacao: 'estoque.ajuste', delta: -7 })]);
+    expect(await saldo(produto)).toBe(10);
+    expect(await custo()).toEqual({ c: 10, m: 10 });
+    expect(await movs(e1.op_id) + await movs(a1.op_id)).toBe(0);
+    // Reenvio: a mesma resposta, nada aplicado.
+    expect((await enviar(pcA, [e1])).body.resultados[0]).toMatchObject({ status: 'repetida', server_id: null });
+    expect(await saldo(produto)).toBe(10);
+
+    // Chave estoque desligada: não ajusta (como o aplicar da conferência).
+    quemEnvia = semEstoque;
+    const r3 = await um(pcA, op(pcA, 'estoque.ajuste', { product_id: produto, delta: 4 }));
+    expect(r3.pendencias).toEqual([expect.objectContaining({ tipo: 'SEM_PERMISSAO_ESTOQUE', operacao: 'estoque.ajuste', delta: 4 })]);
+    expect(await saldo(produto)).toBe(10);
+
+    // Mexe no estoque mas não vê custo: a entrada entra, o custo não.
+    quemEnvia = semCusto;
+    const e2 = op(pcA, 'estoque.entrada', { product_id: produto, delta: 5, custo_unit: 999 });
+    const r4 = await um(pcA, e2);
+    expect(r4.status).toBe('pendente');
+    expect(r4.server_id).toBeTruthy();
+    expect(r4.pendencias).toEqual([{ tipo: 'CUSTO_NAO_APLICADO', operacao: 'estoque.entrada', product_id: produto, variant_id: null, nome: null }]);
+    expect(await saldo(produto)).toBe(15);
+    expect(await custo()).toEqual({ c: 10, m: 10 });
+    const { rows: [m] } = await q('SELECT unit_cost FROM stock_movements WHERE reference_id = $1', [e2.op_id]);
+    expect(m.unit_cost).toBeNull();
+    // E ajusta normalmente.
+    expect((await um(pcA, op(pcA, 'estoque.ajuste', { product_id: produto, delta: -1 }))).status).toBe('aplicada');
+    expect(await saldo(produto)).toBe(14);
+  } finally {
+    quemEnvia = null;
+  }
+  // A dona continua gravando tudo, com custo.
+  const r5 = await um(pcA, op(pcA, 'estoque.entrada', { product_id: produto, delta: 14, custo_unit: 20 }));
+  expect(r5).toMatchObject({ status: 'aplicada', pendencias: [] });
+  expect((await custo()).m).toBe(15);
 });

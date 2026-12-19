@@ -34,13 +34,30 @@
 // Fornecedor apagado na entrada: entra sem fornecedor + FORNECEDOR_APAGADO.
 // Rejeitada: payload torto, produto de OUTRO dono (PRODUTO_INVALIDO),
 // variante de outro produto (VARIANTE_INVALIDA).
+//
+// ACESSO (revisão do ap-13b): o /sync/push não dá ao login mais do que ele
+// tem online. Vale quem fez o push (o token; `user_id` da operação é só
+// atribuição, e o PIN não é login), com as MESMAS regras das rotas online:
+//   - estoque.entrada: "estoque só consulta" não grava (403 em
+//     POST /products/:pid/stock-entries, middleware/estoqueSoConsulta.js);
+//   - estoque.ajuste: só quem mexe no estoque (podeMexer, como o aplicar da
+//     conferência);
+//   - custo_unit: quem não vê custo não grava custo (online o middleware
+//     tira o unit_cost do corpo): a entrada entra SEM custo.
+// Sem acesso a operação não é recusada nem perdida: fica `pendente`, sem
+// mexer no estoque, com SEM_PERMISSAO_ESTOQUE (operacao, delta); o custo
+// descartado vira CUSTO_NAO_APLICADO (sem o valor: a pendência é lida por
+// quem não vê custo).
 // ============================================================
 'use strict';
 
+const db = require('../../config/database');
 const vendaOffline = require('./vendaOffline');
 const entradaDeMercadoria = require('../entradaDeMercadoria');
 const conferencia = require('../conferenciaDeEstoque');
 const { naTransacao, adiar } = require('./transacaoDaOp');
+const { ehSoConsulta, podeVerCusto } = require('../../middleware/estoqueSoConsulta');
+const { podeMexer } = require('../transferenciaDeEstoque');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ehUuid = (v) => typeof v === 'string' && UUID_RE.test(v);
@@ -119,6 +136,35 @@ function negativo(item, depois, deltaAplicado) {
   };
 }
 
+/**
+ * O que quem fez o push pode no estoque desta empresa, pelas regras das rotas
+ * online (ver ACESSO no cabeçalho). Staff, dono e admin: tudo. A mesma
+ * leitura do middleware estoqueSoConsulta (lerConsulta).
+ */
+async function acessoDeQuemEnviou(ctx) {
+  const tudo = { entrada: true, ajuste: true, custo: true };
+  const u = ctx.user;
+  if (!u || !u.id || u.role === 'admin') return tudo;
+  const { rows } = await db.query(
+    `SELECT (c.owner_id = $2) AS is_owner, cm.role_label, cm.permissions
+       FROM companies c
+       LEFT JOIN company_members cm
+         ON cm.company_id = c.id AND cm.user_id = $2
+        AND cm.status = 'active' AND cm.is_active = true
+      WHERE c.id = $1
+      LIMIT 1`,
+    [ctx.companyId, u.id]
+  );
+  const r = rows[0];
+  if (!r) return tudo; // empresa conferida pelo requireCompanyAccess
+  let permissions = r.permissions;
+  if (typeof permissions === 'string') {
+    try { permissions = JSON.parse(permissions); } catch (_) { permissions = null; }
+  }
+  const quem = { isOwner: r.is_owner === true, roleLabel: r.role_label, permissions: permissions || null };
+  return { entrada: !ehSoConsulta(quem), ajuste: podeMexer(quem), custo: podeVerCusto(quem) };
+}
+
 /** Comum às duas: payload, hora, conferência do produto (fora da transação). */
 async function preparar(ctx, op, tipo) {
   const feitoEm = vendaOffline.lerFeitoEm(op.feito_em);
@@ -136,6 +182,17 @@ async function preparar(ctx, op, tipo) {
     // Nada para aplicar: guarda a operação com o que veio (não se perde).
     const pend = conf.pendencias.map((p) => ({ ...p, operacao, delta: item.delta }));
     return { r: { status: 'pendente', server_id: null, pendencias: [...pendencias, ...pend], feito_em: feitoEm.toISOString() }, semTransacao: true };
+  }
+  // Quem fez o push não grava estoque online: guarda a operação, sem aplicar.
+  const acesso = await acessoDeQuemEnviou(ctx);
+  if (!acesso[tipo]) {
+    const pend = naoAplicada(operacao, item, 'SEM_PERMISSAO_ESTOQUE');
+    return { r: { status: 'pendente', server_id: null, pendencias: [...pendencias, pend], feito_em: feitoEm.toISOString() }, semTransacao: true };
+  }
+  if (tipo === 'entrada' && item.custo != null && !acesso.custo) {
+    // Como online: o custo sai do corpo e a entrada entra sem ele.
+    item.custo = null;
+    pendencias.push({ tipo: 'CUSTO_NAO_APLICADO', operacao, product_id: item.product_id, variant_id: item.variant_id, nome: item.nome });
   }
   return { feitoEm, criadoEm, item, operacao, pendencias };
 }
