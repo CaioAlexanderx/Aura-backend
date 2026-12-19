@@ -73,7 +73,11 @@ const STATUS_LABEL = {
   cancelada:   'Cancelada',
 };
 
-const KIND_LABEL = { servico: 'Serviço', peca: 'Peça' };
+const KIND_LABEL = {
+  servico: 'Serviço', peca: 'Peça',
+  // 522 (oficina)
+  peca_do_cliente: 'Peça do cliente', feito_fora: 'Feito fora',
+};
 
 const LAB_STATUS_LABEL = {
   aguardando_envio: 'Aguardando envio',
@@ -136,7 +140,9 @@ function garantiaAte(os) {
 // autoprint: false por padrao. Diferente do cupom, a OS e conferida na tela
 // antes de sair (o balconista revisa o estado do aparelho com o cliente na
 // frente); disparar o dialogo de impressao sozinho atrapalha em vez de ajudar.
-function buildServiceOrderHtml({ os, items = [], company, brand = {}, autoprint = false }) {
+// Veiculo (522): jobs = servicos da ordem ({id, titulo, mechanic_name});
+// veiculo = resumo do carro, SEM RENAVAM e chassi (print.js nem le os dois).
+function buildServiceOrderHtml({ os, items = [], company, brand = {}, autoprint = false, jobs = [], veiculo = null }) {
   if (!os) throw new Error('os obrigatório');
   if (!company) throw new Error('company obrigatório');
 
@@ -164,15 +170,48 @@ function buildServiceOrderHtml({ os, items = [], company, brand = {}, autoprint 
   // layout do reparo nao muda em nada — so o que e otica entra aqui.
   const otica = os.kind === 'otica';
   const optical = otica ? lerOptical(os) : null;
-  const tituloDoc = otica ? 'Ordem de Serviço — Óculos' : 'Ordem de Serviço';
+  const ehVeiculo = os.kind === 'veiculo';
+  const tituloDoc = otica ? 'Ordem de Serviço — Óculos' : (ehVeiculo ? 'Ordem de Serviço — Veículo' : 'Ordem de Serviço');
 
   const logoHtml = logoUrl
     ? `<img class="logo" src="${escapeHtml(logoUrl)}" alt="">`
     : `<div class="logo logo-fb">${escapeHtml(getInitials(empresaNome))}</div>`;
 
   // ── Itens ──
+  // Veiculo: as linhas agrupadas por servico (titulo + mecanico); a peca do
+  // cliente sai sem valor ("trazida pelo cliente"); o feito fora diz quem fez.
+  function linhaDoItem(it) {
+    const doCliente = it.kind === 'peca_do_cliente';
+    let desc = escapeHtml(it.description || '');
+    if (doCliente) desc += ' <span class="obs">— trazida pelo cliente</span>';
+    if (it.kind === 'feito_fora' && it.terceiro) desc += ` <span class="obs">— feito por ${escapeHtml(it.terceiro)}</span>`;
+    return '<tr>'
+      + `<td class="l">${desc}</td>`
+      + `<td class="c">${escapeHtml(KIND_LABEL[it.kind] || it.kind || '')}</td>`
+      + `<td class="r">${escapeHtml(String(Number(it.quantity) || 0).replace('.', ','))}</td>`
+      + `<td class="r">${doCliente ? '—' : formatBRL(it.unit_price)}</td>`
+      + `<td class="r">${doCliente ? '—' : formatBRL(it.total_price)}</td>`
+      + '</tr>';
+  }
   let itensHtml = '';
-  if (items.length) {
+  if (items.length && ehVeiculo) {
+    itensHtml += '<table class="tab"><thead><tr>'
+      + '<th class="l">Descrição</th><th class="c">Tipo</th><th class="r">Qtd</th>'
+      + '<th class="r">Unit.</th><th class="r">Total</th></tr></thead><tbody>';
+    const doJob = (id) => items.filter((it) => String(it.job_id || '') === String(id));
+    (jobs || []).forEach((j) => {
+      const linhas = doJob(j.id);
+      const valor = linhas.reduce((s, i) => s + (i.kind === 'peca_do_cliente' ? 0 : (Number(i.total_price) || 0)), 0);
+      const mec = j.mechanic_name ? ` · mecânico ${escapeHtml(j.mechanic_name)}` : '';
+      itensHtml += `<tr class="grupo"><td class="l" colspan="4"><b>${escapeHtml(j.titulo || '')}</b>${mec}</td>`
+        + `<td class="r"><b>${formatBRL(valor)}</b></td></tr>`;
+      linhas.forEach((it) => { itensHtml += linhaDoItem(it); });
+    });
+    const soltas = items.filter((it) => !it.job_id);
+    if (soltas.length && (jobs || []).length) itensHtml += '<tr class="grupo"><td class="l" colspan="5"><b>Outros</b></td></tr>';
+    soltas.forEach((it) => { itensHtml += linhaDoItem(it); });
+    itensHtml += '</tbody></table>';
+  } else if (items.length) {
     itensHtml += '<table class="tab"><thead><tr>'
       + '<th class="l">Descrição</th><th class="c">Tipo</th><th class="r">Qtd</th>'
       + '<th class="r">Unit.</th><th class="r">Total</th></tr></thead><tbody>';
@@ -247,6 +286,7 @@ function buildServiceOrderHtml({ os, items = [], company, brand = {}, autoprint 
   h += '.tab{width:100%;border-collapse:collapse;font-size:9.5pt}';
   h += '.tab th{background:#f4f4f5;font-size:7.5pt;text-transform:uppercase;letter-spacing:.4pt;color:#555;padding:1.5mm 2mm;border-bottom:.8pt solid #ddd}';
   h += '.tab td{padding:1.5mm 2mm;border-bottom:.5pt solid #eee;vertical-align:top}';
+  h += '.tab tr.grupo td{background:#fafafa;border-top:.6pt solid #ddd}.tab .obs{color:#666;font-size:8pt}';
   h += '.l{text-align:left}.c{text-align:center}.r{text-align:right;white-space:nowrap}';
   h += '.tot{display:flex;justify-content:flex-end;gap:6mm;align-items:baseline;margin-top:2.5mm}';
   h += '.tot .k{font-size:9pt;color:#555}';
@@ -295,13 +335,33 @@ function buildServiceOrderHtml({ os, items = [], company, brand = {}, autoprint 
   if (os.customer_phone) h += `<div class="f"><span class="k">Telefone</span><span class="v">${escapeHtml(os.customer_phone)}</span></div>`;
   h += `<div class="f"><span class="k">Abertura</span><span class="v">${escapeHtml(formatDateBR(os.created_at))}</span></div>`;
   if (os.promised_at) h += `<div class="f"><span class="k">Prazo previsto</span><span class="v">${escapeHtml(formatDateBR(os.promised_at))}</span></div>`;
-  if (os.technician_name) h += `<div class="f"><span class="k">Técnico responsável</span><span class="v">${escapeHtml(os.technician_name)}</span></div>`;
+  if (os.technician_name) h += `<div class="f"><span class="k">${ehVeiculo ? 'Mecânico responsável' : 'Técnico responsável'}</span><span class="v">${escapeHtml(os.technician_name)}</span></div>`;
   if (os.delivered_at) h += `<div class="f"><span class="k">Entrega</span><span class="v">${escapeHtml(formatDateBR(os.delivered_at))}</span></div>`;
   h += '</div></div>';
 
+  // ===== Veiculo (522) =====
+  // Montadora, modelo e versao, ano, placa e km na entrada. RENAVAM e chassi
+  // nunca vao para o papel.
+  if (ehVeiculo) {
+    const v = veiculo || {};
+    const anos = [v.ano_fabricacao, v.ano_modelo].filter((x) => x != null).join('/');
+    const modelo = [v.modelo, v.versao].filter(Boolean).join(' ') || os.equipment_model || '';
+    h += '<div class="bl"><div class="bl-tit">Veículo</div><div class="grid">';
+    const montadora = v.montadora || os.equipment_brand;
+    if (montadora) h += `<div class="f"><span class="k">Montadora</span><span class="v">${escapeHtml(montadora)}</span></div>`;
+    if (modelo) h += `<div class="f"><span class="k">Modelo</span><span class="v">${escapeHtml(modelo)}</span></div>`;
+    if (anos) h += `<div class="f"><span class="k">Ano</span><span class="v">${escapeHtml(anos)}</span></div>`;
+    const placa = v.placa || os.equipment_serial;
+    if (placa) h += `<div class="f"><span class="k">Placa</span><span class="v">${escapeHtml(placa)}</span></div>`;
+    if (os.km_entrada != null) {
+      h += `<div class="f"><span class="k">Km na entrada</span><span class="v">${escapeHtml(Number(os.km_entrada).toLocaleString('pt-BR'))}</span></div>`;
+    }
+    h += '</div></div>';
+  }
+
   // ===== Equipamento =====
-  const temEquip = os.equipment_type || os.equipment_brand || os.equipment_model
-    || os.equipment_serial || os.equipment_accessories || os.equipment_condition;
+  const temEquip = !ehVeiculo && (os.equipment_type || os.equipment_brand || os.equipment_model
+    || os.equipment_serial || os.equipment_accessories || os.equipment_condition);
   if (temEquip) {
     h += '<div class="bl"><div class="bl-tit">Equipamento recebido</div><div class="grid">';
     if (os.equipment_type)   h += `<div class="f"><span class="k">Tipo</span><span class="v">${escapeHtml(os.equipment_type)}</span></div>`;
@@ -384,7 +444,7 @@ function buildServiceOrderHtml({ os, items = [], company, brand = {}, autoprint 
   }
 
   // ===== Defeito relatado / servico =====
-  h += `<div class="bl"><div class="bl-tit">${otica ? 'Serviço' : 'Defeito relatado pelo cliente'}</div>`;
+  h += `<div class="bl"><div class="bl-tit">${otica ? 'Serviço' : (ehVeiculo ? 'O que o cliente contou' : 'Defeito relatado pelo cliente')}</div>`;
   h += `<div class="txt">${escapeHtml(os.reported_issue || '')}</div></div>`;
 
   // ===== Diagnostico / solucao =====

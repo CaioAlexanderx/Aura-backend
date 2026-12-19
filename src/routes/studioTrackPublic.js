@@ -111,6 +111,15 @@ const ETAPAS_REPARO = [
   { key: 'pronto',   label: 'Pronto para retirar' },
 ];
 
+// Veiculo (522): mesmas tres posicoes do reparo (o status acompanha a
+// etapa da oficina), com o nome do carro. Placa, RENAVAM e chassi nunca
+// saem no link: a consulta acima nem le o veiculo.
+const ETAPAS_VEICULO = [
+  { key: 'recebido', label: 'Veículo recebido' },
+  { key: 'execucao', label: 'Em serviço' },
+  { key: 'pronto',   label: 'Pronto para retirar' },
+];
+
 function etapaDaOs(os) {
   if (os.kind === 'otica') {
     if (os.status === 'pronta' || os.status === 'entregue') return 3;
@@ -181,7 +190,7 @@ async function respostaDaOs(os) {
     itens:     os.itens || [],
     total:     parseFloat(os.estimated_amount) || 0,
     etapa_atual: etapaDaOs(os),
-    etapas:      oculos ? ETAPAS_OTICA : ETAPAS_REPARO,
+    etapas:      oculos ? ETAPAS_OTICA : (os.kind === 'veiculo' ? ETAPAS_VEICULO : ETAPAS_REPARO),
     saldo,
   };
 }
@@ -524,5 +533,8 @@ module.exports._respostaDoPedidoDaVitrine = respostaDoPedidoDaVitrine;
 module.exports._itensDoPedidoDaVitrine = itensDoPedidoDaVitrine;
 module.exports._etapaDaOs = etapaDaOs;
 module.exports._ETAPAS_OTICA = ETAPAS_OTICA;
+module.exports._ETAPAS_VEICULO = ETAPAS_VEICULO;
+module.exports._respostaDaOs = respostaDaOs;
+module.exports._ordemDeServico = ordemDeServico;
 module.exports._respostaDaEntrega = respostaDaEntrega;
 module.exports._ETAPAS_ENTREGA = ETAPAS_ENTREGA;

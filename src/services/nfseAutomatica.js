@@ -301,10 +301,13 @@ function itemDaVenda(r) {
   };
 }
 
+// 522 (oficina): o servico feito fora (terceiro) e servico para a nota,
+// como a mao de obra. A peca do cliente nem chega aqui (itensDaOs).
 function itemDaOs(r) {
+  const ehServico = r.kind === 'servico' || r.kind === 'feito_fora';
   return {
     id: r.id,
-    servico: vaiNaNfse({ nota_fiscal: r.nota_fiscal, unit: r.kind === 'servico' ? 'srv' : r.unit }),
+    servico: vaiNaNfse({ nota_fiscal: r.nota_fiscal, unit: ehServico ? 'srv' : r.unit }),
     descricao: r.nfse_descricao || r.description || r.product_name,
     quantidade: r.quantity,
     valor: Number(r.total_price) || 0,
@@ -747,6 +750,7 @@ module.exports = {
   STATUS_OS_QUE_EMITE, UMA_NOTA_PELO_TOTAL_NO_PRIMEIRO_GATILHO, CTRIBNAC_SEM_CODIGO,
   // regras puras
   resolverTomador, tomadorDaVendaDoCorpo, agruparPorCodigo, chaveDeIdempotencia, estadoDoRegistro, resumirOrigem,
+  itemDaOs, itemDaVenda,
   MSG, TIPOS, PENDENTE_PARADO_MS,
   _resetConsultas: () => _ultimaConsulta.clear(),
   _setAgendador: (fn) => { agendar = fn || ((f) => setImmediate(f)); },

@@ -320,6 +320,15 @@ describe('GET /companies/:id/onboarding/first-steps', () => {
     ]);
   });
 
+  test('mecanica: com OS ligada, passos da assistencia; sem OS, do varejo', async () => {
+    mockFirstSteps({ segment: 'mecanica', onboarding_dismissed_at: null, os_enabled: 'true' }, { s0: true, s1: false, s2: false });
+    let res = await request(app).get('/api/v1/companies/c1/onboarding/first-steps').set('Authorization', CLIENT);
+    expect(res.body.steps.map((s) => s.key)).toEqual(KEYS.assistencia);
+    mockFirstSteps({ segment: 'mecanica', onboarding_dismissed_at: null, os_enabled: null }, { s0: true, s1: false, s2: false });
+    res = await request(app).get('/api/v1/companies/c1/onboarding/first-steps').set('Authorization', CLIENT);
+    expect(res.body.steps.map((s) => s.key)).toEqual(KEYS.varejo);
+  });
+
   test('segment NULL e outro caem nos passos de varejo', async () => {
     for (const segment of [null, 'outro']) {
       mockFirstSteps({ segment, onboarding_dismissed_at: null }, { s0: false, s1: false, s2: true });
