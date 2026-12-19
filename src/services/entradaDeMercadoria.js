@@ -245,6 +245,8 @@ function calcularEntrada({ produto, variantes, entrada }) {
  * @param variantes  linhas de travarVariantes (vazio = sem grade)
  * @param entrada    resultado de lerEntrada (sem erro), grade já conferida
  * @param fornecedor { id, name, cnpj, phone } ou null
+ * @param offline    ap-13b (estoque.entrada do /sync/push): { referenceId,
+ *                   criadoEm } vão no movimento; null = entrada online
  * @returns { estoqueAntes, custoAntes, custoDepois }
  */
 /** O item da entrada traz lote ou validade (516)? */
@@ -252,7 +254,7 @@ function temLote(it) {
   return !!(it && (it.lote || it.validade));
 }
 
-async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, fornecedor }) {
+async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, fornecedor, offline = null }) {
   const pid = produto.id;
   const { temGrade, estoqueAntes, custoAntes, custoDepois } = calcularEntrada({ produto, variantes, entrada });
 
@@ -324,12 +326,17 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
   // 5. movimentos (516: o item com lote devolve o id do movimento e cria o lote)
   const novosLotes = [];
   for (const it of entrada.itens) {
+    // ap-13b: a entrada offline leva a hora real (created_at) e o op_id
+    // (reference_id); sem `offline` o SQL é o de sempre.
+    const notaDoMov = entrada.nota ? `NF ${entrada.nota}` : null;
     const mov = await client.query(
       `INSERT INTO stock_movements
-         (product_id, company_id, type, quantity, reference_type, notes, supplier_id, unit_cost, variant_id)
-       VALUES ($1, $2, 'in', $3, 'entrada', $4, $5, $6, $7)${temLote(it) ? ' RETURNING id' : ''}`,
-      [pid, cid, it.quantidade, entrada.nota ? `NF ${entrada.nota}` : null,
-        fornecedor ? fornecedor.id : null, entrada.custoUnitario, it.variant_id]
+         (product_id, company_id, type, quantity, reference_type, notes, supplier_id, unit_cost, variant_id${offline ? ', reference_id, created_at' : ''})
+       VALUES ($1, $2, 'in', $3, 'entrada', $4, $5, $6, $7${offline ? ', $8, $9' : ''})${temLote(it) ? ' RETURNING id' : ''}`,
+      [pid, cid, it.quantidade,
+        offline ? ['Entrada offline', notaDoMov].filter(Boolean).join(' · ') : notaDoMov,
+        fornecedor ? fornecedor.id : null, entrada.custoUnitario, it.variant_id,
+        ...(offline ? [offline.referenceId, offline.criadoEm] : [])]
     );
     if (temLote(it)) {
       novosLotes.push({

@@ -94,6 +94,14 @@
 //   recebe exatamente a mesma resposta de antes, chave por chave.
 // - removerMovimento só desfaz sangria e suprimento: o movimento do sinal é
 //   o espelho de um lançamento do Financeiro e não se apaga pela gaveta.
+//
+// 19/12/2026 (ap-13b, caixa offline):
+// - O INSERT da sessão (inserirSessao), a conferência do funcionário
+//   (funcionarioDaLoja) e o INSERT da sangria/suprimento (inserirMovimento)
+//   viraram funções, usadas pelo abrir/registrarMovimento online (mesmo SQL
+//   de antes) e pelo caixa.abrir / caixa.sangria / caixa.suprimento do
+//   /sync/push (services/sync/caixaOffline.js), que passam a hora real do
+//   aparelho e a transação deles.
 // ============================================================
 
 const pool = require('../config/database');
@@ -894,24 +902,41 @@ async function abrir(companyId, userId, trocoInicial = 0, employeeId = null) {
     );
   }
 
-  // Guard: verifica se employeeId é realmente um registro em employees.
-  // Previne FK violation quando UI manda user.id (UUID do auth) no lugar
-  // do employees.id. Se não encontrar, abre como opened_by apenas
-  // (opened_by já registra quem abriu via auth UUID).
-  let validEmployeeId = null;
-  if (employeeId) {
-    const { rows: empCheck } = await pool.query(
-      'SELECT id FROM employees WHERE id = $1 AND company_id = $2',
-      [employeeId, companyId]
-    );
-    validEmployeeId = empCheck.length ? employeeId : null;
-  }
+  const validEmployeeId = await funcionarioDaLoja(pool, companyId, employeeId);
+  return inserirSessao(pool, { companyId, userId, trocoInicial, employeeId: validEmployeeId });
+}
 
-  const { rows } = await pool.query(
-    `INSERT INTO caixa_sessoes (company_id, opened_by, opened_by_employee_id, troco_inicial)
+/**
+ * Guard: verifica se employeeId é realmente um registro em employees.
+ * Previne FK violation quando UI manda user.id (UUID do auth) no lugar
+ * do employees.id. Se não encontrar, devolve null e a sessão abre só com
+ * opened_by (que já registra quem abriu via auth UUID).
+ * ap-13b: também usado pelo caixa.abrir offline (conn = transação dele).
+ */
+async function funcionarioDaLoja(conn, companyId, employeeId) {
+  if (!employeeId) return null;
+  const { rows: empCheck } = await conn.query(
+    'SELECT id FROM employees WHERE id = $1 AND company_id = $2',
+    [employeeId, companyId]
+  );
+  return empCheck.length ? employeeId : null;
+}
+
+/**
+ * INSERT da sessão. Online (abrir) grava com opened_at = NOW() (o SQL de
+ * sempre); o caixa.abrir offline (ap-13b) passa openedAt = hora real em que
+ * o aparelho abriu o caixa.
+ */
+async function inserirSessao(conn, { companyId, userId, trocoInicial, employeeId, openedAt = null }) {
+  const { rows } = await conn.query(
+    openedAt
+      ? `INSERT INTO caixa_sessoes (company_id, opened_by, opened_by_employee_id, troco_inicial, opened_at)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING *`
+      : `INSERT INTO caixa_sessoes (company_id, opened_by, opened_by_employee_id, troco_inicial)
      VALUES ($1, $2, $3, $4)
      RETURNING *`,
-    [companyId, userId, validEmployeeId, trocoInicial]
+    openedAt ? [companyId, userId, employeeId, trocoInicial, openedAt] : [companyId, userId, employeeId, trocoInicial]
   );
 
   return rows[0];
@@ -1101,7 +1126,7 @@ async function registrarMovimento(companyId, userId, { tipo, valor, motivo = nul
   if (motivo !== null && motivo !== undefined && typeof motivo !== 'string') {
     throw new AppError('motivo deve ser texto', 400);
   }
-  const motivoLimpo = motivo ? String(motivo).replace(/\s+/g, ' ').trim().slice(0, MOTIVO_MAX) : null;
+  const motivoLimpo = limparMotivo(motivo);
 
   await assertCaixaEnabled(companyId);
   const sessao = await getSessaoAberta(companyId);
@@ -1120,13 +1145,9 @@ async function registrarMovimento(companyId, userId, { tipo, valor, motivo = nul
     );
   }
 
-  const { rows } = await pool.query(
-    `INSERT INTO caixa_movimentos (company_id, sessao_id, tipo, valor, motivo, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     RETURNING id, tipo, valor, motivo, created_at`,
-    [companyId, sessao.id, tipo, v, motivoLimpo || null, userId]
-  );
-  const movimento = { ...rows[0], valor: parseFloat(rows[0].valor) };
+  const movimento = await inserirMovimento(pool, {
+    companyId, sessaoId: sessao.id, tipo, valor: v, motivo: motivoLimpo || null, userId,
+  });
 
   const depois = {
     sangrias:    r2(antes.sangrias + (tipo === 'sangria' ? v : 0)),
@@ -1138,6 +1159,32 @@ async function registrarMovimento(companyId, userId, { tipo, valor, motivo = nul
     suprimentos:       depois.suprimentos,
     dinheiro_em_caixa: dinheiroEmCaixa(sessao.troco_inicial, totais, depois),
   };
+}
+
+/** Motivo da movimentação: espaços juntados, até MOTIVO_MAX caracteres. */
+function limparMotivo(motivo) {
+  return motivo ? String(motivo).replace(/\s+/g, ' ').trim().slice(0, MOTIVO_MAX) : null;
+}
+
+/**
+ * INSERT da sangria/suprimento. Online grava com created_at = NOW() (o SQL
+ * de sempre); a sangria/suprimento offline (ap-13b) passa createdAt = hora
+ * real no aparelho.
+ */
+async function inserirMovimento(conn, { companyId, sessaoId, tipo, valor, motivo, userId, createdAt = null }) {
+  const { rows } = await conn.query(
+    createdAt
+      ? `INSERT INTO caixa_movimentos (company_id, sessao_id, tipo, valor, motivo, created_by, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     RETURNING id, tipo, valor, motivo, created_at`
+      : `INSERT INTO caixa_movimentos (company_id, sessao_id, tipo, valor, motivo, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id, tipo, valor, motivo, created_at`,
+    createdAt
+      ? [companyId, sessaoId, tipo, valor, motivo, userId, createdAt]
+      : [companyId, sessaoId, tipo, valor, motivo, userId]
+  );
+  return { ...rows[0], valor: parseFloat(rows[0].valor) };
 }
 
 /** As movimentações da sessão aberta (vazio sem caixa aberto). */
@@ -1322,6 +1369,9 @@ async function relatorioDaSessaoFechada(companyId, sessao) {
 module.exports = {
   abrir, getStatus, fechar, getHistorico, getSessao,
   registrarMovimento, listarMovimentos, removerMovimento,
+  // ap-13b (caixa offline): as mesmas peças do abrir e da movimentação online.
+  funcionarioDaLoja, inserirSessao, inserirMovimento, limparMotivo,
+  calcularMovimentos, dinheiroEmCaixa, TIPOS_DE_MOVIMENTO, MOVIMENTO_MAXIMO,
   _resetCache,
   // Só para testes: os totais de uma sessão sem a trava da chave do caixa.
   _calcularTotais: calcularTotais,

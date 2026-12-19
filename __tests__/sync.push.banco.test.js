@@ -211,17 +211,21 @@ test('4. lote com operação inválida no meio: resposta por operação', async 
     op(2, venda({ pagamentos: [{ method: 'pix', value: 39.80 }] })),
     op(3, venda({ itens: [{ product_id: produtoDeFora, quantidade: 1, preco_unit: 5 }], pagamentos: [{ method: 'pix', value: 5 }] })),
     op(4, venda({ desconto_manual: { discount_type: 'fixed', discount_value: 4.8 }, pagamentos: [{ method: 'cartao', value: 35 }] })),
-    // Tipo do contrato ainda sem card no ar (cliente.criar entrou no ap-13a).
+    // Operação que fica na fila (adiar). Desde o ap-13b o estoque.ajuste é
+    // aplicado: aqui ele simula uma falha temporária.
     { op_id: uuid(), device_seq: 5, tipo: 'estoque.ajuste', feito_em: FEITO_EM, payload: { delta: 1 } },
     op(6, venda()),
   ];
+  const espiao = jest.spyOn(require('../src/services/sync/estoqueOffline'), 'ajuste')
+    .mockResolvedValue({ status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 30 } });
   const r = await enviar(ops);
+  espiao.mockRestore();
   expect(r.status).toBe(200);
   expect(r.body.resultados.map((x) => [x.op_id, x.status, x.erro && x.erro.code])).toEqual([
     [ops[0].op_id, 'aplicada', undefined],
     [ops[1].op_id, 'rejeitada', 'PRODUTO_INVALIDO'],
     [ops[2].op_id, 'aplicada', undefined],
-    [ops[3].op_id, 'adiar', 'TIPO_AINDA_NAO_SUPORTADO'],
+    [ops[3].op_id, 'adiar', 'TEMPORARIO'],
     [ops[4].op_id, 'adiar', 'AGUARDA_ANTERIOR'],
   ]);
   const { rows: [v4] } = await q('SELECT total_amount, discount_amount FROM sales WHERE id = $1', [ops[2].payload.sale_id]);

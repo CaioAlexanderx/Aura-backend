@@ -691,4 +691,6 @@ async function aplicar(ctx, op, { registrar }) {
 module.exports = {
   aplicar, lerVenda, conferirPagamento, lerFeitoEm, horaDaVenda, dataEmSaoPaulo, marcacoesDoAparelho,
   corpoDaVenda, sessaoDoCaixa, pendenciasDeEstoque, umMesDepois, METODOS,
+  // ap-13b: a mesma conferência de produto e de usuário no estoque/caixa offline.
+  conferirProdutos, vendedorDaVenda,
 };

@@ -217,8 +217,10 @@ Implementado no ap-12a (migration 500, `sync_ops`), em `POST /companies/:id/sync
 - Idempotência em `sync_ops` (PK `company_id, op_id`) com o hash do conteúdo (sem `device_seq`).
   Reenvio de operação rejeitada devolve a mesma rejeição. A operação crua fica guardada só quando é rejeitada.
 - Depois de um `adiar`, as seguintes do lote voltam `adiar` com `AGUARDA_ANTERIOR`.
-- Tipos do contrato ainda sem card no ar (`caixa.*`, `estoque.*`): `adiar` com
-  `TIPO_AINDA_NAO_SUPORTADO` e `retry_after: 3600`. `cliente.criar` é aplicada desde o ap-13a. Tipo fora do contrato: `rejeitada` `TIPO_DESCONHECIDO`.
+- Todos os tipos da seção 3 são aplicados: `venda.criar` (ap-12a), `cliente.criar` (ap-13a), `caixa.abrir`,
+  `caixa.sangria`, `caixa.suprimento`, `estoque.entrada` e `estoque.ajuste` (ap-13b). Até o ap-13b, `caixa.*` e
+  `estoque.*` voltavam `adiar` `TIPO_AINDA_NAO_SUPORTADO` (3600 s) e travavam a fila; app antigo com fila parada assim
+  anda sozinho no próximo envio. Tipo fora do contrato (inclusive `caixa.fechar`, D7): `rejeitada` `TIPO_DESCONHECIDO`.
 - `SEQ_GAP` também quando o lote pula um número no meio. Primeiro push do aparelho aceita qualquer começo.
 - Lote com mais de 100 operações ou 1 MB: 413 `LOTE_GRANDE`. Lote torto: 400 `LOTE_INVALIDO`.
   Sem a migration 500 no banco: 503 `SYNC_NAO_PRONTO` (a fila fica).
@@ -421,19 +423,81 @@ próximo envio, sem mudança no app.
 { "sessao_local_id": "0193a6...", "valor": 50.00, "motivo": "troco" }
 ```
 
-Há uma sessão aberta por empresa no servidor. `caixa.abrir` que chega com sessão já
-aberta **anexa** o aparelho a ela (mapeia `sessao_local_id` → sessão aberta) em vez de
-criar outra; dois PCs abrindo offline não batem no índice único.
-**Não existe `caixa.fechar` na fila (D7):** fechar é a rota online de hoje.
+- `sessao_local_id` pode vir no payload ou no envelope da operação (se vier nos dois, têm de ser iguais; até 80
+  caracteres). É o mesmo id que as vendas daquela sessão levam no envelope.
+- Hora real: a sessão abre com `opened_at` = `feito_em`; sangria/suprimento ficam com `created_at` = `feito_em`.
+  `RELOGIO` como na venda.
+- **Não existe `caixa.fechar` na fila (D7):** fechar é a rota online de hoje. O app manda a fila inteira antes de
+  fechar (senão a sangria offline chega depois e vira `SESSAO_FECHADA`).
 
-### estoque.entrada e estoque.ajuste (ap-36)
+**caixa.abrir (ap-13b).** Uma sessão aberta por empresa no servidor (índice único). As aberturas da empresa
+são aplicadas uma por vez (trava por empresa), nesta ordem:
+
+1. `sessao_local_id` já conhecido (o mesmo aparelho reenfileirou com outro `op_id`): a mesma sessão, nada criado.
+2. `sessao_local_id` é o id de uma `caixa_sessoes` da empresa (caixa aberto online antes de cair a internet):
+   liga a ela.
+3. Já existe sessão **aberta** (online ou por outro aparelho que chegou antes): o aparelho **junta** nela, mesmo
+   que tenha sido aberta depois do `feito_em` ou em outro dia. Resposta com `"juntada": true`. Se a sessão não era
+   deste aparelho, pendência `CAIXA_JUNTADO` (`sessao_id`, `aberta_em`, `troco_aparelho`, `troco_sessao`): o
+   servidor **não** soma o troco do segundo aparelho (duas gavetas: a lojista lança um suprimento; mesma gaveta:
+   somar duplicaria).
+4. Nenhuma aberta: cria a sessão (troco = `valor_inicial`, `opened_by` = `user_id` da operação ou quem fez o push,
+   responsável = `operador_id` se for funcionária da loja, ou usuária ligada a uma). Se uma sessão fechada
+   terminou depois do `feito_em` (outro PC abriu e fechou online enquanto este estava offline), a nova abre na hora
+   desse fechamento, com pendência `CAIXA_SOBREPOSTO` (`feito_em`, `aberta_em`): janelas sobrepostas contariam a
+   mesma venda sem sessão nos dois fechamentos. Caixa desligado na loja: abre igual, com `CAIXA_DESLIGADO`.
+
+`server_id` = id da sessão no servidor. O mapa `sessao_local_id` → sessão (`sync_sessoes_caixa`, migration 500) é o
+que a venda offline usa: venda com o `sessao_local_id` de um aparelho que juntou cai na sessão única. Troco torto
+(negativo, texto): abre com 0 e pendência `CAIXA_DADO_INVALIDO`. Sem `sessao_local_id`: `rejeitada` `PAYLOAD_INVALIDO`.
+
+**caixa.sangria / caixa.suprimento (ap-13b).** Sessão = a do `sessao_local_id` (mesma regra da venda).
+Nunca recusada por regra de caixa:
+
+- sessão **fechada** no meio do caminho: o movimento entra nela (é onde o dinheiro saiu), com pendência
+  `SESSAO_FECHADA` (`sessao_id`, `fechada_em`, `valor`). O snapshot do fechamento não muda; o detalhe da sessão
+  passa a listar o movimento;
+- sangria maior que o dinheiro que o sistema vê na gaveta (online seria 422): entra, com `SANGRIA_ACIMA_DO_CAIXA`
+  (`valor`, `em_caixa`);
+- `sessao_local_id` desconhecido: entra na sessão aberta da empresa com `SESSAO_LOCAL_DESCONHECIDA`; sem sessão
+  aberta, nada é gravado no caixa e a operação fica `pendente`, sem `server_id`, com `MOVIMENTO_SEM_SESSAO`
+  (`movimento`, `valor`, `motivo`, `feito_em`) para a lojista lançar.
+
+`server_id` = id do `caixa_movimentos`. `valor` zero, negativo, não número ou acima de 1 milhão: `rejeitada`
+`PAYLOAD_INVALIDO`.
+
+### estoque.entrada e estoque.ajuste (ap-13b; antes ap-36)
 
 ```json
-{ "product_id": "...", "variant_id": null, "delta": 12, "motivo": "entrada", "custo_unit": 8.50 }
+{ "product_id": "...", "variant_id": null, "delta": 12, "custo_unit": 8.50, "nota": "123", "supplier_id": null }
+{ "product_id": "...", "variant_id": null, "delta": -2, "motivo": "quebra" }
+{ "product_id": "...", "variant_id": null, "contado": 8, "saldo_visto": 5, "motivo": "conferência" }
 ```
 
-Sempre delta. Conferência de estoque offline grava o delta contado contra o saldo que o
-aparelho via; o servidor aplica sobre o saldo atual, sem piso (mesma regra do PR 1201).
+Sempre delta. `nome` (opcional) é o nome que o aparelho mostrou, para a pendência.
+
+- **estoque.entrada:** a mesma entrada de mercadoria do online (`POST /products/:pid/stock-entries`): soma no
+  produto ou na variante, custo médio ponderado (com `custo_unit`; `atualizar_custo: false` não mexe no
+  `cost_price`), fornecedor por `supplier_id` (só existente; apagado: entra sem fornecedor, `FORNECEDOR_APAGADO`),
+  `lote`/`validade` opcionais. `delta` (ou `quantidade`) maior que zero. Movimento `in`/`entrada` com
+  `created_at` = `feito_em`, `reference_id` = `op_id` e nota "Entrada offline". `server_id` = id do movimento.
+- **estoque.ajuste:** o mesmo ajuste da conferência de estoque, sem piso (PR 1201). `delta` com sinal, ou
+  `contado` + `saldo_visto` (o saldo que o aparelho via ao contar): o servidor aplica `contado - saldo_visto` sobre
+  o saldo **atual** (venda que chegou no meio fica mantida). Movimento `adjustment` (quantidade positiva),
+  `reference_type` `ajuste_offline`, `reference_id` = `op_id`, nota "Ajuste offline: -2 · motivo". Só produto
+  desta loja: produto compartilhado de outra loja do grupo não é ajustado aqui (`PRODUTO_DE_OUTRA_LOJA`,
+  `loja_dona`), nem serviço (`SERVICO_SEM_ESTOQUE`).
+- **D5:** saldo abaixo de zero depois da operação: aplicada igual, `pendente` com `ESTOQUE_NEGATIVO` (mesmo formato
+  da venda; `quantidade` = o delta, com sinal).
+- **O que mudou no servidor** não recusa: a operação fica `pendente`, **sem mexer no estoque** e sem `server_id`,
+  com uma pendência que diz o que não foi aplicado (`operacao`, `delta`): `PRODUTO_APAGADO`, `PRODUTO_INDISPONIVEL`,
+  `VARIANTE_APAGADA` (mesma conferência da venda), `VARIANTE_INATIVA`, `GRADE_DIVERGENTE` (o produto ganhou ou
+  perdeu cor/tamanho), `PRODUTO_DE_OUTRA_LOJA`, `SERVICO_SEM_ESTOQUE`.
+- `rejeitada`: payload torto (`PAYLOAD_INVALIDO`), produto de outro dono (`PRODUTO_INVALIDO`), variante de outro
+  produto (`VARIANTE_INVALIDA`).
+
+Idempotência (as cinco): a operação e a linha em `sync_ops` entram na mesma transação; reenvio devolve `repetida`
+com o mesmo `server_id`, sem gravar de novo. Migration pendente ou falha temporária: `adiar` (nada se perde).
 
 ### O que não vai pela fila
 
@@ -657,6 +721,13 @@ copiado não confere em outro aparelho nem revela o hash do servidor.
 | `CLIENTE_PARECIDO` | Cliente criada offline com o telefone/e-mail de outra, mas outro nome ou documento: criada à parte (ap-13a). |
 | `CLIENTE_DADO_INVALIDO` | Campo da cliente criada offline que não pôde ser gravado (CPF inválido etc.), com o valor que veio (ap-13a). |
 | `CLIENTE_LOCAL_DESCONHECIDO` | Venda com `customer_local_id` que o servidor ainda não conhecia; entra sem cliente e é ligada quando a cliente chegar (ap-13a). |
+| `CAIXA_JUNTADO` | Caixa aberto offline juntado com a sessão já aberta na empresa; confira o troco (ap-13b). |
+| `CAIXA_SOBREPOSTO` | Caixa aberto offline antes do último fechamento: abriu na hora do fechamento (ap-13b). |
+| `CAIXA_DESLIGADO` / `CAIXA_DADO_INVALIDO` | Caixa aberto offline com o módulo desligado / troco inválido (ap-13b). |
+| `SESSAO_FECHADA` | Sangria/suprimento offline que chegou depois do fechamento da sessão (ap-13b). |
+| `SANGRIA_ACIMA_DO_CAIXA` | Sangria offline maior que o dinheiro que o sistema via na gaveta (ap-13b). |
+| `SESSAO_LOCAL_DESCONHECIDA` / `MOVIMENTO_SEM_SESSAO` | Sangria/suprimento de sessão que o servidor não conhece: na sessão aberta / não gravada (ap-13b). |
+| `GRADE_DIVERGENTE`, `VARIANTE_INATIVA`, `PRODUTO_DE_OUTRA_LOJA`, `SERVICO_SEM_ESTOQUE`, `FORNECEDOR_APAGADO` | Entrada/ajuste de estoque offline não aplicado (ou sem fornecedor) porque o cadastro mudou (ap-13b). |
 | `RELOGIO` | `feito_em` incoerente com a hora do servidor. |
 | `REJEITADA` | Operação que o servidor não pôde gravar, com o motivo. |
 

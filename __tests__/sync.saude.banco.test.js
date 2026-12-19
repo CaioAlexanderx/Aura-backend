@@ -77,7 +77,11 @@ const linha = async (id = caixa) => (await q('SELECT * FROM sync_devices WHERE i
 const opDe = (seq, tipo) => ({ op_id: uuid(), device_seq: seq, tipo, feito_em: '2026-12-15T10:00:00-03:00', payload: {} });
 
 test('1. push guarda hora, resumo do lote, fila e versão', async () => {
+  // ap-13b: caixa.abrir é aplicado; aqui ele simula uma falha temporária (adiar).
+  const espiao = jest.spyOn(require('../src/services/sync/caixaOffline'), 'abrir')
+    .mockResolvedValue({ status: 'adiar', erro: { code: 'TEMPORARIO', retry_after: 30 } });
   const r = await push({ device_id: caixa, fila: 7, fila_desde: '2026-12-15T09:00:00-03:00', ops: [opDe(1, 'tipo.inexistente'), opDe(2, 'caixa.abrir'), opDe(3, 'caixa.abrir')] });
+  espiao.mockRestore();
   expect(r.status).toBe(200);
   expect(r.body.resultados.map((x) => x.status)).toEqual(['rejeitada', 'adiar', 'adiar']);
   const l = await linha();
