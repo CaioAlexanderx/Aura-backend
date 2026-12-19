@@ -242,9 +242,28 @@ function boletoDoMes(ano, atividade) {
 
 // ── Limite ─────────────────────────────────────────────────────
 
+const p2 = (n) => String(n).padStart(2, '0');
+
+/**
+ * 'AAAA-MM-DD' de uma data de calendário. companies.opening_date é DATE e o
+ * pg a entrega como meia-noite no fuso do SERVIDOR (UTC no Railway; o
+ * config/database só tem parser de NUMERIC). Converter essa meia-noite para
+ * São Paulo recuava um dia (01/02 virava 31/01). Meia-noite UTC: os campos
+ * UTC; meia-noite local: os campos locais; outro horário (timestamp de
+ * verdade): o dia em São Paulo.
+ */
 function dataIso(v) {
   if (!v) return null;
-  if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : hojeEmSaoPaulo(v);
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) return null;
+    if (v.getUTCHours() === 0 && v.getUTCMinutes() === 0 && v.getUTCSeconds() === 0 && v.getUTCMilliseconds() === 0) {
+      return `${v.getUTCFullYear()}-${p2(v.getUTCMonth() + 1)}-${p2(v.getUTCDate())}`;
+    }
+    if (v.getHours() === 0 && v.getMinutes() === 0 && v.getSeconds() === 0 && v.getMilliseconds() === 0) {
+      return `${v.getFullYear()}-${p2(v.getMonth() + 1)}-${p2(v.getDate())}`;
+    }
+    return hojeEmSaoPaulo(v);
+  }
   const s = String(v).slice(0, 10);
   return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
 }

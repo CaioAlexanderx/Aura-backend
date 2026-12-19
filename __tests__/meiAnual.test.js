@@ -269,3 +269,27 @@ describe('margem de 20%: a mesma frase em toda parte (portão fiscal, item 3)', 
     expect(limite.description).toContain(FRASE);
   });
 });
+
+describe('abertura como DATE do pg (meia-noite no fuso do servidor)', () => {
+  // O pg entrega DATE como meia-noite LOCAL do servidor. No Railway o fuso é
+  // UTC: Date.UTC(...) simula isso em qualquer máquina. new Date(y, m, d)
+  // simula um servidor no fuso local. Nos dois casos o dia é o gravado.
+  const casos = [
+    // [ano, mesIndex, dia, ano do limite, meses esperados]
+    [2027, 1, 1, 2027, 11],
+    [2027, 2, 1, 2027, 10],
+    [2026, 6, 1, 2026, 6],
+    [2027, 0, 1, 2027, 12],
+  ];
+  test.each(casos)('servidor em UTC: %i-%i-%i', (a, m, d, ano, meses) => {
+    const r = M.limiteDoAno(ano, new Date(Date.UTC(a, m, d)));
+    expect(r).toMatchObject({ proporcional: true, meses_de_atividade: meses });
+  });
+  test.each(casos)('servidor no fuso local: %i-%i-%i', (a, m, d, ano, meses) => {
+    expect(M.limiteDoAno(ano, new Date(a, m, d))).toMatchObject({ proporcional: true, meses_de_atividade: meses });
+  });
+  test('fevereiro de 2027: 11 meses = R$ 100.833,37 (11 × 9.166,67)', () => {
+    expect(M.limiteDoAno(2027, new Date(Date.UTC(2027, 1, 1))).limite).toBe(100833.37);
+    expect(M.limiteDoAno(2027, '2027-02-01').limite).toBe(100833.37);
+  });
+});
