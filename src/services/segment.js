@@ -26,6 +26,9 @@
 //   perfumaria   nada (17/12/2026, Perfumaria fase 0: so a ficha de perfumaria
 //                no app — marca, apresentacao, custo e tester; sem modulo,
 //                plano ou menu novo; os primeiros passos sao os do varejo)
+//   joias        nada (18/12/2026, Joias fase 0: so a ficha da peca no app —
+//                tipo, material, banho, pedra, peso, grade de aro/comprimento;
+//                sem modulo, plano ou menu novo; passos do varejo; migration 520)
 //   outro        nada
 // Extras: so ['os'] -> os_enabled = true.
 //
@@ -55,7 +58,9 @@
 //
 // CNAEs conferidos na API oficial do IBGE (servicodados.ibge.gov.br/api/v2/
 // cnae/subclasses/<codigo>) em 05/10/2026 (5611204 e 4723700, em 29/10/2026;
-// 4772500 -> perfumaria, em 17/12/2026). So entra codigo conferido.
+// 4772500 -> perfumaria, em 17/12/2026; 4783101, 4783102 e 4789001 ja
+// estavam no mapa como varejo e passam a joias em 18/12/2026). So entra
+// codigo conferido.
 // ============================================================
 'use strict';
 
@@ -65,8 +70,8 @@ const { marcaDaAtivacao, sqlMarcaSeAusente } = require('./personalizadosAtivacao
 // 18/12/2026 (Mecanica fase 1, migration 521): 'mecanica' = oficina e loja
 // de autopecas, uma frente so. Nao liga flag propria: o que e so de oficina
 // vem do extra "Ordem de Servico" (os_enabled), sugerido pelo CNAE de oficina
-// (extrasSugeridosDoCnae). O CHECK da 521 ja aceita 'joias' (520).
-const SEGMENTS = ['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'mecanica', 'outro'];
+// (extrasSugeridosDoCnae).
+const SEGMENTS = ['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'joias', 'mecanica', 'outro'];
 const SEGMENT_SOURCES = ['cnae', 'landing', 'user', 'staff'];
 const ALLOWED_EXTRAS = ['os'];
 const DISABLEABLE = ['matcon', 'otica', 'os'];
@@ -124,9 +129,14 @@ const CNAE_SUBCLASS_SEGMENT = {
   // Adega e bar (sugestao so: a frente nao liga nada, os passos sao os do varejo)
   '5611204': 'adega',       // Bares e outros estabelecimentos especializados em servir bebidas, sem entretenimento
   '4723700': 'adega',       // Comercio varejista de bebidas
-  // Perfumaria (sugestao so: a frente nao liga flag; 17/12/2026). Os CNAEs de
-  // joia e relogio (4783-1) continuam no varejo.
+  // Perfumaria (sugestao so: a frente nao liga flag; 17/12/2026).
   '4772500': 'perfumaria',  // Comercio varejista de cosmeticos, produtos de perfumaria e de higiene pessoal
+  // Joias e semijoias (sugestao so: a frente nao liga flag; 18/12/2026, Joias
+  // fase 0). Eram varejo ate aqui; decisao do Caio: relojoaria e
+  // suvenires/bijuterias tambem sugerem joias (a lojista confirma).
+  '4783101': 'joias',       // Artigos de joalheria
+  '4783102': 'joias',       // Artigos de relojoaria
+  '4789001': 'joias',       // Suvenires, bijuterias e artesanatos
   // Mecanica e Autopecas (18/12/2026, conferidos na API do IBGE). Oficinas
   // (4520-0 e 4543-9) trazem o extra OS sugerido (CNAE_EXTRAS_SUGERIDOS);
   // lojas de pecas, nao. Fora: 4530706 (representante comercial) e
@@ -152,15 +162,12 @@ const CNAE_SUBCLASS_SEGMENT = {
   '4781400': 'varejo',      // Artigos do vestuario e acessorios
   '4782201': 'varejo',      // Calcados
   '4782202': 'varejo',      // Artigos de viagem
-  '4783101': 'varejo',      // Artigos de joalheria
-  '4783102': 'varejo',      // Artigos de relojoaria
   '4763601': 'varejo',      // Brinquedos e artigos recreativos
   '4763602': 'varejo',      // Artigos esportivos
   '4761003': 'varejo',      // Artigos de papelaria
   '4755501': 'varejo',      // Tecidos
   '4755502': 'varejo',      // Artigos de armarinho
   '4755503': 'varejo',      // Artigos de cama, mesa e banho
-  '4789001': 'varejo',      // Suvenires, bijuterias e artesanatos
   '4789099': 'varejo',      // Outros produtos nao especificados anteriormente
   '4754701': 'varejo',      // Moveis
   '4753900': 'varejo',      // Eletrodomesticos e equipamentos de audio e video
@@ -180,14 +187,24 @@ function segmentOfCnae(raw) {
   return code ? (CNAE_SUBCLASS_SEGMENT[code] || null) : null;
 }
 
-// O CNAE principal decide (inclusive 'varejo'). So quando ele nao e
-// reconhecido, os secundarios contam: primeiro uma frente especifica
-// (na ordem em que vieram), depois 'varejo'. Nada reconhecido -> null.
+// O CNAE principal decide (inclusive 'varejo' e 'joias'). So quando ele nao
+// e reconhecido, os secundarios contam: primeiro uma frente especifica (na
+// ordem em que vieram), depois 'joias', depois 'varejo'. Nada reconhecido ->
+// null.
+//
+// 18/12/2026 (Joias fase 0, revisao do be#1270): 'joias' nos secundarios fica
+// atras das outras frentes especificas. Relojoaria (4783102) e bijuteria
+// (4789001) aparecem como CNAE secundario em otica, assistencia e loja de
+// presentes; sem isto, a otica que lista relojoaria antes da otica viraria
+// 'joias'. Joalheria no principal continua 'joias'.
+const SECUNDARIOS_POR_ULTIMO = ['joias', 'varejo'];
 function suggestSegmentFromCnae(cnaePrincipal, cnaesSecundarios) {
   const fromPrincipal = segmentOfCnae(cnaePrincipal);
   if (fromPrincipal) return fromPrincipal;
   const secs = Array.isArray(cnaesSecundarios) ? cnaesSecundarios.map(segmentOfCnae).filter(Boolean) : [];
-  return secs.find((s) => s !== 'varejo') || (secs.includes('varejo') ? 'varejo' : null);
+  return secs.find((s) => !SECUNDARIOS_POR_ULTIMO.includes(s))
+    || SECUNDARIOS_POR_ULTIMO.find((s) => secs.includes(s))
+    || null;
 }
 
 // Extras que o cadastro pre-marca pelo CNAE (a loja confirma). So oficina.

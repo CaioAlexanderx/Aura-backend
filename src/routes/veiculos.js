@@ -28,7 +28,7 @@
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const veiculos = require('../services/veiculos');
-const montadoras = require('../services/montadoras');
+const aplicacoes = require('../services/aplicacoes');
 
 const { ErroVeiculo, MSG } = veiculos;
 
@@ -58,7 +58,7 @@ router.get('/', async (req, res) => {
 
 router.get('/catalogo', async (req, res) => {
   try {
-    return res.json(await montadoras.lerCatalogo(db, req.params.id));
+    return res.json(await aplicacoes.catalogo(db, req.params.id));
   } catch (err) {
     return responderErro(res, err, true);
   }

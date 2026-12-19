@@ -32,6 +32,10 @@ describe('suggestSegmentFromCnae', () => {
     ['5611-2/04', 'adega'],
     ['4723-7/00', 'adega'],
     ['4772-5/00', 'perfumaria'],
+    ['4783-1/01', 'joias'],
+    ['4783-1/02', 'joias'],
+    ['4789-0/01', 'joias'],
+    ['4789-0/99', 'varejo'],
   ])('%s -> %s', (cnae, esperado) => {
     expect(suggestSegmentFromCnae(cnae)).toBe(esperado);
   });
@@ -51,6 +55,27 @@ describe('suggestSegmentFromCnae', () => {
   test('adega entra pelo secundario so quando o principal e desconhecido', () => {
     expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4723700' }])).toBe('adega');
     expect(suggestSegmentFromCnae('4781-4/00', [{ code: '4723700' }])).toBe('varejo');
+  });
+
+  test('joias entra pelo secundario so quando o principal e desconhecido (nunca vence um principal de varejo)', () => {
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4789001' }])).toBe('joias');
+    expect(suggestSegmentFromCnae('4781-4/00', [{ code: '4783101' }])).toBe('varejo');
+  });
+
+  // Revisao do be#1270: joias nos secundarios fica atras das outras frentes.
+  test('otica com relojoaria antes da otica nos secundarios -> otica, nao joias', () => {
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4783102' }, { code: '4774100' }])).toBe('otica');
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4789001' }, { code: '4723700' }])).toBe('adega');
+  });
+
+  test('joalheria no principal -> joias, mesmo com outra frente nos secundarios', () => {
+    expect(suggestSegmentFromCnae('4783-1/01', [{ code: '4774100' }])).toBe('joias');
+    expect(suggestSegmentFromCnae('4789-0/01', [{ code: '4781400' }])).toBe('joias');
+  });
+
+  test('joias so nos secundarios: vence varejo, perde para frente especifica', () => {
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4781400' }, { code: '4783101' }])).toBe('joias');
+    expect(suggestSegmentFromCnae('6201-5/01', [{ code: '4783102' }])).toBe('joias');
   });
 
   test('desconhecido, vazio ou malformado -> null', () => {
@@ -75,7 +100,14 @@ describe('suggestSegmentFromCnae', () => {
   });
 
   test('lista de frentes', () => {
-    expect(SEGMENTS).toEqual(['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'mecanica', 'outro']);
+    expect(SEGMENTS).toEqual(['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'joias', 'mecanica', 'outro']);
+  });
+
+  test('mecanica: oficina e autopecas pelo CNAE; secundario de oficina passa a frente de joias e varejo', () => {
+    expect(suggestSegmentFromCnae('4520-0/01')).toBe('mecanica');
+    expect(suggestSegmentFromCnae('4530703')).toBe('mecanica');
+    expect(suggestSegmentFromCnae('4530706')).toBe(null);
+    expect(suggestSegmentFromCnae(null, ['4783101', '4781400', '4520001'])).toBe('mecanica');
   });
 });
 
@@ -95,13 +127,20 @@ describe('applySegment', () => {
     expect(out.flags[flag]).toBe(true);
   });
 
-  test('varejo, adega, perfumaria, mecanica e outro nao ligam nada', async () => {
-    for (const segment of ['varejo', 'adega', 'perfumaria', 'mecanica', 'outro']) {
+  test('varejo, adega, perfumaria, joias, mecanica e outro nao ligam nada', async () => {
+    for (const segment of ['varejo', 'adega', 'perfumaria', 'joias', 'mecanica', 'outro']) {
       const db = fakeSegmentDb({ companies: { [C]: {} } });
       const out = await applySegment(db.client, C, { segment });
       expect(db.state.companies[C].pdv_settings).toEqual({});
       expect(out.flags).toEqual({ matcon_enabled: false, otica_enabled: false, os_enabled: false, studio_enabled: false });
     }
+  });
+
+  test('trocar de joias para varejo (Configuracoes) nao desliga nada', async () => {
+    const db = fakeSegmentDb({ companies: { [C]: { segment: 'joias', pdv_settings: { os_enabled: true, label_size: '30x25' } } } });
+    await applySegment(db.client, C, { segment: 'varejo', replacePrevious: true });
+    expect(db.state.companies[C].segment).toBe('varejo');
+    expect(db.state.companies[C].pdv_settings).toEqual({ os_enabled: true, label_size: '30x25' });
   });
 
   test('extras os liga os_enabled junto da frente', async () => {

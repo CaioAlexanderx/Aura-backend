@@ -15,10 +15,18 @@
 // ============================================================
 'use strict';
 
-const montadoras = require('./montadoras');
+// Montadoras e modelos: as regras da fase 2 (services/aplicacoes.js), as
+// mesmas da ficha da peca. Nada de copia aqui.
+const aplicacoes = require('./aplicacoes');
+const { companyGroupWhere } = require('../utils/companyGroup');
 const { allows, parsePermissions } = require('../routes/myPermissions');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Nome de montadora ou modelo: espaco unico, 1 a 60 letras (CHECK da 523).
+const NOME_MAX = 60;
+const nomeLimpo = (nome) => String(nome == null ? '' : nome).replace(/\s+/g, ' ').trim();
+const nomeValido = (nome) => { const n = nomeLimpo(nome); return n.length >= 1 && n.length <= NOME_MAX; };
 
 const TIPOS = ['carro', 'moto', 'utilitario', 'caminhao', 'outro'];
 const COMBUSTIVEIS = ['flex', 'gasolina', 'etanol', 'diesel', 'gnv', 'eletrico', 'hibrido', 'outro'];
@@ -178,6 +186,7 @@ function lerCorpo(body) {
   textoOpcional(b, 'observacoes', 'As observações', 500, campos);
 
   let montadora;
+  const montadoras = { NOME_MAX, nomeValido, nomeLimpo };
   if (tem(b, 'montadora_id') && !vazio(b.montadora_id)) montadora = { id: String(b.montadora_id) };
   else if (tem(b, 'montadora_nome') && !vazio(b.montadora_nome)) {
     if (!montadoras.nomeValido(b.montadora_nome)) throw new ErroVeiculo(400, 'TEXTO_LONGO', MSG.TEXTO_LONGO('A montadora', montadoras.NOME_MAX), { campo: 'montadora_nome' });
@@ -242,6 +251,16 @@ async function veiculoDoDono(db, companyId, vid, { arquivados = false } = {}) {
   return rows[0] || null;
 }
 
+/** Modelo visivel pelo id (grupo). null se nao existe ou e de fora. */
+async function modeloPorId(db, companyId, id) {
+  if (!UUID.test(String(id || ''))) return null;
+  const { rows } = await db.query(
+    `SELECT id, nome, montadora_id FROM veiculo_modelos WHERE id = $2 AND ${companyGroupWhere('$1')}`,
+    [companyId, id]
+  );
+  return rows[0] || null;
+}
+
 /**
  * Montadora e modelo do corpo -> ids. Texto acha ou cria (so na escrita).
  * `atual` = veiculo gravado (PATCH), para o modelo sem montadora no corpo.
@@ -250,17 +269,18 @@ async function resolverMontadoraEModelo(db, companyId, { montadora, modelo }, at
   const out = {};
   if (montadora === null) { out.montadora_id = null; if (modelo === undefined) out.modelo_id = null; }
   else if (montadora && montadora.id) {
-    const m = await montadoras.montadoraPorId(db, companyId, montadora.id);
-    if (!m) throw new ErroVeiculo(400, 'MONTADORA_NAO_ENCONTRADA', MSG.MONTADORA_NAO_ENCONTRADA);
-    out.montadora_id = m.id;
+    const visiveis = UUID.test(montadora.id) ? await aplicacoes.montadorasVisiveis(db, companyId, [montadora.id]) : new Set();
+    if (!visiveis.has(montadora.id)) throw new ErroVeiculo(400, 'MONTADORA_NAO_ENCONTRADA', MSG.MONTADORA_NAO_ENCONTRADA);
+    out.montadora_id = montadora.id;
   } else if (montadora && montadora.nome) {
-    out.montadora_id = (await montadoras.acharOuCriarMontadora(db, companyId, montadora.nome)).montadora.id;
+    // Acha pela chave ou apelido ("vw" = Volkswagen) ou cria na loja.
+    out.montadora_id = (await aplicacoes.criarMontadora(db, companyId, montadora.nome)).montadora.id;
   }
 
   const montadoraId = out.montadora_id !== undefined ? out.montadora_id : (atual ? atual.montadora_id : null);
   if (modelo === null) out.modelo_id = null;
   else if (modelo && modelo.id) {
-    const mo = await montadoras.modeloPorId(db, companyId, modelo.id);
+    const mo = await modeloPorId(db, companyId, modelo.id);
     if (!mo) throw new ErroVeiculo(400, 'MODELO_NAO_ENCONTRADO', MSG.MODELO_NAO_ENCONTRADO);
     if (montadoraId && mo.montadora_id !== montadoraId) {
       throw new ErroVeiculo(400, 'MODELO_DE_OUTRA_MONTADORA', MSG.MODELO_DE_OUTRA_MONTADORA);
@@ -269,7 +289,9 @@ async function resolverMontadoraEModelo(db, companyId, { montadora, modelo }, at
     if (!montadoraId) out.montadora_id = mo.montadora_id;
   } else if (modelo && modelo.nome) {
     if (!montadoraId) throw new ErroVeiculo(400, 'MODELO_SEM_MONTADORA', MSG.MODELO_SEM_MONTADORA);
-    out.modelo_id = (await montadoras.acharOuCriarModelo(db, companyId, montadoraId, modelo.nome)).modelo.id;
+    const chave = aplicacoes.chaveDoNome(modelo.nome);
+    const achados = await aplicacoes.resolverModelos(db, companyId, [{ montadora_id: montadoraId, chave, nome: modelo.nome }]);
+    out.modelo_id = achados.get(`${montadoraId}|${chave}`).id;
   } else if (out.montadora_id !== undefined && atual && atual.modelo_id && out.montadora_id !== atual.montadora_id) {
     // Trocou a montadora e nao mandou modelo: o modelo antigo nao serve mais.
     out.modelo_id = null;
@@ -352,7 +374,7 @@ async function listar(db, { lojasSql, lojasParams, q, customerId, limit }) {
   const palavras = String(q || '').trim().split(/\s+/).filter(Boolean).slice(0, 5);
   for (const palavra of palavras) {
     const alnum = palavra.toUpperCase().replace(/[^A-Z0-9]/g, '');
-    params.push(`%${escaparLike(montadoras.chaveDoNome(palavra))}%`);
+    params.push(`%${escaparLike(aplicacoes.chaveDoNome(palavra))}%`);
     const pChave = params.length;
     params.push(`%${escaparLike(palavra)}%`);
     const ors = [`mo.chave LIKE $${pChave}`, `mt.chave LIKE $${pChave}`, `cu.name ILIKE $${params.length}`];
@@ -544,6 +566,8 @@ async function ficha(db, { companyId, vid }) {
 }
 
 module.exports = {
+  nomeLimpo,
+  nomeValido,
   TIPOS,
   COMBUSTIVEIS,
   MSG,

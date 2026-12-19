@@ -9,7 +9,8 @@
 'use strict';
 
 const v = require('../src/services/veiculos');
-const { chaveDoNome, nomeValido } = require('../src/services/montadoras');
+const { chaveDoNome } = require('../src/services/aplicacoes');
+const { nomeValido } = require('../src/services/veiculos');
 const {
   SEGMENTS, suggestSegmentFromCnae, extrasSugeridosDoCnae,
 } = require('../src/services/segment');

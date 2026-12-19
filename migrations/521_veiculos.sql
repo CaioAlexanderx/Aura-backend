@@ -6,20 +6,18 @@
 -- Regras: src/services/veiculos.js e src/routes/veiculos.js.
 --
 -- 1. Frente 'mecanica' (uma so, para oficina e loja de autopecas) nos dois
---    CHECKs de companies (segment e segment_suggested). Lista INTEIRA, lida
---    do origin/main em 18/12/2026 (515: varejo, matcon, otica, assistencia,
---    studio, adega, perfumaria, outro) + 'joias' (520, Joias fase 0, roda
---    antes desta) + 'mecanica':
+--    CHECKs de companies (segment e segment_suggested). Os 10 valores de
+--    producao em 19/12/2026 (520 + 523 ja no ar):
 --      varejo, matcon, otica, assistencia, studio, adega, perfumaria,
 --      joias, mecanica, outro
---    Quem mexer no CHECK depois precisa manter 'joias' e 'mecanica'.
---    Idempotente: DROP IF EXISTS + ADD, como a 417 e a 515. Nenhuma linha
---    muda (o CHECK novo aceita tudo o que o antigo aceitava).
+--    Idempotente como a 523: so remonta se faltar 'mecanica' ou 'joias', a
+--    partir dos valores que o CHECK tem na hora (nao perde nenhum). Em
+--    producao nao faz nada. Quem mexer no CHECK depois mantem os dois.
 --
 -- 2. montadoras e veiculo_modelos: BLOCO COMPARTILHADO com a 523 (fase 2),
---    copiado byte a byte. Quem rodar primeiro cria; a outra nao faz nada
---    (IF NOT EXISTS e ON CONFLICT DO NOTHING). Mudar o bloco = mudar nos
---    dois arquivos.
+--    copiado byte a byte da 523 (ja no main, com os apelidos sem hifen).
+--    Com a 523 no ar nao faz nada (IF NOT EXISTS e ON CONFLICT DO NOTHING).
+--    Mudar o bloco = mudar nos dois arquivos.
 --
 -- 3. veiculos: o carro do cliente. company_id = loja do cadastro do cliente
 --    (customers.company_id); as lojas do mesmo dono veem e editam (regra de
@@ -47,25 +45,35 @@
 --   e recriar os dois CHECKs sem 'mecanica'.
 -- ============================================================
 
--- ── 1. Frente 'mecanica' ────────────────────────────────────
-ALTER TABLE companies DROP CONSTRAINT IF EXISTS chk_companies_segment;
-
+-- ── 1. Frente 'mecanica' (e 'joias'), so se faltar ───────
+-- Remonta a lista a partir dos valores que o CHECK tem na hora (mantem os
+-- 10 de producao e qualquer outro) e so quando falta 'mecanica' ou 'joias'.
+-- Com a 520 e a 523 no ar, nao faz nada.
 DO $$
+DECLARE
+  nome_ck TEXT;
+  coluna  TEXT;
+  def     TEXT;
+  lista   TEXT;
 BEGIN
-  ALTER TABLE companies
-    ADD CONSTRAINT chk_companies_segment
-    CHECK (segment IS NULL OR segment IN ('varejo','matcon','otica','assistencia','studio','adega','perfumaria','joias','mecanica','outro'));
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-
-ALTER TABLE companies DROP CONSTRAINT IF EXISTS chk_companies_segment_suggested;
-
-DO $$
-BEGIN
-  ALTER TABLE companies
-    ADD CONSTRAINT chk_companies_segment_suggested
-    CHECK (segment_suggested IS NULL OR segment_suggested IN ('varejo','matcon','otica','assistencia','studio','adega','perfumaria','joias','mecanica','outro'));
-EXCEPTION WHEN duplicate_object THEN NULL;
+  FOREACH nome_ck IN ARRAY ARRAY['chk_companies_segment', 'chk_companies_segment_suggested'] LOOP
+    coluna := CASE nome_ck WHEN 'chk_companies_segment' THEN 'segment' ELSE 'segment_suggested' END;
+    SELECT pg_get_constraintdef(oid) INTO def
+      FROM pg_constraint
+     WHERE conname = nome_ck AND conrelid = 'companies'::regclass;
+    IF def IS NOT NULL AND (position('''mecanica''' IN def) = 0 OR position('''joias''' IN def) = 0) THEN
+      SELECT string_agg(quote_literal(v), ',' ORDER BY v) INTO lista
+        FROM (
+          SELECT DISTINCT x[1] AS v FROM regexp_matches(def, '''([a-z_]+)''', 'g') AS t(x)
+          UNION SELECT 'joias'
+          UNION SELECT 'mecanica'
+        ) valores;
+      EXECUTE format('ALTER TABLE companies DROP CONSTRAINT %I', nome_ck);
+      EXECUTE format('ALTER TABLE companies ADD CONSTRAINT %I CHECK (%I IS NULL OR %I IN (%s)) NOT VALID',
+                     nome_ck, coluna, coluna, lista);
+      EXECUTE format('ALTER TABLE companies VALIDATE CONSTRAINT %I', nome_ck);
+    END IF;
+  END LOOP;
 END $$;
 
 COMMENT ON COLUMN companies.segment IS
@@ -116,7 +124,7 @@ INSERT INTO montadoras (nome, chave, apelidos) VALUES
   ('Ford', 'ford', '{}'),
   ('GWM', 'gwm', '{}'),
   ('Haojue', 'haojue', '{}'),
-  ('Harley-Davidson', 'harley-davidson', '{harley}'),
+  ('Harley-Davidson', 'harley-davidson', '{harley,"harley davidson"}'),
   ('Honda', 'honda', '{}'),
   ('Hyundai', 'hyundai', '{}'),
   ('Iveco', 'iveco', '{}'),
@@ -125,7 +133,7 @@ INSERT INTO montadoras (nome, chave, apelidos) VALUES
   ('Kawasaki', 'kawasaki', '{}'),
   ('Kia', 'kia', '{}'),
   ('Land Rover', 'land rover', '{}'),
-  ('Mercedes-Benz', 'mercedes-benz', '{mercedes,mb}'),
+  ('Mercedes-Benz', 'mercedes-benz', '{mercedes,mb,"mercedes benz"}'),
   ('Mitsubishi', 'mitsubishi', '{}'),
   ('Nissan', 'nissan', '{}'),
   ('Peugeot', 'peugeot', '{}'),
@@ -147,6 +155,11 @@ ON CONFLICT (chave) WHERE company_id IS NULL DO NOTHING;
 ALTER TABLE montadoras ENABLE ROW LEVEL SECURITY;
 ALTER TABLE veiculo_modelos ENABLE ROW LEVEL SECURITY;
 -- ── BLOCO COMPARTILHADO COM A 521 (fim) ─────────────────────
+
+-- Apelidos sem hifen (igual a 523, revisao be#1272): completa sem repetir.
+UPDATE montadoras m SET apelidos = m.apelidos || ARRAY[x.apelido]
+  FROM (VALUES ('mercedes-benz', 'mercedes benz'), ('harley-davidson', 'harley davidson')) AS x(chave, apelido)
+ WHERE m.company_id IS NULL AND m.chave = x.chave AND NOT (x.apelido = ANY (m.apelidos));
 
 -- ── 3. Veiculos do cliente ──────────────────────────────────
 CREATE TABLE IF NOT EXISTS veiculos (

@@ -506,11 +506,25 @@ router.use('/validades', require('./validades').companyRouter);
 // de clientes (quem entra na loja grava).
 router.use('/olfativo/produtos', somenteLeituraEmConsulta);
 router.use('/olfativo', require('./olfativo'));
+// 18/12/2026 (Mecanica e Autopecas fase 2, migrations 523 e 524): em que
+// carro a peca serve, codigos original e similares, "pecas para este carro",
+// "serve neste carro?" e planilha. Sem requirePlan (Essencial). "So consulta"
+// le e nao grava (a escrita confere a chave estoque dentro do router).
+router.use('/aplicacoes', somenteLeituraEmConsulta);
+// /pecas devolve preco: so consulta sem pdv nao ve preco nem custo (como /kits).
+router.use('/aplicacoes', semCustoEmConsulta());
+router.use('/aplicacoes', require('./aplicacoes').companyRouter);
 // 18/12/2026 (Perfumaria fase 6, sem migration): painel da perfumaria
 // (GET /perfumaria/painel). Sem requirePlan no prefixo (o plano do JWT fica
 // velho): o modulo "painel_perfumaria" (Negocio ou superior, ou override) e a
 // frente perfumaria sao lidos do banco dentro do router; "so consulta" leva
 // 403 e o custo some para quem nao ve custo (corte feito no servico).
 router.use('/perfumaria', require('./painelPerfumaria'));
+// 18/12/2026 (Joias e semijoias fase 0, migration 520): ficha da peca
+// (GET/PUT /joia/produtos/:pid). Sem requirePlan (Essencial). Segue o Estoque:
+// "so consulta" le e nao grava (a escrita confere a chave estoque dentro do
+// router). Nenhuma consulta nova no Caixa, na lista ou no catalogo.
+router.use('/joia/produtos', somenteLeituraEmConsulta);
+router.use('/joia', require('./joia'));
 
 module.exports = router;
