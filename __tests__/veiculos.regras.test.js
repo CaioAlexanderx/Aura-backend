@@ -195,3 +195,11 @@ describe('frente mecanica pelo CNAE', () => {
     expect(extrasSugeridosDoCnae(null, [])).toEqual([]);
   });
 });
+
+describe('Sentry: placa, RENAVAM e chassi mascarados', () => {
+  test('maskSensitive troca os tres (e placa_chave) por ***', () => {
+    const { maskSensitive } = require('../src/middleware/sentryContext');
+    expect(maskSensitive({ placa: 'TST1A23', placa_chave: 'TST1A23', renavam: '00998877660', chassi: 'X', km_atual: 1 }))
+      .toEqual({ placa: '***', placa_chave: '***', renavam: '***', chassi: '***', km_atual: 1 });
+  });
+});
