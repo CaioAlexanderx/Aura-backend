@@ -931,6 +931,8 @@ module.exports = {
   lerCorpoDaPeca, montarIndice,
   // banco
   catalogo, criarMontadora, indice, abrirPeca, gravarPeca, pecasParaOCarro, serve, importar, desfazerImportacao,
+  // usados tambem pela garagem do cliente (fase 1, services/veiculos.js)
+  resolverModelos, montadorasVisiveis,
   // constantes
   ErroAplicacao, ehUuid, MAX_APLICACOES_POR_PECA, MAX_CODIGOS_POR_PECA, MAX_LINHAS_IMPORTACAO, TETO_APLICACOES_NO_INDICE,
 };

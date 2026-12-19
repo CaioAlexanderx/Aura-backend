@@ -125,7 +125,8 @@ describe('migration 520', () => {
   });
 
   test('a lista do banco e a mesma de services/segment.js', () => {
-    expect(require('../src/services/segment').SEGMENTS).toEqual(TODAS);
+    // 'mecanica' entrou depois (523 e 521, Mecanica): o resto e a lista da 520.
+    expect(require('../src/services/segment').SEGMENTS.filter((v) => v !== 'mecanica')).toEqual(TODAS);
   });
 
   test('so acrescimos: nenhum gatilho e nenhuma coluna em products/product_variants', () => {

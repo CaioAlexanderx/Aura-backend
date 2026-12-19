@@ -382,5 +382,15 @@ describe('POST /onboarding/cnpj-lookup — suggested_segment', () => {
     });
     const res = await request(app).post('/api/v1/onboarding/cnpj-lookup').send({ cnpj: '11222333000181' });
     expect(res.body.suggested_segment).toBeNull();
+    expect(res.body.extras_sugeridos).toEqual([]);
+  });
+
+  test('oficina (Mecanica fase 1): frente mecanica e o extra OS sugerido', async () => {
+    cnpjService.lookupCNPJ.mockResolvedValueOnce({
+      is_active: true, cnae_principal: { code: '4520001', description: 'Oficina' }, cnaes_secundarios: [],
+    });
+    const res = await request(app).post('/api/v1/onboarding/cnpj-lookup').send({ cnpj: '11222333000181' });
+    expect(res.body.suggested_segment).toBe('mecanica');
+    expect(res.body.extras_sugeridos).toEqual(['os']);
   });
 });

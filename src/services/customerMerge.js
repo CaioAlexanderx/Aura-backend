@@ -54,6 +54,9 @@ const OWNER_REFS = [
   { table: 'troca_payouts', column: 'customer_id', label: 'devolucoes de troca' },
   { table: 'nfse', column: 'customer_id', label: 'notas de servico' },
   { table: 'service_orders', column: 'customer_id', label: 'ordens de servico' },
+  // Migration 521 (Mecanica fase 1): a garagem do cliente. Placa repetida
+  // entre os dois e resolvida depois do move (arquivarVeiculosRepetidos).
+  { table: 'veiculos', column: 'customer_id', label: 'veiculos' },
   { table: 'optical_prescriptions', column: 'customer_id', label: 'receitas de otica' },
   { table: 'studio_quotes', column: 'customer_id', label: 'orcamentos do studio' },
   { table: 'food_orders', column: 'customer_id', label: 'pedidos food' },
@@ -430,6 +433,27 @@ async function optionalQuery(client, sql, params) {
   }
 }
 
+/**
+ * Migration 521: depois do move, o cliente que fica pode ter dois veiculos
+ * ativos com a mesma placa (um de cada cadastro). Fica o mais antigo; os
+ * outros sao arquivados na mesma transacao (as ordens continuam apontando
+ * para o arquivado e o historico do carro nao some). Sem a tabela: 0.
+ */
+async function arquivarVeiculosRepetidos(client, targetId) {
+  const r = await optionalQuery(client,
+    `-- merge:veiculos-repetidos
+     UPDATE veiculos v SET arquivado_em = NOW(), atualizado_em = NOW()
+      WHERE v.customer_id = $1 AND v.arquivado_em IS NULL AND v.placa_chave IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM veiculos k
+           WHERE k.customer_id = $1 AND k.arquivado_em IS NULL
+             AND k.placa_chave = v.placa_chave
+             AND (k.criado_em, k.id) < (v.criado_em, v.id))
+      RETURNING v.id`,
+    [targetId]);
+  return r && r.rowCount ? r.rowCount : 0;
+}
+
 // Estado atual do consentimento = evento mais recente por empresa e
 // finalidade (regra da migration 340).
 const CONSENT_STATE_SQL = `
@@ -505,6 +529,8 @@ async function executeMerge({ ownerCompanyIds, targetId, sourceId, fields, user 
       }
     }
 
+    const veiculosArquivados = await arquivarVeiculosRepetidos(client, target.id);
+
     const consentOptOutsAdded = await enforceConsentOptOut(client, target, consentOptOuts, user);
 
     const { updates, conflicts } = planFields(target, source, choices);
@@ -536,6 +562,7 @@ async function executeMerge({ ownerCompanyIds, targetId, sourceId, fields, user 
       skipped_tables: skippedTables,
       conflicts_resolved: conflicts,
       consent_opt_outs_added: consentOptOutsAdded,
+      veiculos_arquivados: veiculosArquivados,
       note_id: note ? note.id : null,
     };
   } catch (e) {

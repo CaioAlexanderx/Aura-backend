@@ -100,7 +100,14 @@ describe('suggestSegmentFromCnae', () => {
   });
 
   test('lista de frentes', () => {
-    expect(SEGMENTS).toEqual(['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'joias', 'outro']);
+    expect(SEGMENTS).toEqual(['varejo', 'matcon', 'otica', 'assistencia', 'studio', 'adega', 'perfumaria', 'joias', 'mecanica', 'outro']);
+  });
+
+  test('mecanica: oficina e autopecas pelo CNAE; secundario de oficina passa a frente de joias e varejo', () => {
+    expect(suggestSegmentFromCnae('4520-0/01')).toBe('mecanica');
+    expect(suggestSegmentFromCnae('4530703')).toBe('mecanica');
+    expect(suggestSegmentFromCnae('4530706')).toBe(null);
+    expect(suggestSegmentFromCnae(null, ['4783101', '4781400', '4520001'])).toBe('mecanica');
   });
 });
 
@@ -120,8 +127,8 @@ describe('applySegment', () => {
     expect(out.flags[flag]).toBe(true);
   });
 
-  test('varejo, adega, perfumaria, joias e outro nao ligam nada', async () => {
-    for (const segment of ['varejo', 'adega', 'perfumaria', 'joias', 'outro']) {
+  test('varejo, adega, perfumaria, joias, mecanica e outro nao ligam nada', async () => {
+    for (const segment of ['varejo', 'adega', 'perfumaria', 'joias', 'mecanica', 'outro']) {
       const db = fakeSegmentDb({ companies: { [C]: {} } });
       const out = await applySegment(db.client, C, { segment });
       expect(db.state.companies[C].pdv_settings).toEqual({});

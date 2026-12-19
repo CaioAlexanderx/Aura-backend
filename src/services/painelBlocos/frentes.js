@@ -8,6 +8,7 @@ const b = require('./_base');
 const ROTULO = {
   varejo: 'Varejo', matcon: 'Matcon', otica: 'Ótica', assistencia: 'Assistência',
   studio: 'Studio', adega: 'Adega', perfumaria: 'Perfumaria', joias: 'Joias',
+  mecanica: 'Mecânica e autopeças',
   outro: 'Outro', karate: 'Karatê', sem_frente: 'Sem frente',
 };
 
@@ -70,4 +71,4 @@ async function calcular({ db = b.pool, empresas } = {}) {
   });
 }
 
-module.exports = { calcular, frenteDe };
+module.exports = { calcular, frenteDe, ROTULO };

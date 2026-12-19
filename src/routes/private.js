@@ -84,6 +84,9 @@ router.use('/emails', require('./companyEmails'));
 // 31/08/2026 — Ordem de Servico (migration 313). Gate por pdv_settings.os_enabled
 // dentro do proprio router, so na escrita.
 router.use('/service-orders', require('./serviceOrders'));
+// 18/12/2026 (Mecanica fase 1, migration 521): garagem do cliente. Fora de
+// /customers (requirePlan no prefixo de la); sem requirePlan (Essencial).
+router.use('/veiculos', require('./veiculos'));
 // 01/10/2026 — Garantia de produto (migration 365): extensao da OS. Mesmo gate
 // (os_enabled, so na escrita), sem requirePlan no prefixo.
 router.use('/warranties', require('./warranties'));

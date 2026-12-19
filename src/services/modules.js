@@ -16,6 +16,9 @@ const MODULE_PLAN_MAP = {
   // usava "pdv" emprestado). Mesmo plano mínimo do pdv. Sem gate de rota:
   // serviceOrders.js continua dependendo só de pdv_settings.os_enabled.
   os:             'essencial',
+  // 18/12/2026 (Mecanica fase 1): garagem do cliente. Espelho do app
+  // (MODULE_PLAN_MAP.veiculos), para o override por empresa.
+  veiculos:       'essencial',
   estoque:        'essencial',
   // 16/09/2026 — Fase 1 fornecedores (migration 342). Chave propria pra
   // permitir override por empresa igual aos demais submodulos
