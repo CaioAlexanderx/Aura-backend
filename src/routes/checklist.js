@@ -7,6 +7,7 @@ const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 const { requireAuth } = require('../middleware/auth');
 const { nomeDaLoja } = require('../utils/nomeDaLoja');
+const meiAnual = require('../services/meiAnual');
 
 // ── Templates de itens por regime/vertical ────────────────────
 // due_day: dia do mês do vencimento (null = sem vencimento fixo)
@@ -22,6 +23,9 @@ function buildChecklistItems(company, refMonth) {
 
   // ── MEI ────────────────────────────────────────────────────
   if (tax_regime === 'mei') {
+    // Reforma 2027 (F1-1): limite do ano da competência (services/meiAnual).
+    const limiteAno = meiAnual.numerosDoAno(year).limite;
+    const notaEmTodaVenda = year >= meiAnual.NOTA_EM_TODA_VENDA_DESDE;
     items.push({
       code:         'DAS_MEI',
       category:     'fiscal',
@@ -36,19 +40,19 @@ function buildChecklistItems(company, refMonth) {
       code:         'LIMITE_MEI',
       category:     'fiscal',
       title:        'Verificar limite de faturamento MEI',
-      description:  'Acompanhe o faturamento acumulado. Limite anual: R$81.000. Se ultrapassar 20%, você pode precisar desenquadrar.',
+      description:  `Acompanhe as vendas do ano. Limite de ${year}: ${meiAnual.fmtBRL(limiteAno)}. Até 20% acima, a diferença é paga em janeiro e a loja deixa o MEI no ano seguinte; acima disso, sai do MEI desde o início do ano.`,
       due_date:     null,
       applies_to_regime: 'mei',
       is_required:  true,
       sort_order:   order++,
     });
-    // DASN-SIMEI só em maio
-    if (month === 5) {
+    // DASN-SIMEI no mês do prazo (31/05), igual a services/fiscalObligations.
+    if (month === meiAnual.DASN_SIMEI.mes) {
       items.push({
         code:         'DASN_SIMEI',
         category:     'fiscal',
         title:        'Entregar Declaração Anual DASN-SIMEI',
-        description:  'Declaração anual do MEI com o faturamento do ano anterior. Vencimento: 31/05. A Aura consolida os dados — transmissão no portal Gov.br.',
+        description:  'Declaração anual do MEI com o faturamento do ano anterior, prazo até 31/05. A Aura consolida os dados — transmissão no portal Gov.br.',
         due_date:     `${year}-05-31`,
         applies_to_regime: 'mei',
         is_required:  true,
@@ -58,11 +62,17 @@ function buildChecklistItems(company, refMonth) {
     items.push({
       code:         'NFS_MEI',
       category:     'fiscal',
-      title:        'Emitir notas fiscais das vendas para PJ',
-      description:  'Para vendas acima de R$400 para pessoa jurídica, a emissão de NFS-e é obrigatória. A Aura pode emitir automaticamente.',
+      // A regra "acima de R$400 para PJ" não existe (PLANO F1-1). Até 2026:
+      // venda para empresa; desde 01/01/2027: documento fiscal em toda venda
+      // (art. 106-C: na venda para pessoa física a declaração anual pode
+      // valer como documento; por isso "documento", não "nota").
+      title:        notaEmTodaVenda ? 'Documento fiscal em toda venda' : 'Emitir nota fiscal nas vendas para empresas',
+      description:  notaEmTodaVenda
+        ? 'Desde 01/01/2027, toda venda do MEI precisa de documento fiscal, para pessoa física ou empresa. A Aura pode emitir a nota pelo Caixa.'
+        : 'Venda para empresa (CNPJ) precisa de nota fiscal. A partir de 01/01/2027, toda venda vai precisar de documento fiscal. A Aura pode emitir a nota pelo Caixa.',
       due_date:     null,
       applies_to_regime: 'mei',
-      is_required:  false,
+      is_required:  notaEmTodaVenda,
       sort_order:   order++,
     });
   }
@@ -465,4 +475,4 @@ router.get('/today', requireAuth, async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-module.exports = { checklistRouter: router, generateChecklist: _generateChecklist };
+module.exports = { checklistRouter: router, generateChecklist: _generateChecklist, buildChecklistItems };

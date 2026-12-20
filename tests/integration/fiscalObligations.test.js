@@ -33,7 +33,7 @@ describe('GET /companies/:id/obligations', () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // companyAccess
     db.query.mockResolvedValueOnce({ rows: [
       { id: 'o1', code: 'DAS_MEI', description: 'DAS-MEI', due_date: new Date(),
-        status: 'pending', estimated_amount: 80.90, checkpoint_total: 3, checkpoint_done: 0 },
+        status: 'pending', estimated_amount: 86.05, checkpoint_total: 3, checkpoint_done: 0 },
     ]});
     const res = await request(app).get('/api/v1/companies/c1/obligations').set(auth);
     expect(res.status).toBe(200);
