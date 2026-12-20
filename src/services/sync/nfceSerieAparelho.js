@@ -197,7 +197,9 @@ function montarGuia({ empresa, uf, aparelhos, seriesOnline, hoje = new Date() })
     '',
     `Série ${a.serie}, a partir do número ${a.primeiro_numero}, usada somente no computador "${a.nome}", no sistema Aura para PC, em vendas a consumidor, inclusive na emissão em contingência offline.`,
     '',
-    `As séries ${online} continuam em uso na emissão pelo sistema online.`,
+    seriesOnline.length === 1
+      ? `A série ${online} continua em uso na emissão pelo sistema online.`
+      : `As séries ${online} continuam em uso na emissão pelo sistema online.`,
     '',
     '[local], [data]. [assinatura do responsável]',
   ].join('\n');

@@ -1,4 +1,4 @@
--- 527_nfce_serie_aparelho_101.sql
+-- 528_nfce_serie_aparelho_101.sql
 -- ap-54a, ajuste do parecer fiscal (Célia, 20/12/2026): a série de NFC-e dos
 -- computadores do modo offline começa na 101, não na 3. Séries baixas (3, 4…)
 -- são as que outro emissor costuma ter usado antes de a loja chegar à Aura, e

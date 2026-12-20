@@ -796,7 +796,7 @@ idade do último pull e pendências abertas. É o painel de suporte do piloto (a
 3. Crediário offline com parcelas geradas no aparelho ou no servidor? Proposta: o aparelho manda só `parcelas`, `primeiro_vencimento` e `juros_pct`; o servidor gera as parcelas com `createCreditSale` como hoje.
 4. Promoção: o aparelho manda o id e a validade que viu. O servidor confia no `feito_em` ou no `recebido_em` para decidir `PROMOCAO_VENCIDA`?
 
-## 8. Série de NFC-e por computador (ap-54a, migrations 526 e 527)
+## 8. Série de NFC-e por computador (ap-54a, migrations 526 e 528)
 
 Fase 5, primeiro passo. Parecer do contador (Caio, 09/12): loja que emite NFC-e, sem internet,
 emite em **contingência offline** (`tpEmis=9`) assinada no próprio computador, imprime o DANFE na
@@ -817,7 +817,7 @@ do XML no aparelho (ap-55a), emissão em contingência (ap-55b) e transmissão (
 | Regra | Como |
 | --- | --- |
 | Uma série por computador, para sempre | `nfce_series_aparelho` (PK `device_id`, `UNIQUE (company_id, serie)`). A série de um computador não muda. |
-| Faixa | **101 a 889** (migration 527; a 526 usava 3–889, e nenhuma série tinha sido dada em produção). As séries baixas ficam para a emissão online e longe do que outro emissor costuma ter usado antes de a loja chegar à Aura, que a Aura não enxerga. |
+| Faixa | **101 a 889** (migration 528; a 526 usava 3–889, e nenhuma série tinha sido dada em produção). As séries baixas ficam para a emissão online e longe do que outro emissor costuma ter usado antes de a loja chegar à Aura, que a Aura não enxerga. |
 | Nunca colide com a online | A automática pula a série atual da online (`serie_nfce`, `serie_sefaz_sp`) e toda série que já apareceu numa NFC-e da empresa (`nfce_emissions`, tipos que não são NF-e 55; NF-e 55 tem numeração própria por modelo). |
 | Nunca reaproveita | Computador bloqueado mantém a linha e a série. Reinstalar o app = computador novo = série nova. |
 | Caminho inverso travado | Gatilho em `nfce_config` (só em INSERT ou UPDATE das colunas de série): mudar `serie_nfce`/`serie_sefaz_sp` para a série de um computador dá erro `SERIE_DE_APARELHO` (as rotas `POST /nfce/config` e `PUT /admin/aura-notas/:id/fiscal` respondem 409). O incremento do contador online não passa pelo gatilho. |

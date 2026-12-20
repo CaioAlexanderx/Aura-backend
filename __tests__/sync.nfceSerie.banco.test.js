@@ -1,5 +1,5 @@
 // ============================================================
-// AURA. — Série de NFC-e por computador (ap-54a, migrations 526 e 527) — Postgres real
+// AURA. — Série de NFC-e por computador (ap-54a, migrations 526 e 528) — Postgres real
 //
 //   1. empresa sem NFC-e: o computador não ganha série; emite_nfce false
 //   2. empresa com NFC-e: série automática pula 1, 2, a série online e o histórico
@@ -240,6 +240,11 @@ test('8. guia do RUDFTO', async () => {
   expect(g.body.avisos.join(' ')).toContain('CAT 12/2015');
   expect(g.body.termo).not.toMatch(/csc|certificad/i);
 
+  // uma série online só: singular (a loja copia este texto para o livro)
+  const um = nfceSerie.montarGuia({ empresa: null, uf: 'SP', aparelhos: [], seriesOnline: [30] });
+  expect(um.termo).toContain('A série 30 continua em uso na emissão pelo sistema online.');
+  expect(um.termo).not.toContain('As séries');
+
   const mg = await request(app).get(`${base(semNfce)}/nfce/guia-rudfto`);
   expect(mg.body.confirmado_para_uf).toBe(false);
   expect(mg.body.avisos.join(' ')).toContain('Minas Gerais segue a regra nacional');
@@ -252,7 +257,7 @@ test('9. o banco recusa a mesma série duas vezes na empresa', async () => {
     .rejects.toMatchObject({ code: '23505' });
   await expect(comSavepoint(`INSERT INTO nfce_series_aparelho (device_id, company_id, serie) VALUES ('dev_01JCCCCCCCCCCCCCCCCCCCCCCC', $1, 2)`, [comNfce]))
     .rejects.toMatchObject({ code: '23514' });
-  // faixa nova (migration 527): abaixo da 101 o banco recusa
+  // faixa nova (migration 528): abaixo da 101 o banco recusa
   await expect(comSavepoint(`INSERT INTO nfce_series_aparelho (device_id, company_id, serie) VALUES ('dev_01JCCCCCCCCCCCCCCCCCCCCCCC', $1, 50)`, [comNfce]))
     .rejects.toMatchObject({ code: '23514' });
 });
