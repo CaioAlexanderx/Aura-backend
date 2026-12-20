@@ -378,8 +378,8 @@ describe('passo 3 — numeração', () => {
     await num({ modo: 'nova' });
     const dev = 'dev_' + '0'.repeat(26);
     await q(`INSERT INTO sync_devices (id, company_id, nome, plataforma) VALUES ($1, $2, 'Caixa 1', 'windows')`, [dev, id]);
-    await q('INSERT INTO nfce_series_aparelho (company_id, device_id, serie) VALUES ($1, $2, 7)', [id, dev]);
-    const r = await num({ modo: 'serie_propria', serie: 7 });
+    await q('INSERT INTO nfce_series_aparelho (company_id, device_id, serie) VALUES ($1, $2, 107)', [id, dev]);
+    const r = await num({ modo: 'serie_propria', serie: 107 });
     expect(r.status).toBe(409);
     expect(r.body.code).toBe('SERIE_DE_APARELHO');
     expect(r.body.error).not.toMatch(/offline|aparelho|device/i);

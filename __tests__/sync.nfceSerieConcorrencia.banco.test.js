@@ -57,7 +57,7 @@ test('atribuições simultâneas: cada computador com uma série diferente', asy
   const series = await Promise.all(devs.map((d) => emTransacao(async (c) =>
     (await c.query('SELECT serie FROM nfce_atribuir_serie_aparelho($1, $2, NULL, NULL)', [empresa, d])).rows[0].serie)));
   expect(new Set(series).size).toBe(devs.length);
-  expect([...series].sort((a, b) => a - b)).toEqual([3, 4, 5, 6, 7, 8]);
+  expect([...series].sort((a, b) => a - b)).toEqual([101, 102, 103, 104, 105, 106]);
 });
 
 test('reservas simultâneas no mesmo computador: blocos sem sobreposição', async () => {
