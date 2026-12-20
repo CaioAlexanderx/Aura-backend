@@ -796,12 +796,15 @@ idade do último pull e pendências abertas. É o painel de suporte do piloto (a
 3. Crediário offline com parcelas geradas no aparelho ou no servidor? Proposta: o aparelho manda só `parcelas`, `primeiro_vencimento` e `juros_pct`; o servidor gera as parcelas com `createCreditSale` como hoje.
 4. Promoção: o aparelho manda o id e a validade que viu. O servidor confia no `feito_em` ou no `recebido_em` para decidir `PROMOCAO_VENCIDA`?
 
-## 8. Série de NFC-e por computador (ap-54a, migration 526)
+## 8. Série de NFC-e por computador (ap-54a, migrations 526 e 527)
 
 Fase 5, primeiro passo. Parecer do contador (Caio, 09/12): loja que emite NFC-e, sem internet,
 emite em **contingência offline** (`tpEmis=9`) assinada no próprio computador, imprime o DANFE na
-hora e transmite até o próximo dia útil (SP: Portaria SRE 40/2024). A Resolução Conjunta SEFAZ-SP
-32.727/2025 permite **uma série por ponto de venda**, com termo no livro RUDFTO da loja. Este card
+hora e transmite até o próximo dia útil (SP: Portaria SRE 40/2024). Em SP, a Resposta à Consulta
+Tributária 32727/2025 (item 7) orienta registrar no livro RUDFTO o **início de cada série nova**, uma
+vez por série (parecer da Célia, 20/12/2026; a citação "Resolução Conjunta" da 1ª versão estava
+errada). A contingência em si não pede termo: motivo e hora vão dentro da nota (Ajuste SINIEF
+19/16, cláusula 11ª). Este card
 só prepara a numeração: cada computador ganha uma série só dele, com contador próprio, para dois
 computadores offline nunca gerarem a mesma série+número. Certificado no cofre (ap-54b), assinatura
 do XML no aparelho (ap-55a), emissão em contingência (ap-55b) e transmissão (ap-55c) vêm depois.
@@ -814,7 +817,7 @@ do XML no aparelho (ap-55a), emissão em contingência (ap-55b) e transmissão (
 | Regra | Como |
 | --- | --- |
 | Uma série por computador, para sempre | `nfce_series_aparelho` (PK `device_id`, `UNIQUE (company_id, serie)`). A série de um computador não muda. |
-| Faixa | 3 a 889. **1 e 2 ficam sempre com a emissão online** (defaults de `serie_nfce` e `serie_sefaz_sp`). |
+| Faixa | **101 a 889** (migration 527; a 526 usava 3–889, e nenhuma série tinha sido dada em produção). As séries baixas ficam para a emissão online e longe do que outro emissor costuma ter usado antes de a loja chegar à Aura, que a Aura não enxerga. |
 | Nunca colide com a online | A automática pula a série atual da online (`serie_nfce`, `serie_sefaz_sp`) e toda série que já apareceu numa NFC-e da empresa (`nfce_emissions`, tipos que não são NF-e 55; NF-e 55 tem numeração própria por modelo). |
 | Nunca reaproveita | Computador bloqueado mantém a linha e a série. Reinstalar o app = computador novo = série nova. |
 | Caminho inverso travado | Gatilho em `nfce_config` (só em INSERT ou UPDATE das colunas de série): mudar `serie_nfce`/`serie_sefaz_sp` para a série de um computador dá erro `SERIE_DE_APARELHO` (as rotas `POST /nfce/config` e `PUT /admin/aura-notas/:id/fiscal` respondem 409). O incremento do contador online não passa pelo gatilho. |
@@ -844,7 +847,7 @@ Blocos ficam em `nfce_series_aparelho_reservas` (auditoria e, no futuro, inutili
 | `GET /nfce/guia-rudfto` | qualquer membro | Guia do termo no livro RUDFTO, já com os dados da loja (abaixo). |
 
 Erros (`code`): `SOMENTE_DONO` (403), `DEVICE_MISMATCH` (403), `DEVICE_REVOKED` (403),
-`DEVICE_NOT_FOUND` (404), `SERIE_INVALIDA` (400, fora de 3–889), `SERIE_EM_USO` (409),
+`DEVICE_NOT_FOUND` (404), `SERIE_INVALIDA` (400, fora de 101–889), `SERIE_EM_USO` (409),
 `SERIE_JA_ATRIBUIDA` (409, com `serie` atual), `SEM_SERIE_LIVRE` (409), `SEM_SERIE` (409, reservar
 sem série), `QUANTIDADE_INVALIDA` / `PEDIDO_ID_INVALIDO` / `ULTIMO_USADO_INVALIDO` (400),
 `SERIE_ESGOTADA` (409, passaria de 999.999.999), `MIGRATION_PENDENTE` (503, sem a 526).
@@ -852,19 +855,43 @@ sem série), `QUANTIDADE_INVALIDA` / `PEDIDO_ID_INVALIDO` / `ULTIMO_USADO_INVALI
 ### Guia do termo no RUDFTO
 
 `GET /nfce/guia-rudfto` devolve `{ titulo, uf, confirmado_para_uf, introducao[], passos[], termo,
-avisos[], aparelhos[] }`. `termo` é um modelo pronto para copiar, com data, razão social, CNPJ,
-inscrição estadual e, por computador, a série, o nome, a identificação na Aura (`device_id`) e o
-número inicial; computadores bloqueados aparecem com "esta série não será usada de novo". Cita a
-Resolução Conjunta SEFAZ-SP 32.727/2025 e sempre avisa: **confirmar a redação com o contador**.
-Só as regras de SP estão confirmadas: com `nfce_config.uf` diferente de SP, `confirmado_para_uf`
-é `false` e o aviso diz "confirmar com o contador". Nunca leva CSC nem certificado.
+avisos[], aparelhos[] }`. `termo` traz **um termo de série nova por computador ativo** (texto da
+Célia, 20/12/2026): data, razão social, CNPJ, inscrição estadual, "registra o início de uso de nova
+série", série, número inicial, nome do computador, "no sistema Aura para PC, em vendas a consumidor,
+inclusive na emissão em contingência offline", e as séries que seguem com a emissão online.
+Computador bloqueado não ganha termo novo. Sempre avisa: **confirmar a redação com o contador**, e,
+em SP, que a Resposta à Consulta se apoia numa portaria revogada (CAT 12/2015). Fora de SP,
+`confirmado_para_uf` é `false` e o aviso leva a nota do estado (abaixo). Nunca leva CSC nem
+certificado.
+
+### Regras para a emissão em contingência (ap-55b/ap-55d)
+
+- **Primeira nota de cada série nova sai com internet.** Se a série já foi usada em outro sistema,
+  a Sefaz recusa na hora, e não depois de um dia de vendas offline. O computador só emite offline
+  numa série depois que uma nota dela foi autorizada.
+- Motivo fixo da contingência (`xJust`): "Sem conexão com a internet no estabelecimento".
+- Regra nacional, todos os estados: transmitir até o 1º dia útil depois da emissão; guardar uma via
+  do cupom até a nota ser autorizada; número emitido em contingência não pode ser inutilizado nem
+  reaproveitado. Nenhum estado lido exige termo ou comunicação ao entrar em contingência.
+- Diferenças por estado (só SP lido na fonte oficial; os demais por pesquisa, a confirmar):
+
+| UF | Diferença |
+| --- | --- |
+| SP | Termo de série nova no RUDFTO (acima). |
+| AP | Prazo de 24 h, tolerado até 168 h; cupom em duas vias. |
+| BA | Cupom em duas vias e nunca na versão resumida. |
+| RO | Tratar como 24 h, por cautela. |
+| RJ, RS, MG | Regra nacional. |
+| AL, PI | Não confirmados: **não ligar a emissão offline** sem ler a regra antes. |
+| Demais | Não lidos: ler a regra antes de ligar. |
 
 ### Em aberto (para o Caio e o contador)
 
-1. Texto do termo: o modelo basta, ou o contador quer outra redação (ou um termo por computador)?
-2. Faixa 3–889: confirmar que a NFC-e (modelo 65) não tem faixa reservada abaixo de 890 em SP.
-3. Sobra de bloco de computador bloqueado/aposentado: inutilizar a faixa (card futuro) ou basta o
+1. Base frágil: a Resposta à Consulta 32727/2025 se apoia na Portaria CAT 12/2015, já revogada.
+   Confirmar com o contador (respondidos em 20/12: texto do termo, faixa a partir da 101, regra
+   por estado).
+2. Sobra de bloco de computador bloqueado/aposentado: inutilizar a faixa (card futuro) ou basta o
    termo de encerramento no RUDFTO?
-4. Homologação e produção usam o mesmo contador da série (conservador: um número nunca se repete
+3. Homologação e produção usam o mesmo contador da série (conservador: um número nunca se repete
    em nenhum dos dois ambientes).
-5. Outros estados: série por ponto de venda e contingência offline a confirmar, UF por UF.
+4. Estados além de SP: confirmar na fonte oficial as notas de AP, BA, RO, RJ, RS e MG; ler AL e PI.

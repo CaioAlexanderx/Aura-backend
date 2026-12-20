@@ -66,7 +66,7 @@ router.get('/nfce/guia-rudfto', asyncHandler(async (req, res) => {
 }));
 
 // ap-54a: dono ou admin atribui a série do computador. Sem `serie` no corpo,
-// a menor livre (3 a 889). Repetir devolve a mesma; a série nunca muda.
+// a menor livre (101 a 889). Repetir devolve a mesma; a série nunca muda.
 router.post('/:deviceId/nfce-serie', asyncHandler(async (req, res) => {
   if (!['owner', 'admin'].includes(req.companyRole)) {
     throw new AppError('Só o dono da loja (ou um admin) define a série de um computador.', 403, { code: 'SOMENTE_DONO' });
