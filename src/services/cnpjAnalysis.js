@@ -4,6 +4,13 @@
 // ============================================================
 
 const { validateCNPJ, sanitizeCNPJ, formatCNPJ } = require('./cnpj');
+const meiAnual = require('./meiAnual');
+
+// Limite do MEI do ano corrente (São Paulo), em "R$ 110 mil".
+function limiteMeiTexto() {
+  const { ano, limite } = meiAnual.numerosDoAno(meiAnual.anoEmSaoPaulo());
+  return `R$ ${Math.round(limite / 1000)} mil em ${ano}`;
+}
 
 const RF_API_URL = 'https://publica.cnpj.ws/cnpj';
 
@@ -50,8 +57,11 @@ function recommendPlan(regime, hasEmployees, vertical) {
       reason: 'MEI sem funcionário — o Plano Essencial cobre 100% das suas obrigações automaticamente.',
       pitch_points: [
         'DAS-MEI calculado e QR Code gerado automaticamente todo mês',
-        'NF-e emitida automaticamente em toda venda para PJ',
-        'Controle do limite de R$81k em tempo real',
+        // Res. CGSN 190/2026: documento fiscal em toda venda do MEI desde
+        // 01/01/2027 (art. 106-C: para pessoa física, a declaração anual
+        // pode valer como documento; por isso "documento", não "nota").
+        'Documento fiscal em toda venda a partir de 01/01/2027; a Aura emite a nota pelo Caixa',
+        `Controle do limite do MEI (${limiteMeiTexto()}) em tempo real`,
         'DASN-SIMEI: Aura prepara tudo, você confirma em 5 minutos',
       ],
     };
@@ -86,7 +96,6 @@ function recommendPlan(regime, hasEmployees, vertical) {
     pitch_points: [
       'PGDAS-D: Aura segrega receitas por anexo e pré-preenche o portal',
       'DEFIS: Aura consolida o ano inteiro para você confirmar em 15 minutos',
-      'NF-e emitida automaticamente em toda venda para PJ',
       'Fator R monitorado automaticamente para manter alíquota menor',
     ],
   };
@@ -157,4 +166,4 @@ async function analyzeCNPJ(cnpj) {
   };
 }
 
-module.exports = { analyzeCNPJ };
+module.exports = { analyzeCNPJ, recommendPlan };

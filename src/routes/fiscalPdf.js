@@ -19,13 +19,14 @@ const db = require('../config/database');
 const { requireAuth, requirePlan } = require('../middleware/auth');
 const { calculateMEIDAS, calculateSNDAS, checkMEILimit, calculateFGTS, calculateGPS } = require('../services/fiscalObligations');
 const { nomeDaLoja } = require('../utils/nomeDaLoja');
+const meiAnual = require('../services/meiAnual');
 
 const BRL = (v) => `R$\u00a0${parseFloat(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const DATE_BR = (d) => new Date(d).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 const MONTH_NAMES = ['Janeiro','Fevereiro','Marco','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
 
 async function getCompany(id) {
-  const { rows } = await db.query('SELECT legal_name, trade_name, cnpj, tax_regime, annual_revenue FROM companies WHERE id=$1', [id]);
+  const { rows } = await db.query('SELECT legal_name, trade_name, cnpj, tax_regime, cnae_principal, cnaes, opening_date FROM companies WHERE id=$1', [id]);
   return rows[0] || { legal_name: 'Empresa', trade_name: '', cnpj: '', tax_regime: 'mei' };
 }
 
@@ -94,23 +95,48 @@ ${notes ? `<p class="notes">${notes}</p>` : ''}
 
 // ── FASE 1 ──────────────────────────────────────────────────
 
+// F1-1 (reforma 2027): linhas do boleto. INSS desconhecido no ano sai
+// "A confirmar" (nunca um valor chutado); CBS + IBS so quando existe (2027+).
+const A_CONFIRMAR = 'A confirmar';
+function linhasDoBoleto(das) {
+  const rows = [['INSS', das.inss == null ? A_CONFIRMAR : BRL(das.inss)], ['ICMS', BRL(das.icms)], ['ISS', BRL(das.iss)]];
+  if (das.cbs_ibs > 0) rows.push(['CBS + IBS', BRL(das.cbs_ibs)]);
+  return { rows, totals: [['DAS-MEI Total', das.total == null ? A_CONFIRMAR : BRL(das.total)]] };
+}
+
+// Atividade: ?activity= quando vem (commerce|services|both); senao a da loja
+// (CNAE). { atividade, confirmada }: CNAE incerto sai confirmada false.
+function atividadeDoPedido(req, company) {
+  return meiAnual.atividadeDoPedido(req.query.activity, company);
+}
+
 // C1-01: PDF DAS-MEI
 router.get('/das-mei/pdf', requireAuth, async (req, res) => {
   try {
     const company = await getCompany(req.params.id);
     if (company.tax_regime !== 'mei') return res.status(400).json({ error: 'Disponivel apenas para MEI' });
-    const activity = req.query.activity || 'services';
-    const das = calculateMEIDAS(activity);
-    const now = new Date(); const refMonth = MONTH_NAMES[now.getMonth()];
-    const dueDate = new Date(now.getFullYear(), now.getMonth(), 20); const duePast = dueDate < now;
-    const actLabel = activity === 'commerce' ? 'Comercio' : activity === 'both' ? 'Comercio e Servicos' : 'Servicos';
-    const { rows: revRows } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date >= date_trunc('year', NOW() AT TIME ZONE 'America/Sao_Paulo')::date`, [req.params.id]);
-    const annualRev = parseFloat(revRows[0]?.total || 0); const limit = checkMEILimit(annualRev);
-    const html = fiscalPdfHtml({ title: 'Resumo DAS-MEI', subtitle: `Competencia: ${refMonth} ${now.getFullYear()} | Vencimento: ${DATE_BR(dueDate)}`, company, sections: [
-      { type: 'info', title: 'Dados do DAS', items: [{ label: 'Competencia', value: `${refMonth}/${now.getFullYear()}` },{ label: 'Atividade', value: actLabel },{ label: 'Vencimento', value: DATE_BR(dueDate) },{ label: 'Situacao', value: duePast ? 'VENCIDO' : 'A vencer' }]},
-      { type: 'table', title: 'Composicao do valor', headers: ['Tributo', 'Valor (R$)'], rows: [['INSS', BRL(das.inss)],['ICMS', BRL(das.icms)],['ISS', BRL(das.iss)]], totals: [['DAS-MEI Total', BRL(das.total)]] },
+    const ano = meiAnual.anoEmSaoPaulo();
+    const pedido = atividadeDoPedido(req, company);
+    const activity = pedido.atividade;
+    // Boleto do mes: vence em 20 deste mes e e da competencia do mes anterior
+    // (o de 20/01/2027 e de dez/2026, com os numeros de 2026).
+    const comp = meiAnual.competenciaDoBoleto();
+    const das = meiAnual.marcarAtividade(calculateMEIDAS(activity, comp.ano), pedido.confirmada);
+    const now = new Date(); const refMonth = MONTH_NAMES[comp.mes - 1];
+    const [vy, vm] = comp.vencimento.split('-').map(Number);
+    const dueDate = new Date(vy, vm - 1, 20, 12); const duePast = meiAnual.hojeEmSaoPaulo(now) > comp.vencimento;
+    const actLabel = activity === 'comercio' ? 'Comercio' : activity === 'ambos' ? 'Comercio e Servicos' : 'Servicos';
+    // Limite contra as vendas do ano-calendario (mesmo Faturamento da aba Receitas).
+    const { faturamento: annualRev } = await meiAnual.faturamentoDoAno(req.params.id, { ano });
+    const limit = checkMEILimit(annualRev, { ano, abertura: company.opening_date });
+    const boleto = linhasDoBoleto(das);
+    const html = fiscalPdfHtml({ title: 'Resumo DAS-MEI', subtitle: `Competencia: ${refMonth} ${comp.ano} | Vencimento: ${DATE_BR(dueDate)}`, company, sections: [
+      { type: 'info', title: 'Dados do DAS', items: [{ label: 'Competencia', value: `${refMonth}/${comp.ano}` },{ label: 'Atividade', value: actLabel },{ label: 'Vencimento', value: DATE_BR(dueDate) },{ label: 'Situacao', value: duePast ? 'VENCIDO' : 'A vencer' }]},
+      { type: 'table', title: 'Composicao do valor', headers: ['Tributo', 'Valor (R$)'], rows: boleto.rows, totals: boleto.totals },
+      das.boleto_confirmado ? null : { type: 'alert', level: 'info', text: das.disclaimer },
+      das.atividade_confirmada ? null : { type: 'alert', level: 'info', text: das.aviso_atividade },
       duePast ? { type: 'alert', level: 'critical', text: `ATENCAO: DAS vencido em ${DATE_BR(dueDate)}.` } : { type: 'alert', level: 'ok', text: `DAS dentro do prazo. Vence em ${DATE_BR(dueDate)}.` },
-      { type: 'info', title: 'Monitor faturamento anual', items: [{ label: 'Acumulado', value: BRL(annualRev) },{ label: 'Limite MEI', value: BRL(81000) },{ label: 'Utilizado', value: limit.used_pct.toFixed(1)+'%' },{ label: 'Disponivel', value: BRL(limit.remaining) }]},
+      { type: 'info', title: 'Monitor faturamento anual', items: [{ label: 'Vendas do ano', value: BRL(annualRev) },{ label: limit.proporcional ? 'Limite MEI (proporcional)' : 'Limite MEI', value: BRL(limit.annual_limit) },{ label: 'Utilizado', value: limit.used_pct.toFixed(1)+'%' },{ label: 'Disponivel', value: BRL(limit.remaining) }]},
       limit.alert_level ? { type: 'alert', level: limit.alert_level === 'critical' ? 'critical' : 'warning', text: limit.alert_message } : null,
     ].filter(Boolean), notes: 'Estimativa com base na tabela DAS-MEI vigente. Confirme no portal PGMEI.' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.send(html);
@@ -149,7 +175,8 @@ router.get('/dasn/report', requireAuth, async (req, res) => {
     const totalC = monthly.reduce((s,r) => s+parseFloat(r.comercio), 0);
     const totalS = monthly.reduce((s,r) => s+parseFloat(r.servicos), 0);
     const totalG = monthly.reduce((s,r) => s+parseFloat(r.total), 0);
-    const limit = checkMEILimit(totalG);
+    // Limite do ano do relatorio (R$ 81 mil ate 2026, R$ 110 mil em 2027...).
+    const limit = checkMEILimit(totalG, { ano: year, abertura: company.opening_date });
     const allMonths = []; for (let i=0;i<12;i++) { const k=`${year}-${String(i+1).padStart(2,'0')}`; const f=monthly.find(m=>m.month===k); allMonths.push({ label:MONTH_NAMES[i], comercio:f?parseFloat(f.comercio):0, servicos:f?parseFloat(f.servicos):0, total:f?parseFloat(f.total):0 }); }
     const html = fiscalPdfHtml({ title: 'Relatorio Anual DASN-SIMEI', subtitle: `Ano ${year} | Entrega ate 31/05/${year+1}`, company, sections: [
       { type: 'info', title: 'Informacoes', items: [{ label: 'Ano', value: String(year) },{ label: 'Regime', value: 'MEI (SIMEI)' },{ label: 'Prazo', value: '31/05/'+(year+1) }]},
@@ -166,9 +193,12 @@ router.get('/das/auto-preview', requireAuth, async (req, res) => {
   try {
     const company = await getCompany(req.params.id); const now = new Date(); const y = now.getFullYear(); const m = now.getMonth()+1;
     if (company.tax_regime === 'mei') {
-      const das = calculateMEIDAS(req.query.activity||'services');
-      const { rows } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date >= date_trunc('year', NOW() AT TIME ZONE 'America/Sao_Paulo')::date`, [req.params.id]);
-      return res.json({ regime: 'mei', das, limit_check: checkMEILimit(parseFloat(rows[0]?.total||0)), due_date: `${y}-${String(m).padStart(2,'0')}-20` });
+      const ano = meiAnual.anoEmSaoPaulo();
+      const pedido = atividadeDoPedido(req, company);
+      const comp = meiAnual.competenciaDoBoleto();
+      const das = meiAnual.marcarAtividade(calculateMEIDAS(pedido.atividade, comp.ano), pedido.confirmada);
+      const { faturamento } = await meiAnual.faturamentoDoAno(req.params.id, { ano });
+      return res.json({ regime: 'mei', das, competencia: { ano: comp.ano, mes: comp.mes }, limit_check: checkMEILimit(faturamento, { ano, abertura: company.opening_date }), due_date: comp.vencimento });
     }
     if (company.tax_regime === 'simples_nacional') {
       const { rows: curR } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date >= $2::date AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date < $3::date`, [req.params.id, `${y}-${String(m).padStart(2,'0')}-01`, m===12?`${y+1}-01-01`:`${y}-${String(m+1).padStart(2,'0')}-01`]);

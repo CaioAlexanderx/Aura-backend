@@ -91,6 +91,7 @@ jest.mock('../src/services/onboardingProgress', () => ({
 jest.mock('../src/services/cnpj', () => ({
   ...jest.requireActual('../src/services/cnpj'),
   lookupCNPJ: jest.fn(async () => { throw new Error('rede desligada nos testes'); }),
+  lookupDadosFiscais: jest.fn(async () => { throw new Error('rede desligada nos testes'); }),
 }));
 
 // 24/10/2026 (tq-73, tq-79, tq-80): a marca "quem pediu o encerramento"

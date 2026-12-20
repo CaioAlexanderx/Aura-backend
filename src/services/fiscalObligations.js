@@ -9,15 +9,9 @@
 
 const db = require('../config/database');
 const { consultaSoClt } = require('../utils/vinculoDoFuncionario');
-
-// Aliquotas DAS-MEI 2026
-const MEI_DAS = {
-  commerce:  { inss: 75.90, icms: 1.00, iss: 0,    total: 76.90  },
-  services:  { inss: 75.90, icms: 0,    iss: 5.00,  total: 80.90  },
-  both:      { inss: 75.90, icms: 1.00, iss: 5.00,  total: 81.90  },
-};
-
-const MEI_ANNUAL_LIMIT = 81000.00;
+// Reforma 2027 (F1-1): limite e boleto do MEI por ano vem de services/meiAnual
+// (fonte unica). Antes: R$ 81.000 e R$ 75,90 fixos aqui.
+const meiAnual = require('./meiAnual');
 
 // Anexo III — Simples Nacional (servicos com Fator R >= 28%)
 const SN_ANEXO_III = [
@@ -39,15 +33,27 @@ const SN_ANEXO_V = [
   { max: 4800000,  rate: 0.305,  deduction: 540000   },
 ];
 
-function calculateMEIDAS(activityType = 'services') {
-  const das = MEI_DAS[activityType] || MEI_DAS.services;
+// activityType: 'commerce' | 'services' | 'both' (ou comercio/servico/ambos).
+// ano: ano da COMPETENCIA (padrao: a do boleto que vence neste mes, o mes
+// anterior em Sao Paulo; o boleto de 20/01/2027 e de dez/2026).
+// INSS desconhecido no ano (salario minimo ainda nao confirmado): inss e
+// total saem null e boleto_confirmado false; nunca um valor chutado.
+function calculateMEIDAS(activityType = 'services', ano = meiAnual.competenciaDoBoleto().ano) {
+  const b = meiAnual.boletoDoMes(ano, meiAnual.normalizarAtividade(activityType) || 'servico');
   return {
-    inss:    das.inss,
-    icms:    das.icms,
-    iss:     das.iss,
-    total:   das.total,
+    ano:     b.ano,
+    atividade: b.atividade,
+    inss:    b.inss,
+    icms:    b.icms,
+    iss:     b.iss,
+    cbs_ibs: b.cbs_ibs,
+    parte_conhecida: b.parte_conhecida,
+    total:   b.total,
+    boleto_confirmado: b.boleto_confirmado,
     label:   'Estimativa DAS-MEI',
-    disclaimer: 'Valor estimado com base na tabela vigente. Confirme no Portal do Empreendedor antes de pagar.',
+    disclaimer: b.boleto_confirmado
+      ? 'Valor estimado com base na tabela vigente. Confirme no Portal do Empreendedor antes de pagar.'
+      : `O INSS de ${b.ano} depende do salário mínimo do ano, que ainda não saiu. Confira o valor do boleto no Portal do Empreendedor antes de pagar.`,
   };
 }
 
@@ -79,21 +85,26 @@ function calculateSNDAS(revenue12months, currentMonthRevenue, fatorR = null) {
   };
 }
 
-function checkMEILimit(annualRevenue) {
-  const pct = (annualRevenue / MEI_ANNUAL_LIMIT) * 100;
-  const remaining = Math.max(MEI_ANNUAL_LIMIT - annualRevenue, 0);
+// annualRevenue: vendas do ANO-CALENDARIO (meiAnual.faturamentoDoAno).
+// opts.ano: ano do limite (padrao: ano corrente em Sao Paulo).
+// opts.abertura: data de abertura (MEI aberto no ano tem limite proporcional).
+function checkMEILimit(annualRevenue, opts = {}) {
+  const ano = opts.ano || meiAnual.anoEmSaoPaulo();
+  const lim = meiAnual.limiteDoAno(ano, opts.abertura);
+  const sit = meiAnual.situacaoDoLimite(parseFloat(annualRevenue) || 0, lim.limite, { proporcional: lim.proporcional });
 
   return {
-    annual_revenue:  annualRevenue,
-    annual_limit:    MEI_ANNUAL_LIMIT,
-    used_pct:        parseFloat(pct.toFixed(1)),
-    remaining:       parseFloat(remaining.toFixed(2)),
-    alert_level:     pct >= 100 ? 'critical' : pct >= 80 ? 'warning' : pct >= 60 ? 'info' : null,
-    alert_message:   pct >= 100
-      ? 'Limite MEI atingido. Fale com seu analista sobre o enquadramento.'
-      : pct >= 80
-      ? `Voce atingiu ${pct.toFixed(0)}% do limite anual MEI. Considere conversar com seu analista.`
-      : null,
+    ano,
+    annual_revenue:  sit.faturamento,
+    annual_limit:    lim.limite,
+    limite_anual:    lim.anual,
+    proporcional:    lim.proporcional,
+    limite_tolerancia: sit.limite_tolerancia,
+    used_pct:        sit.used_pct,
+    remaining:       sit.remaining,
+    alert_level:     sit.alert_level,
+    faixa:           sit.faixa,
+    alert_message:   sit.mensagem,
   };
 }
 
@@ -153,7 +164,7 @@ function calculateGPS(grossProlabore, inssRate = 0.11, inssCap = 7786.02, patron
 
 async function generateMonthlyObligations(companyId, referenceMonth) {
   const { rows: companyRows } = await db.query(
-    `SELECT tax_regime, annual_revenue FROM companies WHERE id = $1`, [companyId]
+    `SELECT tax_regime, cnae_principal, cnaes FROM companies WHERE id = $1`, [companyId]
   );
   if (!companyRows.length) throw new Error('Empresa nao encontrada');
 
@@ -166,19 +177,27 @@ async function generateMonthlyObligations(companyId, referenceMonth) {
 
   if (tax_regime === 'mei') {
     const dueDate = new Date(year, month - 1, 20);
-    const das = calculateMEIDAS('services');
+    // Boleto pela atividade da loja (CNAE); sem CNAE, servico (como antes).
+    const { atividade } = meiAnual.atividadeDaLoja(companyRows[0]);
+    // O DAS que vence em 20/mes e da competencia do mes anterior (Celia, D1):
+    // o de jan/2027 ainda tem os numeros de 2026.
+    const das = calculateMEIDAS(atividade, meiAnual.competenciaDoVencimento(year, month).ano);
     obligations.push({
       code: 'DAS_MEI', description: 'Apoio contabil — DAS-MEI',
       due_date: dueDate, reference_period: `${year}-${String(month).padStart(2,'0')}`,
       estimated_amount: das.total, disclaimer: das.disclaimer,
       checkpoint_total: 3, alerts: generateAlerts(dueDate),
     });
-    if (month === 4) {
+    // Declaracao anual: prazo 31/05, gerada no mes do prazo (o checklist faz
+    // o mesmo). Antes saia em abril aqui e em maio no checklist.
+    const dasn = meiAnual.DASN_SIMEI;
+    if (month === dasn.mes) {
+      const dasnDue = new Date(year, dasn.mes - 1, dasn.dia);
       obligations.push({
-        code: 'DASN_SIMEI', description: 'Apoio contabil — DASN-SIMEI (ano anterior)',
-        due_date: new Date(year, 4, 31), reference_period: `${year - 1}`,
+        code: 'DASN_SIMEI', description: 'Apoio contabil — DASN-SIMEI (ano anterior), prazo até 31/05',
+        due_date: dasnDue, reference_period: `${year - 1}`,
         estimated_amount: null, disclaimer: 'A transmissao oficial deve ser feita pelo titular no Portal do Empreendedor.',
-        checkpoint_total: 5, alerts: generateAlerts(new Date(year, 4, 31)),
+        checkpoint_total: 5, alerts: generateAlerts(dasnDue),
       });
     }
   }
