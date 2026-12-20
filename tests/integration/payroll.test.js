@@ -34,6 +34,15 @@ beforeEach(() => jest.clearAllMocks());
 // Os testes de integração cobrem o endpoint de cálculo via obligations.
 
 describe('GET /companies/:id/obligations/das/preview — MEI', () => {
+  // F1-1 (reforma 2027): o limite do MEI compara as vendas do ano-calendário
+  // (meiAnual.faturamentoDoAno), não mais companies.annual_revenue.
+  let fatSpy;
+  beforeEach(() => {
+    fatSpy = jest.spyOn(require('../../src/services/meiAnual'), 'faturamentoDoAno')
+      .mockResolvedValue({ ano: 2026, faturamento: 40000 });
+  });
+  afterEach(() => fatSpy.mockRestore());
+
   test('200 — DAS MEI para atividade de serviços', async () => {
     // Rota: busca company → retorna { tax_regime, annual_revenue }
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // companyAccess
@@ -47,6 +56,7 @@ describe('GET /companies/:id/obligations/das/preview — MEI', () => {
     expect(res.body.regime).toBe('mei');
     expect(res.body.das).toBeDefined();
     expect(res.body.limit_check).toBeDefined();
+    expect(res.body.limit_check.annual_revenue).toBe(40000);
   });
 
   test('200 — DAS MEI para comércio (activity_type omitido usa default)', async () => {

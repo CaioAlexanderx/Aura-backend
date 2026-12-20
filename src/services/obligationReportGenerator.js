@@ -20,6 +20,8 @@
 // ============================================================
 
 const db = require('../config/database');
+// Reforma 2027 (F1-1): limite e boleto do MEI por ano (fonte unica).
+const meiAnual = require('./meiAnual');
 
 // ============================================================
 // Helpers comuns
@@ -185,25 +187,40 @@ async function pgdas_d(companyId) {
 
 async function das_mei(companyId) {
   const c = await getCompanyContext(companyId);
-  const valorMensal = 75.90;
   const today = new Date();
+  // Boleto do mes pela atividade da loja, no ano da COMPETENCIA (vence em 20
+  // deste mes e e do mes anterior: o de 20/01/2027 e de dez/2026). INSS
+  // desconhecido no ano: o valor sai "a confirmar", nunca chutado.
+  const { ano, mes } = meiAnual.competenciaDoBoleto(today);
+  const loja = await meiAnual.empresaParaMei(companyId);
+  const b = meiAnual.boletoDoMes(ano, meiAnual.atividadeDaLoja(loja).atividade);
+  const valorTxt = b.total == null
+    ? `a confirmar (o INSS de ${ano} depende do salario minimo do ano)`
+    : fmtBRL(b.total);
+  const partes = [
+    `INSS ${b.inss == null ? 'a confirmar' : fmtBRL(b.inss)}`,
+    `ICMS ${fmtBRL(b.icms)}`,
+    `ISS ${fmtBRL(b.iss)}`,
+  ];
+  if (b.cbs_ibs > 0) partes.push(`CBS + IBS ${fmtBRL(b.cbs_ibs)}`);
   return {
     format: 'guide_text',
-    filename: `DAS_MEI_${today.getFullYear()}_${String(today.getMonth() + 1).padStart(2, '0')}.txt`,
+    filename: `DAS_MEI_${ano}_${String(mes).padStart(2, '0')}.txt`,
     content:
 `DAS-MEI - Documento de Arrecadacao do Simples Nacional
 ======================================================
 CNPJ: ${c?.cnpj || '(nao cadastrado)'}
 Razao Social: ${c?.legal_name || c?.trade_name || ''}
-Competencia: ${today.getMonth() + 1}/${today.getFullYear()}
-Valor mensal MEI 2026: ${fmtBRL(valorMensal)}
+Competencia: ${mes}/${ano}
+Valor mensal MEI ${ano}: ${valorTxt}
+Composicao: ${partes.join(' + ')}
 
 Como pagar:
 1. Acessar https://www8.receita.fazenda.gov.br/SimplesNacional/Aplicacoes/ATSPO/PGMEI/
 2. Logar com CNPJ + senha
 3. Emitir DAS-MEI do mes
 4. Pagar via boleto, PIX ou debito ate dia 20`,
-    summary: `DAS MEI ${today.getMonth() + 1}/${today.getFullYear()} - ${fmtBRL(valorMensal)}`,
+    summary: `DAS MEI ${mes}/${ano} - ${b.total == null ? 'valor a confirmar' : fmtBRL(b.total)}`,
     instructions: ['1. Acessar portal MEI', '2. Emitir DAS-MEI do mes', '3. Pagar ate dia 20 via PIX/boleto'],
     help_url: 'https://www8.receita.fazenda.gov.br/SimplesNacional/Aplicacoes/ATSPO/PGMEI/',
   };
@@ -310,29 +327,38 @@ async function fator_r(companyId) {
 async function dasn_simei(companyId) {
   // DASN-SIMEI = declaracao anual MEI
   const c = await getCompanyContext(companyId);
-  const anoBase = new Date().getFullYear() - 1;
+  const anoBase = meiAnual.anoEmSaoPaulo() - 1;
   const start = new Date(anoBase, 0, 1);
   const end = new Date(anoBase, 11, 31, 23, 59, 59);
   const receitaAno = await sumIncomeBetween(companyId, start, end);
+  // F1-1: o limite do ano-base compara com as VENDAS do ano-calendario (o
+  // mesmo Faturamento da aba Receitas); a receita dos lancamentos segue como
+  // antes no campo receita_bruta_anual (fechamento do MEI e a F1-5).
+  const loja = await meiAnual.empresaParaMei(companyId);
+  const { faturamento: vendasAno } = await meiAnual.faturamentoDoAno(companyId, { ano: anoBase });
+  const lim = meiAnual.limiteDoAno(anoBase, loja?.opening_date);
+  const sit = meiAnual.situacaoDoLimite(vendasAno, lim.limite, { proporcional: lim.proporcional });
+  const tetoMei = lim.limite;
 
   const content = JSON.stringify({
     cnpj: c?.cnpj,
     razao_social: c?.legal_name || c?.trade_name,
     ano_base: anoBase,
     receita_bruta_anual: receitaAno,
-    teto_mei: 81000,
-    excedeu_teto: receitaAno > 81000,
-    diferenca_pra_teto: 81000 - receitaAno,
-    aviso: receitaAno > 81000
-      ? 'ATENCAO: receita acima do teto MEI. Desenquadramento obrigatorio - migrar pra Simples Nacional ME.'
-      : 'Dentro do teto MEI.',
+    vendas_do_ano: vendasAno,
+    teto_mei: tetoMei,
+    teto_com_tolerancia: sit.limite_tolerancia,
+    excedeu_teto: vendasAno > tetoMei,
+    faixa: sit.faixa,
+    diferenca_pra_teto: Math.round((tetoMei - vendasAno) * 100) / 100,
+    aviso: sit.faixa === 'dentro_do_limite' ? 'Dentro do teto MEI.' : sit.mensagem,
   }, null, 2);
 
   return {
     format: 'json',
     filename: `DASN_SIMEI_${anoBase}.json`,
     content,
-    summary: `DASN-SIMEI ${anoBase}: receita ${fmtBRL(receitaAno)} (teto ${fmtBRL(81000)})`,
+    summary: `DASN-SIMEI ${anoBase}: receita ${fmtBRL(receitaAno)} (teto ${fmtBRL(tetoMei)})`,
     instructions: [
       '1. Acessar https://www8.receita.fazenda.gov.br/SimplesNacional/',
       '2. Login com CNPJ MEI + senha',
@@ -346,40 +372,48 @@ async function dasn_simei(companyId) {
 }
 
 async function mei_limit(companyId) {
-  // Controle de limite MEI: receita rolling 12m vs R$ 81k
+  // Controle de limite MEI (F1-1): vendas do ANO-CALENDARIO (1/1 ate hoje,
+  // Sao Paulo) contra o limite do ano. Antes: janela movel de 12 meses
+  // contra R$ 81 mil fixo. Alertas em 60, 80 e 100%; margem de 20%.
   const c = await getCompanyContext(companyId);
-  const receita12m = await getReceita12Meses(companyId);
-  const consumo = receita12m / 81000;
-  const today = new Date();
+  const loja = await meiAnual.empresaParaMei(companyId);
+  const ano = meiAnual.anoEmSaoPaulo();
+  const mes = parseInt(meiAnual.hojeEmSaoPaulo().slice(5, 7), 10);
+  const { faturamento: vendasAno } = await meiAnual.faturamentoDoAno(companyId, { ano });
+  const lim = meiAnual.limiteDoAno(ano, loja?.opening_date);
+  const sit = meiAnual.situacaoDoLimite(vendasAno, lim.limite, { proporcional: lim.proporcional });
 
   let alerta = 'OK';
-  if (consumo >= 1) alerta = 'TETO ULTRAPASSADO - desenquadramento obrigatorio';
-  else if (consumo >= 0.8) alerta = 'ALERTA - 80% do teto consumido';
-  else if (consumo >= 0.5) alerta = 'ATENCAO - 50% do teto consumido';
+  if (sit.faixa === 'sai_do_mei') alerta = 'ACIMA DA MARGEM DE 20% - sai do MEI desde o inicio do ano';
+  else if (sit.faixa === 'paga_diferenca_em_janeiro') alerta = 'ACIMA DO LIMITE, DENTRO DA MARGEM DE 20% - diferenca paga em janeiro';
+  else if (sit.used_pct >= 100) alerta = 'LIMITE ATINGIDO';
+  else if (sit.used_pct >= 80) alerta = 'ALERTA - 80% do limite usado';
+  else if (sit.used_pct >= 60) alerta = 'ATENCAO - 60% do limite usado';
 
   const content = JSON.stringify({
     cnpj: c?.cnpj,
     razao_social: c?.legal_name || c?.trade_name,
-    competencia: `${today.getMonth() + 1}/${today.getFullYear()}`,
-    receita_12m: receita12m,
-    teto_mei: 81000,
-    consumo_pct: Math.round(consumo * 10000) / 100 + '%',
-    saldo_disponivel: 81000 - receita12m,
+    competencia: `${mes}/${ano}`,
+    vendas_do_ano: vendasAno,
+    teto_mei: lim.limite,
+    teto_proporcional: lim.proporcional,
+    teto_com_tolerancia: sit.limite_tolerancia,
+    consumo_pct: sit.used_pct + '%',
+    saldo_disponivel: sit.remaining,
+    faixa: sit.faixa,
     alerta,
-    recomendacao: consumo >= 0.8
-      ? 'Planeje migracao pra Simples Nacional ME. Aliquota saltarah pra 6-15.5%.'
-      : 'Continue acompanhando - re-rode esse relatorio mensal.',
+    recomendacao: sit.mensagem || 'Continue acompanhando - re-rode esse relatorio mensal.',
   }, null, 2);
 
   return {
     format: 'json',
-    filename: `MEI_LIMIT_${today.getFullYear()}_${String(today.getMonth() + 1).padStart(2, '0')}.json`,
+    filename: `MEI_LIMIT_${ano}_${String(mes).padStart(2, '0')}.json`,
     content,
-    summary: `Receita 12m: ${fmtBRL(receita12m)} (${(consumo * 100).toFixed(1)}% do teto). ${alerta}`,
+    summary: `Vendas de ${ano}: ${fmtBRL(vendasAno)} (${sit.used_pct.toFixed(1)}% do limite de ${fmtBRL(lim.limite)}). ${alerta}`,
     instructions: [
-      '1. Conferir receita rolling 12 meses',
-      consumo >= 0.5 ? '2. ATENCAO - planeje migracao pra Simples ME' : '2. Continuar monitorando mensalmente',
-      '3. Se ultrapassar 81k em qualquer mes, desenquadramento eh obrigatorio',
+      `1. Conferir as vendas do ano (1/1/${ano} ate hoje)`,
+      sit.used_pct >= 60 ? '2. ATENCAO - converse com seu contador sobre o enquadramento' : '2. Continuar monitorando mensalmente',
+      `3. Ate 20% acima do limite (${fmtBRL(sit.limite_tolerancia)}), a diferenca e paga em janeiro e a loja deixa o MEI no ano seguinte; acima disso, sai do MEI desde o inicio do ano`,
     ],
     help_url: null,
   };

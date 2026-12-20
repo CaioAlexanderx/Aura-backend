@@ -20,7 +20,7 @@ describe('GET /obligations', () => {
 
   test('retorna obrigações com campos esperados', async () => {
     db.query.mockResolvedValueOnce({ rows: [{ role: 'owner' }] }); // companyAccess
-    db.query.mockResolvedValueOnce({ rows: [{ id:'ob1', code:'DAS_MEI', description:'DAS-MEI', due_date: new Date(), status:'pending', checkpoint_total:3, checkpoint_done:0, estimated_amount:80.90 }] });
+    db.query.mockResolvedValueOnce({ rows: [{ id:'ob1', code:'DAS_MEI', description:'DAS-MEI', due_date: new Date(), status:'pending', checkpoint_total:3, checkpoint_done:0, estimated_amount:86.05 }] });
     const res = await request(app).get(`/api/v1/companies/${cid}/obligations`).set(auth);
     expect(res.status).toBe(200);
     expect(res.body.obligations[0]).toHaveProperty('code');
