@@ -252,3 +252,39 @@ describe('regime pelas reservas — mesma regra do bloco simples do cnpj.ws (#80
     expect(r).toMatchObject({ suggested_regime: 'simples_nacional', regime_fonte: 'estimado', regime_confirmar: true, is_mei: false });
   });
 });
+
+// F1-8 (20/12/2026): a ativação da NFC-e aproveita a inscrição estadual e o
+// código do município da mesma consulta, sem mudar o retorno do lookupCNPJ.
+describe('lookupDadosFiscais — inscrição estadual e IBGE', () => {
+  const comIe = () => {
+    const b = wsBody({ simples: 'Não', mei: 'Não' });
+    b.estabelecimento.cidade.ibge_id = 3304557;
+    b.estabelecimento.inscricoes_estaduais = [
+      { inscricao_estadual: '86412305', ativo: true, estado: { sigla: 'RJ' } },
+      { inscricao_estadual: '148392017115', ativo: false, estado: { sigla: 'SP' } },
+    ];
+    return b;
+  };
+
+  test('cnpj.ws: traz as inscrições com estado e situação, e o IBGE', async () => {
+    roteiro[WS] = { status: 200, body: comIe() };
+    const r = await cnpj.lookupDadosFiscais(CNPJ, null);
+    expect(r).toMatchObject({
+      address_state: 'RJ', ibge: '3304557',
+      inscricoes: [{ uf: 'RJ', numero: '86412305', ativa: true }, { uf: 'SP', numero: '148392017115', ativa: false }],
+    });
+  });
+
+  test('o lookupCNPJ continua com as mesmas chaves', async () => {
+    roteiro[WS] = { status: 200, body: comIe() };
+    expect(Object.keys(await cnpj.lookupCNPJ(CNPJ, null)).sort()).toEqual(CHAVES);
+  });
+
+  test('fonte que não informa inscrição devolve null (diferente de "não tem") e não fica guardada', async () => {
+    roteiro[WS] = 'erro-rede'; roteiro[JA] = 'erro-rede';
+    roteiro[BR] = { status: 200, body: { ...brBody(), codigo_municipio_ibge: 3304557 } };
+    const redis = { get: jest.fn(async () => null), setex: jest.fn() };
+    expect(await cnpj.lookupDadosFiscais(CNPJ, redis)).toMatchObject({ ibge: '3304557', inscricoes: null });
+    expect(redis.setex).not.toHaveBeenCalled();
+  });
+});

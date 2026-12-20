@@ -29,6 +29,63 @@ const CATALOG = {
     acao: 'Tente emitir novamente. Se repetir, avise o suporte Aura — é ajuste interno na forma de pagamento.',
     quem: 'aura',
   },
+  // ── cadastro da empresa na Receita (20/12/2026). 180: duas em 16/12/2026 ──
+  '180': {
+    titulo: 'O regime da empresa na Aura está diferente do que consta na Receita',
+    acao: 'A gente corrige para você: fale com o suporte Aura. A venda está salva.',
+    quem: 'aura',
+  },
+  '179': {
+    titulo: 'O CNPJ da empresa não está ativo na Receita',
+    acao: 'Fale com o seu contador para regularizar o CNPJ. Depois, emita de novo. A venda está salva.',
+    quem: 'config',
+  },
+  // ── CSC e inscrição estadual (F1-8): só aparecem na primeira nota ──
+  '462': {
+    titulo: 'A Sefaz não encontrou o identificador do CSC',
+    acao: 'Confira o identificador e o código CSC no portal da Sefaz do seu estado e informe de novo em Notas fiscais > Emitir NFC-e. A venda está salva.',
+    quem: 'config',
+  },
+  '463': {
+    titulo: 'O CSC informado foi cancelado na Sefaz',
+    acao: 'Gere um CSC novo no portal da Sefaz do seu estado e informe em Notas fiscais > Emitir NFC-e. A venda está salva.',
+    quem: 'config',
+  },
+  '464': {
+    titulo: 'O código CSC não confere com o da Sefaz',
+    acao: 'Copie e cole o código de novo, direto do portal da Sefaz, em Notas fiscais > Emitir NFC-e. A venda está salva.',
+    quem: 'config',
+  },
+  '203': {
+    titulo: 'A empresa ainda não está liberada na Sefaz para emitir',
+    acao: 'Peça o credenciamento para emitir NFC-e no portal da Sefaz do seu estado, ou fale com o seu contador. Depois, emita de novo.',
+    quem: 'config',
+  },
+  '156': {
+    titulo: 'Falta a inscrição estadual da empresa',
+    acao: 'O cupom fiscal precisa da inscrição estadual. Confira com o seu contador e informe em Notas fiscais > Emitir NFC-e.',
+    quem: 'config',
+  },
+  '209': {
+    titulo: 'A inscrição estadual da empresa não confere',
+    acao: 'Confira o número com o seu contador e corrija em Notas fiscais > Emitir NFC-e.',
+    quem: 'config',
+  },
+  '229': {
+    titulo: 'A inscrição estadual da empresa não foi informada',
+    acao: 'Informe a inscrição estadual em Notas fiscais > Emitir NFC-e e emita de novo.',
+    quem: 'config',
+  },
+  '230': {
+    titulo: 'A Sefaz não encontrou a inscrição estadual da empresa',
+    acao: 'Confira com o seu contador se a inscrição está ativa no estado e corrija em Notas fiscais > Emitir NFC-e.',
+    quem: 'config',
+  },
+  '231': {
+    titulo: 'A inscrição estadual não é deste CNPJ',
+    acao: 'Confira o número com o seu contador e corrija em Notas fiscais > Emitir NFC-e.',
+    quem: 'config',
+  },
   // ── clássicas de NFC-e ──
   '204': {
     titulo: 'Nota duplicada: esse número já foi usado',

@@ -252,10 +252,40 @@ function _deBrasilApi(b, cleaned) {
   }, 'brasilapi');
 }
 
+// ── Dados fiscais da mesma consulta (20/12/2026, F1-8) ─────────
+// As fontes já devolvem a inscrição estadual e o código IBGE do município,
+// mas o lookupCNPJ os descarta. Quem usa o lookupCNPJ (cadastro, fornecedores,
+// NFS-e) continua com o MESMO retorno; a ativação da NFC-e lê por
+// lookupDadosFiscais. `inscricoes: null` = a fonte não informa inscrição
+// (BrasilAPI), diferente de [] = a consulta diz que não há nenhuma.
+const _ibge7 = (v) => { const d = _digitos(v); return d.length === 7 ? d : null; };
+const _insc = (uf, numero, ativa) => ({ uf: String(uf || '').trim().toUpperCase(), numero: String(numero || '').trim(), ativa: ativa === true });
+
+function _fiscalCnpjWs(rf) {
+  const est = (rf && rf.estabelecimento) || {};
+  return {
+    ibge: _ibge7(est.cidade && est.cidade.ibge_id),
+    inscricoes: Array.isArray(est.inscricoes_estaduais)
+      ? est.inscricoes_estaduais.filter(Boolean).map((i) => _insc(i.estado && i.estado.sigla, i.inscricao_estadual, i.ativo)).filter((i) => i.numero)
+      : null,
+  };
+}
+function _fiscalCnpja(o) {
+  return {
+    ibge: _ibge7(o && o.address && o.address.municipality),
+    inscricoes: Array.isArray(o && o.registrations)
+      ? o.registrations.filter(Boolean).map((i) => _insc(i.state, i.number, i.enabled)).filter((i) => i.numero)
+      : null,
+  };
+}
+function _fiscalBrasilApi(b) {
+  return { ibge: _ibge7(b && b.codigo_municipio_ibge), inscricoes: null };
+}
+
 const FONTES = [
-  { nome: 'cnpj.ws',   url: (c) => `https://publica.cnpj.ws/cnpj/${c}`,          converter: _deCnpjWs },
-  { nome: 'cnpja',     url: (c) => `https://open.cnpja.com/office/${c}`,         converter: _deCnpja },
-  { nome: 'brasilapi', url: (c) => `https://brasilapi.com.br/api/cnpj/v1/${c}`,  converter: _deBrasilApi },
+  { nome: 'cnpj.ws',   url: (c) => `https://publica.cnpj.ws/cnpj/${c}`,          converter: _deCnpjWs,    fiscal: _fiscalCnpjWs },
+  { nome: 'cnpja',     url: (c) => `https://open.cnpja.com/office/${c}`,         converter: _deCnpja,     fiscal: _fiscalCnpja },
+  { nome: 'brasilapi', url: (c) => `https://brasilapi.com.br/api/cnpj/v1/${c}`,  converter: _deBrasilApi, fiscal: _fiscalBrasilApi },
 ];
 
 async function lookupCNPJ(cnpj, redis) {
@@ -271,9 +301,22 @@ async function lookupCNPJ(cnpj, redis) {
     } catch (_) {}
   }
 
+  const { result } = await _consultarFontes(cleaned);
+
+  // Cache 24h
+  if (redis) {
+    try { await redis.setex(cacheKey, 86400, JSON.stringify(result)); } catch (_) {}
+  }
+
+  return result;
+}
+
+// Cadeia de fontes: { result (formato do lookupCNPJ), fiscal }.
+async function _consultarFontes(cleaned) {
   // Só o motivo de cada falha vai ao log: nada de sócio nem dado da empresa.
   const falhas = [];
   let result = null;
+  let fiscal = null;
   for (const fonte of FONTES) {
     let resp;
     try {
@@ -289,6 +332,7 @@ async function lookupCNPJ(cnpj, redis) {
     }
     try {
       result = fonte.converter(resp.body, cleaned);
+      fiscal = fonte.fiscal(resp.body);
     } catch (e) {
       falhas.push(`${fonte.nome}: resposta inesperada`);
       continue;
@@ -307,12 +351,32 @@ async function lookupCNPJ(cnpj, redis) {
     throw err;
   }
 
-  // Cache 24h
-  if (redis) {
-    try { await redis.setex(cacheKey, 86400, JSON.stringify(result)); } catch (_) {}
-  }
+  return { result, fiscal };
+}
 
-  return result;
+/**
+ * A mesma consulta, com a inscrição estadual e o código do município.
+ * @returns {Promise<object>} o retorno do lookupCNPJ + `ibge` (7 dígitos ou
+ *   null) e `inscricoes` ([{ uf, numero, ativa }] ou null se a fonte não diz)
+ */
+async function lookupDadosFiscais(cnpj, redis) {
+  const cleaned = sanitizeCNPJ(cnpj);
+  if (!validateCNPJ(cleaned)) throw new Error('CNPJ inválido');
+  const cacheKey = `cnpj:fiscal:v1:${cleaned}`;
+  if (redis) {
+    try {
+      const cached = await redis.get(cacheKey);
+      if (cached) return JSON.parse(cached);
+    } catch (_) {}
+  }
+  const { result, fiscal } = await _consultarFontes(cleaned);
+  const completo = { ...result, ...fiscal };
+  // Resposta da fonte de reserva sem inscrição não fica guardada: a próxima
+  // consulta pode achar a fonte principal de volta.
+  if (redis && fiscal.inscricoes) {
+    try { await redis.setex(cacheKey, 86400, JSON.stringify(completo)); } catch (_) {}
+  }
+  return completo;
 }
 
 module.exports = {
@@ -322,5 +386,6 @@ module.exports = {
   formatCNPJ,
   detectVerticalFromCNAE,
   lookupCNPJ,
+  lookupDadosFiscais,
   FONTE_TIMEOUT_MS,
 };

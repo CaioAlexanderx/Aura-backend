@@ -406,7 +406,7 @@ async function auditar(req, companyId, action, payload) {
 async function configNfceAtual(cid) {
   try {
     const { rows } = await db.query(
-      'SELECT ambiente, serie_sefaz_sp, next_number_sefaz_sp FROM nfce_config WHERE company_id=$1', [cid]);
+      'SELECT ambiente, serie_sefaz_sp, next_number_sefaz_sp, is_active FROM nfce_config WHERE company_id=$1', [cid]);
     return rows[0] || null;
   } catch (e) {
     if (e.code !== '42703') throw e;
@@ -445,6 +445,29 @@ router.get('/empresas-sem-config', async (req, res) => {
   } catch (err) {
     console.error('[aura-notas] GET /empresas-sem-config error:', err.message);
     res.status(500).json({ error: 'Erro ao buscar empresas sem configuração fiscal' });
+  }
+});
+
+// ── Pedidos de ativação da NFC-e (F1-8, 20/12/2026, migration 527) ────────
+// A loja de estado fora da emissão própria deixa tudo preenchido e pede a
+// ativação. Aqui a equipe vê os pedidos abertos, o mais antigo primeiro.
+// Ligou a NFC-e da empresa, o pedido sai da lista. ANTES de /:companyId.
+router.get('/pedidos-ativacao', async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT pa.id, pa.company_id, COALESCE(NULLIF(c.trade_name, ''), c.legal_name) AS empresa, c.cnpj, pa.uf,
+              COALESCE(NULLIF(c.phone, ''), u.phone) AS telefone, pa.status, pa.created_at AS em
+         FROM nfce_ativacao_pedidos pa
+         JOIN companies c ON c.id = pa.company_id
+         LEFT JOIN users u ON u.id = pa.user_id
+         LEFT JOIN nfce_config nc ON nc.company_id = pa.company_id
+        WHERE pa.status IN ('pendente', 'em_andamento') AND COALESCE(nc.is_active, false) = false
+        ORDER BY pa.created_at ASC LIMIT 200`);
+    res.json({ pedidos: rows });
+  } catch (err) {
+    if (err.code === '42P01') return res.json({ pedidos: [] }); // migration 527 pendente
+    console.error('[aura-notas] GET /pedidos-ativacao error:', err.code || err.message);
+    res.status(500).json({ error: 'Erro ao listar pedidos de ativação' });
   }
 });
 
@@ -527,6 +550,23 @@ router.get('/:companyId', async (req, res) => {
     res.status(500).json({ error: 'Erro ao carregar empresa do Aura Notas' });
   }
 });
+
+// F1-8 (migration 527): loja que a equipe desligou não se religa sozinha pela
+// tela da loja; religar por aqui limpa a marca. Sem a tabela, nada a marcar.
+async function marcarDesligada(companyId, estavaAtiva, agoraAtiva) {
+  if (agoraAtiva === undefined || (agoraAtiva === false && !estavaAtiva)) return;
+  try {
+    if (agoraAtiva) {
+      await db.query('UPDATE nfce_ativacao SET desligada_em = NULL, updated_at = now() WHERE company_id = $1', [companyId]);
+    } else {
+      await db.query(
+        `INSERT INTO nfce_ativacao (company_id, desligada_em) VALUES ($1, now())
+         ON CONFLICT (company_id) DO UPDATE SET desligada_em = now(), updated_at = now()`, [companyId]);
+    }
+  } catch (err) {
+    if (err.code !== '42P01' && err.code !== '42703') throw err;
+  }
+}
 
 // ── 3. PUT /:companyId/fiscal — dados fiscais da empresa + config ──────────
 // Aceita qualquer subconjunto. Campos da company vão pra companies; ambiente/
@@ -695,6 +735,7 @@ router.put('/:companyId/fiscal', async (req, res) => {
         throw e;
       }
     }
+    await marcarDesligada(cid, atual && atual.is_active === true, b.is_active);
     await auditar(req, cid, 'aura_notas_fiscal', {
       empresa: Object.fromEntries(companyFields.map((f) => [f.col, f.val])),
       nfce: Object.fromEntries(configFields.map((f) => [f.col, f.val])),
