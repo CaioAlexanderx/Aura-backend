@@ -9,15 +9,16 @@
 //     só com o último teste certo, de até 15 min e da MESMA configuração;
 //   - o CSC é cifrado ao gravar e nunca volta: nem em resposta, nem em log,
 //     nem em auditoria;
+//   - só o dono da empresa (ou a equipe da Aura) grava, testa, liga ou pede;
 //   - o próximo número só anda para a frente;
-//   - loja que já emite não é desligada nem muda de ambiente por aqui.
+//   - loja que já emite não é desligada, nem muda de ambiente ou de numeração
+//     por aqui; a que a equipe desligou só volta pela equipe.
 // ============================================================
 'use strict';
 
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const redis = require('../config/redis');
-const { requireRole } = require('../middleware/auth');
 const { logAuditAction, contextoDaRequisicao } = require('../middleware/auditLog');
 const p = require('../services/nfceProntidao');
 const sefazSp = require('../services/sefazSp');
@@ -31,7 +32,29 @@ const { lookupDadosFiscais } = require('../services/cnpj');
 const { ibgePeloCep } = require('../services/ibgePeloCep');
 const { ibgePeloNome } = require('../services/nfseNacional/municipio');
 
-const podeGravar = requireRole('client', 'analyst', 'admin');
+// Mesma regra do certificado (routes/fiscalCertificate.js): nota fiscal é
+// responsabilidade de quem é dono da empresa. A equipe passa, para suporte.
+const ehDonoOuEquipe = (req, ownerId) => !!req.user
+  && (req.user.is_staff === true || req.user.role === 'admin' || (!!ownerId && String(ownerId) === String(req.user.id)));
+
+async function podeGravar(req, res, next) {
+  try {
+    const { rows } = await db.query('SELECT owner_id FROM companies WHERE id = $1', [req.params.id]);
+    if (!rows.length) return res.status(404).json({ error: 'Não encontramos esta empresa.', code: 'EMPRESA_NAO_ENCONTRADA' });
+    if (!ehDonoOuEquipe(req, rows[0].owner_id)) {
+      return res.status(403).json({ error: 'Só o dono da empresa pode ligar a nota fiscal. Peça para ele abrir esta tela.', code: 'APENAS_DONO' });
+    }
+    return next();
+  } catch (err) {
+    return responderErro(res, err, 'permissão');
+  }
+}
+
+// A prontidão + se quem pediu pode mexer (a tela esconde os botões).
+async function prontidaoPara(req) {
+  const ctx = await p.carregar(req.params.id);
+  return ctx ? { ...p.calcular(ctx), pode_configurar: ehDonoOuEquipe(req, ctx.empresa.owner_id) } : null;
+}
 
 const TESTES_POR_JANELA = 8;
 const JANELA_MS = 10 * 60 * 1000;
@@ -107,12 +130,12 @@ async function marcar(runner, companyId, campos) {
 const itensPendentes = (pr) => pr.itens.filter((i) => !i.pronto && i.chave !== 'teste').map((i) => i.chave);
 
 const recusaDaEquipe = (pr) => new Recusa(409, 'CAMINHO_DA_EQUIPE',
-  `Para ${pr.empresa.estado}, quem liga a emissão é a equipe Aura. Toque em “Pedir ativação”.`);
+  `Para ${pr.caminho_motivo === 'estado' ? pr.empresa.estado : 'a sua empresa'}, quem liga a emissão é a equipe Aura. Toque em “Pedir ativação”.`);
 
 // ── GET / ───────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
-    const pr = await p.prontidao(req.params.id);
+    const pr = await prontidaoPara(req);
     if (!pr) return res.status(404).json({ error: 'Não encontramos esta empresa.', code: 'EMPRESA_NAO_ENCONTRADA' });
     res.json(pr);
   } catch (err) {
@@ -259,7 +282,7 @@ router.put('/dados', podeGravar, async (req, res) => {
       });
     });
     logAuditAction(req.user.id, cid, 'nfce.dados_confirmados', 'Dados da empresa conferidos para o cupom fiscal', { uf: dados.uf }, contextoDaRequisicao(req));
-    res.json(await p.prontidao(cid));
+    res.json(await prontidaoPara(req));
   } catch (err) {
     responderErro(res, err, 'PUT /dados');
   }
@@ -307,7 +330,7 @@ router.put('/csc', podeGravar, async (req, res) => {
     if (csc) {
       logAuditAction(req.user.id, cid, 'nfce.csc_salvo', 'CSC do cupom fiscal salvo pela loja', { csc_id: csc.id, csc_token: 'trocado' }, contextoDaRequisicao(req));
     }
-    res.json(await p.prontidao(cid));
+    res.json(await prontidaoPara(req));
   } catch (err) {
     responderErro(res, err, 'PUT /csc');
   }
@@ -339,7 +362,7 @@ async function pisoDaSerie(client, cid, ctx, serie) {
     "SELECT COALESCE(MAX(numero), 0)::int AS maior FROM nfce_emissions WHERE company_id = $1 AND tipo = 'nfce' AND serie = $2",
     [cid, serie]);
   const piso = Number(rows[0].maior) + 1;
-  const jaLigou = estaAtiva(ctx) || !!(ctx.ativacao && ctx.ativacao.ativada_em);
+  const jaLigou = !!(ctx.ativacao && ctx.ativacao.ativada_em);
   if (!jaLigou || Number(ctx.config.serie_sefaz_sp) !== serie) return piso;
   return Math.max(piso, Number(ctx.config.next_number_sefaz_sp || 1));
 }
@@ -351,6 +374,9 @@ router.put('/numeracao', podeGravar, async (req, res) => {
     await emTransacao(async (client) => {
       const ctx = await carregarParaGravar(cid, client, { trava: true });
       if (!ctx.config) throw new Recusa(409, 'ITENS_PENDENTES', 'Confira primeiro os dados da empresa.', { itens: ['ie', 'endereco'] });
+      if (estaAtiva(ctx)) {
+        throw new Recusa(409, 'NUMERACAO_EM_USO', 'As suas notas já saem com esta numeração. Para mudar a série ou o número, fale com o suporte Aura.');
+      }
       const piso = await pisoDaSerie(client, cid, ctx, n.serie);
       if (n.proximo < piso && n.modo === 'continua') {
         throw new Recusa(409, 'NUMERO_NAO_VOLTA',
@@ -361,14 +387,11 @@ router.put('/numeracao', podeGravar, async (req, res) => {
       await client.query(
         'UPDATE nfce_config SET serie_sefaz_sp = $2, next_number_sefaz_sp = $3, updated_at = now() WHERE company_id = $1',
         [cid, n.serie, n.proximo]);
-      const agora = new Date();
-      await marcar(client, cid, {
-        numeracao_modo: n.modo, numeracao_confirmada_em: agora, ...(estaAtiva(ctx) ? { mudou_em: agora } : {}),
-      });
+      await marcar(client, cid, { numeracao_modo: n.modo, numeracao_confirmada_em: new Date() });
     });
     logAuditAction(req.user.id, cid, 'nfce.numeracao_definida', `Numeração do cupom fiscal: série ${n.serie}, próximo número ${n.proximo}`,
       { modo: n.modo, serie: n.serie, proximo_numero: n.proximo }, contextoDaRequisicao(req));
-    res.json(await p.prontidao(cid));
+    res.json(await prontidaoPara(req));
   } catch (err) {
     responderErro(res, err, 'PUT /numeracao');
   }
@@ -449,7 +472,7 @@ router.post('/testar', podeGravar, async (req, res) => {
          teste_hash = EXCLUDED.teste_hash, teste_numero = EXCLUDED.teste_numero,
          teste_motivo = EXCLUDED.teste_motivo, teste_codigo = EXCLUDED.teste_codigo, updated_at = now()`,
       [cid, r.ok, hash, ctx.config.next_number_sefaz_sp, r.motivo, r.detalhe]);
-    const prontidao = await p.prontidao(cid);
+    const prontidao = await prontidaoPara(req);
     res.json({ resultado: { ...r, latencia_ms: Date.now() - inicio, em: prontidao.teste.em }, prontidao });
   } catch (err) {
     responderErro(res, err, 'POST /testar');
@@ -498,7 +521,7 @@ router.post('/ligar', podeGravar, async (req, res) => {
         uf: r.uf, serie: r.numeracao.serie, proximo_numero: r.numeracao.proximo_numero, emissao_automatica: automatica, teste: r.teste,
       }, contextoDaRequisicao(req));
     }
-    res.json({ ligada: true, ja_estava: r.jaEstava, prontidao: await p.prontidao(cid) });
+    res.json({ ligada: true, ja_estava: r.jaEstava, prontidao: await prontidaoPara(req) });
   } catch (err) {
     responderErro(res, err, 'POST /ligar');
   }
@@ -521,7 +544,7 @@ router.post('/pedir', podeGravar, async (req, res) => {
     if (!jaExistia) {
       logAuditAction(req.user.id, cid, 'nfce.ativacao_pedida', 'Pedido de ativação do cupom fiscal', { uf: pr.empresa.uf }, contextoDaRequisicao(req));
     }
-    const prontidao = await p.prontidao(cid);
+    const prontidao = await prontidaoPara(req);
     res.json({ pedido: prontidao.pedido, ja_existia: jaExistia, prontidao });
   } catch (err) {
     responderErro(res, err, 'POST /pedir');

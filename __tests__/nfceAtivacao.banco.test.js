@@ -50,6 +50,7 @@ let lookupDadosFiscais;
 let usuario;
 const dona = uuid();
 const estranha = uuid();
+const vendedora = uuid();
 const impressos = [];
 const certs = {}; // gerar a chave demora: uma vez por CNPJ, no beforeAll
 
@@ -134,7 +135,7 @@ beforeAll(async () => {
   dbMock.connect.mockImplementation(async () => clienteDaRota);
   // Em produção existe; nenhuma migration a cria.
   await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS ibge_code TEXT');
-  for (const [id, nome] of [[dona, 'Dona'], [estranha, 'Outra']]) {
+  for (const [id, nome] of [[dona, 'Dona'], [estranha, 'Outra'], [vendedora, 'Vendedora']]) {
     await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', $3)`, [id, `fixture-${id}@example.test`, nome]);
   }
 
@@ -168,6 +169,28 @@ afterAll(async () => {
 });
 
 describe('acesso', () => {
+  test('funcionária da loja vê, mas só a dona (ou a equipe) grava, testa, liga ou pede', async () => {
+    const id = await preparar();
+    const antes = await config(id);
+    await q(`INSERT INTO company_members (company_id, user_id, role_label, is_active) VALUES ($1, $2, 'Vendedora', true)`, [id, vendedora]);
+    usuario = { id: vendedora, role: 'client' };
+    expect((await request(app).get(base(id))).body).toMatchObject({ pode_configurar: false });
+    const escrita = [
+      ['put', '/dados', endereco], ['put', '/csc', { csc_id: '1', csc_token: CSC }], ['put', '/numeracao', { modo: 'nova' }],
+      ['post', '/testar', {}], ['post', '/ligar', {}], ['post', '/pedir', {}],
+    ];
+    for (const [metodo, r, corpo] of escrita) {
+      const resp = await request(app)[metodo](base(id) + r).send(corpo);
+      expect([r, resp.status, resp.body.code]).toEqual([r, 403, 'APENAS_DONO']);
+    }
+    expect(await config(id)).toEqual(antes);
+    expect(sefazSp.statusServico).not.toHaveBeenCalled();
+
+    usuario = { id: estranha, role: 'admin', is_staff: true };
+    expect((await request(app).get(base(id))).body.pode_configurar).toBe(true);
+    expect((await request(app).put(base(id) + '/numeracao').send({ modo: 'nova' })).status).toBe(200);
+  });
+
   test('usuária de outra empresa: 403 em toda rota e nada muda', async () => {
     const id = await preparar();
     const antes = await config(id);
@@ -497,6 +520,37 @@ describe('estado que a equipe liga', () => {
     expect(lista.body.pedidos).toEqual([]);
   });
 
+  test.each(['lucro_presumido', 'lucro_real'])('%s em estado da emissão própria: a equipe liga, não a loja', async (regime) => {
+    const id = await preparar();
+    await q('UPDATE companies SET tax_regime = $2 WHERE id = $1', [id, regime]);
+    expect((await request(app).get(base(id))).body).toMatchObject({ caminho: 'equipe', caminho_motivo: 'regime' });
+    for (const r of ['/testar', '/ligar']) {
+      const { body } = await request(app).post(base(id) + r).send({});
+      expect(body.code).toBe('CAMINHO_DA_EQUIPE');
+      expect(body.error).toContain('Para a sua empresa');
+    }
+    expect((await config(id)).is_active).toBe(false);
+    expect((await request(app).post(base(id) + '/pedir')).body.prontidao.situacao).toBe('com_a_equipe');
+    await q('UPDATE nfce_config SET is_active = true WHERE company_id = $1', [id]);
+    expect((await request(app).get(base(id))).body).toMatchObject({ situacao: 'ativa', caminho: 'propria', caminho_motivo: null });
+  });
+
+  test('loja que a equipe desligou só volta pela equipe', async () => {
+    const id = await ligada();
+    const fiscal = (corpo) => {
+      usuario = { id: dona, role: 'admin', is_staff: true };
+      return request(app).put(`/admin/aura-notas/${id}/fiscal`).send(corpo);
+    };
+    expect((await fiscal({ is_active: false })).status).toBe(200);
+    usuario = { id: dona, role: 'client' };
+    expect((await request(app).get(base(id))).body).toMatchObject({ caminho: 'equipe', caminho_motivo: 'reativacao' });
+    expect((await request(app).post(base(id) + '/ligar').send({})).body.code).toBe('CAMINHO_DA_EQUIPE');
+    expect((await config(id)).is_active).toBe(false);
+    expect((await fiscal({ is_active: true })).status).toBe(200);
+    expect((await request(app).get(base(id))).body).toMatchObject({ situacao: 'ativa', caminho_motivo: null });
+    expect((await q('SELECT desligada_em FROM nfce_ativacao WHERE company_id = $1', [id])).rows[0].desligada_em).toBeNull();
+  });
+
   test('os textos nunca dizem que o estado não é atendido', async () => {
     const srcs = ['../src/routes/nfceAtivacao.js', '../src/services/nfceProntidao.js'].map((f) => require('fs').readFileSync(require.resolve(f), 'utf8'));
     expect(srcs.join('\n')).not.toMatch(/não atendid|indisponível/i);
@@ -542,8 +596,11 @@ describe('loja que já emite', () => {
     expect(r.body).toMatchObject({ situacao: 'ativa', pede_teste_novo: true });
     expect(item(r.body, 'teste')).toMatchObject({ pronto: false, motivo: 'testar_de_novo', bloqueado: false });
     expect(await config(id)).toMatchObject({ is_active: true, ambiente: 'producao', provider: 'sefaz_sp', next_number_sefaz_sp: 340 });
-    r = await request(app).put(base(id) + '/numeracao').send({ modo: 'continua', serie: 2, ultimo_numero: 100 });
-    expect(r.body).toMatchObject({ code: 'NUMERO_NAO_VOLTA', proximo_numero: 340 });
+    for (const corpo of [{ modo: 'continua', serie: 2, ultimo_numero: 100 }, { modo: 'continua', serie: 2, ultimo_numero: 999999998 }, { modo: 'nova' }, { modo: 'serie_propria', serie: 5 }]) {
+      r = await request(app).put(base(id) + '/numeracao').send(corpo);
+      expect([r.status, r.body.code]).toEqual([409, 'NUMERACAO_EM_USO']);
+    }
+    expect(await config(id)).toMatchObject({ serie_sefaz_sp: 2, next_number_sefaz_sp: 340 });
     r = await request(app).post(base(id) + '/testar');
     expect(r.body.prontidao).toMatchObject({ pede_teste_novo: false, prontos: 7 });
   });

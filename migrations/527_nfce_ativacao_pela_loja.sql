@@ -50,7 +50,10 @@ CREATE TABLE IF NOT EXISTS nfce_ativacao (
   ativada_em              TIMESTAMPTZ,
   ativada_por             UUID        REFERENCES users(id) ON DELETE SET NULL,
 
-  -- Última troca de CSC, inscrição ou numeração com a nota já ligada: pede
+  -- A equipe da Aura desligou uma loja que emitia: religar passa pela equipe.
+  desligada_em            TIMESTAMPTZ,
+
+  -- Última troca de CSC ou inscrição com a nota já ligada: pede
   -- teste novo, mas nunca desliga quem já emite.
   mudou_em                TIMESTAMPTZ,
 

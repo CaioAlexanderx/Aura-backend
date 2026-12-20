@@ -1,7 +1,8 @@
 # Contrato — a loja liga a própria NFC-e (F1-8)
 
 Base: `/companies/:id/nfce/ativacao`. Todas com `requireAuth` + acesso à empresa
-(`requireCompanyAccess`) e papel `client | analyst | admin`, como as vizinhas de `/nfce`.
+(`requireCompanyAccess`). Os `GET` valem para qualquer pessoa da empresa; `PUT` e `POST`, só para o dono
+(`companies.owner_id`) ou a equipe da Aura, como no certificado: 403 `APENAS_DONO`.
 Tabelas: migration 527 (`nfce_ativacao`, `nfce_ativacao_pedidos`). O `POST /nfce/config`
 não mudou.
 
@@ -14,6 +15,8 @@ Erros vêm como `{ error, code, campo? }`. `error` já é o texto para a tela.
   "empresa": { "id", "nome", "cnpj", "uf", "estado", "mei" }, // cnpj só com números; uf pode ser null
   "situacao": "sem_cnpj" | "em_preparo" | "com_a_equipe" | "ativa",
   "caminho": "propria" | "equipe" | null,                // null = ainda não sabemos o estado
+  "caminho_motivo": "estado" | "regime" | "reativacao" | null, // por que é a equipe que liga
+  "pode_configurar": true,                               // false = só vê (não é o dono)
   "itens": [                                             // sempre 7, nesta ordem
     { "chave": "cnpj|certificado|ie|endereco|csc|numeracao|teste",
       "pronto": true, "bloqueado": false, "motivo": null }
@@ -25,7 +28,7 @@ Erros vêm como `{ error, code, campo? }`. `error` já é o texto para a tela.
   "producao_liberada": false,                            // só importa em MG
   "numeracao": { "modo", "serie", "proximo_numero" } | null,
   "teste": { "em", "ok", "valido", "motivo", "detalhe" } | null,
-  "pede_teste_novo": false,                              // já emite e mudou CSC, IE, numeração ou certificado
+  "pede_teste_novo": false,                              // já emite e mudou CSC, IE ou certificado
   "ambiente": "producao" | "homologacao" | null,
   "emissao_automatica": false,
   "ativada_em": null,                                    // null também para quem a equipe ligou
@@ -74,16 +77,22 @@ motivos que travam a nota de fato: `vencido`, `falta_ie`, `ie_invalida`, `rejeit
 - `POST /ligar` grava `is_active = true`, `ambiente = producao`, `provider = NULL`. Exige todos os itens
   prontos e o último teste certo, de até 15 minutos e da mesma configuração (hash no servidor).
 
+`caminho: "equipe"` (só para quem ainda não emite): `estado` fora da emissão própria; `regime` Lucro
+Presumido ou Real, que a emissão própria não cobre; `reativacao`, loja que a equipe desligou
+(`PUT /admin/aura-notas/:id/fiscal` marca `desligada_em`, e religar por lá limpa).
+
 Códigos de erro:
 
 | HTTP | code | quando |
 |---|---|---|
 | 400 | `CNPJ_REQUIRED` | conta sem CNPJ, em qualquer gravação |
 | 403 | | usuário sem acesso à empresa |
+| 403 | `APENAS_DONO` | quem não é o dono tentou gravar, testar, ligar ou pedir |
 | 409 | `ITENS_PENDENTES` (`itens`) | testar, ligar ou pedir antes da hora |
 | 409 | `TESTE_NECESSARIO` (`motivo`: `sem_teste`, `nao_passou`, `vencido`, `mudou`) | ligar |
-| 409 | `CAMINHO_DA_EQUIPE` / `CAMINHO_PROPRIO` | testar ou ligar em estado que a equipe liga, e o contrário |
+| 409 | `CAMINHO_DA_EQUIPE` / `CAMINHO_PROPRIO` | testar ou ligar quando é a equipe que liga, e o contrário |
 | 409 | `SERIE_DE_APARELHO` | série de um computador do modo offline (migration 526) |
+| 409 | `NUMERACAO_EM_USO` | trocar série ou número com a nota já ligada |
 | 409 | `NUMERO_NAO_VOLTA` (`proximo_numero`) | número que a Aura já usou |
 | 422 | `DADOS_INVALIDOS` (`campo`) | validação de campo |
 | 429 | `MUITAS_TENTATIVAS` (`espera_s`) | mais de 8 testes em 10 minutos |

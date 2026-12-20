@@ -9,7 +9,9 @@
 //   - a loja liga sozinha, direto em produção, depois do teste de conexão;
 //   - sem inscrição estadual não há NFC-e em estado nenhum (NT 2026.007,
 //     rejeição 156); "ISENTO" e só zeros não valem;
-//   - estado fora da emissão própria segue pela equipe (caminho 'equipe');
+//   - estado fora da emissão própria segue pela equipe (caminho 'equipe'), e
+//     também Lucro Presumido/Real (a emissão própria só cobre MEI e Simples) e
+//     loja que a equipe desligou;
 //   - loja que já emite não muda nada; trocar CSC, IE ou certificado pede
 //     teste novo, mas não desliga;
 //   - CSC/QR Code ou IE recusados na primeira nota: o item volta a pendente.
@@ -154,7 +156,7 @@ async function carregar(companyId, runner = db, { trava = false } = {}) {
     `SELECT * FROM nfce_config WHERE company_id = $1${trava ? ' FOR UPDATE' : ''}`, [companyId]);
   // to_jsonb: address_complement e ibge_code não existem em toda base.
   const [empresa] = await linhas(runner,
-    `SELECT c.id, COALESCE(NULLIF(c.trade_name, ''), c.legal_name) AS nome, c.cnpj, c.tax_regime, c.inscricao_estadual,
+    `SELECT c.id, c.owner_id, COALESCE(NULLIF(c.trade_name, ''), c.legal_name) AS nome, c.cnpj, c.tax_regime, c.inscricao_estadual,
             c.address_street, c.address_number, c.address_district, c.address_city, c.address_state, c.address_zip,
             to_jsonb(c)->>'address_complement' AS address_complement, to_jsonb(c)->>'ibge_code' AS ibge_code
        FROM companies c WHERE c.id = $1`, [companyId]);
@@ -212,6 +214,7 @@ function enderecoCompleto(e) {
 // O regime vira um código na nota (CRT), e a Sefaz o confere com a Receita
 // (rejeição 180). Presumido e Real usam o mesmo código.
 const GRUPO_DO_REGIME = { mei: 'mei', simples: 'simples_nacional', simples_nacional: 'simples_nacional', lucro_presumido: 'normal', lucro_real: 'normal' };
+const grupoDoRegime = (v) => GRUPO_DO_REGIME[String(v || '').trim().toLowerCase()] || null;
 
 /**
  * O regime gravado na Aura difere do que a Receita afirma? Só compara com
@@ -220,8 +223,8 @@ const GRUPO_DO_REGIME = { mei: 'mei', simples: 'simples_nacional', simples_nacio
  */
 function regimeDiverge(taxRegime, consulta) {
   if (!consulta || consulta.regime_fonte !== 'receita') return null;
-  const cadastro = GRUPO_DO_REGIME[String(taxRegime || '').trim().toLowerCase()];
-  const receita = GRUPO_DO_REGIME[consulta.suggested_regime];
+  const cadastro = grupoDoRegime(taxRegime);
+  const receita = grupoDoRegime(consulta.suggested_regime);
   return cadastro && receita && cadastro !== receita ? { cadastro, receita } : null;
 }
 
@@ -233,7 +236,11 @@ function calcular(ctx, agora = new Date()) {
   const temCnpj = isValidCnpj(cnpj);
   const ativa = !!config && config.is_active === true;
   const uf = ufDaEmpresa(ctx);
-  const caminho = ativa ? 'propria' : !uf ? null : ufSuportada(uf) ? 'propria' : 'equipe';
+  const porQueEquipe = ativa || !uf ? null
+    : !ufSuportada(uf) ? 'estado'
+      : grupoDoRegime(empresa.tax_regime) === 'normal' ? 'regime'
+        : a.desligada_em ? 'reativacao' : null;
+  const caminho = ativa ? 'propria' : !uf ? null : porQueEquipe ? 'equipe' : 'propria';
   const confirmado = !!a.dados_confirmados_em;
 
   const ie = ieDaEmpresa(ctx);
@@ -288,6 +295,7 @@ function calcular(ctx, agora = new Date()) {
     empresa: { id: empresa.id, nome: empresa.nome || null, cnpj: cnpj || null, uf, estado: uf ? ESTADOS[uf] : null, mei: empresa.tax_regime === 'mei' },
     situacao,
     caminho,
+    caminho_motivo: porQueEquipe,
     itens,
     prontos: itens.filter((i) => i.pronto).length,
     total: ITENS.length,
