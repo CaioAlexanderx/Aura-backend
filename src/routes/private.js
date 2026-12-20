@@ -234,6 +234,9 @@ router.use('/products/:pid/variants', require('./variants'));
 router.use('/product-categories', require('./productCategories').categoriesRouter);
 router.use('/', require('./productLinks').companyRouter);
 router.use('/coupons', require('./coupons'));
+// 20/12/2026 (F1-8): a loja liga a própria NFC-e. ANTES de /nfce: lá o
+// GET /:nfceId engoliria "ativacao".
+router.use('/nfce/ativacao', require('./nfceAtivacao'));
 router.use('/nfce', require('./nfce'));
 // 14/11/2026 (CP2): NF-e modelo 55 de VENDA pela emissão própria — prévia e
 // emissão a partir da venda gravada. Prefixo próprio (/nfe55 não casa com /nfe).

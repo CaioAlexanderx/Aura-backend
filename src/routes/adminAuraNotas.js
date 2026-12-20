@@ -448,6 +448,29 @@ router.get('/empresas-sem-config', async (req, res) => {
   }
 });
 
+// ── Pedidos de ativação da NFC-e (F1-8, 20/12/2026, migration 527) ────────
+// A loja de estado fora da emissão própria deixa tudo preenchido e pede a
+// ativação. Aqui a equipe vê os pedidos abertos, o mais antigo primeiro.
+// Ligou a NFC-e da empresa, o pedido sai da lista. ANTES de /:companyId.
+router.get('/pedidos-ativacao', async (req, res) => {
+  try {
+    const { rows } = await db.query(
+      `SELECT pa.id, pa.company_id, COALESCE(NULLIF(c.trade_name, ''), c.legal_name) AS empresa, c.cnpj, pa.uf,
+              COALESCE(NULLIF(c.phone, ''), u.phone) AS telefone, pa.status, pa.created_at AS em
+         FROM nfce_ativacao_pedidos pa
+         JOIN companies c ON c.id = pa.company_id
+         LEFT JOIN users u ON u.id = pa.user_id
+         LEFT JOIN nfce_config nc ON nc.company_id = pa.company_id
+        WHERE pa.status IN ('pendente', 'em_andamento') AND COALESCE(nc.is_active, false) = false
+        ORDER BY pa.created_at ASC LIMIT 200`);
+    res.json({ pedidos: rows });
+  } catch (err) {
+    if (err.code === '42P01') return res.json({ pedidos: [] }); // migration 527 pendente
+    console.error('[aura-notas] GET /pedidos-ativacao error:', err.code || err.message);
+    res.status(500).json({ error: 'Erro ao listar pedidos de ativação' });
+  }
+});
+
 // ── 2. GET /:companyId — detalhe fiscal + config + cert + telemetria ───────
 router.get('/:companyId', async (req, res) => {
   const cid = req.params.companyId;
