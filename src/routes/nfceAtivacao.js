@@ -172,7 +172,8 @@ router.get('/dados-do-cnpj', async (req, res) => {
         ieInativa = doEstado.length > 0;
       }
     }
-    res.json({ dados, origem: { ie: origemIe, endereco: origemEnd }, consulta: rf ? 'ok' : 'falhou', ie_inativa: ieInativa });
+    res.json({ dados, origem: { ie: origemIe, endereco: origemEnd }, consulta: rf ? 'ok' : 'falhou', ie_inativa: ieInativa,
+      regime_diverge: p.regimeDiverge(ctx.empresa.tax_regime, rf) });
   } catch (err) {
     responderErro(res, err, 'GET /dados-do-cnpj');
   }

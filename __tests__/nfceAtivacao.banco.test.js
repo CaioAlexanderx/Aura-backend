@@ -263,6 +263,21 @@ describe('passo 1 — dados da empresa', () => {
     expect((await request(app).get(base(id))).body.dados.rua).toBeNull();
   });
 
+  test.each([
+    ['simples_nacional', 'mei', 'receita', { cadastro: 'simples_nacional', receita: 'mei' }],
+    ['lucro_presumido', 'mei', 'receita', { cadastro: 'normal', receita: 'mei' }],
+    ['mei', 'mei', 'receita', null],
+    ['lucro_real', 'lucro_presumido', 'receita', null],
+    ['mei', 'simples_nacional', 'estimado', null],
+  ])('regime na Aura %s, na Receita %s (%s) → %j, e nada é gravado', async (cadastro, receita, fonte, esperado) => {
+    const id = await novaEmpresa();
+    await q('UPDATE companies SET tax_regime = $2 WHERE id = $1', [id, cadastro]);
+    lookupDadosFiscais.mockResolvedValueOnce({ address_state: 'SP', inscricoes: [], suggested_regime: receita, regime_fonte: fonte });
+    const r = await request(app).get(base(id) + '/dados-do-cnpj');
+    expect(r.body.regime_diverge).toEqual(esperado);
+    expect((await q('SELECT tax_regime FROM companies WHERE id = $1', [id])).rows[0].tax_regime).toBe(cadastro);
+  });
+
   test('IE inativa não é sugerida; consulta fora do ar não derruba a tela', async () => {
     const id = await novaEmpresa();
     lookupDadosFiscais.mockResolvedValueOnce({ address_state: 'SP', inscricoes: [{ uf: 'SP', numero: '148392017115', ativa: false }] });
@@ -546,7 +561,7 @@ describe('primeira nota recusada', () => {
              VALUES ($1, 1, 2, 'nfce', 'rejeitada', $2, clock_timestamp() + interval '1 second')`, [id, codigo]);
   }
 
-  test.each([['464', 'csc', 'rejeitado'], ['463', 'csc', 'rejeitado'], ['230', 'ie', 'rejeitada'], ['156', 'ie', 'rejeitada']])(
+  test.each([['464', 'csc', 'rejeitado'], ['463', 'csc', 'rejeitado'], ['203', 'csc', 'credenciar'], ['230', 'ie', 'rejeitada'], ['156', 'ie', 'rejeitada']])(
     'rejeição %s devolve %s a pendente sem desligar', async (codigo, chave, motivo) => {
       const id = await ligada();
       await rejeitar(id, codigo);
@@ -567,6 +582,15 @@ describe('primeira nota recusada', () => {
     await q(`INSERT INTO nfce_emissions (company_id, numero, serie, tipo, status, created_at)
              VALUES ($1, 2, 2, 'nfce', 'autorizada', clock_timestamp() + interval '3 seconds')`, [outra]);
     expect(item((await request(app).get(base(outra))).body, 'ie').pronto).toBe(true);
+  });
+
+  test('179 e 180 têm mensagem própria e não mexem nos itens', async () => {
+    const { lookup } = require('../src/services/sefazSp/rejectionCatalog');
+    expect(lookup('180')).toMatchObject({ conhecida: true, quem: 'aura' });
+    expect(lookup('179')).toMatchObject({ conhecida: true, quem: 'config' });
+    const id = await ligada();
+    await rejeitar(id, '180');
+    expect((await request(app).get(base(id))).body.prontos).toBe(7);
   });
 
   test('rejeição de produto (NCM) não mexe nos itens', async () => {

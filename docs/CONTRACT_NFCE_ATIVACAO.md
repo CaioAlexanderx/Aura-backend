@@ -40,16 +40,16 @@ Erros vêm como `{ error, code, campo? }`. `error` já é o texto para a tela.
 | certificado | `sem_certificado`, `vencido`, `outra_empresa` |
 | ie | `falta_ie`, `ie_invalida`, `conferir`, `rejeitada` |
 | endereco | `falta_endereco`, `conferir` |
-| csc | `falta`, `liberar_producao` (MG), `rejeitado` |
+| csc | `falta`, `liberar_producao` (MG), `rejeitado` (462, 463, 464), `credenciar` (203) |
 | numeracao | `escolher` |
 | teste | `testar`, `testar_de_novo`, `pedir`, `com_a_equipe` |
 
-`rejeitada`/`rejeitado`: a Sefaz recusou a primeira nota por inscrição estadual, CSC/QR Code ou
+`rejeitada`/`rejeitado`/`credenciar`: a Sefaz recusou a primeira nota por inscrição estadual, CSC/QR Code ou
 credenciamento. Sai do histórico de notas (`nfce_emissions`), some quando a loja corrige o item ou
 quando uma nota é autorizada. A nota continua ligada e a venda nunca depende disso.
 
 Loja com `is_active = true` é `ativa` e vê tudo pronto, sem precisar confirmar nada. Só ficam pendentes os
-motivos que travam a nota de fato: `vencido`, `falta_ie`, `ie_invalida`, `rejeitada`, `rejeitado` e
+motivos que travam a nota de fato: `vencido`, `falta_ie`, `ie_invalida`, `rejeitada`, `rejeitado`, `credenciar` e
 `testar_de_novo`. `csc`, `certificado` e `numeracao` podem vir `null` em quem emite pelo emissor parceiro.
 
 ## Rotas
@@ -57,7 +57,7 @@ motivos que travam a nota de fato: `vencido`, `falta_ie`, `ie_invalida`, `rejeit
 | Rota | Corpo | Resposta |
 |---|---|---|
 | `GET /` | | prontidão |
-| `GET /dados-do-cnpj` | | `{ dados, origem: { ie, endereco }, consulta: "ok"\|"falhou", ie_inativa }` |
+| `GET /dados-do-cnpj` | | `{ dados, origem: { ie, endereco }, consulta: "ok"\|"falhou", ie_inativa, regime_diverge }` |
 | `PUT /dados` | `{ ie, cep, rua, numero, complemento, bairro, cidade, uf, confirmado: true }` | prontidão |
 | `PUT /csc` | `{ csc_id, csc_token, producao_liberada? }` ou só `{ producao_liberada }` | prontidão |
 | `PUT /numeracao` | `{ modo: "nova" }`, `{ modo: "continua", serie, ultimo_numero }` ou `{ modo: "serie_propria", serie }` | prontidão |
@@ -66,6 +66,8 @@ motivos que travam a nota de fato: `vencido`, `falta_ie`, `ie_invalida`, `rejeit
 | `POST /pedir` | | `{ pedido: { em, status }, ja_existia: bool, prontidao }` |
 
 - `origem.ie` e `origem.endereco`: `cnpj` (veio da consulta), `cadastro` (já estava na Aura) ou `null`.
+- `regime_diverge`: `null` ou `{ cadastro, receita }`, cada um `mei`, `simples_nacional` ou `normal`. Só vem
+  quando a Receita afirma o regime; é aviso, não trava e não corrige (a Sefaz recusaria com a 180).
 - `GET /dados-do-cnpj` nunca grava e nunca falha por causa da consulta (`consulta: "falhou"`).
 - Teste que não deu certo é **200** com `ok: false`. `motivo`: `certificado_outra_empresa`,
   `certificado_vencido`, `certificado`, `sefaz`.

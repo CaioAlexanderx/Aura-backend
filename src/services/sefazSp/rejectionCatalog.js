@@ -29,6 +29,17 @@ const CATALOG = {
     acao: 'Tente emitir novamente. Se repetir, avise o suporte Aura — é ajuste interno na forma de pagamento.',
     quem: 'aura',
   },
+  // ── cadastro da empresa na Receita (20/12/2026). 180: duas em 16/12/2026 ──
+  '180': {
+    titulo: 'O regime da empresa na Aura está diferente do que consta na Receita',
+    acao: 'A gente corrige para você: fale com o suporte Aura. A venda está salva.',
+    quem: 'aura',
+  },
+  '179': {
+    titulo: 'O CNPJ da empresa não está ativo na Receita',
+    acao: 'Fale com o seu contador para regularizar o CNPJ. Depois, emita de novo. A venda está salva.',
+    quem: 'config',
+  },
   // ── CSC e inscrição estadual (F1-8): só aparecem na primeira nota ──
   '462': {
     titulo: 'A Sefaz não encontrou o identificador do CSC',

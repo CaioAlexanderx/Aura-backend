@@ -44,9 +44,11 @@ const TAMANHO_DA_IE = { SP: [12], MG: [13], RJ: [8], AP: [9], BA: [8, 9] };
 
 // Rejeições da primeira nota que devolvem o item a pendente.
 //   462/463 identificador do CSC não cadastrado/revogado; 464 hash do QR Code
-//   não confere (código do CSC errado); 203 emissor não habilitado (falta o
-//   credenciamento ou, em MG, liberar a produção).
-const REJEICOES_DO_CSC = ['462', '463', '464', '203'];
+//   não confere (código do CSC errado).
+const REJEICOES_DO_CSC = ['462', '463', '464'];
+//   203 emissor não habilitado: falta o credenciamento (ou, em MG, liberar a
+//   produção). Trocar o código não resolve, então o motivo é outro.
+const REJEICOES_DO_CREDENCIAMENTO = ['203'];
 //   156 sem IE (NT 2026.007); 209 IE inválida; 229 não informada; 230 não
 //   cadastrada; 231 não vinculada ao CNPJ.
 const REJEICOES_DA_IE = ['156', '209', '229', '230', '231'];
@@ -180,7 +182,7 @@ async function carregar(companyId, runner = db, { trava = false } = {}) {
 // Quem já emite vê "tudo pronto": só aparece como pendente o que de fato trava
 // a nota. Falta de CSC ou de certificado na Aura não conta (pode emitir pelo
 // emissor parceiro, que guarda os seus), nem item ainda não conferido.
-const PENDENTE_MESMO_ATIVA = ['vencido', 'falta_ie', 'ie_invalida', 'rejeitada', 'rejeitado', 'testar_de_novo'];
+const PENDENTE_MESMO_ATIVA = ['vencido', 'falta_ie', 'ie_invalida', 'rejeitada', 'rejeitado', 'credenciar', 'testar_de_novo'];
 
 const item = (chave, motivo, extra) => ({ chave, pronto: !motivo, bloqueado: false, motivo: motivo || null, ...(extra || {}) });
 
@@ -207,6 +209,22 @@ function enderecoCompleto(e) {
     && !!normalizarUf(e.address_state) && soDigitos(e.address_zip).length === 8;
 }
 
+// O regime vira um código na nota (CRT), e a Sefaz o confere com a Receita
+// (rejeição 180). Presumido e Real usam o mesmo código.
+const GRUPO_DO_REGIME = { mei: 'mei', simples: 'simples_nacional', simples_nacional: 'simples_nacional', lucro_presumido: 'normal', lucro_real: 'normal' };
+
+/**
+ * O regime gravado na Aura difere do que a Receita afirma? Só compara com
+ * dado certo da Receita; estimativa por porte não conta. Não grava nada.
+ * @returns {{ cadastro: string, receita: string } | null}
+ */
+function regimeDiverge(taxRegime, consulta) {
+  if (!consulta || consulta.regime_fonte !== 'receita') return null;
+  const cadastro = GRUPO_DO_REGIME[String(taxRegime || '').trim().toLowerCase()];
+  const receita = GRUPO_DO_REGIME[consulta.suggested_regime];
+  return cadastro && receita && cadastro !== receita ? { cadastro, receita } : null;
+}
+
 /** O objeto do contrato. Pura. */
 function calcular(ctx, agora = new Date()) {
   const { empresa, config, ativacao, pedido } = ctx;
@@ -230,7 +248,8 @@ function calcular(ctx, agora = new Date()) {
   const temCsc = cscOk(config);
   const motivoCsc = !temCsc ? 'falta'
     : rejeitadoPor(ctx, REJEICOES_DO_CSC, a.csc_salvo_em) ? 'rejeitado'
-      : uf === 'MG' && !a.producao_liberada_em ? 'liberar_producao' : null;
+      : uf === 'MG' && !a.producao_liberada_em ? 'liberar_producao'
+        : rejeitadoPor(ctx, REJEICOES_DO_CREDENCIAMENTO, a.csc_salvo_em) ? 'credenciar' : null;
 
   const temNumeracao = !!config && config.serie_sefaz_sp != null && (ativa || !!a.numeracao_confirmada_em);
 
@@ -310,7 +329,7 @@ async function prontidao(companyId, runner = db) {
 }
 
 module.exports = {
-  ITENS, ESTADOS, TAMANHO_DA_IE, VALIDADE_DO_TESTE_MIN, REJEICOES_DO_CSC, REJEICOES_DA_IE,
+  ITENS, ESTADOS, TAMANHO_DA_IE, VALIDADE_DO_TESTE_MIN, REJEICOES_DO_CSC, REJEICOES_DO_CREDENCIAMENTO, REJEICOES_DA_IE,
   AtivacaoIndisponivelError, validarIe, normalizarUf, ufDaEmpresa, ieDaEmpresa, hashDaConfig,
-  carregar, calcular, prontidao,
+  regimeDiverge, carregar, calcular, prontidao,
 };
