@@ -395,7 +395,7 @@ function blockedMessage(channel, owner, blocked) {
   }
 
   return (
-    `A ficha ${quem} é mantida pelo dojô ${who} (identidade adotada), e o dojô continua ativo no Aura. ` +
+    `A ficha ${quem} é mantida pelo dojô ${who} (identidade adotada), e o dojô continua ativo na Aura. ` +
     `A federação não reescreve dados pessoais de ficha adotada: ${labelList(blocked)}. ` +
     'Peça a correção ao dojô (ela sobe sozinha); ou retome a gestão das fichas deste dojô de uma vez em ' +
     'Dojôs › Retomar gestão das fichas; ou, em caso excepcional, repita a requisição com ' +

@@ -160,7 +160,7 @@ router.delete('/practitioners/:practitionerId', ...guards.staffWrite(), async (r
         dojo: owner.dojo,
         dojo_exit_reason: null,
         message:
-          `ATENÇÃO: esta ficha era mantida pelo dojô ${owner.dojo.name || 'sem nome'}, que continua ATIVO no Aura. ` +
+          `ATENÇÃO: esta ficha era mantida pelo dojô ${owner.dojo.name || 'sem nome'}, que continua ATIVO na Aura. ` +
           'A exclusão foi feita (a federação tem liberdade para remover dados), mas o dojô não foi avisado.',
         student_link:
           'O aluno do dojô NÃO foi apagado: ele continua no cadastro do dojô e apenas perdeu o vínculo com ' +
@@ -261,7 +261,7 @@ router.delete('/dojos/:dojoId', ...guards.staffWrite(), async (req, res) => {
       policy_days: out.retention_days,
       removal_requested_at: out.removal_requested_at,
       note:
-        'Os dados continuam no Aura. A exclusão definitiva é tratada fora desta rota, ' +
+        'Os dados continuam na Aura. A exclusão definitiva é tratada fora desta rota, ' +
         `depois do prazo de ${out.retention_days} dias previsto nos termos de uso.`,
     },
     reactivate: {
@@ -276,7 +276,7 @@ router.delete('/dojos/:dojoId', ...guards.staffWrite(), async (req, res) => {
     cascade_ignored: cascadeRequested,
     message: out.already_inactive
       ? 'Este dojô já estava desativado. Nada foi apagado.'
-      : 'Dojô desativado. Nenhum dado foi apagado: praticantes, graduações, certificados e histórico financeiro continuam no Aura.',
+      : 'Dojô desativado. Nenhum dado foi apagado: praticantes, graduações, certificados e histórico financeiro continuam na Aura.',
     ...(identityReleased ? { identity_released: identityReleased } : {}),
   });
 });

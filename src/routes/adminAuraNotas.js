@@ -377,7 +377,7 @@ router.get('/companies', async (req, res) => {
     res.json({ companies, ufs_atendidas: req_.ufsAtendidas() });
   } catch (err) {
     console.error('[aura-notas] GET /companies error:', err.message);
-    res.status(500).json({ error: 'Erro ao listar empresas do Aura Notas' });
+    res.status(500).json({ error: 'Erro ao listar empresas da Aura Notas' });
   }
 });
 
@@ -547,7 +547,7 @@ router.get('/:companyId', async (req, res) => {
     });
   } catch (err) {
     console.error('[aura-notas] GET /:companyId error:', err.message);
-    res.status(500).json({ error: 'Erro ao carregar empresa do Aura Notas' });
+    res.status(500).json({ error: 'Erro ao carregar empresa da Aura Notas' });
   }
 });
 
@@ -792,7 +792,7 @@ router.delete('/:companyId/fiscal', async (req, res) => {
     const { rows: cfgs } = await client.query('SELECT company_id FROM nfce_config WHERE company_id=$1', [cid]);
     if (!cfgs.length) {
       await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Esta empresa não tem configuração fiscal no Aura Notas.' });
+      return res.status(404).json({ error: 'Esta empresa não tem configuração fiscal na Aura Notas.' });
     }
 
     const { rows: emCount } = await client.query(
@@ -800,7 +800,7 @@ router.delete('/:companyId/fiscal', async (req, res) => {
     if (emCount[0].n > 0) {
       await client.query('ROLLBACK');
       return res.status(409).json({
-        error: 'Esta empresa já emitiu nota fiscal pelo Aura Notas — não é possível remover a configuração (o histórico fiscal ficaria órfão). Desative-a em vez de remover (is_active = false).',
+        error: 'Esta empresa já emitiu nota fiscal pela Aura Notas — não é possível remover a configuração (o histórico fiscal ficaria órfão). Desative-a em vez de remover (is_active = false).',
         code: 'HAS_EMISSIONS',
       });
     }

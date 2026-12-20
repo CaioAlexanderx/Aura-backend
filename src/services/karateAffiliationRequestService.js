@@ -812,7 +812,7 @@ async function revokeAffiliation({ federationId, dojoId, reason, actorId } = {})
             note:
               'Revogação da filiação pela federação. Nenhum praticante foi alterado (a inativação é ato ' +
               'próprio da federação, pelo Suspender do dojô), nenhum dado foi apagado e a gestão das fichas ' +
-              'NÃO mudou de dono: o dojô continua usando o Aura e continua mantendo a identidade dos alunos dele.',
+              'NÃO mudou de dono: o dojô continua usando a Aura e continua mantendo a identidade dos alunos dele.',
           },
         ]),
         actorUuid,
