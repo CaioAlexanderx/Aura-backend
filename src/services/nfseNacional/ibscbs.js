@@ -75,7 +75,25 @@ function cIndOpPadrao(cTribNac, { entregueFora = false } = {}) {
   return INDOP[item] || null;
 }
 
-const tributado = (cst) => String(cst || '').startsWith('0');
+// Tributação pelo indicador ind_gIBSCBS da tabela de CST (IT 2025.002),
+// não pelo primeiro dígito (E0859/E0860 do Anexo I). Só os CSTs cujo efeito
+// na DPS de serviço está conferido; os demais (diferimento, suspensão,
+// monofásico, transferência de crédito, ajustes) ficam de fora por ora.
+const CST_TRIBUTADO = new Set(['000', '200']);      // ind_gIBSCBS = 1: cIndOp obrigatório (E0860)
+const CST_SEM_TRIBUTACAO = new Set(['400', '410']); // isenção, imunidade/não incidência: sem cIndOp (E0859)
+const tributado = (cst) => CST_TRIBUTADO.has(String(cst || ''));
+
+// cIndOp cujo local é o endereço/domicílio do DESTINATÁRIO (Anexo VII
+// v1.03.00): pedem o grupo dest, que não montamos (indDest = 0).
+const LOCAL_NO_DESTINATARIO = new Set([
+  '010103', '010201', '010202', '100102', '100201', '100302', '100401', '100502', '100601',
+]);
+
+/** MEI recebe o grupo só com a chave própria (NFSE_NACIONAL_IBSCBS_MEI): nunca testado na NFS-e. */
+function meiComGrupo(env = process.env) {
+  const v = String(env.NFSE_NACIONAL_IBSCBS_MEI || '').trim().toLowerCase();
+  return v === 'true' || v === '1';
+}
 
 /** O local do IBS é o domicílio do adquirente (e a E0239 vale)? */
 function localNoAdquirente(cIndOp) {
@@ -98,11 +116,15 @@ function tomadorCompleto(t) {
  *   - só no leiaute 1.02;
  *   - não optante: sempre (obrigatório desde a competência 01/10/2026, E0855);
  *   - Simples (MEI e ME/EPP): a partir da competência 01/01/2027, ou antes
- *     quando `forcar` (teste na produção restrita).
+ *     quando `forcar` (teste na produção restrita);
+ *   - MEI só com a chave NFSE_NACIONAL_IBSCBS_MEI (desligada por padrão).
  */
-function grupoVai({ versao, opSimpNac, dCompet, forcar = false }) {
+function grupoVai({ versao, opSimpNac, dCompet, forcar = false, env = process.env }) {
   if (versao !== '1.02') return false;
   if (Number(opSimpNac) === 1) return true;
+  // MEI: a NT 2026.005 proíbe o grupo na nota de venda do MEI; na NFS-e,
+  // só depois dos testes 1 e 2 na produção restrita (Célia, 21/12).
+  if (Number(opSimpNac) === 2 && !meiComGrupo(env)) return false;
   return forcar || String(dCompet || '') >= IBSCBS_SIMPLES_DESDE;
 }
 
@@ -110,8 +132,8 @@ function grupoVai({ versao, opSimpNac, dCompet, forcar = false }) {
  * Monta os dados do grupo para a entrada do dpsBuilder (ou null).
  * Precedência: valor explícito (nota/item) → Anexo VIII → padrão.
  */
-function grupoDaNota({ versao, opSimpNac, dCompet, cTribNac, tomador, explicito = {}, forcar = false }) {
-  if (!grupoVai({ versao, opSimpNac, dCompet, forcar })) return null;
+function grupoDaNota({ versao, opSimpNac, dCompet, cTribNac, tomador, explicito = {}, forcar = false, env = process.env }) {
+  if (!grupoVai({ versao, opSimpNac, dCompet, forcar, env })) return null;
   const CST = String(explicito.CST || CST_PADRAO);
   const cClassTrib = String(explicito.cClassTrib || (CST === CST_PADRAO ? CCLASSTRIB_PADRAO : ''));
   const doc = onlyDigits(tomador && tomador.doc);
@@ -134,11 +156,15 @@ function validarGrupo(g, tomador) {
   if (!/^\d{3}$/.test(String(g.CST || ''))) e.push('IBS/CBS: o CST deve ter 3 dígitos.');
   if (!/^\d{6}$/.test(String(g.cClassTrib || ''))) e.push('IBS/CBS: a classificação tributária deve ter 6 dígitos.');
   else if (String(g.cClassTrib).slice(0, 3) !== String(g.CST)) e.push('IBS/CBS: a classificação tributária tem de começar pelo CST (E0959).');
-  if (tributado(g.CST)) {
+  if (/^\d{3}$/.test(String(g.CST || '')) && !CST_TRIBUTADO.has(String(g.CST)) && !CST_SEM_TRIBUTACAO.has(String(g.CST))) {
+    e.push(`IBS/CBS: o CST ${g.CST} ainda não é emitido por este emissor.`);
+  } else if (tributado(g.CST)) {
     if (!/^\d{6}$/.test(String(g.cIndOp || ''))) {
       e.push('IBS/CBS: falta o indicador de operação (cIndOp) deste serviço.');
     } else if (String(g.cIndOp).startsWith('02')) {
       e.push('IBS/CBS: operação com imóvel ainda não é emitida por este emissor (E0932).');
+    } else if (LOCAL_NO_DESTINATARIO.has(String(g.cIndOp))) {
+      e.push('IBS/CBS: operação com local no endereço do destinatário ainda não é emitida por este emissor.');
     } else if (localNoAdquirente(g.cIndOp) && !tomadorCompleto(tomador)) {
       e.push('IBS/CBS: para este serviço o cliente precisa de CPF ou CNPJ e endereço completo (E0239).');
     }
@@ -149,7 +175,7 @@ function validarGrupo(g, tomador) {
 }
 
 module.exports = {
-  IBSCBS_SIMPLES_DESDE, CST_PADRAO, CCLASSTRIB_PADRAO, DOMICILIO_DO_ADQUIRENTE,
+  IBSCBS_SIMPLES_DESDE, CST_PADRAO, CST_TRIBUTADO, CST_SEM_TRIBUTACAO, LOCAL_NO_DESTINATARIO, meiComGrupo, CCLASSTRIB_PADRAO, DOMICILIO_DO_ADQUIRENTE,
   NO_BALCAO, itemDoCTribNac, cIndOpDoItem, cIndOpPadrao, localNoAdquirente, tomadorCompleto,
   grupoVai, grupoDaNota, validarGrupo,
 };

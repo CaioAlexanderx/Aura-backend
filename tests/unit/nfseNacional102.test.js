@@ -189,9 +189,28 @@ describe('grupo IBSCBS — regras que dependem de nós', () => {
     expect(pend({ ibscbs: grupo({ cIndOp: null }) })).toMatch(/cIndOp/);
   });
 
-  test('E0859: sem tributação (CST que não começa com 0) não vai cIndOp', () => {
+  test('E0859: sem tributação (400, 410) não vai cIndOp', () => {
     expect(pend({ ibscbs: grupo({ CST: '410', cClassTrib: '410999' }) })).toMatch(/E0859/);
     expect(pend({ ibscbs: grupo({ CST: '410', cClassTrib: '410999', cIndOp: null }) })).toBe('');
+    expect(pend({ ibscbs: grupo({ CST: '400', cClassTrib: '400001', cIndOp: null }) })).toBe('');
+  });
+
+  test('E0860: alíquota reduzida (CST 200) é tributada e exige cIndOp (Célia, 21/12)', () => {
+    expect(pend({ ibscbs: grupo({ CST: '200', cClassTrib: '200039' }) })).toBe('');
+    expect(pend({ ibscbs: grupo({ CST: '200', cClassTrib: '200039', cIndOp: null }) })).toMatch(/cIndOp/);
+    const { xml } = buildDps(entrada({ ibscbs: grupo({ CST: '200', cClassTrib: '200039' }) }));
+    expect(dpsXsd.validate(xml, { rootNamespace: NS })).toEqual([]);
+  });
+
+  test('CST fora dos conferidos (diferimento, monofásico...) fica de fora, com aviso', () => {
+    expect(pend({ ibscbs: grupo({ CST: '510', cClassTrib: '510001' }) })).toMatch(/CST 510 ainda não/);
+    expect(pend({ ibscbs: grupo({ CST: '620', cClassTrib: '620001', cIndOp: null }) })).toMatch(/CST 620 ainda não/);
+  });
+
+  test('cIndOp com local no endereço do destinatário (grupo dest, que não montamos) é recusado', () => {
+    for (const c of ['100302', '100502', '010103']) {
+      expect(pend({ ibscbs: grupo({ cIndOp: c }), tomador: { doc: CPF, nome: 'Cliente', endereco: ENDERECO } })).toMatch(/destinatário/);
+    }
   });
 });
 
@@ -201,7 +220,8 @@ describe('grupoDaNota — quando vai e com que valores', () => {
   test('Simples só a partir da competência 01/2027; não optante sempre; nunca fora do 1.02', () => {
     expect(ibscbs.grupoDaNota({ ...base, dCompet: '2026-12-31' })).toBeNull();
     expect(ibscbs.grupoDaNota({ ...base, dCompet: '2026-12-31', forcar: true })).not.toBeNull();
-    expect(ibscbs.grupoDaNota({ ...base, opSimpNac: 2 })).not.toBeNull();
+    expect(ibscbs.grupoDaNota({ ...base, opSimpNac: 2, env: {} })).toBeNull(); // MEI: chave própria
+    expect(ibscbs.grupoDaNota({ ...base, opSimpNac: 2, env: { NFSE_NACIONAL_IBSCBS_MEI: 'true' } })).not.toBeNull();
     expect(ibscbs.grupoDaNota({ ...base, opSimpNac: 1, dCompet: '2026-12-01' })).not.toBeNull();
     expect(ibscbs.grupoDaNota({ ...base, versao: '1.01', opSimpNac: 1 })).toBeNull();
   });
