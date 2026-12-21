@@ -712,21 +712,32 @@ router.post('/', async function(req, res) {
     // fica NULL e o COALESCE abaixo preserva a data atual.
     var nextDue = null;
     if (isPaid) {
-      // 21/12/2026 (migracao para o Pix Automatico): a data vem da
-      // assinatura que FOI PAGA (payment.subscription), nao da que esta no
-      // cadastro. Duas lojas pagaram na assinatura nova (25/11 e 07/12) com
-      // o cadastro ainda na antiga; a antiga, com as cobrancas apagadas,
-      // tinha o nextDueDate um ciclo a frente (a Asaas empurra a data ao
-      // CRIAR a cobranca e nao volta ao apagar) e o webhook gravou o
-      // vencimento um mes adiante. Assinatura que nao esta ativa nao da
-      // data: fica a que estava. Cobranca avulsa (sem assinatura) segue
-      // perguntando a do cadastro.
-      var assinaturaDaData = payment.subscription || company.asaas_subscription_id;
-      var proximo = await proximoVencimento(asaas, assinaturaDaData);
-      if (proximo && !assinaturaAtiva(proximo.assinatura)) {
-        console.log('[WEBHOOK] Company ' + company.id + ' — assinatura ' + assinaturaDaData +
-          ' nao esta ativa na Asaas: next_billing_date fica como estava');
-        proximo = null;
+      // 21/12/2026 (migracao para o Pix Automatico): a data e o vencimento
+      // mais proximo entre as assinaturas ATIVAS envolvidas: a que foi paga
+      // (payment.subscription) e a do cadastro. Duas lojas pagaram na
+      // assinatura nova (25/11 e 07/12) com o cadastro ainda na antiga; a
+      // antiga, com as cobrancas apagadas, tinha o nextDueDate um ciclo a
+      // frente (a Asaas empurra a data ao CRIAR a cobranca e nao volta ao
+      // apagar) e o webhook gravou o vencimento um mes adiante. O menor dos
+      // dois cobre a migracao (antiga inativa ou ainda ativa) e a loja com
+      // duas assinaturas de plano no mesmo cliente (segunda loja a 50%): a
+      // data e a da proxima cobranca que a loja deve, de qualquer uma.
+      // Assinatura inativa ou apagada nao entra. Nenhuma ativa com data:
+      // nextDue fica nulo e, como last_payment_date avanca, o trigger da 393
+      // grava o vencimento anterior + 1 mes. Cobranca avulsa (sem
+      // assinatura) pergunta so a do cadastro.
+      var assinaturasDaData = [payment.subscription, company.asaas_subscription_id]
+        .filter(function(s, i, arr) { return s && arr.indexOf(s) === i; });
+      var proximo = null;
+      for (var iAss = 0; iAss < assinaturasDaData.length; iAss++) {
+        var candidato = await proximoVencimento(asaas, assinaturasDaData[iAss]);
+        if (!candidato) continue;
+        if (!assinaturaAtiva(candidato.assinatura)) {
+          console.log('[WEBHOOK] Company ' + company.id + ' — assinatura ' + assinaturasDaData[iAss] +
+            ' nao esta ativa na Asaas: nao entra no proximo vencimento');
+          continue;
+        }
+        if (!proximo || candidato.data < proximo.data) proximo = candidato;
       }
       nextDue = proximo ? proximo.data : null;
       // tq-86 (24/10/2026): next_billing_date nunca passa da cobrança VENCIDA

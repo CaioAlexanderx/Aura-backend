@@ -185,28 +185,55 @@ describe('pagamento recebido: next_billing_date é o próximo vencimento', () =>
     expect(banco.update()[1][3]).toBe('2026-10-20');
   });
 
-  test('cadastro ainda na assinatura antiga: a data vem da assinatura que foi paga (migração para o Pix Automático)', async () => {
+  // Asaas por assinatura: { sub_x: { status, nextDueDate } }; cobranças sempre vazias.
+  const asaasPorAssinatura = (asaas, subs) => asaas.mockImplementation(async (metodo, caminho) => {
+    if (/\/payments\?/.test(caminho)) return { data: [] };
+    const id = caminho.replace('/subscriptions/', '');
+    return subs[id] ? { id, ...subs[id] } : undefined;
+  });
+  const pagoNaNova = () => pagamento({ subscription: 'sub_nova', dueDate: '2026-11-23', paymentDate: '2026-11-25' });
+
+  test('migração para o Pix Automático: cadastro na antiga ainda ativa, vale a data mais próxima (a da nova)', async () => {
     const { app, db, asaas } = buildApp();
     const banco = ligarBanco(db, empresa({ asaas_subscription_id: 'sub_antiga' }));
-    asaas.mockImplementation(async (metodo, caminho) => {
-      if (/\/payments\?/.test(caminho)) return { data: [] };
-      // a antiga teve as cobranças de 23/11 e 23/12 apagadas: o nextDueDate ficou em 23/01
-      if (caminho === '/subscriptions/sub_antiga') return { id: 'sub_antiga', status: 'ACTIVE', nextDueDate: '2027-01-23' };
-      if (caminho === '/subscriptions/sub_nova') return { id: 'sub_nova', status: 'ACTIVE', nextDueDate: '2026-12-23' };
-      return undefined;
+    // a antiga teve as cobranças de 23/11 e 23/12 apagadas: o nextDueDate ficou em 23/01
+    asaasPorAssinatura(asaas, {
+      sub_antiga: { status: 'ACTIVE', nextDueDate: '2027-01-23' },
+      sub_nova: { status: 'ACTIVE', nextDueDate: '2026-12-23' },
     });
 
-    const res = await enviar(app, { event: 'PAYMENT_RECEIVED', payment: pagamento({
-      subscription: 'sub_nova', dueDate: '2026-11-23', paymentDate: '2026-11-25',
-    }) });
+    const res = await enviar(app, { event: 'PAYMENT_RECEIVED', payment: pagoNaNova() });
 
     expect(res.body.next_billing_date).toBe('2026-12-23');
     expect(asaas).toHaveBeenCalledWith('GET', '/subscriptions/sub_nova');
-    expect(asaas).not.toHaveBeenCalledWith('GET', '/subscriptions/sub_antiga');
     expect(banco.update()[1][3]).toBe('2026-12-23');
   });
 
-  test('assinatura paga que não está ativa não dá data: fica a que estava', async () => {
+  test('migração para o Pix Automático: a antiga inativa não entra', async () => {
+    const { app, db, asaas } = buildApp();
+    const banco = ligarBanco(db, empresa({ asaas_subscription_id: 'sub_antiga' }));
+    asaasPorAssinatura(asaas, {
+      sub_antiga: { status: 'INACTIVE', nextDueDate: '2026-12-01' },
+      sub_nova: { status: 'ACTIVE', nextDueDate: '2026-12-23' },
+    });
+    await enviar(app, { event: 'PAYMENT_RECEIVED', payment: pagoNaNova() });
+    expect(banco.update()[1][3]).toBe('2026-12-23');
+  });
+
+  test('duas assinaturas de plano ativas no mesmo cliente (segunda loja a 50%): vale a próxima de qualquer uma', async () => {
+    const { app, db, asaas } = buildApp();
+    const banco = ligarBanco(db, empresa({ asaas_subscription_id: 'sub_cartao' }));
+    asaasPorAssinatura(asaas, {
+      sub_cartao: { status: 'ACTIVE', nextDueDate: '2027-01-08' },
+      sub_segunda: { status: 'ACTIVE', nextDueDate: '2027-01-11' },
+    });
+    await enviar(app, { event: 'PAYMENT_RECEIVED', payment: pagamento({
+      subscription: 'sub_segunda', dueDate: '2026-12-11', paymentDate: '2026-12-11',
+    }) });
+    expect(banco.update()[1][3]).toBe('2027-01-08');
+  });
+
+  test('nenhuma assinatura ativa: o webhook não informa data (o trigger da 393 decide)', async () => {
     for (const assinatura of [
       { id: 'sub_1', status: 'INACTIVE', nextDueDate: '2027-02-07' },
       { id: 'sub_1', deleted: true, nextDueDate: '2027-02-07' },
