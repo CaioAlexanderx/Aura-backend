@@ -12,6 +12,10 @@
 // ============================================================
 'use strict';
 
+// Id da NFS-e: "NFS" + chave de acesso (50). No leiaute 1.02 a chave pode
+// ter letras (CNPJ alfanumérico e o trecho [0-9A-Z]{4} do TSChaveNFSe).
+const RE_ID_NFSE = /^NFS([0-9A-Z]{50})$/;
+
 const { XMLParser } = require('fast-xml-parser');
 
 const parser = new XMLParser({
@@ -83,7 +87,7 @@ function lerNfse(xml) {
   const inf = nfse.infNFSe;
   if (!inf) throw new Error('XML da NFS-e sem infNFSe');
   const id = txt(inf['@_Id']) || '';
-  const m = id.match(/^NFS(\d{50})$/);
+  const m = id.match(RE_ID_NFSE);
   const val = inf.valores || {};
   return {
     chaveAcesso: m ? m[1] : null,
@@ -163,7 +167,7 @@ function lerDanfse(xml) {
   const inf = primeiro(nfse.infNFSe);
   if (!inf) throw new Error('XML da NFS-e sem infNFSe');
   const id = txt(inf['@_Id']) || '';
-  const m = id.match(/^NFS(\d{50})$/);
+  const m = id.match(RE_ID_NFSE);
   const valN = primeiro(inf.valores) || {};
 
   const dpsNo = primeiro(inf.DPS) || {};

@@ -56,7 +56,8 @@ const { signElementById } = require('../sefazSp/signer');
 const { createBreaker } = require('../sefazSp/engineBreaker');
 const client = require('./client');
 const repo = require('./repo');
-const { buildDps, validarEntrada, hojeBR, paraLatin1 } = require('./dpsBuilder');
+const { buildDps, validarEntrada, hojeBR, paraLatin1, leiauteDoAmbiente } = require('./dpsBuilder');
+const { grupoDaNota } = require('./ibscbs');
 const { buildCancelamento, COD_CANCELAMENTO } = require('./eventoBuilder');
 const {
   resolverRegime, avaliarAptidao, avaliarPassos, sugestaoDaEmpresa, faltasParaLigar, CODIGOS_PREFEITURA, SERIE_TESTE,
@@ -192,7 +193,13 @@ function descricaoDoServico(nota, item) {
  * `item` (opcional) = serviço do estoque citado pela nota (repo.buscarItem).
  * Precedência por campo: valor explícito na nota → valor do item → padrão da
  * empresa (nfse_config). Sem item, a entrada sai igual à de antes.
- * cTribMun e IBS/CBS do item ainda não entram no leiaute (PR próprio).
+ * cTribMun do item ainda não entra no leiaute (PR próprio).
+ * IBS/CBS (leiaute 1.02, ibscbs.js): o grupo só entra quando o ambiente está
+ * no 1.02 (NFSE_NACIONAL_LEIAUTE_102) e a nota precisa dele (não optante
+ * sempre; Simples a partir da competência 01/2027). CST, cClassTrib e
+ * cIndOp: nota.ibscbs → colunas ibscbs_* do item (migration 437) → no
+ * balcão (ibscbs.NO_BALCAO) ou, com nota.ibscbs.entregue_fora, o Anexo VIII
+ * pelo cTribNac. CST/cClassTrib: o padrão é 000/000001.
  */
 function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
   const regime = resolverRegime(config);
@@ -210,10 +217,27 @@ function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
   // Simples depende do faturamento — sem ela a nota para com aviso gentil.
   const aliqRetida = nota.aliquota_iss != null ? nota.aliquota_iss
     : (doItem('nfse_aliquota_iss') != null ? doItem('nfse_aliquota_iss') : config.aliquota_iss_retencao_sn);
+  const dCompet = nota.competencia || hojeBR(dhEmi);
+  const cTribNac = String(nota.ctribnac || doItem('nfse_ctribnac') || config.ctribnac_padrao || '');
+  const ni = nota.ibscbs || {};
+  const ibscbs = grupoDaNota({
+    versao: leiauteDoAmbiente(tpAmb).versao,
+    opSimpNac: regime.opSimpNac,
+    dCompet,
+    cTribNac,
+    tomador,
+    explicito: {
+      CST: ni.cst || doItem('ibscbs_cst'),
+      cClassTrib: ni.cclasstrib || doItem('ibscbs_cclasstrib'),
+      cIndOp: ni.cindop || doItem('ibscbs_cindop'),
+      indFinal: ni.ind_final,
+      entregueFora: ni.entregue_fora === true,
+    },
+  });
   return {
     tpAmb,
     dhEmi,
-    dCompet: nota.competencia || hojeBR(dhEmi),
+    dCompet,
     cLocEmi: onlyDigits(config.municipio_ibge),
     prestador: {
       cnpj: onlyDigits(company.cnpj),
@@ -224,7 +248,7 @@ function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
     },
     tomador,
     servico: {
-      cTribNac: String(nota.ctribnac || doItem('nfse_ctribnac') || config.ctribnac_padrao || ''),
+      cTribNac,
       cNBS: nota.cnbs || doItem('nfse_cnbs') || config.cnbs_padrao || null,
       descricao: descricaoDoServico(nota, item),
       cLocPrestacao: onlyDigits(nota.municipio_prestacao || config.municipio_ibge),
@@ -236,6 +260,7 @@ function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
       pTotTribSN: config.p_tot_trib_sn != null ? Number(config.p_tot_trib_sn) : null,
       totTrib: nota.tot_trib || null,
     },
+    ...(ibscbs ? { ibscbs } : {}),
   };
 }
 
@@ -576,7 +601,7 @@ async function cancelar(db, { companyId, nfseId, cMotivo = 9, xMotivo }, ctx = {
   const { company } = await repo.carregarContexto(db, companyId);
   const ev = buildCancelamento({
     tpAmb: ep.tpAmb, chave: row.chave_acesso, cnpjAutor: company && company.cnpj,
-    cMotivo, xMotivo, dhEvento: comMargem(ctx),
+    cMotivo, xMotivo, dhEvento: comMargem(ctx), versao: leiauteDoAmbiente(ep.tpAmb).versao,
   });
   const cert = await abrirCertificado(db, companyId, company.cnpj);
   const signedXml = XML_DECL + signElementById(ev.xml, {

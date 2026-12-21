@@ -45,39 +45,59 @@
 //   texto: TSString aceita só a faixa Latin-1 sem quebra de linha — o que
 //        vier fora disso é trocado/removido antes de entrar no XML
 //
-// Grupo IBSCBS: opcional (0-1) nos dois esquemas; o Anexo I da produção
-// restrita diz que "para optantes do Simples Nacional, os grupos IBSCBS só
-// serão obrigatórios a partir de 2027". Não montamos.
+// LEIAUTE 1.02 (esquemas-xsd-producao-restrita-20261208, Anexo I de
+// 10/12/2026) — schemas/NFSe_v1.02_PRODREST_20261208/:
+//   versao="1.02"; infDPS igual ao PRODREST de 24/11 (finNFSe e indDest
+//   obrigatórios, cNBS antes da descrição); o grupo IBSCBS (0-1) vem por
+//   último em infDPS, depois de valores. Ligado POR CHAVE, ambiente a
+//   ambiente: NFSE_NACIONAL_LEIAUTE_102 = lista com 'producao_restrita'
+//   e/ou 'producao' (lida a cada chamada). Vazia = tudo como antes; tirar o
+//   ambiente da lista é o caminho de volta.
+// Grupo IBSCBS (ibscbs.js): opcional no XSD; o Anexo I diz que "para
+// optantes do Simples Nacional, os grupos IBSCBS só serão obrigatórios a
+// partir de 2027". Só sai no leiaute 1.02, quando a entrada traz `ibscbs`.
 //
 // Fora do escopo (não monta, e recusa se pedirem): tomador no exterior
 // (NIF), intermediário, substituição, obra/evento, deduções, benefício
-// municipal, tributos federais retidos, grupo IBSCBS, tribISSQN diferente
-// de 1 (operação tributável).
+// municipal, tributos federais retidos, tribISSQN diferente de 1 (operação
+// tributável); no IBSCBS: destinatário diferente do tomador, imóvel, bens
+// móveis, condomínio, ente governamental, reembolso, diferimento.
 // ============================================================
 'use strict';
 
 const { isValidCnpj, isValidCpf } = require('../../utils/cpfCnpj');
 const { isoBR } = require('../sefazSp/nfeHelpers');
 const { NfseNacionalError } = require('./errors');
+const { validarGrupo } = require('./ibscbs');
 
 const NFSE_NS = 'http://www.sped.fazenda.gov.br/nfse';
-const VERSAO_LEIAUTE = '1.01';
+const VERSAO_LEIAUTE = '1.01'; // padrão; o 1.02 vem de LEIAUTES[...].versao
 const VER_APLIC = 'Aura-NFSe-1.0'; // TSVerAplic: 1–20 caracteres
 
 // Diferenças de conteúdo entre os dois esquemas "1.01" (ver cabeçalho).
 const LEIAUTES = {
-  'v1.01-20260209': { id: 'v1.01-20260209', finNFSeEmInfDps: false, nbsAntesDaDescricao: false, indDestEmInfDps: false },
-  'v1.01-PRODREST-20261124': { id: 'v1.01-PRODREST-20261124', finNFSeEmInfDps: true, nbsAntesDaDescricao: true, indDestEmInfDps: true },
+  'v1.01-20260209': { id: 'v1.01-20260209', versao: '1.01', finNFSeEmInfDps: false, nbsAntesDaDescricao: false, indDestEmInfDps: false, ibscbs: false },
+  'v1.01-PRODREST-20261124': { id: 'v1.01-PRODREST-20261124', versao: '1.01', finNFSeEmInfDps: true, nbsAntesDaDescricao: true, indDestEmInfDps: true, ibscbs: false },
+  'v1.02-PRODREST-20261208': { id: 'v1.02-PRODREST-20261208', versao: '1.02', finNFSeEmInfDps: true, nbsAntesDaDescricao: true, indDestEmInfDps: true, ibscbs: true },
 };
+const LEIAUTE_102 = 'v1.02-PRODREST-20261208';
+const AMBIENTE_DO_TPAMB = { 1: 'producao', 2: 'producao_restrita' };
+
+/** Ambientes com o 1.02 ligado pela chave NFSE_NACIONAL_LEIAUTE_102 (lida a cada chamada). */
+function ambientesCom102(env = process.env) {
+  return new Set(String(env.NFSE_NACIONAL_LEIAUTE_102 || '')
+    .split(/[,;\s]+/).map((x) => x.trim().toLowerCase()).filter(Boolean));
+}
 const LEIAUTE_POR_AMBIENTE = {
   1: 'v1.01-20260209',          // produção: NT 009 ainda não implantada
   2: 'v1.01-PRODREST-20261124', // produção restrita: NT 009 desde 20/10/2026, indDest desde 24/11/2026
 };
 
 /** Leiaute que a Sefin Nacional valida em cada ambiente (tpAmb 1 ou 2). */
-function leiauteDoAmbiente(tpAmb) {
+function leiauteDoAmbiente(tpAmb, env = process.env) {
   const id = LEIAUTE_POR_AMBIENTE[Number(tpAmb)];
   if (!id) throw new NfseNacionalError('Ambiente inválido (tpAmb deve ser 1 ou 2).', 'INVALID_INPUT');
+  if (ambientesCom102(env).has(AMBIENTE_DO_TPAMB[Number(tpAmb)])) return LEIAUTES[LEIAUTE_102];
   return LEIAUTES[id];
 }
 
@@ -226,6 +246,8 @@ function validarEntrada(input, { semNumero = false } = {}) {
   if (!isDataISO(input.dCompet)) e.push('Data de competência deve estar no formato AAAA-MM-DD.');
   else if (input.dhEmi && input.dCompet > hojeBR(input.dhEmi)) e.push('Data de competência não pode ser depois da emissão (E0015).');
 
+  if (input.ibscbs) e.push(...validarGrupo(input.ibscbs, input.tomador));
+
   const t = input.tomador;
   if (t) {
     const d = onlyDigits(t.doc);
@@ -273,6 +295,18 @@ function tomadorXml(t) {
     + '</toma>';
 }
 
+function ibscbsXml(g) {
+  if (!g) return '';
+  return '<IBSCBS>'
+    + tag('indFinal', Number(g.indFinal))
+    + optTag('cIndOp', g.cIndOp)
+    + '<valores><trib>'
+    + tag('CST', g.CST)
+    + tag('cClassTrib', g.cClassTrib)
+    + '</trib></valores>'
+    + '</IBSCBS>';
+}
+
 function totTribXml(op, v) {
   if (v.totTrib) {
     return '<totTrib><vTotTrib>'
@@ -314,11 +348,13 @@ function buildDps(input) {
   const dhEmi = isoBR(input.dhEmi || new Date());
   const idDps = buildIdDps({ cLocEmi, cnpj, serie, nDPS });
   const leiaute = leiauteDoAmbiente(input.tpAmb);
+  // o grupo só existe no 1.02; fora dele a entrada com ibscbs sai sem o grupo
+  const grupo = leiaute.ibscbs ? input.ibscbs || null : null;
 
   // pAliq só quando o Anexo I manda informar (ME/EPP com retenção — E0621).
   const pAliq = ret === 2 && op === 3 ? money(v.pAliq) : null;
 
-  const xml = `<DPS xmlns="${NFSE_NS}" versao="${VERSAO_LEIAUTE}">`
+  const xml = `<DPS xmlns="${NFSE_NS}" versao="${leiaute.versao}">`
     + `<infDPS Id="${idDps}">`
     + tag('tpAmb', Number(input.tpAmb))
     + tag('dhEmi', dhEmi)
@@ -362,14 +398,15 @@ function buildDps(input) {
     + totTribXml(op, v)
     + '</trib>'
     + '</valores>'
+    + ibscbsXml(grupo)
     + '</infDPS>'
     + '</DPS>';
 
-  return { xml, idDps, serie, nDPS, dhEmi, leiaute: leiaute.id };
+  return { xml, idDps, serie, nDPS, dhEmi, leiaute: leiaute.id, versao: leiaute.versao };
 }
 
 module.exports = {
   buildDps, buildIdDps, validarEntrada, paraLatin1, normalizarSerie, hojeBR, money,
-  leiauteDoAmbiente, LEIAUTES, LEIAUTE_POR_AMBIENTE,
+  leiauteDoAmbiente, ambientesCom102, LEIAUTES, LEIAUTE_POR_AMBIENTE, LEIAUTE_102,
   NFSE_NS, VERSAO_LEIAUTE, VER_APLIC,
 };

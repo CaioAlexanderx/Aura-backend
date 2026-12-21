@@ -31,12 +31,13 @@ function buildIdPedido(chave, codEvento = COD_CANCELAMENTO) {
 }
 
 /**
- * @param {{ tpAmb: 1|2, chave: string, cnpjAutor: string, cMotivo: 1|2|9, xMotivo: string, dhEvento?: Date }} p
+ * @param {{ tpAmb: 1|2, chave: string, cnpjAutor: string, cMotivo: 1|2|9, xMotivo: string, dhEvento?: Date, versao?: '1.01'|'1.02' }} p
  * @returns {{ xml: string, idPedido: string }}
  */
 function buildCancelamento(p) {
   const chave = String(p.chave || '');
-  if (!/^\d{50}$/.test(chave)) throw new NfseNacionalError('Chave de acesso da NFS-e deve ter 50 dígitos.', 'INVALID_INPUT');
+  // 1.02: a chave pode ter letras (TSChaveNFSe); 50 caracteres sempre
+  if (!/^[0-9A-Z]{50}$/.test(chave)) throw new NfseNacionalError('Chave de acesso da NFS-e deve ter 50 caracteres.', 'INVALID_INPUT');
   const cnpj = onlyDigits(p.cnpjAutor);
   if (cnpj.length !== 14) throw new NfseNacionalError('CNPJ do autor do cancelamento inválido.', 'INVALID_INPUT');
   const cMotivo = Number(p.cMotivo);
@@ -48,9 +49,11 @@ function buildCancelamento(p) {
     throw new NfseNacionalError('Explique o motivo do cancelamento com 15 a 255 caracteres.', 'INVALID_INPUT');
   }
   if (![1, 2].includes(Number(p.tpAmb))) throw new NfseNacionalError('Ambiente inválido.', 'INVALID_INPUT');
+  const versao = p.versao == null ? VERSAO_LEIAUTE : String(p.versao);
+  if (!['1.01', '1.02'].includes(versao)) throw new NfseNacionalError('Versão do leiaute inválida.', 'INVALID_INPUT');
 
   const idPedido = buildIdPedido(chave);
-  const xml = `<pedRegEvento xmlns="${NFSE_NS}" versao="${VERSAO_LEIAUTE}">`
+  const xml = `<pedRegEvento xmlns="${NFSE_NS}" versao="${versao}">`
     + `<infPedReg Id="${idPedido}">`
     + `<tpAmb>${Number(p.tpAmb)}</tpAmb>`
     + `<verAplic>${esc(VER_APLIC)}</verAplic>`

@@ -19,6 +19,14 @@
 //     'producao_restrita' e nulo.
 //   - 'producao' só transmite se TAMBÉM houver NFSE_NACIONAL_PRODUCAO=true.
 //
+// ENDEREÇO POR CHAVE (leiaute 1.02): a produção já responde em /v2
+// (sem certificado: 403 em sefin.nfse.gov.br/v2, 404 fora dele, sondado em
+// 21/12/2026) e a produção restrita segue em /SefinNacional (404 em /v2).
+// NFSE_NACIONAL_SEFIN_URL_PRODUCAO / NFSE_NACIONAL_SEFIN_URL_PRODUCAO_RESTRITA
+// trocam a base do Sefin do ambiente, sem redeploy. Só vale endereço https
+// do host oficial DAQUELE ambiente; qualquer outro é ignorado (com aviso) e
+// fica o padrão. Apagar a chave é o caminho de volta.
+//
 // LIGA GERAL: NFSE_NACIONAL_ENABLED=true. Desligada (padrão), o provider
 // nacional recusa QUALQUER chamada ao Sefin/ADN com erro claro — depois do
 // deploy nada sai até alguém ligar a env para a homologação.
@@ -34,6 +42,27 @@ const ADN_DANFSE = {
   producao_restrita: 'https://adn.producaorestrita.nfse.gov.br/danfse',
   producao: 'https://adn.nfse.gov.br/danfse',
 };
+
+const SEFIN_CHAVE = {
+  producao_restrita: 'NFSE_NACIONAL_SEFIN_URL_PRODUCAO_RESTRITA',
+  producao: 'NFSE_NACIONAL_SEFIN_URL_PRODUCAO',
+};
+const SEFIN_HOST = {
+  producao_restrita: 'sefin.producaorestrita.nfse.gov.br',
+  producao: 'sefin.nfse.gov.br',
+};
+
+/** Base do Sefin do ambiente: a da chave, se for do host oficial; senão a padrão. */
+function sefinDoAmbiente(amb, env = process.env) {
+  const v = String(env[SEFIN_CHAVE[amb]] || '').trim().replace(/\/+$/, '');
+  if (!v) return SEFIN[amb];
+  const prefixo = `https://${SEFIN_HOST[amb]}/`;
+  const caminho = v.slice(prefixo.length);
+  if (v.startsWith(prefixo) && /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(caminho)
+      && !caminho.split('/').some((p) => /^\.+$/.test(p))) return v;
+  console.warn(`[nfse nacional] ${SEFIN_CHAVE[amb]} ignorada: não é um endereço https de ${SEFIN_HOST[amb]}`);
+  return SEFIN[amb];
+}
 
 function envTrue(name) {
   const v = String(process.env[name] || '').trim().toLowerCase();
@@ -61,11 +90,11 @@ function tpAmbDe(ambiente) {
 
 function getEndpoints(ambiente) {
   const amb = normalizarAmbiente(ambiente);
-  return { ambiente: amb, tpAmb: tpAmbDe(amb), sefin: SEFIN[amb], danfse: ADN_DANFSE[amb] };
+  return { ambiente: amb, tpAmb: tpAmbDe(amb), sefin: sefinDoAmbiente(amb), danfse: ADN_DANFSE[amb] };
 }
 
 module.exports = {
-  SEFIN, ADN_DANFSE,
+  SEFIN, ADN_DANFSE, SEFIN_CHAVE, sefinDoAmbiente,
   nacionalHabilitado, producaoHabilitada,
   normalizarAmbiente, tpAmbDe, getEndpoints,
 };
