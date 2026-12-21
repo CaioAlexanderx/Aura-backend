@@ -18,6 +18,11 @@
 //   REFUNDED -> REFUNDED           + e-mail de estorno
 //   CHARGEBACK_REQUESTED -> CHARGEBACK + e-mail de contestação
 //   DELETED  -> DELETED            (a cobrança some do atraso)
+//   RESTORED -> a situação atual na Asaas (payment.status; sem ele,
+//               PENDING, ou OVERDUE se o vencimento já passou). É o único
+//               evento que tira a cobrança de DELETED; sem e-mail
+//               (21/12/2026: cobrança apagada e restaurada no painel da
+//               Asaas ficava DELETED e o pagamento dela seria ignorado)
 //   CREDIT_CARD_CAPTURE_REFUSED    + 2.8 na primeira recusa; 2.8b se a nova
 //                                    tentativa da Aura já tinha sido feita
 //
@@ -207,12 +212,28 @@ function dataDoPagamento(payment) {
 }
 
 /**
+ * Situação da cobrança restaurada (PAYMENT_RESTORED): a que a Asaas informa
+ * em payment.status, pelo mesmo mapa dos status. Sem status conhecido,
+ * PENDING, ou OVERDUE quando o vencimento já passou (o mesmo corte de
+ * datasDoAtraso: vencimento antes de hoje em São Paulo).
+ */
+function estadoDaRestaurada(payment, now = Date.now()) {
+  const doStatus = payment && ESTADO_POR_STATUS_ASAAS[payment.status];
+  if (doStatus) return doStatus;
+  const due = payment && payment.dueDate ? String(payment.dueDate).slice(0, 10) : '';
+  return DATA_RE.test(due) && due < hojeBrt(now) ? 'OVERDUE' : 'PENDING';
+}
+
+/**
  * Grava/atualiza a cobrança no espelho. Situação final (PAID, REFUNDED,
  * DELETED, CHARGEBACK) não volta para PENDING/OVERDUE por evento atrasado,
  * e PAID não sobrescreve REFUNDED/DELETED/CHARGEBACK.
+ * Exceção: `restaurada` (PAYMENT_RESTORED) tira a cobrança de DELETED e grava
+ * o `estado` informado; depois dela os eventos normais voltam a valer.
+ * REFUNDED e CHARGEBACK seguem finais mesmo com `restaurada`.
  * Devolve a linha (ou null sem vencimento / sem tabela).
  */
-async function registrarCobranca(db, { companyId, payment, estado, origem = 'webhook', cartaoRecusado = false }) {
+async function registrarCobranca(db, { companyId, payment, estado, origem = 'webhook', cartaoRecusado = false, restaurada = false }) {
   const due = payment && payment.dueDate ? String(payment.dueDate).slice(0, 10) : null;
   if (!payment || !payment.id || !companyId || !estado) return null;
   if (!due || !DATA_RE.test(due)) {
@@ -220,6 +241,7 @@ async function registrarCobranca(db, { companyId, payment, estado, origem = 'web
     const r = await db.query(
       `UPDATE assinatura_cobrancas
           SET status = CASE
+                WHEN $5::boolean AND status = 'DELETED' THEN $2
                 WHEN status = ANY($3::text[]) AND $2 IN ('PENDING', 'OVERDUE') THEN status
                 WHEN status IN ('REFUNDED', 'DELETED', 'CHARGEBACK') AND $2 = 'PAID' THEN status
                 ELSE $2 END,
@@ -227,7 +249,7 @@ async function registrarCobranca(db, { companyId, payment, estado, origem = 'web
               updated_at = NOW()
         WHERE asaas_payment_id = $1
       RETURNING *, to_char(due_date, 'YYYY-MM-DD') AS due_iso`,
-      [payment.id, estado, FINAIS, !!cartaoRecusado]
+      [payment.id, estado, FINAIS, !!cartaoRecusado, !!restaurada]
     );
     return (r && r.rows && r.rows[0]) || null;
   }
@@ -244,6 +266,7 @@ async function registrarCobranca(db, { companyId, payment, estado, origem = 'web
              $12)
      ON CONFLICT (asaas_payment_id) DO UPDATE SET
        status = CASE
+         WHEN $14::boolean AND assinatura_cobrancas.status = 'DELETED' THEN EXCLUDED.status
          WHEN assinatura_cobrancas.status = ANY($13::text[]) AND EXCLUDED.status IN ('PENDING', 'OVERDUE') THEN assinatura_cobrancas.status
          WHEN assinatura_cobrancas.status IN ('REFUNDED', 'DELETED', 'CHARGEBACK') AND EXCLUDED.status = 'PAID' THEN assinatura_cobrancas.status
          ELSE EXCLUDED.status END,
@@ -263,7 +286,7 @@ async function registrarCobranca(db, { companyId, payment, estado, origem = 'web
       payment.id, companyId, payment.subscription || null, estado, due,
       Number.isFinite(valor) ? valor : null, payment.billingType || null,
       payment.invoiceUrl || null, cartaoFinal(payment), dataDoPagamento(payment),
-      !!cartaoRecusado, origem, FINAIS,
+      !!cartaoRecusado, origem, FINAIS, !!restaurada,
     ]
   );
   return (r && r.rows && r.rows[0]) || null;
@@ -421,10 +444,13 @@ async function aoEventoDaAssinatura({ db, asaas, enviar, event, payment, fromAsa
   try {
     if (!payment || !payment.id || !company || !company.id) return resultado;
     const recusa = event === 'PAYMENT_CREDIT_CARD_CAPTURE_REFUSED';
+    const restaurada = event === 'PAYMENT_RESTORED';
     let estado;
     if (recusa) {
       estado = ESTADO_POR_STATUS_ASAAS[payment.status] || 'PENDING';
       if (FINAIS.includes(estado)) estado = 'PENDING';
+    } else if (restaurada) {
+      estado = estadoDaRestaurada(payment, now);
     } else if (fromAsaasApi) {
       estado = ESTADO_POR_STATUS_ASAAS[payment.status] || null;
     } else {
@@ -434,11 +460,15 @@ async function aoEventoDaAssinatura({ db, asaas, enviar, event, payment, fromAsa
 
     let linha = null;
     try {
-      linha = await registrarCobranca(db, { companyId: company.id, payment, estado, cartaoRecusado: recusa });
+      linha = await registrarCobranca(db, { companyId: company.id, payment, estado, cartaoRecusado: recusa, restaurada });
       resultado.espelho = linha ? linha.status : null;
     } catch (err) {
       if (err && err.code !== '42P01') console.error('[cobrancaAssinatura] espelho falhou: ' + err.message);
     }
+
+    // Restaurada só volta ao espelho: nenhum e-mail (nem recibo, se a Asaas
+    // já a der como paga; o recibo é do evento de pagamento).
+    if (restaurada) return resultado;
 
     if (!emailsDeCobrancaLigados(env)) return resultado;
 
@@ -580,6 +610,7 @@ module.exports = {
   datasDoAtraso,
   cartaoFinal,
   dataDoPagamento,
+  estadoDaRestaurada,
   registrarCobranca,
   destinatarioDaEmpresa,
   karateComExcecao,

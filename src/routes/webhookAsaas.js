@@ -120,6 +120,14 @@
 //   continuam, porque o pagamento e real. OVERDUE, REFUNDED, CHARGEBACK,
 //   DELETED e os neutros nao mudaram.
 //
+// FIX (21/12/2026) — cobranca restaurada ficava apagada no espelho:
+//   PAYMENT_RESTORED (cobranca apagada e restaurada no painel da Asaas) caia
+//   em "nao mapeado" e o espelho assinatura_cobrancas seguia DELETED; o
+//   pagamento dela, quando viesse, seria ignorado ali. Agora e neutro como
+//   PAYMENT_CREATED (registra, nao toca em companies, so com loja) e leva a
+//   cobranca de volta a situacao atual na Asaas (services/cobrancaAssinatura).
+//   Sem segredo, tambem neutro, seja qual for o status relido.
+//
 // ATENCAO: quando operando sem segredo, o log fica MUITO barulhento de
 // proposito (WARN por requisicao) — ninguem deve poder dizer que "nao viu".
 //
@@ -261,10 +269,14 @@ var PAYMENT_STATUS_MAP = {
 // cobrança segue em aberto; o atraso, se vier, chega por PAYMENT_OVERDUE).
 // Só no modo com segredo: sem ele o evento do body não é confiável e a
 // recusa não aparece no status relido da Asaas, então é ignorado.
+// 21/12/2026: PAYMENT_RESTORED (cobranca apagada e restaurada) tambem — so
+// devolve a cobranca ao espelho; o atraso ou o pagamento dela chegam pelos
+// eventos de sempre.
 var STATUS_NEUTRAL_EVENTS = {
   PAYMENT_DELETED: true,
   PAYMENT_CREATED: true,
   PAYMENT_CREDIT_CARD_CAPTURE_REFUSED: true,
+  PAYMENT_RESTORED: true,
 };
 
 // Eventos neutros que so valem com loja: sem empresa, nao sao gravados
@@ -273,6 +285,7 @@ var STATUS_NEUTRAL_EVENTS = {
 var NEUTRAL_ONLY_WITH_COMPANY = {
   PAYMENT_CREATED: true,
   PAYMENT_CREDIT_CARD_CAPTURE_REFUSED: true,
+  PAYMENT_RESTORED: true,
 };
 
 // Vencimento (AAAA-MM-DD) da cobrança OVERDUE mais antiga da empresa no
@@ -563,7 +576,10 @@ router.post('/', async function(req, res) {
     newStatus             = ASAAS_STATUS_TO_BILLING[realStatus];
     // PAYMENT_DELETED equivalente ja foi filtrado (404 -> null acima). Cobranca
     // criada: so registra se a Asaas confirma que ela existe e esta pendente.
-    isNeutral              = (event === 'PAYMENT_CREATED' && realStatus === 'PENDING');
+    // Restaurada: a Asaas confirmou que ela existe (o GET respondeu); neutra
+    // como no modo com segredo, com o status relido indo so ao espelho.
+    isNeutral              = (event === 'PAYMENT_CREATED' && realStatus === 'PENDING') ||
+                             event === 'PAYMENT_RESTORED';
     isPaid                 = !!ASAAS_STATUS_IS_PAID[realStatus];
     newOrderPaymentStatus  = ASAAS_STATUS_TO_ORDER_PAYMENT[realStatus];
   } else {

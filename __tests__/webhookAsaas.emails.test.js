@@ -101,6 +101,44 @@ test('cartão recusado sem o segredo (body não confiável): ignorado, sem e-mai
   expect(mailer.sendMail).not.toHaveBeenCalled();
 });
 
+test('cobrança restaurada: neutra (não muda billing_status), volta ao espelho, sem e-mail', async () => {
+  const { app, db, mailer } = buildApp();
+  const b = ligarBanco(db, { empresa: empresa({ billing_status: 'overdue' }) });
+  const res = await enviar(app, {
+    event: 'PAYMENT_RESTORED',
+    payment: { id: 'pay_7', customer: 'cus_1', subscription: 'sub_1', status: 'OVERDUE', value: 169, billingType: 'PIX', dueDate: '2026-11-10' },
+  });
+  expect(res.body).toMatchObject({ handled: true, status_changed: false, status: 'overdue', event_neutral: 'PAYMENT_RESTORED' });
+  expect(b.achar(/UPDATE companies SET billing_status/)).toHaveLength(0);
+  expect(b.achar(/INSERT INTO webhook_logs/)).toHaveLength(1);
+  const espelho = b.achar(/INSERT INTO assinatura_cobrancas/);
+  expect(espelho).toHaveLength(1);
+  expect(espelho[0][1][3]).toBe('OVERDUE'); // estado
+  expect(espelho[0][1][13]).toBe(true); // restaurada
+  expect(mailer.sendMail).not.toHaveBeenCalled();
+});
+
+test('cobrança restaurada sem o segredo: relida na Asaas, neutra mesmo vencida', async () => {
+  const { app, db, asaas, mailer } = buildApp({ secret: null });
+  asaas.mockResolvedValue({ id: 'pay_7', customer: 'cus_1', status: 'OVERDUE', value: 169, dueDate: '2026-11-10' });
+  const b = ligarBanco(db, { empresa: empresa() });
+  const res = await enviar(app, { event: 'PAYMENT_RESTORED', payment: { id: 'pay_7' } }, false);
+  expect(res.body).toMatchObject({ handled: true, status_changed: false, status: 'active', event_neutral: 'PAYMENT_RESTORED' });
+  expect(b.achar(/UPDATE companies SET billing_status/)).toHaveLength(0);
+  const espelho = b.achar(/INSERT INTO assinatura_cobrancas/);
+  expect(espelho).toHaveLength(1);
+  expect(espelho[0][1][3]).toBe('OVERDUE');
+  expect(mailer.sendMail).not.toHaveBeenCalled();
+});
+
+test('cobrança restaurada sem loja: não é gravada (não é dinheiro)', async () => {
+  const { app, db } = buildApp();
+  const b = ligarBanco(db, { empresa: null });
+  const res = await enviar(app, { event: 'PAYMENT_RESTORED', payment: { id: 'pay_7', customer: 'cus_x', status: 'PENDING', dueDate: '2026-12-10' } });
+  expect(res.body).toMatchObject({ company_found: false, logged: false });
+  expect(b.achar(/INSERT INTO webhook_logs/)).toHaveLength(0);
+});
+
 test('pagamento confirmado: recibo com o valor pago na cobrança', async () => {
   const { app, db, asaas, mailer } = buildApp();
   asaas.mockImplementation(async (m, caminho) => (caminho.startsWith('/subscriptions/sub_1/payments') ? { data: [] } : { id: 'sub_1', status: 'ACTIVE', nextDueDate: '2026-12-20' }));
