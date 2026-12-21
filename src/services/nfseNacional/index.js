@@ -56,14 +56,16 @@ const { signElementById } = require('../sefazSp/signer');
 const { createBreaker } = require('../sefazSp/engineBreaker');
 const client = require('./client');
 const repo = require('./repo');
-const { buildDps, validarEntrada, hojeBR, paraLatin1, leiauteDoAmbiente } = require('./dpsBuilder');
+const {
+  buildDps, validarEntrada, hojeBR, paraLatin1, leiauteDoAmbiente, leiauteForcado, LEIAUTE_102,
+} = require('./dpsBuilder');
 const { grupoDaNota } = require('./ibscbs');
 const { buildCancelamento, COD_CANCELAMENTO } = require('./eventoBuilder');
 const {
   resolverRegime, avaliarAptidao, avaliarPassos, sugestaoDaEmpresa, faltasParaLigar, CODIGOS_PREFEITURA, SERIE_TESTE,
   aceitoComAvisoDoAmbienteDeTestes, AVISO_SO_DO_AMBIENTE_DE_TESTES,
 } = require('./config');
-const { getEndpoints, nacionalHabilitado, producaoHabilitada } = require('./endpoints');
+const { getEndpoints, nacionalHabilitado, producaoHabilitada, exigirProducaoRestrita } = require('./endpoints');
 const {
   NfseNacionalError, NfseNacionalTransportError, DPS_NUMERO_JA_USADO, mensagemDpsNumeroJaUsado, temDpsNumeroJaUsado,
 } = require('./errors');
@@ -200,8 +202,11 @@ function descricaoDoServico(nota, item) {
  * cIndOp: nota.ibscbs → colunas ibscbs_* do item (migration 437) → no
  * balcão (ibscbs.NO_BALCAO) ou, com nota.ibscbs.entregue_fora, o Anexo VIII
  * pelo cTribNac. CST/cClassTrib: o padrão é 000/000001.
+ * Só a bancada (emitirNaBancada) usa os dois últimos: `leiaute` força um
+ * leiaute nesta nota (vai na entrada e vale também na retomada) e
+ * `forcarIbscbs` manda o grupo no Simples antes de 2027.
  */
-function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
+function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null, leiaute = null, forcarIbscbs = false }) {
   const regime = resolverRegime(config);
   const doItem = (col) => (item && item[col] != null && item[col] !== '' ? item[col] : null);
   const t = nota.tomador;
@@ -221,7 +226,8 @@ function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
   const cTribNac = String(nota.ctribnac || doItem('nfse_ctribnac') || config.ctribnac_padrao || '');
   const ni = nota.ibscbs || {};
   const ibscbs = grupoDaNota({
-    versao: leiauteDoAmbiente(tpAmb).versao,
+    versao: (leiaute != null ? leiauteForcado(tpAmb, leiaute) : leiauteDoAmbiente(tpAmb)).versao,
+    forcar: forcarIbscbs === true,
     opSimpNac: regime.opSimpNac,
     dCompet,
     cTribNac,
@@ -236,6 +242,7 @@ function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
   });
   return {
     tpAmb,
+    ...(leiaute != null ? { leiaute } : {}),
     dhEmi,
     dCompet,
     cLocEmi: onlyDigits(config.municipio_ibge),
@@ -428,8 +435,12 @@ async function transmitir(db, row, signedXml, ep, cert, ctx, { reenvio = false }
   return { nota: await recarregar() };
 }
 
-/** Monta, assina, grava o XML e transmite uma nota reservada que ainda não saiu. */
-async function montarETransmitir(db, row, entrada, env, ctx) {
+/**
+ * Monta, assina, grava o XML e transmite uma nota reservada que ainda não saiu.
+ * `ajustarXml` (só a bancada): troca um campo do XML ainda sem assinatura,
+ * para o erro de propósito que a validação local não deixaria montar.
+ */
+async function montarETransmitir(db, row, entrada, env, ctx, { ajustarXml = null } = {}) {
   let cert;
   try {
     cert = await abrirCertificado(db, row.company_id, env.company.cnpj);
@@ -441,6 +452,7 @@ async function montarETransmitir(db, row, entrada, env, ctx) {
   let signedXml;
   try {
     built = buildDps({ ...entrada, serie: row.dps_serie, nDPS: String(row.dps_number) });
+    if (typeof ajustarXml === 'function') built = { ...built, xml: ajustarXml(built.xml) };
     signedXml = XML_DECL + signElementById(built.xml, {
       elementName: 'infDPS', keyPem: cert.keyPem, certDerBase64: cert.certDerBase64,
     });
@@ -575,8 +587,11 @@ async function emitir(db, { companyId, idempotencyKey, nota = {} }, ctx = {}) {
   return montarETransmitir(db, reserva.row, entrada, env, ctx);
 }
 
-/** Cancela (evento 101101). Repetir é seguro: confirma pelo evento já registrado. */
-async function cancelar(db, { companyId, nfseId, cMotivo = 9, xMotivo }, ctx = {}) {
+/**
+ * Cancela (evento 101101). Repetir é seguro: confirma pelo evento já registrado.
+ * `leiaute` (só a bancada): versão forçada do pedido de evento.
+ */
+async function cancelar(db, { companyId, nfseId, cMotivo = 9, xMotivo, leiaute = null }, ctx = {}) {
   exigirLigado();
   const row = await repo.buscarPorId(db, companyId, nfseId);
   if (!row || row.provider !== 'nacional') throw new NfseNacionalError('NFS-e não encontrada.', 'NOT_FOUND');
@@ -601,7 +616,9 @@ async function cancelar(db, { companyId, nfseId, cMotivo = 9, xMotivo }, ctx = {
   const { company } = await repo.carregarContexto(db, companyId);
   const ev = buildCancelamento({
     tpAmb: ep.tpAmb, chave: row.chave_acesso, cnpjAutor: company && company.cnpj,
-    cMotivo, xMotivo, dhEvento: comMargem(ctx), versao: leiauteDoAmbiente(ep.tpAmb).versao,
+    cMotivo, xMotivo, dhEvento: comMargem(ctx),
+    // a bancada força o leiaute das notas dela (o evento sai na mesma versão)
+    versao: (leiaute != null ? leiauteForcado(ep.tpAmb, leiaute) : leiauteDoAmbiente(ep.tpAmb)).versao,
   });
   const cert = await abrirCertificado(db, companyId, company.cnpj);
   const signedXml = XML_DECL + signElementById(ev.xml, {
@@ -1086,9 +1103,106 @@ async function situacaoConfig(db, companyId, ctx = {}) {
   };
 }
 
+// ── bancada da NFS-e (scripts/nfse102-bancada.js) ──────────
+//
+// Ferramenta da equipe, rodada no servidor: notas de TESTE na produção
+// restrita (sem valor fiscal) para conferir o leiaute 1.02 caso a caso.
+
+/**
+ * Chave das notas da bancada. Começa com "teste:" de propósito: ehTeste()
+ * vale para elas, então um conflito de série/número (DPS_NUMERO_JA_USADO)
+ * nunca trava a numeração de verdade da loja, e emitir() recusa a chave.
+ */
+const PREFIXO_BANCADA = 'teste:bancada-';
+
+/**
+ * Entrada da DPS de uma nota da bancada, SEM gravar nada: o mesmo
+ * montarEntrada da emissão, sempre em produção restrita (tpAmb 2), com o
+ * leiaute forçado (padrão 1.02) e, como na nota de teste, pTotTribSN 0,00
+ * quando a loja ainda não tem o percentual. `ajustarEntrada` (opcional)
+ * mexe só no campo do caso, sobre a entrada já montada pelo fluxo.
+ */
+function montarEntradaDaBancada({ nota, config, company, dhEmi, leiaute = LEIAUTE_102, forcarIbscbs = true, ajustarEntrada = null }) {
+  const ep = exigirProducaoRestrita(getEndpoints('producao_restrita'));
+  const cfg = { ...config, p_tot_trib_sn: config.p_tot_trib_sn != null ? config.p_tot_trib_sn : 0 };
+  const entrada = montarEntrada({ nota, config: cfg, company, tpAmb: ep.tpAmb, dhEmi, leiaute, forcarIbscbs });
+  return typeof ajustarEntrada === 'function' ? ajustarEntrada(entrada) : entrada;
+}
+
+/**
+ * Emite UMA nota da bancada. É o caminho da nota de teste (emitirTeste):
+ * repo.reservar com SERIE_TESTE e o contador próprio teste_next_dps_number
+ * (a numeração de verdade da loja não anda), montarETransmitir e a mesma
+ * gravação na tabela nfse (source_type 'teste'). Diferenças:
+ *   - NÃO grava nfse_config.ultimo_teste_*: o passo "teste" da tela da loja
+ *     fica como está;
+ *   - não confere os passos da tela; a validação da entrada é a de sempre,
+ *     antes de gastar número;
+ *   - endereço SEMPRE da produção restrita (exigirProducaoRestrita), sem
+ *     olhar nfse_config.ambiente;
+ *   - nota, leiaute forçado e ajustes do caso vêm de quem chama.
+ * Cada chamada usa uma chave nova: a bancada nunca retoma nota.
+ * @returns {{ nota, aguardando? }}
+ */
+async function emitirNaBancada(db, {
+  companyId, idempotencyKey, nota = {}, leiaute = LEIAUTE_102, forcarIbscbs = true, ajustarEntrada = null, ajustarXml = null,
+}, ctx = {}) {
+  exigirLigado();
+  const key = validarChave(`${PREFIXO_BANCADA}${idempotencyKey}`);
+  const ep = exigirProducaoRestrita(getEndpoints('producao_restrita'));
+  const { config, company } = await repo.carregarContexto(db, companyId);
+  if (!config) throw new NfseNacionalError('NFS-e não configurada nesta empresa.', 'CONFIG_MISSING');
+  if (await repo.buscarPorChave(db, companyId, key)) {
+    throw new NfseNacionalError('Esta chave da bancada já foi usada. Cada execução usa chaves novas.', 'IDEMPOTENCY_KEY');
+  }
+  if (breaker.isOpen(companyId)) {
+    throw new NfseNacionalError('O Sistema Nacional NFS-e não respondeu nas últimas tentativas.', 'NACIONAL_INDISPONIVEL');
+  }
+  const notaTeste = { ...nota, source_type: 'teste' };
+  const entrada = montarEntradaDaBancada({
+    nota: notaTeste, config, company, dhEmi: comMargem(ctx), leiaute, forcarIbscbs, ajustarEntrada,
+  });
+  const erros = validarEntrada(entrada, { semNumero: true });
+  if (erros.length) throw new NfseNacionalError('Dados da nota inválidos: ' + erros.join(' '), 'INVALID_INPUT', erros);
+  const reserva = await repo.reservar(db, {
+    companyId, key, fp: fingerprint(notaTeste), entrada, nota: notaTeste, ambiente: ep.ambiente, serieTeste: SERIE_TESTE,
+  });
+  if (reserva.semConfig) throw new NfseNacionalError('NFS-e não configurada nesta empresa.', 'CONFIG_MISSING');
+  if (reserva.corrida) throw new NfseNacionalError('Esta chave da bancada já foi usada.', 'IDEMPOTENCY_KEY');
+  return montarETransmitir(db, reserva.row, entrada, { config, company, ep }, ctx, { ajustarXml });
+}
+
+/**
+ * Cancela uma nota DA BANCADA (chave PREFIXO_BANCADA, produção restrita),
+ * com o pedido de evento no leiaute forçado. Qualquer outra nota: recusa.
+ */
+async function cancelarNaBancada(db, { companyId, nfseId, xMotivo, leiaute = LEIAUTE_102 }, ctx = {}) {
+  exigirLigado();
+  const row = await repo.buscarPorId(db, companyId, nfseId);
+  if (!row || !String(row.idempotency_key || '').startsWith(PREFIXO_BANCADA)) {
+    throw new NfseNacionalError('A bancada só cancela as notas que ela mesma emitiu.', 'ESTADO_INVALIDO');
+  }
+  exigirProducaoRestrita(getEndpoints(row.ambiente));
+  return cancelar(db, { companyId, nfseId, cMotivo: 9, xMotivo, leiaute }, ctx);
+}
+
+/**
+ * O certificado A1 da empresa abre, está no prazo e é do CNPJ dela? Só o
+ * resultado; nada do certificado sai daqui.
+ */
+async function conferirCertificado(db, companyId, cnpj) {
+  try {
+    await abrirCertificado(db, companyId, cnpj);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, mensagem: err.message };
+  }
+}
+
 module.exports = {
   emitir, cancelar, consultar, danfse, situacaoConfig, emitirTeste, traduzirResultadoTeste, avaliarLigar,
   montarEntrada, fingerprint, podeServirNota, conferirNotaGravada,
+  emitirNaBancada, cancelarNaBancada, montarEntradaDaBancada, conferirCertificado, PREFIXO_BANCADA,
   _breaker: breaker,
   _textoErros: textoErros,
   MARGEM_RELOGIO_MS,

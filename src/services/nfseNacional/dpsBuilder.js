@@ -52,7 +52,9 @@
 //   último em infDPS, depois de valores. Ligado POR CHAVE, ambiente a
 //   ambiente: NFSE_NACIONAL_LEIAUTE_102 = lista com 'producao_restrita'
 //   e/ou 'producao' (lida a cada chamada). Vazia = tudo como antes; tirar o
-//   ambiente da lista é o caminho de volta.
+//   ambiente da lista é o caminho de volta. A bancada
+//   (scripts/nfse102-bancada.js) força o 1.02 só nas notas dela, pelo campo
+//   `leiaute` da entrada (leiauteForcado), sem mexer na chave.
 // Grupo IBSCBS (ibscbs.js): opcional no XSD; o Anexo I diz que "para
 // optantes do Simples Nacional, os grupos IBSCBS só serão obrigatórios a
 // partir de 2027". Só sai no leiaute 1.02, quando a entrada traz `ibscbs`.
@@ -99,6 +101,34 @@ function leiauteDoAmbiente(tpAmb, env = process.env) {
   if (!id) throw new NfseNacionalError('Ambiente inválido (tpAmb deve ser 1 ou 2).', 'INVALID_INPUT');
   if (ambientesCom102(env).has(AMBIENTE_DO_TPAMB[Number(tpAmb)])) return LEIAUTES[LEIAUTE_102];
   return LEIAUTES[id];
+}
+
+// Ambiente (tpAmb) de cada leiaute: o 1.02 publicado é só da produção restrita.
+const TPAMB_DO_LEIAUTE = {
+  'v1.01-20260209': 1,
+  'v1.01-PRODREST-20261124': 2,
+  'v1.02-PRODREST-20261208': 2,
+};
+
+/**
+ * Leiaute FORÇADO por quem chama (só a bancada da NFS-e o usa, sem mexer na
+ * chave NFSE_NACIONAL_LEIAUTE_102 nem na config da loja). Só vale um leiaute
+ * conhecido e do próprio ambiente: o 1.02 de produção restrita nunca sai com
+ * tpAmb 1.
+ */
+function leiauteForcado(tpAmb, id) {
+  const l = LEIAUTES[String(id)];
+  if (!l) throw new NfseNacionalError(`Leiaute desconhecido: ${id}.`, 'INVALID_INPUT');
+  if (TPAMB_DO_LEIAUTE[l.id] !== Number(tpAmb)) {
+    throw new NfseNacionalError(`O leiaute ${l.id} não é do ambiente tpAmb ${tpAmb}.`, 'INVALID_INPUT');
+  }
+  return l;
+}
+
+/** Leiaute da entrada: o forçado (entrada.leiaute) ou o do ambiente pela chave. */
+function leiauteDaEntrada(input, env = process.env) {
+  if (input && input.leiaute != null) return leiauteForcado(input.tpAmb, input.leiaute);
+  return leiauteDoAmbiente(input && input.tpAmb, env);
 }
 
 const onlyDigits = (v) => String(v == null ? '' : v).replace(/\D/g, '');
@@ -181,6 +211,9 @@ function validarEntrada(input, { semNumero = false } = {}) {
   const v = input.valores || {};
 
   if (![1, 2].includes(Number(input.tpAmb))) e.push('Ambiente inválido (tpAmb deve ser 1 ou 2).');
+  else if (input.leiaute != null) {
+    try { leiauteForcado(input.tpAmb, input.leiaute); } catch (err) { e.push(err.message); }
+  }
   if (!/^\d{7}$/.test(onlyDigits(input.cLocEmi))) e.push('Código IBGE do município emissor deve ter 7 dígitos.');
 
   if (!semNumero) {
@@ -326,7 +359,8 @@ function totTribXml(op, v) {
 
 /**
  * Monta a DPS SEM assinatura.
- * O leiaute segue o ambiente (tpAmb) — ver LEIAUTE_POR_AMBIENTE.
+ * O leiaute segue o ambiente (tpAmb) — ver LEIAUTE_POR_AMBIENTE —, salvo
+ * quando a entrada traz `leiaute` (forçado pela bancada, leiauteForcado).
  * @returns {{ xml: string, idDps: string, serie: string, nDPS: string, dhEmi: string, leiaute: string }}
  */
 function buildDps(input) {
@@ -347,7 +381,7 @@ function buildDps(input) {
   const nDPS = String(input.nDPS);
   const dhEmi = isoBR(input.dhEmi || new Date());
   const idDps = buildIdDps({ cLocEmi, cnpj, serie, nDPS });
-  const leiaute = leiauteDoAmbiente(input.tpAmb);
+  const leiaute = leiauteDaEntrada(input);
   // o grupo só existe no 1.02; fora dele a entrada com ibscbs sai sem o grupo
   const grupo = leiaute.ibscbs ? input.ibscbs || null : null;
 
@@ -407,6 +441,6 @@ function buildDps(input) {
 
 module.exports = {
   buildDps, buildIdDps, validarEntrada, paraLatin1, normalizarSerie, hojeBR, money,
-  leiauteDoAmbiente, ambientesCom102, LEIAUTES, LEIAUTE_POR_AMBIENTE, LEIAUTE_102,
+  leiauteDoAmbiente, leiauteForcado, leiauteDaEntrada, ambientesCom102, LEIAUTES, LEIAUTE_POR_AMBIENTE, LEIAUTE_102,
   NFSE_NS, VERSAO_LEIAUTE, VER_APLIC,
 };
