@@ -33,6 +33,8 @@
 // ============================================================
 'use strict';
 
+const { NfseNacionalError } = require('./errors');
+
 const SEFIN = {
   producao_restrita: 'https://sefin.producaorestrita.nfse.gov.br/SefinNacional',
   producao: 'https://sefin.nfse.gov.br/SefinNacional',
@@ -93,8 +95,43 @@ function getEndpoints(ambiente) {
   return { ambiente: amb, tpAmb: tpAmbDe(amb), sefin: sefinDoAmbiente(amb), danfse: ADN_DANFSE[amb] };
 }
 
+// Hosts da PRODUÇÃO RESTRITA (sem valor fiscal). A bancada
+// (scripts/nfse102-bancada.js) confere cada endereço contra esta lista.
+const HOSTS_PRODUCAO_RESTRITA = Object.freeze([
+  SEFIN_HOST.producao_restrita,
+  'adn.producaorestrita.nfse.gov.br',
+]);
+
+/** O endereço é https e de um host da produção restrita? */
+function urlDaProducaoRestrita(url) {
+  try {
+    const u = new URL(String(url || ''));
+    return u.protocol === 'https:' && HOSTS_PRODUCAO_RESTRITA.includes(u.hostname) && !u.port;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Trava da bancada: os endereços resolvidos são os da produção restrita
+ * (tpAmb 2) — senão lança e nada sai.
+ */
+function exigirProducaoRestrita(ep) {
+  const ok = !!ep && ep.ambiente === 'producao_restrita' && Number(ep.tpAmb) === 2
+    && urlDaProducaoRestrita(ep.sefin) && new URL(ep.sefin).hostname === SEFIN_HOST.producao_restrita
+    && urlDaProducaoRestrita(ep.danfse);
+  if (!ok) {
+    throw new NfseNacionalError(
+      'A bancada só fala com a produção restrita do gov.br (tpAmb 2) e o endereço resolvido não é o dela. Nada foi enviado.',
+      'AMBIENTE_NAO_RESTRITO'
+    );
+  }
+  return ep;
+}
+
 module.exports = {
-  SEFIN, ADN_DANFSE, SEFIN_CHAVE, sefinDoAmbiente,
+  SEFIN, ADN_DANFSE, SEFIN_CHAVE, SEFIN_HOST, sefinDoAmbiente,
   nacionalHabilitado, producaoHabilitada,
   normalizarAmbiente, tpAmbDe, getEndpoints,
+  HOSTS_PRODUCAO_RESTRITA, urlDaProducaoRestrita, exigirProducaoRestrita,
 };
