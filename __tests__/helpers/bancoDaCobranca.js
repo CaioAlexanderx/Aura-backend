@@ -23,7 +23,9 @@ function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAnt
 
   const comIso = (c) => ({ ...c, due_iso: c.due_date });
   const FINAIS = ['PAID', 'REFUNDED', 'DELETED', 'CHARGEBACK'];
-  const novoEstado = (antigo, novo) => {
+  // restaurada (PAYMENT_RESTORED): só ela tira a cobrança de DELETED.
+  const novoEstado = (antigo, novo, restaurada = false) => {
+    if (restaurada && antigo === 'DELETED') return novo;
     if (FINAIS.includes(antigo) && ['PENDING', 'OVERDUE'].includes(novo)) return antigo;
     if (['REFUNDED', 'DELETED', 'CHARGEBACK'].includes(antigo) && novo === 'PAID') return antigo;
     return novo;
@@ -77,7 +79,7 @@ function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAnt
         c = { asaas_payment_id: pid, company_id: companyId, asaas_subscription_id: sub, status: estado, due_date: due, valor, billing_type: billingType, invoice_url: invoiceUrl, cartao_final: cartaoFinal, data_pagamento: dataPg, cartao_recusado_em: recusa ? new Date() : null, retentativa_em: null, origem };
         b.cobrancas.push(c);
       } else {
-        c.status = novoEstado(c.status, estado);
+        c.status = novoEstado(c.status, estado, p[13]);
         c.due_date = due;
         c.valor = valor != null ? valor : c.valor;
         c.billing_type = billingType || c.billing_type;
@@ -90,7 +92,7 @@ function criarBanco({ empresas = [], usuarios = [], cobrancas = [], lembretesAnt
     if (s.startsWith('UPDATE assinatura_cobrancas SET status = CASE')) {
       const c = b.cobrancas.find((x) => x.asaas_payment_id === p[0]);
       if (!c) return { rows: [] };
-      c.status = novoEstado(c.status, p[1]);
+      c.status = novoEstado(c.status, p[1], p[4]);
       if (p[3] && !c.cartao_recusado_em) c.cartao_recusado_em = new Date();
       return { rows: [comIso(c)] };
     }

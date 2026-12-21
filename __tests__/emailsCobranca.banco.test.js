@@ -105,6 +105,36 @@ test('espelho: insere, não regride de PAID para OVERDUE, atualiza sem venciment
   expect(l.cartao_final).toBe('4821');
 });
 
+test('espelho: só RESTORED tira de DELETED; REFUNDED não volta (21/12/2026)', async () => {
+  const d = conn();
+  const pid = 'pay_' + uuid().slice(0, 8);
+  const p = { id: pid, subscription: 'sub_1', value: 169, billingType: 'PIX', dueDate: '2026-10-20' };
+  let l = await C.registrarCobranca(d, { companyId: empresa, payment: p, estado: 'DELETED' });
+  expect(l.status).toBe('DELETED');
+  l = await C.registrarCobranca(d, { companyId: empresa, payment: { ...p, paymentDate: '2026-10-21' }, estado: 'PAID' });
+  expect(l.status).toBe('DELETED');
+  l = await C.registrarCobranca(d, { companyId: empresa, payment: p, estado: 'PENDING' });
+  expect(l.status).toBe('DELETED');
+  l = await C.registrarCobranca(d, { companyId: empresa, payment: p, estado: 'OVERDUE', restaurada: true });
+  expect(l.status).toBe('OVERDUE');
+  l = await C.registrarCobranca(d, { companyId: empresa, payment: { ...p, paymentDate: '2026-10-21' }, estado: 'PAID' });
+  expect(l.status).toBe('PAID');
+  // Sem vencimento (UPDATE): a mesma regra.
+  const pid2 = 'pay_' + uuid().slice(0, 8);
+  await C.registrarCobranca(d, { companyId: empresa, payment: { ...p, id: pid2 }, estado: 'DELETED' });
+  l = await C.registrarCobranca(d, { companyId: empresa, payment: { id: pid2 }, estado: 'PENDING' });
+  expect(l.status).toBe('DELETED');
+  l = await C.registrarCobranca(d, { companyId: empresa, payment: { id: pid2 }, estado: 'PENDING', restaurada: true });
+  expect(l.status).toBe('PENDING');
+  // REFUNDED segue final, mesmo com restaurada.
+  const pid3 = 'pay_' + uuid().slice(0, 8);
+  await C.registrarCobranca(d, { companyId: empresa, payment: { ...p, id: pid3 }, estado: 'REFUNDED' });
+  l = await C.registrarCobranca(d, { companyId: empresa, payment: { ...p, id: pid3 }, estado: 'PENDING', restaurada: true });
+  expect(l.status).toBe('REFUNDED');
+  l = await C.registrarCobranca(d, { companyId: empresa, payment: { id: pid3 }, estado: 'PAID', restaurada: true });
+  expect(l.status).toBe('REFUNDED');
+});
+
 test('backfill da 408: OVERDUE em webhook_logs sem pagamento posterior vira linha do espelho', async () => {
   const outra = uuid();
   await client.query(

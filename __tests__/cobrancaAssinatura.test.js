@@ -10,6 +10,9 @@
 //   - cartão recusado: 2.8 na primeira, nada na repetição; 2.8b depois da
 //     nova tentativa da Aura
 //   - datas do atraso (/auth/me): +7 e +14 do vencimento OVERDUE mais antigo
+//   - cobrança restaurada (PAYMENT_RESTORED, 21/12/2026): sai de DELETED para
+//     a situação atual na Asaas e volta a aceitar os eventos normais; sem
+//     RESTORED, DELETED segue ignorando o pagamento; REFUNDED não volta
 //   - email_log: reserva antes de enviar; falha pode ser tentada de novo
 // ============================================================
 'use strict';
@@ -132,6 +135,83 @@ describe('estorno e contestação', () => {
     await evento(db, enviar, 'PAYMENT_REFUNDED', pagamento({ status: 'REFUNDED' }));
     await evento(db, enviar, 'PAYMENT_RECEIVED', pagamento());
     expect(db.cobrancas[0].status).toBe('REFUNDED');
+  });
+});
+
+describe('cobrança restaurada (PAYMENT_RESTORED)', () => {
+  const aberta = (extra = {}) => pagamento({ status: 'PENDING', paymentDate: null, dueDate: '2026-11-25', ...extra });
+
+  test('DELETED -> RESTORED -> PENDING, sem e-mail', async () => {
+    const db = banco();
+    const { enviar, enviados } = criarEnvio();
+    await evento(db, enviar, 'PAYMENT_CREATED', aberta());
+    await evento(db, enviar, 'PAYMENT_DELETED', aberta());
+    expect(db.cobrancas[0].status).toBe('DELETED');
+    const r = await evento(db, enviar, 'PAYMENT_RESTORED', aberta());
+    expect(r.espelho).toBe('PENDING');
+    expect(db.cobrancas[0].status).toBe('PENDING');
+    expect(enviados).toHaveLength(0);
+  });
+
+  test('DELETED -> RESTORED -> RECEIVED vira PAID (com o recibo do pagamento)', async () => {
+    const db = banco();
+    const { enviar, enviados } = criarEnvio();
+    await evento(db, enviar, 'PAYMENT_DELETED', aberta());
+    await evento(db, enviar, 'PAYMENT_RESTORED', aberta());
+    await evento(db, enviar, 'PAYMENT_RECEIVED', pagamento({ dueDate: '2026-11-25' }));
+    expect(db.cobrancas[0].status).toBe('PAID');
+    expect(enviados.map((e) => e.subject)).toEqual(['Recebi seu pagamento, obrigado!']);
+  });
+
+  test('restaurada vencida: OVERDUE pelo status da Asaas, ou pelo vencimento sem status; OVERDUE depois vale', async () => {
+    const db = banco();
+    const { enviar } = criarEnvio();
+    await evento(db, enviar, 'PAYMENT_DELETED', aberta({ id: 'pay_a', dueDate: '2026-11-10' }));
+    await evento(db, enviar, 'PAYMENT_RESTORED', aberta({ id: 'pay_a', dueDate: '2026-11-10', status: 'OVERDUE' }));
+    await evento(db, enviar, 'PAYMENT_DELETED', aberta({ id: 'pay_b', dueDate: '2026-11-10' }));
+    await evento(db, enviar, 'PAYMENT_RESTORED', aberta({ id: 'pay_b', dueDate: '2026-11-10', status: undefined }));
+    await evento(db, enviar, 'PAYMENT_DELETED', aberta({ id: 'pay_c', dueDate: '2026-11-25' }));
+    await evento(db, enviar, 'PAYMENT_RESTORED', aberta({ id: 'pay_c', dueDate: '2026-11-25', status: undefined }));
+    await evento(db, enviar, 'PAYMENT_OVERDUE', aberta({ id: 'pay_c', dueDate: '2026-11-25', status: 'OVERDUE' }));
+    expect(db.cobrancas.map((c) => [c.asaas_payment_id, c.status])).toEqual([
+      ['pay_a', 'OVERDUE'], ['pay_b', 'OVERDUE'], ['pay_c', 'OVERDUE'],
+    ]);
+  });
+
+  test('restaurada já paga na Asaas: PAID no espelho, sem recibo (o recibo é do evento de pagamento)', async () => {
+    const db = banco();
+    const { enviar, enviados } = criarEnvio();
+    await evento(db, enviar, 'PAYMENT_DELETED', aberta());
+    await evento(db, enviar, 'PAYMENT_RESTORED', pagamento({ dueDate: '2026-11-25' }));
+    expect(db.cobrancas[0].status).toBe('PAID');
+    expect(enviados).toHaveLength(0);
+  });
+
+  test('DELETED sem RESTORED continua ignorando o pagamento', async () => {
+    const db = banco();
+    const { enviar } = criarEnvio();
+    await evento(db, enviar, 'PAYMENT_DELETED', aberta());
+    await evento(db, enviar, 'PAYMENT_RECEIVED', pagamento({ dueDate: '2026-11-25' }));
+    await evento(db, enviar, 'PAYMENT_OVERDUE', aberta({ status: 'OVERDUE' }));
+    expect(db.cobrancas[0].status).toBe('DELETED');
+  });
+
+  test('REFUNDED e CHARGEBACK não voltam com RESTORED', async () => {
+    const db = banco();
+    const { enviar } = criarEnvio();
+    await evento(db, enviar, 'PAYMENT_REFUNDED', pagamento({ id: 'pay_r', status: 'REFUNDED' }));
+    await evento(db, enviar, 'PAYMENT_RESTORED', aberta({ id: 'pay_r' }));
+    await evento(db, enviar, 'PAYMENT_CHARGEBACK_REQUESTED', pagamento({ id: 'pay_c', status: 'CHARGEBACK_REQUESTED' }));
+    await evento(db, enviar, 'PAYMENT_RESTORED', aberta({ id: 'pay_c', status: 'OVERDUE' }));
+    expect(db.cobrancas.map((c) => [c.asaas_payment_id, c.status])).toEqual([['pay_r', 'REFUNDED'], ['pay_c', 'CHARGEBACK']]);
+  });
+
+  test('estadoDaRestaurada: status da Asaas primeiro; sem ele, o vencimento decide', () => {
+    expect(C.estadoDaRestaurada({ status: 'RECEIVED', dueDate: '2026-11-10' }, AGORA)).toBe('PAID');
+    expect(C.estadoDaRestaurada({ status: 'PENDING', dueDate: '2026-11-10' }, AGORA)).toBe('PENDING');
+    expect(C.estadoDaRestaurada({ dueDate: '2026-11-19' }, AGORA)).toBe('OVERDUE');
+    expect(C.estadoDaRestaurada({ dueDate: '2026-11-20' }, AGORA)).toBe('PENDING');
+    expect(C.estadoDaRestaurada({}, AGORA)).toBe('PENDING');
   });
 });
 
