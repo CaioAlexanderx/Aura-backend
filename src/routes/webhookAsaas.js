@@ -145,7 +145,7 @@ const lojaEvents = require('../services/lojaEvents');
 const { asaas } = require('../services/asaasClient');
 const marketingQuota = require('../services/marketing/marketingQuota');
 const waSaldoPacotes = require('../services/waSaldoPacotes');
-const { proximoVencimento } = require('../services/asaasAssinaturas');
+const { proximoVencimento, assinaturaAtiva } = require('../services/asaasAssinaturas');
 const pixAutomatico = require('../services/pixAutomatico');
 const pixAutomaticoWebhook = require('../services/pixAutomaticoWebhook');
 const appNotifications = require('../services/appNotifications');
@@ -712,7 +712,22 @@ router.post('/', async function(req, res) {
     // fica NULL e o COALESCE abaixo preserva a data atual.
     var nextDue = null;
     if (isPaid) {
-      var proximo = await proximoVencimento(asaas, company.asaas_subscription_id || payment.subscription);
+      // 21/12/2026 (migracao para o Pix Automatico): a data vem da
+      // assinatura que FOI PAGA (payment.subscription), nao da que esta no
+      // cadastro. Duas lojas pagaram na assinatura nova (25/11 e 07/12) com
+      // o cadastro ainda na antiga; a antiga, com as cobrancas apagadas,
+      // tinha o nextDueDate um ciclo a frente (a Asaas empurra a data ao
+      // CRIAR a cobranca e nao volta ao apagar) e o webhook gravou o
+      // vencimento um mes adiante. Assinatura que nao esta ativa nao da
+      // data: fica a que estava. Cobranca avulsa (sem assinatura) segue
+      // perguntando a do cadastro.
+      var assinaturaDaData = payment.subscription || company.asaas_subscription_id;
+      var proximo = await proximoVencimento(asaas, assinaturaDaData);
+      if (proximo && !assinaturaAtiva(proximo.assinatura)) {
+        console.log('[WEBHOOK] Company ' + company.id + ' — assinatura ' + assinaturaDaData +
+          ' nao esta ativa na Asaas: next_billing_date fica como estava');
+        proximo = null;
+      }
       nextDue = proximo ? proximo.data : null;
       // tq-86 (24/10/2026): next_billing_date nunca passa da cobrança VENCIDA
       // mais antiga que continua em aberto (outra que não esta). Pagar a

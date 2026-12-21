@@ -185,6 +185,51 @@ describe('pagamento recebido: next_billing_date é o próximo vencimento', () =>
     expect(banco.update()[1][3]).toBe('2026-10-20');
   });
 
+  test('cadastro ainda na assinatura antiga: a data vem da assinatura que foi paga (migração para o Pix Automático)', async () => {
+    const { app, db, asaas } = buildApp();
+    const banco = ligarBanco(db, empresa({ asaas_subscription_id: 'sub_antiga' }));
+    asaas.mockImplementation(async (metodo, caminho) => {
+      if (/\/payments\?/.test(caminho)) return { data: [] };
+      // a antiga teve as cobranças de 23/11 e 23/12 apagadas: o nextDueDate ficou em 23/01
+      if (caminho === '/subscriptions/sub_antiga') return { id: 'sub_antiga', status: 'ACTIVE', nextDueDate: '2027-01-23' };
+      if (caminho === '/subscriptions/sub_nova') return { id: 'sub_nova', status: 'ACTIVE', nextDueDate: '2026-12-23' };
+      return undefined;
+    });
+
+    const res = await enviar(app, { event: 'PAYMENT_RECEIVED', payment: pagamento({
+      subscription: 'sub_nova', dueDate: '2026-11-23', paymentDate: '2026-11-25',
+    }) });
+
+    expect(res.body.next_billing_date).toBe('2026-12-23');
+    expect(asaas).toHaveBeenCalledWith('GET', '/subscriptions/sub_nova');
+    expect(asaas).not.toHaveBeenCalledWith('GET', '/subscriptions/sub_antiga');
+    expect(banco.update()[1][3]).toBe('2026-12-23');
+  });
+
+  test('assinatura paga que não está ativa não dá data: fica a que estava', async () => {
+    for (const assinatura of [
+      { id: 'sub_1', status: 'INACTIVE', nextDueDate: '2027-02-07' },
+      { id: 'sub_1', deleted: true, nextDueDate: '2027-02-07' },
+    ]) {
+      const { app, db, asaas } = buildApp();
+      const banco = ligarBanco(db, empresa());
+      ligarAsaas(asaas, { assinatura });
+      const res = await enviar(app, { event: 'PAYMENT_RECEIVED', payment: pagamento() });
+      expect(res.body).toMatchObject({ handled: true, status: 'active', next_billing_date: null });
+      expect(banco.update()[1][3]).toBeNull();
+      expect(banco.vencimento()).toBeUndefined();
+    }
+  });
+
+  test('cobrança avulsa (sem assinatura) pergunta a assinatura do cadastro', async () => {
+    const { app, db, asaas } = buildApp();
+    const banco = ligarBanco(db, empresa({ asaas_subscription_id: 'sub_1' }));
+    ligarAsaas(asaas, { assinatura: { id: 'sub_1', status: 'ACTIVE', nextDueDate: '2026-10-15' } });
+    await enviar(app, { event: 'PAYMENT_RECEIVED', payment: pagamento({ subscription: null }) });
+    expect(asaas).toHaveBeenCalledWith('GET', '/subscriptions/sub_1');
+    expect(banco.update()[1][3]).toBe('2026-10-15');
+  });
+
   test('sem segredo (reverificação): o próximo vencimento também vem da Asaas', async () => {
     const { app, db, asaas } = buildApp({ secret: null });
     const banco = ligarBanco(db, empresa());
