@@ -385,19 +385,25 @@ function situacaoDoLimite(faturamento, limite, { proporcional = false } = {}) {
 /**
  * Faturamento do ano-calendário da loja: 1º de janeiro até hoje (ou até 31/12
  * para ano passado), dia de São Paulo. Mesmo número da aba Receitas.
+ *
+ * F1-3 (Painel do MEI, 21/12/2026): sai também `por_mes`, o total de cada mês
+ * (jan..dez; meses que ainda não chegaram = 0), da mesma consulta do
+ * Faturamento agrupada por mês (resultadoDoPeriodo.faturamentoPorMes). O
+ * `faturamento` é a soma dos 12 em centavos inteiros: o gráfico do ano fecha
+ * exatamente com o número do limite.
  */
 async function faturamentoDoAno(companyId, { ano, agora = new Date(), client } = {}) {
-  const { resultadoDoPeriodo } = require('./resultadoDoPeriodo');
+  const { faturamentoPorMes } = require('./resultadoDoPeriodo');
   const hoje = hojeEmSaoPaulo(agora);
   const a = parseInt(ano, 10) || parseInt(hoje.slice(0, 4), 10);
   const anoAtual = parseInt(hoje.slice(0, 4), 10);
   const de = `${a}-01-01`;
   const ate = a === anoAtual ? hoje : `${a}-12-31`;
-  if (a > anoAtual) return { ano: a, de, ate: de, faturamento: 0 };
-  const opts = { empresas: [companyId], de, ate, comProdutos: false };
+  if (a > anoAtual) return { ano: a, de, ate: de, faturamento: 0, por_mes: new Array(12).fill(0) };
+  const opts = { empresa: companyId, de, ate };
   if (client) opts.client = client;
-  const r = await resultadoDoPeriodo(opts);
-  return { ano: a, de, ate, faturamento: centavos(r.faturamento || 0) };
+  const r = await faturamentoPorMes(opts);
+  return { ano: a, de, ate, faturamento: centavos(r.faturamento || 0), por_mes: r.por_mes };
 }
 
 /** Linha da empresa com o que os números precisam. */
@@ -427,9 +433,12 @@ async function meiDaEmpresa(companyId, { agora = new Date(), client, company } =
   const eMei = c.tax_regime === 'mei';
 
   let faturamento = null;
+  let porMes = null;
   let situacao = null;
   if (eMei) {
-    faturamento = (await faturamentoDoAno(companyId, { ano, agora, client })).faturamento;
+    const f = await faturamentoDoAno(companyId, { ano, agora, client });
+    faturamento = f.faturamento;
+    porMes = f.por_mes;
     situacao = situacaoDoLimite(faturamento, lim.limite, { proporcional: lim.proporcional });
   }
 
@@ -455,6 +464,9 @@ async function meiDaEmpresa(companyId, { agora = new Date(), client, company } =
       alertas_pct: ALERTAS_PCT,
     },
     faturamento_do_ano: faturamento,
+    // F1-3: 12 números (jan..dez do ano corrente; meses futuros 0) que somam
+    // exatamente faturamento_do_ano. null fora do MEI, como o faturamento.
+    faturamento_por_mes: porMes,
     situacao,
     declaracao_anual: { prazo: `${ano}-${String(DASN_SIMEI.mes).padStart(2, '0')}-${DASN_SIMEI.dia}` },
     fonte: 'Vendas concluídas do ano, de 1º de janeiro até hoje (horário de Brasília), sem as canceladas.',

@@ -181,6 +181,43 @@ const SQL_LANCAMENTOS = `
     ) t
    GROUP BY company_id`;
 
+// Faturamento mês a mês (F1-3, Painel do MEI, 21/12/2026): a MESMA conta do
+// Faturamento acima — vendas de VENDAS_DO_PERIODO + 'Troca - Venda' −
+// 'Troca - Devolucao'/'devolucao' (os mesmos $4 e $5 do SQL_LANCAMENTOS) —,
+// agrupada pelo mês do dia de São Paulo. Venda pelo created_at em São Paulo;
+// lançamento pelo mesmo COALESCE(due_date, created_at SP) do SQL_LANCAMENTOS.
+// Uma linha por (empresa, mês) com movimento; o mês vem como 'AAAA-MM'.
+const SQL_FATURAMENTO_POR_MES = `
+  WITH v AS (${VENDAS_DO_PERIODO}),
+  vm AS (
+    SELECT v.company_id,
+           to_char(s.created_at AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM') AS mes,
+           SUM(v.total) AS vendas
+      FROM v JOIN sales s ON s.id = v.id
+     GROUP BY 1, 2
+  ),
+  lm AS (
+    SELECT company_id, to_char(dia, 'YYYY-MM') AS mes,
+           COALESCE(SUM(amount) FILTER (WHERE type = 'income'  AND cat = ANY($4::text[])), 0) AS troca_venda,
+           COALESCE(SUM(amount) FILTER (WHERE type = 'expense' AND cat = ANY($5::text[])), 0) AS troca_devolucao
+      FROM (
+        SELECT company_id, type, amount::numeric AS amount, lower(btrim(COALESCE(category, ''))) AS cat,
+               COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) AS dia
+          FROM transactions
+         WHERE company_id = ANY($1::uuid[])
+           AND status = 'confirmed'
+           AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) >= $2::date
+           AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) <= $3::date
+      ) t
+     GROUP BY 1, 2
+  )
+  SELECT COALESCE(vm.company_id, lm.company_id) AS company_id,
+         COALESCE(vm.mes, lm.mes)               AS mes,
+         COALESCE(vm.vendas, 0)                 AS vendas,
+         COALESCE(lm.troca_venda, 0)            AS troca_venda,
+         COALESCE(lm.troca_devolucao, 0)        AS troca_devolucao
+    FROM vm FULL JOIN lm ON lm.company_id = vm.company_id AND lm.mes = vm.mes`;
+
 // ── Montagem (pura) ─────────────────────────────────────────────
 
 function zerada() {
@@ -317,6 +354,43 @@ async function resultadoDoPeriodo({ empresas, de, ate, comProdutos = true, clien
   });
 }
 
+/**
+ * Faturamento de UMA empresa mês a mês, dentro de um ano (F1-3, Painel do
+ * MEI). Mesma regra do Faturamento de resultadoDoPeriodo (SQL acima).
+ *
+ * @param {object} opts
+ * @param {string} opts.empresa  id da empresa (o limite do MEI é por CNPJ)
+ * @param {string} opts.de       'AAAA-MM-DD' (inclusive, dia de São Paulo)
+ * @param {string} opts.ate      'AAAA-MM-DD' (inclusive, mesmo ano de `de`)
+ * @param {object} [opts.client] pg client/pool (padrão: config/database)
+ * @returns {{ por_mes: number[], faturamento: number }} 12 posições (jan..dez;
+ *   mês sem movimento ou fora do período = 0). `faturamento` é a soma dos
+ *   meses em centavos inteiros: fecha exatamente com eles.
+ */
+async function faturamentoPorMes({ empresa, de, ate, client = db } = {}) {
+  if (!dataValida(de) || !dataValida(ate) || de > ate || de.slice(0, 4) !== ate.slice(0, 4)) {
+    const e = new Error('Período inválido: use de e ate no formato AAAA-MM-DD, no mesmo ano');
+    e.statusCode = 400;
+    throw e;
+  }
+  const ano = de.slice(0, 4);
+  const centMes = new Array(12).fill(0);
+  if (empresa) {
+    const { rows } = await client.query(SQL_FATURAMENTO_POR_MES, [[empresa], de, ate, CAT_TROCA_VENDA, CAT_TROCA_DEVOLUCAO]);
+    for (const r of rows) {
+      const mes = String(r.mes || '');
+      if (mes.slice(0, 4) !== ano) continue;
+      const i = parseInt(mes.slice(5, 7), 10) - 1;
+      if (!(i >= 0 && i < 12)) continue;
+      // A conta do numerosDasSomas: vendas + troca-venda − troca-devolução.
+      const fat = centavos(centavos(r.vendas) + centavos(r.troca_venda) - centavos(r.troca_devolucao));
+      centMes[i] += Math.round(fat * 100);
+    }
+  }
+  const total = centMes.reduce((a, b) => a + b, 0);
+  return { por_mes: centMes.map((c) => c / 100), faturamento: total / 100 };
+}
+
 /** O período anterior de mesmo tamanho, colado antes de `de` (fallback). */
 function periodoAnterior(de, ate) {
   const d0 = new Date(de + 'T12:00:00Z');
@@ -344,6 +418,7 @@ function resumoParaComparar(r) {
 
 module.exports = {
   resultadoDoPeriodo,
+  faturamentoPorMes,
   montarResultado,
   numerosDasSomas,
   periodoAnterior,
@@ -353,7 +428,7 @@ module.exports = {
   CAT_TROCA_VENDA,
   CAT_TROCA_DEVOLUCAO,
   CAT_DEVOLUCAO_SINAL,
-  _sql: { SQL_VENDAS, SQL_LANCAMENTOS, SQL_PRODUTOS_SEM_CUSTO },
+  _sql: { SQL_VENDAS, SQL_LANCAMENTOS, SQL_PRODUTOS_SEM_CUSTO, SQL_FATURAMENTO_POR_MES },
   SQL_BRUTO_DA_LINHA,
   SQL_COM_CUSTO,
   SQL_RECEITA_RATEADA,

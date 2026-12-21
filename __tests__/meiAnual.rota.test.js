@@ -2,13 +2,19 @@
 // AURA. — GET /companies/:id/obligations/mei e das/preview (F1-1)
 //
 // Rotas com o banco simulado: a empresa sai da consulta de companies e o
-// faturamento do ano vem de resultadoDoPeriodo (simulado aqui; o banco real
+// faturamento do ano vem de resultadoDoPeriodo.faturamentoPorMes (simulado
+// aqui, com os 12 meses do F1-3; o banco real
 // está em meiAnual.banco.test.js).
 // ============================================================
 'use strict';
 
 jest.mock('../src/services/resultadoDoPeriodo', () => ({
   resultadoDoPeriodo: jest.fn(async () => ({ faturamento: 99000 })),
+  // F1-3: 12 meses que somam 99.000.
+  faturamentoPorMes: jest.fn(async () => ({
+    por_mes: [8000, 7000, 9000, 8500, 9500, 7500, 8000, 9000, 8500, 9000, 7000, 8000],
+    faturamento: 99000,
+  })),
 }));
 
 const request = require('supertest');
@@ -51,9 +57,12 @@ describe('GET /companies/:id/obligations/mei', () => {
     expect(res.body.numeros).toHaveProperty('limite');
     expect(res.body.boleto).toHaveProperty('boleto_confirmado');
     expect(res.body.situacao).toHaveProperty('faixa');
+    // F1-3: os 12 meses do ano, somando o faturamento do ano.
+    expect(res.body.faturamento_por_mes).toHaveLength(12);
+    expect(res.body.faturamento_por_mes.reduce((a, b) => a + b, 0)).toBe(res.body.faturamento_do_ano);
     // Ano-calendário: de 1º de janeiro do ano de São Paulo, só esta empresa.
-    const args = resultado.resultadoDoPeriodo.mock.calls[0][0];
-    expect(args.empresas).toEqual(['c1']);
+    const args = resultado.faturamentoPorMes.mock.calls[0][0];
+    expect(args.empresa).toBe('c1');
     expect(args.de).toBe(`${res.body.ano}-01-01`);
     expect(args.ate).toBe(res.body.hoje);
   });
@@ -62,8 +71,8 @@ describe('GET /companies/:id/obligations/mei', () => {
     empresa = { ...empresa, tax_regime: 'simples_nacional' };
     const res = await request(app).get('/api/v1/companies/c1/obligations/mei').set(auth);
     expect(res.status).toBe(200);
-    expect(res.body).toMatchObject({ e_mei: false, faturamento_do_ano: null, situacao: null });
-    expect(resultado.resultadoDoPeriodo).not.toHaveBeenCalled();
+    expect(res.body).toMatchObject({ e_mei: false, faturamento_do_ano: null, faturamento_por_mes: null, situacao: null });
+    expect(resultado.faturamentoPorMes).not.toHaveBeenCalled();
   });
 
   test('atividade não confirmada (CNAE 56, alimentação): serviço, com o sinal para o app', async () => {
@@ -79,7 +88,7 @@ describe('GET /companies/:id/obligations/mei', () => {
   test('outra empresa (sem vínculo com o usuário): 403, sem ler vendas nem a empresa', async () => {
     const res = await request(app).get('/api/v1/companies/c2/obligations/mei').set(auth);
     expect(res.status).toBe(403);
-    expect(resultado.resultadoDoPeriodo).not.toHaveBeenCalled();
+    expect(resultado.faturamentoPorMes).not.toHaveBeenCalled();
     const leuEmpresa = db.query.mock.calls.some(([sql]) => /cnae_principal, cnaes/.test(String(sql)));
     expect(leuEmpresa).toBe(false);
   });
@@ -114,7 +123,7 @@ describe('GET /companies/:id/obligations/das/preview (MEI)', () => {
   });
 });
 
-afterEach(() => resultado.resultadoDoPeriodo.mockClear());
+afterEach(() => resultado.faturamentoPorMes.mockClear());
 
 // Revisão M8: a virada do ano pelo relógio (só o Date é falso; timers reais
 // para o supertest), exercitando o padrão da rota, sem passar o ano à mão.
@@ -132,7 +141,7 @@ describe('virada do ano pelo relógio (São Paulo)', () => {
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ ano: 2026, hoje: '2026-12-31' });
     expect(res.body.limite.valor).toBe(81000);
-    const args = resultado.resultadoDoPeriodo.mock.calls[0][0];
+    const args = resultado.faturamentoPorMes.mock.calls[0][0];
     expect(args).toMatchObject({ de: '2026-01-01', ate: '2026-12-31' });
   });
 
