@@ -17,6 +17,12 @@
 //            montamos.
 //   Padrões por item: Anexo VIII v1.02.00 (anexoViiiIndOp.json) e a regra
 //   fechada pela Célia em 21/12 (CST 000, cClassTrib 000001).
+//   cIndOp NO BALCÃO (Célia, 21/12, art. 11 da LC 214 e art. 12 do Decreto
+//   12.955): o Anexo VIII é sugestão e põe "impressão" no domicílio de quem
+//   compra (100301), o que exige CPF/CNPJ e endereço (E0239). Entregue no
+//   balcão, o serviço é prestado sobre bem móvel (art. 11, V → 050101) ou
+//   é foto tirada na hora (art. 11, III → 030101). Esse é o padrão desses
+//   itens; o 100301 só vem quando a loja marca que entregou fora.
 //
 // NÃO estão no 1.02 publicado e por isso NÃO saem daqui: regApIBSCBSSN,
 // cAtvSN e opSimpNac 4 (Anexo VI v1.04.02, NT 009 em release futura).
@@ -48,6 +54,25 @@ function itemDoCTribNac(cTribNac) {
 function cIndOpDoItem(cTribNac) {
   const item = itemDoCTribNac(cTribNac);
   return (item && INDOP[item]) || null;
+}
+
+// Item → cIndOp quando o serviço é entregue na loja (vence o Anexo VIII).
+const NO_BALCAO = Object.freeze({
+  '13.05': '050101', // impressão, cópia, plotagem, encadernação, plastificação
+  '13.03': '030101', // fotografia tirada na hora
+  '24.01': '050101', // carimbos, placas, banners
+  '14.06': '050101', // instalação e montagem
+});
+
+/**
+ * cIndOp padrão do item. No balcão (padrão) vale NO_BALCAO; entregue fora,
+ * o Anexo VIII. Item fora dos dois: null (vira pendência).
+ */
+function cIndOpPadrao(cTribNac, { entregueFora = false } = {}) {
+  const item = itemDoCTribNac(cTribNac);
+  if (!item) return null;
+  if (!entregueFora && NO_BALCAO[item]) return NO_BALCAO[item];
+  return INDOP[item] || null;
 }
 
 const tributado = (cst) => String(cst || '').startsWith('0');
@@ -93,7 +118,9 @@ function grupoDaNota({ versao, opSimpNac, dCompet, cTribNac, tomador, explicito 
   return {
     // 1 = uso ou consumo pessoal: quem compra é pessoa física ou não se identificou
     indFinal: explicito.indFinal != null ? Number(explicito.indFinal) : (doc.length === 14 ? 0 : 1),
-    cIndOp: tributado(CST) ? String(explicito.cIndOp || cIndOpDoItem(cTribNac) || '') : null,
+    cIndOp: tributado(CST)
+      ? String(explicito.cIndOp || cIndOpPadrao(cTribNac, { entregueFora: explicito.entregueFora === true }) || '')
+      : null,
     CST,
     cClassTrib,
   };
@@ -123,6 +150,6 @@ function validarGrupo(g, tomador) {
 
 module.exports = {
   IBSCBS_SIMPLES_DESDE, CST_PADRAO, CCLASSTRIB_PADRAO, DOMICILIO_DO_ADQUIRENTE,
-  itemDoCTribNac, cIndOpDoItem, localNoAdquirente, tomadorCompleto,
+  NO_BALCAO, itemDoCTribNac, cIndOpDoItem, cIndOpPadrao, localNoAdquirente, tomadorCompleto,
   grupoVai, grupoDaNota, validarGrupo,
 };

@@ -206,10 +206,19 @@ describe('grupoDaNota — quando vai e com que valores', () => {
     expect(ibscbs.grupoDaNota({ ...base, versao: '1.01', opSimpNac: 1 })).toBeNull();
   });
 
-  test('padrão: CST 000, cClassTrib 000001, cIndOp do Anexo VIII pelo item', () => {
+  test('padrão: CST 000, cClassTrib 000001; cIndOp no balcão (Célia, 21/12)', () => {
     expect(ibscbs.grupoDaNota(base)).toEqual({ indFinal: 1, cIndOp: '050101', CST: '000', cClassTrib: '000001' });
-    expect(ibscbs.grupoDaNota({ ...base, cTribNac: '130501' }).cIndOp).toBe('100301');
+    expect(ibscbs.grupoDaNota({ ...base, cTribNac: '130501' }).cIndOp).toBe('050101'); // impressão no balcão: art. 11, V
+    expect(ibscbs.grupoDaNota({ ...base, cTribNac: '130301' }).cIndOp).toBe('030101'); // foto na hora: art. 11, III
+    expect(ibscbs.grupoDaNota({ ...base, cTribNac: '010101' }).cIndOp).toBe('100301'); // fora do balcão: Anexo VIII
     expect(ibscbs.grupoDaNota({ ...base, cTribNac: '990101' }).cIndOp).toBe(''); // fora do anexo: vira pendência
+  });
+
+  test('entregue fora: 13.05 volta ao Anexo VIII (100301) e aí exige cliente completo (E0239)', () => {
+    const g = ibscbs.grupoDaNota({ ...base, cTribNac: '130501', explicito: { entregueFora: true } });
+    expect(g.cIndOp).toBe('100301');
+    expect(ibscbs.validarGrupo(g, null).join(' ')).toMatch(/E0239/);
+    expect(ibscbs.validarGrupo(g, { doc: CPF, endereco: ENDERECO })).toEqual([]);
   });
 
   test('indFinal: 0 para CNPJ, 1 para CPF ou sem identificação; valor do item vence', () => {
@@ -219,9 +228,33 @@ describe('grupoDaNota — quando vai e com que valores', () => {
   });
 
   test('itens das lojas que emitem hoje (13.05, 13.03, 24.01) estão no Anexo VIII', () => {
+    expect(ibscbs.cIndOpPadrao('130501')).toBe('050101');
+    expect(ibscbs.cIndOpPadrao('130501', { entregueFora: true })).toBe('100301');
     expect(ibscbs.cIndOpDoItem('130501')).toBe('100301');
     expect(ibscbs.cIndOpDoItem('130301')).toBe('100301');
     expect(ibscbs.cIndOpDoItem('240101')).toBe('050101');
+  });
+});
+
+describe('testes da Célia (21/12) — a DPS passa no XSD e nas nossas regras', () => {
+  const caso = (cTribNac, tomador) => {
+    const e = montarEntrada({
+      nota: { descricao: 'Impressão', valor: 12, competencia: '2027-01-05', ctribnac: cTribNac,
+        ...(tomador ? { tomador, ibscbs: { entregue_fora: true } } : {}) },
+      config: { municipio_ibge: JACAREI, op_simp_nac: 3, reg_ap_trib_sn: 1, p_tot_trib_sn: 6 },
+      company: { cnpj: CNPJ }, tpAmb: 2, dhEmi: new Date('2027-01-05T13:00:00Z'),
+    });
+    expect(validarEntrada(e, { semNumero: true })).toEqual([]);
+    const { xml } = buildDps({ ...e, serie: '900', nDPS: '1' });
+    expect(dpsXsd.validate(xml, { rootNamespace: NS })).toEqual([]);
+    return xml;
+  };
+  test('13.05 com 050101, sem cliente', () => { expect(caso('130501')).toContain('<cIndOp>050101</cIndOp>'); });
+  test('13.03 com 030101, sem cliente', () => { expect(caso('130301')).toContain('<cIndOp>030101</cIndOp>'); });
+  test('13.05 com 100301, entregue fora e cliente completo', () => {
+    const xml = caso('130501', { doc: CPF, nome: 'Cliente de Teste', endereco: ENDERECO });
+    expect(xml).toContain('<cIndOp>100301</cIndOp>');
+    expect(xml).toContain('<endNac>');
   });
 });
 

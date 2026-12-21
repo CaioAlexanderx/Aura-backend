@@ -197,8 +197,9 @@ function descricaoDoServico(nota, item) {
  * IBS/CBS (leiaute 1.02, ibscbs.js): o grupo só entra quando o ambiente está
  * no 1.02 (NFSE_NACIONAL_LEIAUTE_102) e a nota precisa dele (não optante
  * sempre; Simples a partir da competência 01/2027). CST, cClassTrib e
- * cIndOp: nota.ibscbs → colunas ibscbs_* do item (migration 437) → Anexo
- * VIII pelo cTribNac → padrão 000/000001.
+ * cIndOp: nota.ibscbs → colunas ibscbs_* do item (migration 437) → no
+ * balcão (ibscbs.NO_BALCAO) ou, com nota.ibscbs.entregue_fora, o Anexo VIII
+ * pelo cTribNac. CST/cClassTrib: o padrão é 000/000001.
  */
 function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
   const regime = resolverRegime(config);
@@ -230,6 +231,7 @@ function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null }) {
       cClassTrib: ni.cclasstrib || doItem('ibscbs_cclasstrib'),
       cIndOp: ni.cindop || doItem('ibscbs_cindop'),
       indFinal: ni.ind_final,
+      entregueFora: ni.entregue_fora === true,
     },
   });
   return {
