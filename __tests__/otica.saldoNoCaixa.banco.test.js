@@ -522,6 +522,103 @@ describe('p-208 · vinculo da venda e faixa do Caixa', () => {
 });
 
 // ═════════════════════════════════════════════════════════════
+// qa-me-01 (21/12/2026): a venda do Caixa nasce ligada à ordem
+// (service_order_ids no POST /pdv/sale). Mesmo gancho da Mecânica.
+// ═════════════════════════════════════════════════════════════
+describe('qa-me-01 · venda que leva a ordem no carrinho', () => {
+  const itensDaOs = [{ quantity: 1, unit_price: 180, product_name_snapshot: 'Oculos' }];
+  const vender = (body) => request(app).post(`${base()}/pdv/sale`).send({ items: itensDaOs, payment_method: 'pix', ...body });
+  const contarVendas = async () => (await q(`SELECT COUNT(*)::int AS n FROM sales WHERE company_id = $1`, [ID.loja])).rows[0].n;
+
+  test('nasce ligada sem entregar; a faixa deixa de oferecer cobrar; entregar continua opcional', async () => {
+    const os = await abrirOs();
+    await deixarPronta(os.id);
+    const venda = await vender({ customer_id: ID.cliente, service_order_ids: [os.id] });
+    expect(venda.status).toBe(201);
+    const { rows: [depois] } = await q(`SELECT status, sale_id FROM service_orders WHERE id = $1`, [os.id]);
+    expect(depois).toEqual({ status: 'pronta', sale_id: venda.body.sale.id });
+
+    const faixa = await request(app).get(`${base()}/service-orders/otica-no-caixa?customer_id=${ID.cliente}`);
+    const naFaixa = faixa.body.orders.find((o) => o.id === os.id);
+    expect(naFaixa).toMatchObject({ sem_venda: false, open_amount: 0 });
+
+    // "Entregar e imprimir" na tela final: mesma venda, passa.
+    const entregue = await request(app).post(`${base()}/service-orders/${os.id}/status`).send({ status: 'entregue', sale_id: venda.body.sale.id });
+    expect(entregue.status).toBe(200);
+    expect(entregue.body.order).toMatchObject({ status: 'entregue', sale_id: venda.body.sale.id });
+  });
+
+  test('a mesma ordem numa segunda venda: 409 OS_JA_COBRADA e a venda nao e gravada', async () => {
+    const os = await abrirOs();
+    await deixarPronta(os.id);
+    const primeira = await vender({ customer_id: ID.cliente, service_order_ids: [os.id] });
+    expect(primeira.status).toBe(201);
+    const antes = await contarVendas();
+    const segunda = await vender({ customer_id: ID.cliente, service_order_ids: [os.id] });
+    expect(segunda.status).toBe(409);
+    expect(segunda.body.code).toBe('OS_JA_COBRADA');
+    expect(await contarVendas()).toBe(antes);
+  });
+
+  test('venda de outro cliente, OS com sinal, cancelada ou id de outra loja: recusa sem gravar', async () => {
+    const os = await abrirOs();
+    await deixarPronta(os.id);
+    const antes = await contarVendas();
+    const deOutro = await vender({ customer_id: ID.outroCliente, service_order_ids: [os.id] });
+    expect(deOutro.status).toBe(409);
+    expect(deOutro.body.code).toBe('VENDA_DE_OUTRO_CLIENTE');
+
+    const sinal = await vendaComSinal({});
+    const comSinal = await abrirOs({ depositSaleId: sinal.body.sale.id });
+    const antesSinal = await contarVendas();
+    const r2 = await vender({ customer_id: ID.cliente, service_order_ids: [comSinal.id] });
+    expect(r2.status).toBe(409);
+    expect(r2.body.code).toBe('OS_JA_TEM_VENDA');
+
+    await q(`UPDATE service_orders SET status = 'cancelada' WHERE id = $1`, [os.id]);
+    const r3 = await vender({ customer_id: ID.cliente, service_order_ids: [os.id] });
+    expect(r3.status).toBe(409);
+    expect(r3.body.code).toBe('OS_CANCELADA');
+
+    const r4 = await vender({ customer_id: ID.cliente, service_order_ids: [uuid()] });
+    expect(r4.status).toBe(404);
+    expect(r4.body.code).toBe('OS_NAO_ENCONTRADA');
+
+    const r5 = await vender({ customer_id: ID.cliente, service_order_ids: ['nao-e-id'] });
+    expect(r5.status).toBe(400);
+    expect(await contarVendas()).toBe(antesSinal);
+    expect(antesSinal).toBe(antes + 1); // so a venda do sinal
+  });
+
+  test('cancelar a venda solta a ordem ainda nao entregue; a ja entregue fica como esta', async () => {
+    const os = await abrirOs();
+    await deixarPronta(os.id);
+    const venda = await vender({ customer_id: ID.cliente, service_order_ids: [os.id] });
+    const cancel = await request(app).delete(`${base()}/pdv/sale/${venda.body.sale.id}`);
+    expect(cancel.status).toBe(200);
+    expect((await q(`SELECT sale_id FROM service_orders WHERE id = $1`, [os.id])).rows[0].sale_id).toBeNull();
+    const faixa = await request(app).get(`${base()}/service-orders/otica-no-caixa?customer_id=${ID.cliente}`);
+    expect(faixa.body.orders.find((o) => o.id === os.id)).toMatchObject({ sem_venda: true });
+
+    const os2 = await abrirOs();
+    await deixarPronta(os2.id);
+    const v2 = await vender({ customer_id: ID.cliente, service_order_ids: [os2.id] });
+    await request(app).post(`${base()}/service-orders/${os2.id}/status`).send({ status: 'entregue', sale_id: v2.body.sale.id });
+    await request(app).delete(`${base()}/pdv/sale/${v2.body.sale.id}`);
+    expect((await q(`SELECT status, sale_id FROM service_orders WHERE id = $1`, [os2.id])).rows[0])
+      .toEqual({ status: 'entregue', sale_id: v2.body.sale.id });
+  });
+
+  test('sem o campo: a venda de sempre, nenhuma ordem tocada', async () => {
+    const os = await abrirOs();
+    await deixarPronta(os.id);
+    const venda = await vender({ customer_id: ID.cliente });
+    expect(venda.status).toBe(201);
+    expect((await q(`SELECT sale_id FROM service_orders WHERE id = $1`, [os.id])).rows[0].sale_id).toBeNull();
+  });
+});
+
+// ═════════════════════════════════════════════════════════════
 // p-206: folha A4
 // ═════════════════════════════════════════════════════════════
 describe('p-206 · folha A4 da OS de otica', () => {

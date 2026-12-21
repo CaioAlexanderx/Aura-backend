@@ -81,6 +81,8 @@ const { findOwnerScopedCustomer, CUSTOMER_NOT_FOUND_BODY } = require('../utils/c
 const matconSaleHooks = require('../services/matconSaleHooks');
 // 09/10/2026 (migration 368): venda com `comanda_id` fecha a comanda do Caixa.
 const comandaSaleHooks = require('../services/comandaSaleHooks');
+// 21/12/2026 (qa-me-01): a venda que cobra uma ordem de servico nasce ligada a ela.
+const ordemDaVendaHooks = require('../services/ordemDaVendaHooks');
 // C11 (26/11/2026): cobrar peças de uma condicional na venda (services/condicionalVenda.js).
 const condicionalVenda = require('../services/condicionalVenda');
 const { condicionalLiberada } = require('../services/condicional');
@@ -1294,6 +1296,14 @@ async function handleSale(req, res, opts = {}) {
       // 392 (tc-04): cobranca parcial — a comanda continua aberta com o resto.
       if (comandaResult.comanda_open) sale.comanda_open = true;
     }
+    // 21/12/2026 (qa-me-01): ordem de servico posta no carrinho (body.
+    // service_order_ids) fica com sale_id = esta venda; entregar segue
+    // opcional. Sem o campo nao faz nada. Ordem ja cobrada em outra venda
+    // reverte a venda inteira (offline nunca: so fica sem vinculo).
+    const ordensResult = await ordemDaVendaHooks.afterSaleInsert(client, {
+      companyId: req.params.id, sale, body: req.body, offline: !!offline,
+    });
+    if (ordensResult) sale.service_order_ids = ordensResult.service_order_ids;
     // C11: pecas da condicional viram cobradas e a condicional encerra se nao sobrou peca fora.
     let condResumo = null;
     if (condCtx) {
@@ -1789,6 +1799,8 @@ router.delete('/sale/:saleId', async (req, res) => {
     await matconSaleHooks.afterSaleCancel(client, { companyId: req.params.id, saleId: req.params.saleId });
     // Comandas (368): a comanda que esta venda fechou volta a ficar aberta.
     await comandaSaleHooks.afterSaleCancel(client, { companyId: req.params.id, saleId: req.params.saleId });
+    // qa-me-01: a ordem ainda nao entregue perde o vinculo e volta ao Caixa.
+    await ordemDaVendaHooks.afterSaleCancel(client, { companyId: req.params.id, saleId: req.params.saleId });
     // C11: as pecas da condicional voltam a 'ficou' sem venda; a condicional reabre.
     await condicionalVenda.voltarAoCancelar(client, { companyId: req.params.id, saleId: req.params.saleId, userId: req.user?.id || null, ctx: condCtx });
     await client.query('COMMIT');
