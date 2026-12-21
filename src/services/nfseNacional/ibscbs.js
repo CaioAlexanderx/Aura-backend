@@ -1,0 +1,128 @@
+// ============================================================
+// AURA. — nfseNacional/ibscbs: o grupo IBSCBS da DPS (leiaute 1.02) —
+// funções PURAS.
+//
+// Fontes (gov.br/nfse, Documentação técnica, lidas em 21/12/2026):
+//   XSD 1.02 (esquemas-xsd-producao-restrita-20261208, pasta 1.02/)
+//     IBSCBS 0-1 em infDPS: indFinal 0-1, cIndOp 0-1, ...; valores 1-1 →
+//     trib 1-1 → CST (3 dígitos), cClassTrib (6 dígitos), gIBSCBS 0-1.
+//   Anexo I 1.02 (anexo_i-...-prodrest-v1-02-20261210), leiaute, linha 366:
+//     "Para optantes do Simples Nacional, os grupos IBSCBS só serão
+//     obrigatórios a partir de 2027."
+//   Regras que dependem só de nós (as da Calculadora ficam com a Sefin):
+//     E0959  os 3 primeiros dígitos do cClassTrib são o CST;
+//     E0239  com tributação de IBS/CBS e cIndOp no domicílio do adquirente,
+//            o tomador tem de ter CPF ou CNPJ e endereço nacional;
+//     E0932  cIndOp de imóvel (02xxxx) exige o grupo imovel, que não
+//            montamos.
+//   Padrões por item: Anexo VIII v1.02.00 (anexoViiiIndOp.json) e a regra
+//   fechada pela Célia em 21/12 (CST 000, cClassTrib 000001).
+//
+// NÃO estão no 1.02 publicado e por isso NÃO saem daqui: regApIBSCBSSN,
+// cAtvSN e opSimpNac 4 (Anexo VI v1.04.02, NT 009 em release futura).
+// Enviados hoje, a DPS cai em E1235 (falha de esquema).
+// ============================================================
+'use strict';
+
+const INDOP = require('./anexoViiiIndOp.json').cIndOp;
+
+/** Competência a partir da qual o grupo vai para o Simples (MEI e ME/EPP). */
+const IBSCBS_SIMPLES_DESDE = '2027-01-01';
+
+/** CST e classificação padrão: tributação integral (000 / 000001). */
+const CST_PADRAO = '000';
+const CCLASSTRIB_PADRAO = '000001';
+
+// cIndOp cujo local do IBS é o domicílio de quem compra (Anexo VII).
+const DOMICILIO_DO_ADQUIRENTE = new Set(['010106', '100101', '100301', '100501', '130201']);
+
+const onlyDigits = (v) => String(v == null ? '' : v).replace(/\D/g, '');
+
+/** "130501" → "13.05" (item da lista da LC 116). */
+function itemDoCTribNac(cTribNac) {
+  const d = onlyDigits(cTribNac);
+  return d.length >= 4 ? `${d.slice(0, 2)}.${d.slice(2, 4)}` : null;
+}
+
+/** cIndOp sugerido pelo Anexo VIII para o item; null se o item não está lá. */
+function cIndOpDoItem(cTribNac) {
+  const item = itemDoCTribNac(cTribNac);
+  return (item && INDOP[item]) || null;
+}
+
+const tributado = (cst) => String(cst || '').startsWith('0');
+
+/** O local do IBS é o domicílio do adquirente (e a E0239 vale)? */
+function localNoAdquirente(cIndOp) {
+  return DOMICILIO_DO_ADQUIRENTE.has(String(cIndOp || ''));
+}
+
+/** Tomador com CPF/CNPJ e endereço nacional completo (o que a E0239 pede). */
+function tomadorCompleto(t) {
+  if (!t) return false;
+  const doc = onlyDigits(t.doc);
+  const e = t.endereco || {};
+  return (doc.length === 11 || doc.length === 14)
+    && /^\d{7}$/.test(onlyDigits(e.cMun || e.codigo_municipio))
+    && /^\d{8}$/.test(onlyDigits(e.cep))
+    && !!String(e.logradouro || '').trim() && !!String(e.numero || '').trim() && !!String(e.bairro || '').trim();
+}
+
+/**
+ * O grupo vai nesta nota?
+ *   - só no leiaute 1.02;
+ *   - não optante: sempre (obrigatório desde a competência 01/10/2026, E0855);
+ *   - Simples (MEI e ME/EPP): a partir da competência 01/01/2027, ou antes
+ *     quando `forcar` (teste na produção restrita).
+ */
+function grupoVai({ versao, opSimpNac, dCompet, forcar = false }) {
+  if (versao !== '1.02') return false;
+  if (Number(opSimpNac) === 1) return true;
+  return forcar || String(dCompet || '') >= IBSCBS_SIMPLES_DESDE;
+}
+
+/**
+ * Monta os dados do grupo para a entrada do dpsBuilder (ou null).
+ * Precedência: valor explícito (nota/item) → Anexo VIII → padrão.
+ */
+function grupoDaNota({ versao, opSimpNac, dCompet, cTribNac, tomador, explicito = {}, forcar = false }) {
+  if (!grupoVai({ versao, opSimpNac, dCompet, forcar })) return null;
+  const CST = String(explicito.CST || CST_PADRAO);
+  const cClassTrib = String(explicito.cClassTrib || (CST === CST_PADRAO ? CCLASSTRIB_PADRAO : ''));
+  const doc = onlyDigits(tomador && tomador.doc);
+  return {
+    // 1 = uso ou consumo pessoal: quem compra é pessoa física ou não se identificou
+    indFinal: explicito.indFinal != null ? Number(explicito.indFinal) : (doc.length === 14 ? 0 : 1),
+    cIndOp: tributado(CST) ? String(explicito.cIndOp || cIndOpDoItem(cTribNac) || '') : null,
+    CST,
+    cClassTrib,
+  };
+}
+
+/** Pendências do grupo, em português (vazia = ok). */
+function validarGrupo(g, tomador) {
+  if (!g) return [];
+  const e = [];
+  if (![0, 1].includes(Number(g.indFinal))) e.push('IBS/CBS: indicador de consumo final deve ser 0 ou 1.');
+  if (!/^\d{3}$/.test(String(g.CST || ''))) e.push('IBS/CBS: o CST deve ter 3 dígitos.');
+  if (!/^\d{6}$/.test(String(g.cClassTrib || ''))) e.push('IBS/CBS: a classificação tributária deve ter 6 dígitos.');
+  else if (String(g.cClassTrib).slice(0, 3) !== String(g.CST)) e.push('IBS/CBS: a classificação tributária tem de começar pelo CST (E0959).');
+  if (tributado(g.CST)) {
+    if (!/^\d{6}$/.test(String(g.cIndOp || ''))) {
+      e.push('IBS/CBS: falta o indicador de operação (cIndOp) deste serviço.');
+    } else if (String(g.cIndOp).startsWith('02')) {
+      e.push('IBS/CBS: operação com imóvel ainda não é emitida por este emissor (E0932).');
+    } else if (localNoAdquirente(g.cIndOp) && !tomadorCompleto(tomador)) {
+      e.push('IBS/CBS: para este serviço o cliente precisa de CPF ou CNPJ e endereço completo (E0239).');
+    }
+  } else if (g.cIndOp) {
+    e.push('IBS/CBS: sem tributação não vai indicador de operação (E0859).');
+  }
+  return e;
+}
+
+module.exports = {
+  IBSCBS_SIMPLES_DESDE, CST_PADRAO, CCLASSTRIB_PADRAO, DOMICILIO_DO_ADQUIRENTE,
+  itemDoCTribNac, cIndOpDoItem, localNoAdquirente, tomadorCompleto,
+  grupoVai, grupoDaNota, validarGrupo,
+};
