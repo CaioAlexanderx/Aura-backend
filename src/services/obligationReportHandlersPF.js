@@ -13,6 +13,7 @@
 // ============================================================
 
 const db = require('../config/database');
+const meiAnual = require('./meiAnual');
 
 // ----- Helpers -----
 function fmtBR(d) {
@@ -140,6 +141,13 @@ async function gps_inss_pf(companyId) {
   const receitaMes = await sumIncomeBetween(companyId, start, end);
 
   const tetoInss = 7786.02;
+  // Piso: salário mínimo do ano da competência (TABELA de services/meiAnual.js).
+  // Ano ainda sem salário confirmado: o último confirmado, dito com o ano dele.
+  const ano = start.getFullYear();
+  const sm = meiAnual.salarioMinimoDoAno(ano);
+  const piso = sm.confirmado
+    ? `${fmtBRL(sm.valor)} em ${ano}`
+    : `${fmtBRL(sm.valor)} em ${sm.ano_da_tabela}; o de ${ano} ainda não foi confirmado`;
   const aliq11 = Math.min(receitaMes, tetoInss) * 0.11;
   const aliq20 = Math.min(receitaMes, tetoInss) * 0.20;
 
@@ -169,7 +177,7 @@ OPCAO 2 - PLANO NORMAL (20%)
 - Permite aposentadoria pelo valor real (ate teto)
 
 TETO INSS 2026: R$7.786,02
-PISO: 1 salario minimo (R$1.518,00 em 2026)
+PISO: 1 salario minimo (${piso})
 
 COMO PAGAR:
 1. Acessar https://www.gov.br/inss/pt-br/servicos/contribuinte-individual

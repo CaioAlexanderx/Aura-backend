@@ -232,7 +232,7 @@ async function lerDados(b, antes) {
   const ie = p.validarIe(b.ie, uf);
   if (!ie.ok) {
     throw campoInvalido('ie', ie.motivo === 'falta_ie'
-      ? 'Falta a inscrição estadual. “Isento” e só zeros não valem para o cupom fiscal.'
+      ? 'Falta a inscrição estadual. “Isento” e só zeros não valem para a nota fiscal.'
       : ie.tamanho ? `A inscrição estadual de ${p.ESTADOS[uf]} tem ${ie.tamanho.join(' ou ')} números. Confira e tente de novo.`
         : 'A inscrição estadual tem só números. Confira e tente de novo.');
   }
@@ -349,7 +349,7 @@ function lerNumeracao(b) {
   if (b.modo === 'continua') {
     const s = serie();
     const ultimo = String(b.ultimo_numero == null ? '' : b.ultimo_numero).replace(/[.\s]/g, '');
-    if (!/^\d{1,9}$/.test(ultimo) || Number(ultimo) >= NUMERO_MAX) throw campoInvalido('ultimo_numero', 'Falta o número do último cupom.');
+    if (!/^\d{1,9}$/.test(ultimo) || Number(ultimo) >= NUMERO_MAX) throw campoInvalido('ultimo_numero', 'Falta o número da última nota fiscal.');
     return { modo: 'continua', serie: s, proximo: Number(ultimo) + 1 };
   }
   throw campoInvalido('modo', 'Escolha uma das opções para a gente saber de onde continuar.');

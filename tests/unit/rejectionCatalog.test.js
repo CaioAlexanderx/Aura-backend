@@ -55,3 +55,22 @@ describe('S2.2 — catálogo de rejeições (critério: 10 simuladas com mensage
     }
   });
 });
+
+// Fase 1 do MEI (21/12/2026): textos fechados de 203 e 180. O app monta
+// "título. " + a ação; a frase lida pelo lojista é a de baixo.
+describe('textos fechados da fase 1 (203 e 180)', () => {
+  const frase = (r) => r.titulo.replace(/\.?$/, '. ') + r.acao;
+
+  test('203, falta de credenciamento', () => {
+    const r = lookup('203');
+    expect(r.titulo).toBe('A Sefaz ainda não liberou a sua empresa para emitir');
+    expect(r.acao).toBe('Faça o credenciamento no portal da Sefaz do seu estado, ou fale com o seu contador. Depois, tente de novo.');
+    expect(r.quem).toBe('config');
+  });
+
+  test('180, regime diferente da Receita', () => {
+    const r = lookup('180');
+    expect(frase(r)).toBe('O regime da sua empresa na Aura está diferente do que consta na Receita. A gente corrige para você: fale com o suporte. A venda está salva.');
+    expect(r.quem).toBe('aura');
+  });
+});

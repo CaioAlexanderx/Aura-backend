@@ -145,8 +145,10 @@ router.get('/preview', guard, async (req, res) => {
       // Fator R = (prolabore_12m + suggested) / revenue_12m >= target/100
       // suggested >= revenue_12m * target/100 - prolabore_12m
       const min_needed = revenue_12m * (target / 100) - prolabore12m;
-      // Também considera pró-labore mínimo rázoavel (1 salário mínimo)
-      suggested_amount = Math.max(min_needed, 1518); // salário mínimo 2026
+      // Também considera pró-labore mínimo rázoavel (1 salário mínimo do ano
+      // da competência, que é o mês corrente em São Paulo; services/meiAnual.js)
+      const piso = meiAnual.salarioMinimoDoAno(meiAnual.anoEmSaoPaulo()).valor || 0;
+      suggested_amount = Math.max(min_needed, piso);
       suggested_amount = parseFloat(suggested_amount.toFixed(2));
     }
 

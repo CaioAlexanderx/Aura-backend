@@ -22,6 +22,7 @@ const router  = express.Router({ mergeParams: true });
 const db      = require('../config/database');
 const { consultaSoClt } = require('../utils/vinculoDoFuncionario');
 const { requireAuth, requireRole } = require('../middleware/auth');
+const meiAnual = require('../services/meiAnual');
 
 // ── Utilitários ──────────────────────────────────────────────────
 function formatBRL(value) {
@@ -197,7 +198,11 @@ async function computeGuideValues(slug, companyId, period) {
       const inAnexoIII = frCurrent !== null && frCurrent >= 28;
 
       // Pró-labore sugerido para atingir Fator R 28%
-      const minNeeded  = Math.max(rev12 * FR_TARGET - pl12, 1518);
+      // Piso: 1 salário mínimo do ano da competência (o do período pedido ou,
+      // sem período, o ano corrente em São Paulo), da TABELA de services/meiAnual.js.
+      const anoDaCompetencia = parseInt(parsePeriod(period).year, 10) || meiAnual.anoEmSaoPaulo();
+      const piso = meiAnual.salarioMinimoDoAno(anoDaCompetencia).valor || 0;
+      const minNeeded  = Math.max(rev12 * FR_TARGET - pl12, piso);
       const suggested  = parseFloat(minNeeded.toFixed(2));
       const inss       = parseFloat((Math.min(suggested, INSS_CAP) * INSS_RATE).toFixed(2));
       const netPl      = parseFloat((suggested - inss).toFixed(2));

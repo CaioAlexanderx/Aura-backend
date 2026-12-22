@@ -31,8 +31,8 @@ const CATALOG = {
   },
   // ── cadastro da empresa na Receita (20/12/2026). 180: duas em 16/12/2026 ──
   '180': {
-    titulo: 'O regime da empresa na Aura está diferente do que consta na Receita',
-    acao: 'A gente corrige para você: fale com o suporte Aura. A venda está salva.',
+    titulo: 'O regime da sua empresa na Aura está diferente do que consta na Receita',
+    acao: 'A gente corrige para você: fale com o suporte. A venda está salva.',
     quem: 'aura',
   },
   '179': {
@@ -57,8 +57,8 @@ const CATALOG = {
     quem: 'config',
   },
   '203': {
-    titulo: 'A empresa ainda não está liberada na Sefaz para emitir',
-    acao: 'Peça o credenciamento para emitir NFC-e no portal da Sefaz do seu estado, ou fale com o seu contador. Depois, emita de novo.',
+    titulo: 'A Sefaz ainda não liberou a sua empresa para emitir',
+    acao: 'Faça o credenciamento no portal da Sefaz do seu estado, ou fale com o seu contador. Depois, tente de novo.',
     quem: 'config',
   },
   '156': {
