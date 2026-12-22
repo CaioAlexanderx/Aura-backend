@@ -938,10 +938,10 @@ cadastra a chave logo depois de cadastrar o computador, então a janela é curta
 permissão ligada a chave pode ser trocada a qualquer hora, então quem tem login na loja pode pôr a
 dele por cima logo antes de o dono permitir. Três defesas no servidor:
 
-- `PUT .../permissao` aceita `chave_impressao` (16 hexa): a impressão que quem permite **viu no
-  próprio computador**. Se a chave cadastrada for outra: 409 `CHAVE_NAO_CONFERE`, nada é permitido.
-  O app manda sozinho quando o dono permite no próprio computador. Sem o campo, vale a regra antiga
-  (aprova a chave que estiver cadastrada) — **tornar obrigatório é a decisão em aberto nº 1**.
+- `PUT .../permissao` com `permitir: true` **exige** `chave_impressao` (16 hexa): a impressão lida
+  **no próprio computador** (sem ela: 400 `IMPRESSAO_OBRIGATORIA`). Se a chave cadastrada for outra:
+  409 `CHAVE_NAO_CONFERE`, nada é permitido. O app manda sozinho quando o dono permite no próprio
+  computador; em outro aparelho a tela não oferece "Permitir" (só "Desligar", que não pede o campo).
 - A permissão só é gravada se a chave ainda for a que foi lida (`CHAVE_MUDOU`, 409, se trocaram no
   meio).
 - Cada cadastro de chave vai para o `audit_log` (`cofre_fiscal_chave_cadastrada`, com quem, IP, a
@@ -968,7 +968,7 @@ dele por cima logo antes de o dono permitir. Três defesas no servidor:
 | `GET /` | como antes | Cada aparelho ganha `cofre_fiscal: { permitido, permitido_em, chave_registrada, ultima_entrega_em }` (ou `null` sem a 531). `nfce` ganha `certificado: { presente, not_before, not_after, vencido }`. |
 | `GET /:deviceId/cofre-fiscal` | qualquer pessoa da loja | Estado, sem segredo (abaixo). `Cache-Control: no-store`. |
 | `PUT /:deviceId/cofre-fiscal/chave` `{ "chave_publica": "x25519:..." }` | o próprio computador | `{ device_id, chave_registrada: true, chave_impressao, repetido }`. Mesma chave de novo: `repetido: true`. |
-| `PUT /:deviceId/cofre-fiscal/permissao` `{ "permitir": true, "chave_impressao"?: "<16 hexa>" }` | dono ou admin | O estado. Não passa pelo freio 423 (desligar dá certo sempre). Ligar com pendência: 409 com o `code` da primeira e a lista em `pendencias`. |
+| `PUT /:deviceId/cofre-fiscal/permissao` `{ "permitir": true, "chave_impressao": "<16 hexa>" }` (obrigatório ao permitir) | dono ou admin | O estado. Não passa pelo freio 423 (desligar dá certo sempre). Ligar com pendência: 409 com o `code` da primeira e a lista em `pendencias`. |
 | `POST /:deviceId/cofre-fiscal/material` | o próprio computador; freio 426/423 | `{ device_id, versao, certificado: { not_before, not_after }, selo }`. `Cache-Control: no-store`. |
 
 Estado:
@@ -1004,7 +1004,7 @@ Selo (`selo` na entrega):
 
 Erros (`code`): `SOMENTE_APP_DESKTOP` (403), `DEVICE_MISMATCH` (403), `SOMENTE_DONO` (403),
 `DEVICE_REVOKED` (403), `CONTINGENCIA_NAO_PERMITIDA` (403), `DEVICE_NOT_FOUND` (404),
-`CHAVE_INVALIDA` / `PERMITIR_INVALIDO` / `IMPRESSAO_INVALIDA` (400), `CHAVE_NAO_CONFERE` / `CHAVE_MUDOU` / `CHAVE_TRAVADA` / `SEM_CHAVE_DO_APARELHO` /
+`CHAVE_INVALIDA` / `PERMITIR_INVALIDO` / `IMPRESSAO_INVALIDA` / `IMPRESSAO_OBRIGATORIA` (400), `CHAVE_NAO_CONFERE` / `CHAVE_MUDOU` / `CHAVE_TRAVADA` / `SEM_CHAVE_DO_APARELHO` /
 `NFCE_INATIVA` / `UF_NAO_CONFIRMADA` / `SEM_CERTIFICADO` / `CERTIFICADO_VENCIDO` / `SEM_CSC` (409),
 `COFRE_INDISPONIVEL` / `MIGRATION_PENDENTE` (503). Erros da entrega por pendência levam
 `apagar: true`.

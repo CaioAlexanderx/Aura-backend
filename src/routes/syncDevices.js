@@ -154,9 +154,14 @@ router.put('/:deviceId/cofre-fiscal/permissao', asyncHandler(async (req, res) =>
   const deviceId = deviceIdDaRota(req);
   const bruto = req.body && req.body.permitir;
   if (typeof bruto !== 'boolean') throw new AppError('Mande permitir: true ou false.', 400, { code: 'PERMITIR_INVALIDO' });
-  // Opcional: a impressão da chave que quem permite viu no próprio computador.
-  // Vindo, tem de ser a da chave cadastrada (409 CHAVE_NAO_CONFERE).
+  // Obrigatória para permitir (revisão de segurança, 22/12/2026): a impressão
+  // da chave do cofre lida no PRÓPRIO computador. Sem ela, qualquer login da
+  // loja poderia cadastrar a chave dele antes e receber o certificado. Tem de
+  // ser a da chave cadastrada (409 CHAVE_NAO_CONFERE). Desligar não pede.
   const impressao = req.body.chave_impressao;
+  if (bruto && impressao == null) {
+    throw new AppError('Para permitir, abra Configurações › Aparelhos no próprio computador.', 400, { code: 'IMPRESSAO_OBRIGATORIA' });
+  }
   if (impressao != null && !(typeof impressao === 'string' && /^[0-9a-fA-F]{16}$/.test(impressao))) {
     throw new AppError('chave_impressao inválida.', 400, { code: 'IMPRESSAO_INVALIDA' });
   }

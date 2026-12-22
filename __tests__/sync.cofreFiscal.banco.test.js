@@ -166,7 +166,11 @@ test('3. permitir: só dono/admin; auditado', async () => {
   expect(caixaComum.body.code).toBe('SOMENTE_DONO');
   expect((await request(app).put(url).send({ permitir: 'sim' })).body.code).toBe('PERMITIR_INVALIDO');
 
-  const r = await request(app).put(url).send({ permitir: true });
+  // Sem a impressão lida no próprio computador não permite (revisão de segurança).
+  const semImpressao = await request(app).put(url).send({ permitir: true });
+  expect(semImpressao.status).toBe(400);
+  expect(semImpressao.body.code).toBe('IMPRESSAO_OBRIGATORIA');
+  const r = await request(app).put(url).send({ permitir: true, chave_impressao: selo.impressaoDaChave(chaveTexto(dispositivo)) });
   expect(r.status).toBe(200);
   expect(r.body).toMatchObject({ permitido: true, pronto: true, apagar: false, pendencias: [] });
   expect(r.body.versao).toMatch(/^[0-9a-f]{32}$/);
@@ -250,13 +254,13 @@ test('8. desligar limpa a chave, manda apagar e é auditado', async () => {
   const { rows } = await q(`SELECT 1 FROM audit_log WHERE company_id = $1 AND action = 'cofre_fiscal_desligado'`, [loja]);
   expect(rows).toHaveLength(1);
   // Sem chave não dá para permitir.
-  const p = await request(app).put(`${base(loja)}/${caixa}/cofre-fiscal/permissao`).send({ permitir: true });
+  const p = await request(app).put(`${base(loja)}/${caixa}/cofre-fiscal/permissao`).send({ permitir: true, chave_impressao: selo.impressaoDaChave(chaveTexto(dispositivo)) });
   expect(p.status).toBe(409);
   expect(p.body.code).toBe('SEM_CHAVE_DO_APARELHO');
   // Chave nova (o computador refez o par) e o dono permite de novo.
   const nova = crypto.generateKeyPairSync('x25519').privateKey;
   expect((await doPc(request(app).put(`${base(loja)}/${caixa}/cofre-fiscal/chave`)).send({ chave_publica: chaveTexto(nova) })).status).toBe(200);
-  expect((await request(app).put(`${base(loja)}/${caixa}/cofre-fiscal/permissao`).send({ permitir: true })).body.pronto).toBe(true);
+  expect((await request(app).put(`${base(loja)}/${caixa}/cofre-fiscal/permissao`).send({ permitir: true, chave_impressao: selo.impressaoDaChave(chaveTexto(nova)) })).body.pronto).toBe(true);
   const m = await doPc(request(app).post(`${base(loja)}/${caixa}/cofre-fiscal/material`));
   expect(selo.abrir(m.body.selo, nova).csc.token).toBe(CSC_TOKEN);
   expect(() => selo.abrir(m.body.selo, dispositivo)).toThrow();
@@ -270,7 +274,7 @@ test('9. bloquear o computador: 403 DEVICE_REVOKED e apagar', async () => {
   const e = (await request(app).get(`${base(loja)}/${caixa}/cofre-fiscal`)).body;
   expect(e).toMatchObject({ permitido: false, apagar: true });
   expect(e.pendencias[0].code).toBe('DEVICE_REVOKED');
-  const p = await request(app).put(`${base(loja)}/${caixa}/cofre-fiscal/permissao`).send({ permitir: true });
+  const p = await request(app).put(`${base(loja)}/${caixa}/cofre-fiscal/permissao`).send({ permitir: true, chave_impressao: selo.impressaoDaChave(chaveTexto(dispositivo)) });
   expect(p.status).toBe(403);
 });
 
