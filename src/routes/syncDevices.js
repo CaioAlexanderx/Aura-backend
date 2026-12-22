@@ -142,7 +142,7 @@ router.get('/:deviceId/cofre-fiscal', asyncHandler(async (req, res) => {
 router.put('/:deviceId/cofre-fiscal/chave', asyncHandler(async (req, res) => {
   const deviceId = deviceIdDaRota(req);
   exigirOProprioComputador(req, deviceId);
-  res.json(await cofreFiscal.registrarChave(req.params.id, deviceId, req.body && req.body.chave_publica));
+  res.json(await cofreFiscal.registrarChave(req.params.id, deviceId, req.body && req.body.chave_publica, { auditar: auditorDe(req) }));
 }));
 
 // "Permitir que este computador emita em contingência": dono ou admin.
@@ -154,7 +154,15 @@ router.put('/:deviceId/cofre-fiscal/permissao', asyncHandler(async (req, res) =>
   const deviceId = deviceIdDaRota(req);
   const bruto = req.body && req.body.permitir;
   if (typeof bruto !== 'boolean') throw new AppError('Mande permitir: true ou false.', 400, { code: 'PERMITIR_INVALIDO' });
-  res.json(await cofreFiscal.permitir(req.params.id, deviceId, req.user.id, bruto, { auditar: auditorDe(req) }));
+  // Opcional: a impressão da chave que quem permite viu no próprio computador.
+  // Vindo, tem de ser a da chave cadastrada (409 CHAVE_NAO_CONFERE).
+  const impressao = req.body.chave_impressao;
+  if (impressao != null && !(typeof impressao === 'string' && /^[0-9a-fA-F]{16}$/.test(impressao))) {
+    throw new AppError('chave_impressao inválida.', 400, { code: 'IMPRESSAO_INVALIDA' });
+  }
+  res.json(await cofreFiscal.permitir(req.params.id, deviceId, req.user.id, bruto, {
+    auditar: auditorDe(req), chaveImpressao: bruto && impressao != null ? impressao : null,
+  }));
 }));
 
 // O material, selado para a chave do computador. POST para nunca ficar em

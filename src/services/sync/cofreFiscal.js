@@ -69,6 +69,14 @@ function traduzir(e) {
 
 function iso(d) { return d ? new Date(d).toISOString() : null; }
 
+const MENSAGEM_CHAVE_NAO_CONFERE = 'A chave do cofre cadastrada no servidor não é a deste computador. Abra o app Aura para PC nele, com internet, espere alguns minutos e tente de novo. Se continuar, alguém pode ter cadastrado outra chave: fale com o suporte.';
+
+function impressoesIguais(a, b) {
+  const x = Buffer.from(String(a || '').toLowerCase(), 'utf8');
+  const y = Buffer.from(String(b || ''), 'utf8');
+  return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
+}
+
 /** Tudo de que o estado e a entrega precisam, sem decifrar nada. */
 async function carregar(companyId, deviceId) {
   if (pareceAusente()) throw erroMigracao();
@@ -171,7 +179,7 @@ async function estado(companyId, deviceId, { agora = new Date() } = {}) {
  * novo: nada muda. Outra chave com a permissão ligada: 409 (o dono desliga e
  * permite de novo para trocar).
  */
-async function registrarChave(companyId, deviceId, chavePublica) {
+async function registrarChave(companyId, deviceId, chavePublica, { auditar } = {}) {
   const chave = String(chavePublica || '').trim();
   if (!selo.chaveValida(chave)) {
     throw new AppError('Chave do computador inválida.', 400, { code: 'CHAVE_INVALIDA' });
@@ -195,6 +203,15 @@ async function registrarChave(companyId, deviceId, chavePublica) {
       throw new AppError('Este computador já tem uma chave aprovada pelo dono.', 409, { code: 'CHAVE_TRAVADA' });
     }
   } catch (e) { throw traduzir(e); }
+  // Quem cadastrou qual chave fica no audit_log: é a chave que o dono vai
+  // aprovar ao permitir (só a impressão, que é pública).
+  if (auditar) {
+    await auditar('cofre_fiscal_chave_cadastrada', `Chave do cofre fiscal cadastrada para o computador ${deviceId}`, {
+      device_id: deviceId,
+      chave_impressao: selo.impressaoDaChave(chave),
+      chave_impressao_anterior: l.chave_publica ? selo.impressaoDaChave(l.chave_publica) : null,
+    });
+  }
   return { device_id: deviceId, chave_registrada: true, chave_impressao: selo.impressaoDaChave(chave), repetido: false };
 }
 
@@ -204,7 +221,7 @@ async function registrarChave(companyId, deviceId, chavePublica) {
  * limpa a chave e é sempre aceito (mesmo com o computador bloqueado).
  * `auditar(acao, detalhe, metadados)` grava no audit_log.
  */
-async function permitir(companyId, deviceId, userId, ligar, { auditar, agora = new Date() } = {}) {
+async function permitir(companyId, deviceId, userId, ligar, { auditar, agora = new Date(), chaveImpressao = null } = {}) {
   const l = await carregar(companyId, deviceId);
   if (!ligar) {
     try {
@@ -226,18 +243,33 @@ async function permitir(companyId, deviceId, userId, ligar, { auditar, agora = n
     const code = faltam[0];
     throw new AppError(PENDENCIAS[code], code === 'DEVICE_REVOKED' ? 403 : 409, { code, pendencias: faltam });
   }
+  // A aprovação vale para UMA chave. Quem permite pode dizer qual viu
+  // (`chave_impressao`, a que aparece no próprio computador): se a do servidor
+  // for outra (alguém com login da loja cadastrou a dele por cima), recusa.
+  const impressao = selo.impressaoDaChave(l.chave_publica);
+  if (chaveImpressao != null && !impressoesIguais(chaveImpressao, impressao)) {
+    throw new AppError(MENSAGEM_CHAVE_NAO_CONFERE, 409, { code: 'CHAVE_NAO_CONFERE' });
+  }
   if (!l.permitido_em) {
+    let rowCount;
     try {
-      await db.query(
+      // Só aprova se a chave ainda é a que foi lida acima: uma troca entre a
+      // leitura e este UPDATE não é aprovada (nem auditada com a impressão errada).
+      ({ rowCount } = await db.query(
         `UPDATE sync_cofre_fiscal
             SET permitido_em = now(), permitido_por = $3, desligado_em = NULL, desligado_por = NULL, atualizado_em = now()
-          WHERE device_id = $1 AND company_id = $2 AND chave_publica IS NOT NULL`,
-        [deviceId, companyId, userId]
-      );
+          WHERE device_id = $1 AND company_id = $2 AND chave_publica = $4 AND permitido_em IS NULL`,
+        [deviceId, companyId, userId, l.chave_publica]
+      ));
     } catch (e) { throw traduzir(e); }
-    if (auditar) {
+    if (!rowCount) {
+      const depois = await carregar(companyId, deviceId);
+      if (!(depois.permitido_em && depois.chave_publica === l.chave_publica)) {
+        throw new AppError('A chave deste computador mudou enquanto você permitia. Confira o computador e tente de novo.', 409, { code: 'CHAVE_MUDOU' });
+      }
+    } else if (auditar) {
       await auditar('cofre_fiscal_permitido', `Permitiu a emissão em contingência no computador ${deviceId}`, {
-        device_id: deviceId, chave_impressao: selo.impressaoDaChave(l.chave_publica),
+        device_id: deviceId, chave_impressao: impressao, chave_conferida: chaveImpressao != null,
       });
     }
   }
@@ -319,7 +351,7 @@ async function entregar(companyId, deviceId, userId, { auditar, agora = new Date
       [deviceId, companyId, agora, versao]
     );
   } catch (e) { throw traduzir(e); }
-  if (auditar) await auditar('cofre_fiscal_entregue', `Certificado e CSC entregues (cifrados) ao computador ${deviceId}`, { device_id: deviceId, versao, user_id: userId });
+  if (auditar) await auditar('cofre_fiscal_entregue', `Certificado e CSC entregues (cifrados) ao computador ${deviceId}`, { device_id: deviceId, versao, user_id: userId, chave_impressao: selo.impressaoDaChave(l.chave_publica) });
 
   return {
     device_id: deviceId,

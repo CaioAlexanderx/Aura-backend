@@ -293,3 +293,70 @@ test('11. lista: cofre_fiscal e validade do A1, sem segredo', async () => {
   const sem = await request(app).get(base(outra));
   expect(sem.body.nfce.certificado).toEqual({ presente: false, not_before: null, not_after: null, vencido: false });
 });
+
+// Revisão de segurança (ap-54b): quem tem login na loja consegue cadastrar a
+// própria chave no lugar da do computador (o cabeçalho de app para PC dá para
+// forjar). A aprovação do dono tem de valer para a chave que ele conferiu.
+test('12. permitir amarrado à chave: impressão que não confere, troca no meio e auditoria', async () => {
+  const c = await request(app).post(base(loja)).send({ nome: 'Caixa 2', plataforma: 'windows' });
+  const pc = c.body.device_id;
+  const noPc = (r) => r.set('X-Aura-App', 'desktop/0.9.0').set('X-Aura-Device', pc);
+  const urlChave = `${base(loja)}/${pc}/cofre-fiscal/chave`;
+  const urlPermissao = `${base(loja)}/${pc}/cofre-fiscal/permissao`;
+  const dePc = chaveTexto(crypto.generateKeyPairSync('x25519').privateKey);
+  const deOutro = chaveTexto(crypto.generateKeyPairSync('x25519').privateKey);
+
+  // Um funcionário (ou uma sessão roubada) cadastra a chave dele primeiro.
+  papel = 'member';
+  expect((await noPc(request(app).put(urlChave)).send({ chave_publica: deOutro })).status).toBe(200);
+  papel = 'owner';
+
+  // O dono permite dizendo a impressão que viu no computador: não confere.
+  const naoConfere = await request(app).put(urlPermissao).send({ permitir: true, chave_impressao: selo.impressaoDaChave(dePc) });
+  expect(naoConfere.status).toBe(409);
+  expect(naoConfere.body.code).toBe('CHAVE_NAO_CONFERE');
+  expect((await request(app).get(`${base(loja)}/${pc}/cofre-fiscal`)).body.permitido).toBe(false);
+  expect((await noPc(request(app).post(`${base(loja)}/${pc}/cofre-fiscal/material`))).body.code).toBe('CONTINGENCIA_NAO_PERMITIDA');
+  expect((await request(app).put(urlPermissao).send({ permitir: true, chave_impressao: 'zz' })).body.code).toBe('IMPRESSAO_INVALIDA');
+
+  // O computador de verdade cadastra a dele por cima; as duas ficam no audit_log.
+  expect((await noPc(request(app).put(urlChave)).send({ chave_publica: dePc })).status).toBe(200);
+  await new Promise((ok) => setTimeout(ok, 20));
+  const chaves = await q(
+    `SELECT metadata FROM audit_log WHERE company_id = $1 AND action = 'cofre_fiscal_chave_cadastrada' AND metadata->>'device_id' = $2 ORDER BY created_at, id`,
+    [loja, pc]
+  );
+  expect(chaves.rows.map((r) => r.metadata.chave_impressao).sort()).toEqual([selo.impressaoDaChave(deOutro), selo.impressaoDaChave(dePc)].sort());
+  expect(chaves.rows.some((r) => r.metadata.chave_impressao_anterior === selo.impressaoDaChave(deOutro))).toBe(true);
+
+  // Troca da chave entre a leitura e o UPDATE da permissão: não aprova.
+  const banco = require('../src/config/database');
+  banco.query.mockImplementation(async (sql, params) => {
+    if (/SET permitido_em = now\(\)/.test(sql)) {
+      await comSavepoint('UPDATE sync_cofre_fiscal SET chave_publica = $2 WHERE device_id = $1', [pc, deOutro]);
+    }
+    return comSavepoint(sql, params);
+  });
+  let noMeio;
+  try {
+    noMeio = await request(app).put(urlPermissao).send({ permitir: true, chave_impressao: selo.impressaoDaChave(dePc) });
+  } finally {
+    banco.query.mockImplementation(comSavepoint);
+  }
+  expect(noMeio.status).toBe(409);
+  expect(noMeio.body.code).toBe('CHAVE_MUDOU');
+  expect((await request(app).get(`${base(loja)}/${pc}/cofre-fiscal`)).body.permitido).toBe(false);
+
+  // Com a chave certa de volta e a impressão conferida: permite, e o selo é para ela.
+  expect((await noPc(request(app).put(urlChave)).send({ chave_publica: dePc })).status).toBe(200);
+  const ok = await request(app).put(urlPermissao).send({ permitir: true, chave_impressao: selo.impressaoDaChave(dePc).toUpperCase() });
+  expect(ok.status).toBe(200);
+  expect(ok.body).toMatchObject({ permitido: true, chave_impressao: selo.impressaoDaChave(dePc) });
+  await new Promise((r) => setTimeout(r, 20));
+  const permitidos = await q(
+    `SELECT metadata FROM audit_log WHERE company_id = $1 AND action = 'cofre_fiscal_permitido' AND metadata->>'device_id' = $2`,
+    [loja, pc]
+  );
+  expect(permitidos.rows).toHaveLength(1);
+  expect(permitidos.rows[0].metadata).toMatchObject({ chave_impressao: selo.impressaoDaChave(dePc), chave_conferida: true });
+});
