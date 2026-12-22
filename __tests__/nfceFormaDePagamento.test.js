@@ -95,6 +95,7 @@ const FORMAS = [
   ['cartao', { tPag: '03', indPag: '0', cartao: true }],
   ['debito', { tPag: '04', indPag: '0', cartao: true }],
   ['crediario', { tPag: '05', indPag: '1' }],
+  ['crediario_credito', { tPag: '05', indPag: '0' }],
   ['credito_cliente', { tPag: '05', indPag: '0' }],
   ['vale_presente', { tPag: '12', indPag: '0' }],
   ['forma_que_nao_existe', { tPag: '99', indPag: '0', xPag: 'Outros' }],
@@ -158,6 +159,21 @@ describe('de onde vem a forma', () => {
     expect(tpags()).toEqual([['03', '100.00']]);
   });
 
+  test('lista vazia e como nao mandar: le a venda', async () => {
+    montar({ payment_method: 'cartao', total_amount: '100.00', pagamentos: null });
+    const r = await emitir({ sale_id: VENDA, payment_method: 'cartao', payments: [] });
+    expect(r.status).toBe(201);
+    expect(tpags()).toEqual([['03', '100.00']]);
+    expect(formaGravadaNaNota()).toBe('cartao');
+  });
+
+  test('dinheiro com troco, sem lista: vPag = total e sem vTroco, como antes', async () => {
+    montar({ payment_method: 'dinheiro', total_amount: '100.00', pagamentos: null });
+    await emitir({ sale_id: VENDA, payment_method: 'dinheiro', payment_change: 20 });
+    expect(tpags()).toEqual([['01', '100.00']]);
+    expect(xmls[0]).not.toMatch(/<vTroco>/);
+  });
+
   test('sem forma nenhuma: dinheiro, como antes', async () => {
     montar(null);
     await emitir({});
@@ -170,5 +186,27 @@ describe('de onde vem a forma', () => {
     const [sql, params] = query.mock.calls.find(([q]) => /sale_payments p/.test(q));
     expect(sql).toMatch(/s\.company_id = \$2/);
     expect(params).toEqual([VENDA, CID]);
+  });
+});
+
+describe('nota do pedido on-line', () => {
+  test.each([['pix', '17'], ['on_delivery', '99'], ['cartao', '03']])('pedido pago em %s vai com tPag %s', async (forma, tPag) => {
+    jest.resetModules();
+    const emitNfce = jest.fn(async () => ({ id: 'nf-1', status: 'autorizado' }));
+    jest.doMock('../src/services/nuvemfiscal', () => ({ emitNfce }));
+    const { emitForDigitalOrder } = require('../src/services/nfceEmissionService');
+    const dbClient = {
+      query: jest.fn(async (sql) => {
+        if (/FROM digital_orders WHERE/.test(sql)) return { rows: [{ id: 'p-1', company_id: CID, payment_method: forma, total: 100 }] };
+        if (/FROM digital_order_items/.test(sql)) return { rows: [{ product_id: PRODUTO, product_name: 'Camiseta', quantity: 1, unit_price: 100, total_price: 100 }] };
+        if (/FROM nfce_config/.test(sql)) return { rows: [{ ...CONFIG, provider: null }] };
+        if (/FROM companies WHERE/.test(sql)) return { rows: [{ ...EMPRESA }] };
+        if (/INSERT INTO nfce_emissions/.test(sql)) return { rows: [{ id: 'em-1' }] };
+        return { rows: [{ numero: 1, next_number: 2 }] };
+      }),
+    };
+    await emitForDigitalOrder({ orderId: 'p-1', dbClient });
+    expect(emitNfce).toHaveBeenCalledTimes(1);
+    expect(emitNfce.mock.calls[0][1].payment_method).toBe(tPag);
   });
 });

@@ -22,6 +22,7 @@ const TPAG = {
   debito: '04', cartao_debito: '04',
   crediario: '05',       // Credito Loja, a prazo (indPag 1)
   credito_troca: '05',   // credito da devolucao, a vista
+  crediario_credito: '05', // credito da devolucao de crediario na troca, a vista
   credito_cliente: '05', // credito da cliente usado no Caixa, a vista
   vale_presente: '12',
   boleto: '15', pix: '17', outros: '99',

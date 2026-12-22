@@ -751,10 +751,11 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     //
     // 22/12/2026: sem a lista (uma forma so), ela sai da venda gravada. Antes
     // o emissor proprio recebia "undefined" e escrevia 01 (Dinheiro).
-    let paymentsNota = Array.isArray(payments) ? payments : await pagamentosDaNota(db, {
+    const temLista = Array.isArray(payments) && payments.length > 0; // lista vazia e como nao mandar
+    let paymentsNota = temLista ? payments : await pagamentosDaNota(db, {
       companyId: req.params.id, saleId: sale_id, formaDoCorpo: payment_method, totalNota: totalNfce,
     });
-    const paymentsErr = validatePayments(payments, totalNfce);
+    const paymentsErr = temLista ? validatePayments(payments, totalNfce) : null;
     if (paymentsErr) {
       if (!itensServico.length) return res.status(400).json(paymentsErr);
       const vendaErr = validatePayments(payments, totaisDosItens(itensDaVenda).total);
@@ -898,7 +899,7 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
        customer_cpf||null, customer_name||null, JSON.stringify(itensNota),
        totalProducts, totalDiscount, totalNfce,
        // Uma forma so, sem lista da tela: grava o nome, como sempre.
-       Array.isArray(payments) || paymentsNota.length > 1 ? JSON.stringify(paymentsNota) : paymentsNota[0].method,
+       temLista || paymentsNota.length > 1 ? JSON.stringify(paymentsNota) : paymentsNota[0].method,
        payment_change||0, req.user.id, tipo]
     );
     const emission = created[0];
