@@ -299,6 +299,17 @@ async function listMembersUnified(companyId) {
         companies:    [],
       });
     }
+    // 22/12/2026: quem trabalha em mais de uma loja tem um cadastro em cada. O
+    // id da linha é o da loja aberta, que é a que o app manda na hora de salvar
+    // (/companies/:id/members/:mid). Antes valia o primeiro que o banco devolvia
+    // e salvar respondia "Membro nao encontrado".
+    if (row.company_id === companyId && row.status === map.get(key).status) {
+      const m = map.get(key);
+      m.id = row.id;
+      m.role_label = row.role_label;
+      m.permissions = typeof row.permissions === 'string'
+        ? JSON.parse(row.permissions) : (row.permissions || {});
+    }
     map.get(key).companies.push({
       company_id:   row.company_id,
       company_name: row.company_name,
@@ -307,6 +318,24 @@ async function listMembersUnified(companyId) {
     });
   }
   return { members: Array.from(map.values()), siblings };
+}
+
+// Em qual loja do grupo está este cadastro? A lista da Equipe junta as lojas
+// do mesmo dono, então a tela pode mandar o id de um cadastro da loja irmã.
+// Só olha lojas com o MESMO dono da loja aberta. Null = não é do grupo.
+async function lojaDoMembro(companyId, memberId) {
+  const { rows } = await db.query(
+    `SELECT m.company_id
+       FROM company_members m
+       JOIN companies alvo   ON alvo.id = m.company_id
+       JOIN companies aberta ON aberta.id = $1
+      WHERE m.id = $2
+        AND alvo.owner_id = aberta.owner_id
+        AND COALESCE(alvo.billing_owner_company_id, alvo.id)
+          = COALESCE(aberta.billing_owner_company_id, aberta.id)`,
+    [companyId, memberId]
+  );
+  return rows[0]?.company_id || null;
 }
 
 // Invite member to multiple sibling companies using a shared invite token.
@@ -393,6 +422,17 @@ async function updateMemberAndSync(companyId, memberId, data) {
             VALUES ($1, $2, $3, $4, 'active', true, NOW())
           `, [sibId, updated.user_id, updated.role_label, permsJson]);
         } catch (e) { console.log(`[members] add access to ${sibId} failed: ${e.message}`); }
+      } else if (shouldHave && ex[0].status === 'suspended') {
+        // 22/12/2026: devolver o acesso a uma loja de onde a pessoa tinha
+        // saído. Antes nada acontecia e o interruptor voltava desligado.
+        try {
+          await db.query(
+            `UPDATE company_members
+                SET status='active', is_active=true, permissions=$3, role_label=$4
+              WHERE company_id=$1 AND user_id=$2`,
+            [sibId, updated.user_id, permsJson, updated.role_label]
+          );
+        } catch (e) { console.log(`[members] restore access to ${sibId} failed: ${e.message}`); }
       } else if (!shouldHave && ex.length && ex[0].status === 'active') {
         // Revoke access: suspend the entry
         try {
@@ -413,7 +453,7 @@ module.exports = {
   updateMemberPermissions,
   // ONDA 2.7 — unified multi-CNPJ
   getSiblingCompanyIds, getSiblingCompanies,
-  listMembersUnified, inviteMemberMulti, updateMemberAndSync,
+  listMembersUnified, inviteMemberMulti, updateMemberAndSync, lojaDoMembro,
   // Helpers expostos pra reuso
   buildInviteUrl,
 };

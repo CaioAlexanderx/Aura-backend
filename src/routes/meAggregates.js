@@ -77,6 +77,7 @@ const { nomeDaLoja } = require('../utils/nomeDaLoja');
 const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
 const lucroDasVendas = require('../services/lucroDasVendas');
 const { podeVerCusto } = require('../middleware/estoqueSoConsulta');
+const { podeVerPainel, negarPainel } = require('../middleware/exigePainel');
 const veiculos = require('../services/veiculos');
 
 // 09/11/2026: address_reference e da migration 433. Sem ela, a lista
@@ -130,7 +131,8 @@ async function veCustoEmTodas(user, companyIds) {
 async function getUserCompanies(userId) {
   const { rows } = await db.query(
     `SELECT DISTINCT ON (c.id)
-            c.id, c.legal_name, c.trade_name, c.is_primary, c.created_at
+            c.id, c.legal_name, c.trade_name, c.is_primary, c.created_at,
+            (c.owner_id = $1) AS is_company_owner, cm.role_label, cm.permissions
        FROM companies c
        LEFT JOIN company_members cm
          ON cm.company_id = c.id
@@ -178,6 +180,13 @@ router.get('/dashboard', async (req, res) => {
 
     if (companies.length === 0) {
       return res.json(emptyDashboardResponse());
+    }
+
+    // 22/12/2026: "Todas as empresas" soma todas as lojas, então basta uma
+    // com o Painel desligado para esta pessoa (mesma interseção de
+    // GET /auth/my-permissions).
+    if (req.user.role !== 'admin' && !companies.every(podeVerPainel)) {
+      return negarPainel(res);
     }
 
     const companyIds = companies.map(c => c.id);

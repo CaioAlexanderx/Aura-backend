@@ -36,7 +36,7 @@ const { requireAuth, requireCompanyAccess } = require('../middleware/auth');
 const {
   countActiveMembers, listMembers, inviteMember,
   acceptInvite, updateMemberPermissions,
-  listMembersUnified, inviteMemberMulti, updateMemberAndSync,
+  listMembersUnified, inviteMemberMulti, updateMemberAndSync, lojaDoMembro,
   buildInviteUrl,
 } = require('../services/members');
 const { sendInviteEmail } = require('../services/mailer');
@@ -358,15 +358,21 @@ router.get('/:mid/audit-log', requireAuth, requireCompanyAccess(), async (req, r
 router.patch('/:mid', requireAuth, requireCompanyAccess({ roles: ['owner', 'admin'] }), async (req, res) => {
   try {
     // Sprint 4: snapshot do estado anterior pra calcular diff no log
-    const { rows: before } = await db.query(
-      `SELECT permissions, role_label
-       FROM company_members WHERE id=$1 AND company_id=$2`,
-      [req.params.mid, req.params.id]
-    );
+    let cid = req.params.id;
+    const SQL_ANTES = `SELECT permissions, role_label
+       FROM company_members WHERE id=$1 AND company_id=$2`;
+    let { rows: before } = await db.query(SQL_ANTES, [req.params.mid, cid]);
+    if (!before.length) {
+      // 22/12/2026: o cadastro é da loja irmã (a Equipe junta as lojas do dono).
+      const irma = await lojaDoMembro(cid, req.params.mid);
+      if (!irma) return res.status(404).json({ error: 'Membro nao encontrado' });
+      cid = irma;
+      ({ rows: before } = await db.query(SQL_ANTES, [req.params.mid, cid]));
+    }
     const oldPerms = before[0]?.permissions || {};
     const oldRole  = before[0]?.role_label;
 
-    const member = await updateMemberAndSync(req.params.id, req.params.mid, req.body);
+    const member = await updateMemberAndSync(cid, req.params.mid, req.body);
 
     // Loga eventos relevantes (so o que de fato mudou)
     if (req.body.permissions !== undefined) {
@@ -374,14 +380,14 @@ router.patch('/:mid', requireAuth, requireCompanyAccess({ roles: ['owner', 'admi
       const newP = typeof member.permissions === 'string' ? JSON.parse(member.permissions) : (member.permissions || {});
       const diff = diffPermissions(oldP, newP);
       if (diff.added.length || diff.removed.length) {
-        logAction(req.params.id, req.params.mid, req.user.id, 'permissions_updated', diff);
+        logAction(cid, req.params.mid, req.user.id, 'permissions_updated', diff);
       }
     }
     if (req.body.role_label !== undefined && oldRole !== req.body.role_label) {
-      logAction(req.params.id, req.params.mid, req.user.id, 'role_changed', { from: oldRole, to: req.body.role_label });
+      logAction(cid, req.params.mid, req.user.id, 'role_changed', { from: oldRole, to: req.body.role_label });
     }
     if (req.body.company_ids !== undefined) {
-      logAction(req.params.id, req.params.mid, req.user.id, 'companies_changed', { company_ids: req.body.company_ids });
+      logAction(cid, req.params.mid, req.user.id, 'companies_changed', { company_ids: req.body.company_ids });
     }
 
     res.json({ member });
@@ -394,11 +400,18 @@ router.patch('/:mid', requireAuth, requireCompanyAccess({ roles: ['owner', 'admi
 // DELETE /companies/:id/members/:mid
 router.delete('/:mid', requireAuth, requireCompanyAccess({ roles: ['owner', 'admin'] }), async (req, res) => {
   try {
-    const { rows } = await db.query(
-      'SELECT id, user_id, status, invite_email, role_label FROM company_members WHERE id=$1 AND company_id=$2',
-      [req.params.mid, req.params.id]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'Membro nao encontrado' });
+    const SQL_MEMBRO = 'SELECT id, user_id, status, invite_email, role_label FROM company_members WHERE id=$1 AND company_id=$2';
+    let cid = req.params.id;
+    let { rows } = await db.query(SQL_MEMBRO, [req.params.mid, cid]);
+    if (!rows.length) {
+      // 22/12/2026: quem está em mais de uma loja sai de todas; o app manda o
+      // cadastro de cada uma e o da loja irmã respondia 404.
+      const irma = await lojaDoMembro(cid, req.params.mid);
+      if (!irma) return res.status(404).json({ error: 'Membro nao encontrado' });
+      cid = irma;
+      ({ rows } = await db.query(SQL_MEMBRO, [req.params.mid, cid]));
+      if (!rows.length) return res.status(404).json({ error: 'Membro nao encontrado' });
+    }
     if (rows[0].user_id === req.user.id) return res.status(400).json({ error: 'Voce nao pode remover a si mesmo' });
 
     const m = rows[0];
@@ -410,32 +423,32 @@ router.delete('/:mid', requireAuth, requireCompanyAccess({ roles: ['owner', 'adm
 
     if (m.status === 'pending') {
       // Sprint 4: log ANTES do DELETE pra preservar member_id na metadata
-      logAction(req.params.id, m.id, req.user.id, 'invite_cancelled', {
+      logAction(cid, m.id, req.user.id, 'invite_cancelled', {
         invite_email: m.invite_email || null,
         role_label:   m.role_label || null,
       });
       await db.query(
         'DELETE FROM company_members WHERE id=$1 AND company_id=$2',
-        [req.params.mid, req.params.id]
+        [req.params.mid, cid]
       );
       res.json({ message: 'Convite removido', deleted: true });
     } else if (hard) {
       // Log ANTES do DELETE pra preservar member_id na metadata do audit.
-      logAction(req.params.id, m.id, req.user.id, 'member_removed', {
+      logAction(cid, m.id, req.user.id, 'member_removed', {
         role_label: m.role_label || null,
         prev_status: m.status,
       });
       await db.query(
         'DELETE FROM company_members WHERE id=$1 AND company_id=$2',
-        [req.params.mid, req.params.id]
+        [req.params.mid, cid]
       );
       res.json({ message: 'Membro removido', deleted: true, hard: true });
     } else {
       await db.query(
         `UPDATE company_members SET status='suspended', is_active=false WHERE id=$1 AND company_id=$2`,
-        [req.params.mid, req.params.id]
+        [req.params.mid, cid]
       );
-      logAction(req.params.id, m.id, req.user.id, 'member_suspended', {});
+      logAction(cid, m.id, req.user.id, 'member_suspended', {});
       res.json({ message: 'Membro suspenso', deleted: false });
     }
   } catch (err) { res.status(500).json({ error: 'Erro ao remover membro' }); }
