@@ -6,7 +6,8 @@
 //      regime da Receita e tira a marca
 //   2. empresa marcada com NFC-e autorizada fica de fora: regime e marca
 //      ficam como estavam (ligar a nota não grava o regime)
-//   3. o mesmo com NFS-e autorizada
+//   3. o mesmo com NFS-e autorizada, NFS-e 'emitida' (variação do mesmo
+//      grupo) e NFC-e cancelada (foi autorizada antes)
 //   4. nota só rejeitada não conta: a empresa é conferida
 // A consulta à Receita é falsa; nunca vai à rede.
 // ============================================================
@@ -27,9 +28,15 @@ const semNota = uuid();
 const comNfce = uuid();
 const comNfse = uuid();
 const soRejeitada = uuid();
-const todas = [semNota, comNfce, comNfse, soRejeitada];
-// CNPJs de mentira com dígito verificador válido.
-const CNPJ = { [semNota]: '11222333000181', [comNfce]: '11444777000161', [comNfse]: '45723174000110', [soRejeitada]: '04252011000110' };
+const comNfseEmitida = uuid();
+const comNfceCancelada = uuid();
+const todas = [semNota, comNfce, comNfse, soRejeitada, comNfseEmitida, comNfceCancelada];
+const seguradas = [comNfce, comNfse, comNfseEmitida, comNfceCancelada];
+// CNPJs de mentira (só o tamanho importa: a consulta é falsa).
+const CNPJ = {
+  [semNota]: '11222333000181', [comNfce]: '11444777000161', [comNfse]: '45723174000110',
+  [soRejeitada]: '04252011000110', [comNfseEmitida]: '90000000000191', [comNfceCancelada]: '90000000000272',
+};
 
 beforeAll(async () => {
   pool = new Pool({ connectionString: CONN.replace('?family=4', ''), max: 4 });
@@ -50,6 +57,10 @@ beforeAll(async () => {
     `INSERT INTO nfse (company_id, service_code, service_description, service_amount, iss_rate, iss_value, status)
      VALUES ($1, '0107', 'Servico de teste', 100, 2, 2, 'autorizada')`, [comNfse]);
   await pool.query(`INSERT INTO nfce_emissions (company_id, status) VALUES ($1, 'rejeitada')`, [soRejeitada]);
+  await pool.query(
+    `INSERT INTO nfse (company_id, service_code, service_description, service_amount, iss_rate, iss_value, status)
+     VALUES ($1, '0107', 'Servico de teste', 100, 2, 2, 'emitida')`, [comNfseEmitida]);
+  await pool.query(`INSERT INTO nfce_emissions (company_id, status) VALUES ($1, 'cancelada')`, [comNfceCancelada]);
 });
 
 afterAll(async () => {
@@ -77,7 +88,7 @@ test('so a empresa sem nota autorizada e conferida; as com nota ficam como estav
   // Só as empresas deste teste (o banco de CI pode ter outras marcadas).
   const db = {
     query: (sql, params) => (/^\s*SELECT c\.id, c\.cnpj/.test(sql)
-      ? pool.query(sql.replace('WHERE c.regime_reconferir_desde IS NOT NULL', 'WHERE c.regime_reconferir_desde IS NOT NULL AND c.id = ANY($2)'), [params[0], todas])
+      ? pool.query(sql.replace('WHERE c.regime_reconferir_desde IS NOT NULL', 'WHERE c.regime_reconferir_desde IS NOT NULL AND c.id = ANY($3)'), [...params, todas])
       : pool.query(sql, params)),
   };
   jest.spyOn(console, 'log').mockImplementation(() => {});
@@ -91,7 +102,7 @@ test('so a empresa sem nota autorizada e conferida; as com nota ficam como estav
   const por = Object.fromEntries(rows.map((r) => [r.id, r]));
   expect(por[semNota]).toMatchObject({ tax_regime: 'mei', regime_reconferir_desde: null });
   expect(por[soRejeitada]).toMatchObject({ tax_regime: 'mei', regime_reconferir_desde: null });
-  for (const id of [comNfce, comNfse]) {
+  for (const id of seguradas) {
     expect(por[id].tax_regime).toBe('simples_nacional');
     expect(por[id].regime_reconferir_desde).not.toBeNull();
   }
