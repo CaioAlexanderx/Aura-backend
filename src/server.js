@@ -123,6 +123,12 @@ function startServer() {
     const { initSyncChangesLimpezaJob } = require('./jobs/syncChangesLimpezaJob');
     initSyncChangesLimpezaJob();
 
+    // 21/12/2026 (F1-2 parte C): conferencia diaria do regime pendente na
+    // Receita (companies.regime_reconferir_desde, migration 529), 05h BRT,
+    // ate 10 empresas. Kill switch REGIME_RECONFERIR_ENABLED=false.
+    const { initRegimeReconferirJob } = require('./jobs/regimeReconferirJob');
+    initRegimeReconferirJob();
+
     // F3c: régua de cobrança do dojô (dojô→aluno) — diário ~9h10 BRT
     const { initDojoReminderScheduler } = require('./jobs/dojoReminderScheduler');
     initDojoReminderScheduler();
