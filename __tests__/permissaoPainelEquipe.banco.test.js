@@ -10,7 +10,8 @@
 //      loja, no sparkline e em "Todas as empresas"; dono e quem tem, passam;
 //   4. loja de outro dono não é alcançada pelo id;
 //   5. tirar e devolver o acesso a uma loja volta a funcionar;
-//   6. remover de vez tira das duas lojas.
+//   6. remover de vez tira das duas lojas;
+//   7. falha numa loja irmã: erro, e nada muda em nenhuma (tudo ou nada).
 //
 // Tudo dentro de UMA transação revertida no afterAll.
 // ============================================================
@@ -45,6 +46,8 @@ const mSoA = uuid();
 const mAlheio = uuid();
 
 let pool; let client; let app;
+// Ligado: a gravação na loja irmã falha de verdade, no banco.
+let falharNaIrma = null;
 
 const PERMS = { pdv: true, painel: true, clientes: true };
 const token = (id, extra = {}) => ({
@@ -71,6 +74,18 @@ beforeAll(async () => {
     return p;
   };
   db.query.mockImplementation(executar);
+  // A transação do serviço vira um SAVEPOINT dentro da transação do teste.
+  db.connect.mockImplementation(async () => ({
+    release: () => {},
+    query: (sql, params) => {
+      const cru = (q) => { const p = fila.then(() => client.query(q)); fila = p.catch(() => {}); return p; };
+      if (sql === 'BEGIN') return cru('SAVEPOINT servico');
+      if (sql === 'COMMIT') return cru('RELEASE SAVEPOINT servico');
+      if (sql === 'ROLLBACK') return cru('ROLLBACK TO SAVEPOINT servico');
+      if (falharNaIrma && falharNaIrma.test(sql)) return executar('SELECT 1/0');
+      return executar(sql, params);
+    },
+  }));
   ({ app } = require('../src/index'));
 
   for (const [id, nome] of [[dono, 'Dona'], [outroDono, 'Outro'], [func, 'Funcionaria'], [soA, 'So A']]) {
@@ -172,4 +187,26 @@ test('remover de vez tira das duas lojas', async () => {
   }
   expect(await linha(mA)).toBeUndefined();
   expect(await linha(mB)).toBeUndefined();
+});
+
+describe('falha numa loja irmã: tudo ou nada', () => {
+  afterEach(() => { falharNaIrma = null; });
+
+  test('permissão: responde erro e as duas lojas ficam como estavam', async () => {
+    falharNaIrma = /UPDATE company_members SET permissions[\s\S]*ANY/;
+    const r = await request(app).patch(url(lojaA, `/members/${mA}`)).set(token(dono))
+      .send({ permissions: { ...PERMS, painel: false } });
+    expect(r.status).toBe(500);
+    expect(r.body.error).toBe('Erro ao atualizar membro');
+    expect((await linha(mA)).permissions.painel).toBe(true);
+    expect((await linha(mB)).permissions.painel).toBe(true);
+  });
+
+  test('tirar de uma loja: responde erro e o acesso continua', async () => {
+    falharNaIrma = /SET status='suspended'/;
+    const r = await request(app).patch(url(lojaA, `/members/${mA}`)).set(token(dono))
+      .send({ permissions: PERMS, company_ids: [lojaA] });
+    expect(r.status).toBe(500);
+    expect((await linha(mB)).status).toBe('active');
+  });
 });
