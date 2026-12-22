@@ -44,7 +44,8 @@ describe('qual impresso', () => {
 
   test('nota do 1.01 sai exatamente como antes (mesmo PDF que o impresso antigo gera sozinho)', async () => {
     const xml = fx101.nfseXml();
-    const viaDespacho = await gerarDanfsePdf(xml, { compress: false });
+    // sem o crédito da Aura (rodapeAura.js), que entra por cima do impresso antigo
+    const viaDespacho = await gerarDanfsePdf(xml, { compress: false, rodapeAura: false });
     const direto = await desenharPdf(montarDanfse(lerDanfse(xml)), { compress: false });
     // data de criação e /ID do trailer mudam a cada geração
     // (a data pode vir em linha própria, fora do "/CreationDate": tira toda "(D:...)")

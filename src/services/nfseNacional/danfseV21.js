@@ -46,6 +46,7 @@ const PDFDocument = require('pdfkit');
 const QRCode = require('qrcode');
 const { lerDanfseV21, versaoDaDps } = require('./nfseParser');
 const { textoPdf } = require('./danfseLocal');
+const { rodapeAuraLigado, desenharRodapeAura } = require('./rodapeAura');
 
 const TITULO = 'DANFSe v2.1';
 const SUBTITULO = 'Documento Auxiliar da NFS-e';
@@ -443,6 +444,9 @@ const ALT_CAB = 1.16 * CM;
 const COR = { texto: '#000000', cinza: '#f2f2f2', aviso: '#ff0000', marca: '#a6a6a6' }; // 5% de cinza; M100/Y100; K35
 const PAD = 2.2;
 const F = { rot: 'Helvetica-Bold', txt: 'Helvetica' };
+// Faixa abaixo da borda para o crédito da Aura (rodapeAura.js): o quadro sobe
+// só isto, tirado das Informações complementares (2.5.3).
+const ALT_RODAPE_AURA = 0.3 * CM;
 
 /** Corta com reticências para caber em uma linha (NT 2.1: "acrescida de reticências"). */
 function caber(doc, texto, largura) {
@@ -482,9 +486,10 @@ function alturaDaLinha(doc, linha) {
 
 /**
  * Desenha o modelo v2.1 num PDF A4 de uma página. @returns {Promise<Buffer>}
- * @param {{ compress?: boolean }} [opts] — compress:false só nos testes
+ * @param {{ compress?: boolean, rodapeAura?: boolean }} [opts] — compress:false só nos testes
  */
-async function desenharPdfV21(m, { compress = true } = {}) {
+async function desenharPdfV21(m, { compress = true, rodapeAura } = {}) {
+  const comRodape = rodapeAuraLigado(rodapeAura);
   const qrPng = m.qr ? await QRCode.toBuffer(m.qr, { margin: 0, width: 240, errorCorrectionLevel: 'M' }) : null;
   return new Promise((resolve, reject) => {
     try {
@@ -570,7 +575,7 @@ async function desenharPdfV21(m, { compress = true } = {}) {
       }
 
       // informações complementares: o resto da página (2.3.1)
-      const yFim = A4.h - MARGEM;
+      const yFim = A4.h - MARGEM - (comRodape ? ALT_RODAPE_AURA : 0);
       doc.rect(x0, y, LARG, 0.39 * CM).fill(COR.cinza).fillColor(COR.texto);
       doc.font(F.rot).fontSize(7).text('INFORMAÇÕES COMPLEMENTARES', x0 + PAD, y + 3, { lineBreak: false });
       y += 0.39 * CM;
@@ -587,6 +592,9 @@ async function desenharPdfV21(m, { compress = true } = {}) {
 
       // borda da página (1 pt, 2.2.3)
       doc.lineWidth(1).rect(x0, MARGEM, LARG, yFim - MARGEM).stroke();
+
+      // crédito da Aura: fora da borda, na margem de baixo (rodapeAura.js)
+      if (comRodape) desenharRodapeAura(doc, yFim + (ALT_RODAPE_AURA + MARGEM - 5.5) / 2, A4.w, textoPdf);
 
       // marca d'água da nota cancelada (2.5.1)
       if (m.cancelada) {
@@ -612,12 +620,12 @@ function ehLeiaute102(nfseXml) {
  * DANFSe v2.1 a partir do XML da NFS-e autorizada no 1.02.
  * @returns {Promise<Buffer>} PDF
  */
-async function gerarDanfseV21Pdf(nfseXml, { cancelada = false, compress = true } = {}) {
-  return desenharPdfV21(montarDanfseV21(lerDanfseV21(nfseXml), { cancelada }), { compress });
+async function gerarDanfseV21Pdf(nfseXml, { cancelada = false, compress = true, rodapeAura } = {}) {
+  return desenharPdfV21(montarDanfseV21(lerDanfseV21(nfseXml), { cancelada }), { compress, rodapeAura });
 }
 
 module.exports = {
-  montarDanfseV21, desenharPdfV21, gerarDanfseV21Pdf, textoDoModelo, ehLeiaute102,
+  montarDanfseV21, desenharPdfV21, gerarDanfseV21Pdf, textoDoModelo, ehLeiaute102, ALT_RODAPE_AURA,
   TITULO, SUBTITULO, SEM_VALIDADE, CONSULTA_QR, TEXTO_QR, FRASE,
   OP_SIMP_NAC, REG_AP_TRIB_SN, REG_AP_IBSCBS_SN, C_ATV_SN,
 };
