@@ -34,6 +34,7 @@ const pool = require('../config/database');
 const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const { refundCreditSale } = require('../services/credit/refund');
+const valePresente = require('../services/valePresente');
 // p-85 (08/11/2026, migration 427): preco efetivo (De/Por).
 const { precoEfetivoDoProduto, precoEfetivoDaVariante, colunasPromo } = require('../services/precoEfetivo');
 // 17/12/2026 (Perfumaria fase 0, migration 515): o tester nao entra na venda.
@@ -190,8 +191,14 @@ router.get('/transactions/:tx_id/sale-details', asyncHandler(async (req, res) =>
   // "remover" de novo (o motor barra com DOUBLE_RETURN_BLOCKED).
   const returnedMap = await returnedQtyBySaleItem(pool, saleId);
   const isCredit = link.source === 'credit';
+  // 532: o mesmo bloco de GET /sales/:saleId; a chave so vem na venda que
+  // vendeu ou usou vale. Leitura extra: se falhar, o detalhe abre sem ela (e
+  // as rotas de produto recusam do mesmo jeito).
+  const valeDaVenda = await valePresente.daVenda(pool, { companyId, saleId })
+    .catch((e) => { console.error('[transactionSale] vale-presente do detalhe:', e.message); return null; });
 
   res.json({
+    ...(valeDaVenda ? { vale_presente: valeDaVenda } : {}),
     has_sale: true,
     // Fonte do vinculo: 'pdv' (receita em dinheiro) ou 'credit' (A Receber).
     // O front usa pra trocar o texto da devolucao e esconder "adicionar produto".
@@ -305,6 +312,12 @@ router.post('/transactions/:tx_id/sale-items', asyncHandler(async (req, res) => 
     if (!saleRes.rows.length) throw new AppError('Venda nao encontrada', 404);
     if (saleRes.rows[0].status === 'cancelled') {
       throw new AppError('Nao eh possivel adicionar items a uma venda cancelada', 400);
+    }
+    // 532: o total mudaria sem mexer no saldo do vale.
+    const comVale = await valePresente.vendaComVale(client, { companyId, saleId });
+    if (comVale) {
+      await client.query('ROLLBACK');
+      return res.status(409).json(valePresente.recusaDaVendaComVale(comVale));
     }
 
     // 3. Carrega produto + valida pertence a empresa
@@ -531,6 +544,13 @@ router.delete('/transactions/:tx_id/sale-items/:item_id', asyncHandler(async (re
     if (recusaDoPedido) {
       await client.query('ROLLBACK');
       return res.status(409).json(recusaDoPedido);
+    }
+    // 532: tirar o produto devolveria o estoque e a receita sem devolver o
+    // saldo, e o ultimo item cancelaria a venda com o vale vendido ainda vivo.
+    const comVale = await valePresente.vendaComVale(client, { companyId, saleId });
+    if (comVale) {
+      await client.query('ROLLBACK');
+      return res.status(409).json(valePresente.recusaDaVendaComVale(comVale));
     }
     const itemTotal = parseFloat(item.total_price);
     const itemQty = parseFloat(item.quantity);

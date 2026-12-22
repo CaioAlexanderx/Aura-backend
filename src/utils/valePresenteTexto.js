@@ -10,6 +10,9 @@
 /** A forma de pagamento, quando a compra é paga com o vale. */
 const METODO = 'vale_presente';
 
+/** O nome entre parênteses na descrição do lançamento; as outras formas não mudam. */
+const nomeNaDescricao = (metodo) => (String(metodo).toLowerCase() === METODO ? 'vale-presente' : metodo);
+
 /** sales.type da venda que só tem vale-presente (não é venda de produto). */
 const TIPO_DA_VENDA = 'vale_presente';
 
@@ -86,6 +89,7 @@ function dataBr(iso) {
 }
 
 module.exports = {
+  nomeNaDescricao,
   METODO,
   TIPO_DA_VENDA,
   CATEGORIA,

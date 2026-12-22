@@ -52,6 +52,10 @@ beforeAll(async () => {
   await q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty) VALUES ($1,$3,'Vestido',100,40,500), ($2,$3,'Blusa',60,20,500)`, [vestido, blusa, loja]);
   await q(`INSERT INTO customers (id, company_id, name, phone) VALUES ($1,$2,'Cliente Teste','11900000001')`, [cliente, loja]);
 
+  // A troca entre filiais precisa das colunas da migration 111 (o banco de teste
+  // pode não ter). Some no ROLLBACK, como o resto.
+  await q('ALTER TABLE sales ADD COLUMN IF NOT EXISTS exchange_seller_id UUID, ADD COLUMN IF NOT EXISTS exchange_employee_id UUID');
+
   app = express();
   app.use(express.json());
   const { requireAuth } = require('../src/middleware/auth');
@@ -94,6 +98,7 @@ const receita = async (id) => r2((await q(
 const doPeriodo = async () => r2((await q(
   `SELECT COALESCE(SUM(total), 0) AS t FROM (${resultado._sql.VENDAS_DO_PERIODO}) v`, [[loja], hoje, hoje]))[0].t);
 /** O Faturamento das outras telas: Painel (rota oficial), Vendas e resumo do Caixa. */
+const painelDeHoje = async () => r2((await resultado.resultadoDoPeriodo({ empresas: [loja], de: hoje, ate: hoje, client: db })).faturamento);
 async function telas() {
   const painel = await resultado.resultadoDoPeriodo({ empresas: [loja], de: hoje, ate: hoje, client: db });
   const lista = await request(app).get(`/c/${loja}/sales?limit=5`);
@@ -299,16 +304,17 @@ describe('devolver, trocar e estornar', () => {
   test('condição 5: a devolução volta ao mesmo vale, sem dinheiro nem Pix, e abate o faturamento', async () => {
     const v = await novoVale(100);
     const compra = await vender({ items: [item()], payments: [usar(v.codigo, 70), { method: 'pix', value: 30 }] });
-    const antes = (await telas()).vendas;
+    const antes = (await telas()).vendas; const painel = await painelDeHoje();
     const busca = await request(app).get(`/c/${loja}/pdv/sales-for-troca?q=${compra.body.sale.sale_number || ''}`);
     const achada = (busca.body.sales || busca.body || []).find((s) => s.id === compra.body.sale.id);
     expect(achada.vale_presente_devolve).toEqual({ valor: 70, codigo: v.codigo });
-    // a tela pediu Pix para tudo: 70 voltam para o vale mesmo assim
-    const r = await troca(compra.body.sale.id, [], { refund_splits: [{ method: 'pix', amount: 100 }] });
+    // o app manda só o que resta depois do vale
+    const r = await troca(compra.body.sale.id, [], { refund_splits: [{ method: 'pix', amount: 30 }] });
     expect([r.status, r.body.error]).toEqual([201, undefined]);
     expect(r.body.vale_presente.devolvidos[0]).toMatchObject({ codigo: v.codigo, devolvido: 70, saldo: 100 });
     expect(r.body.payouts.map((p) => [p.method, p.amount])).toEqual([['pix', 30]]);
     expect((await telas()).vendas).toBe(r2(antes - 100));
+    expect(await painelDeHoje()).toBe(r2(painel - 100));
     const [t] = await q(`SELECT amount FROM transactions WHERE idempotency_key = $1`, [`pdv-troca-v2-${r.body.sale.id}-return`]);
     expect(r2(t.amount)).toBe(100);
     // desfazer a devolução tira do vale de novo
@@ -333,12 +339,51 @@ describe('devolver, trocar e estornar', () => {
     // devolver a peça da troca: a parte paga com o vale volta para ele
     const [novo] = (await itensDe(r.body.sale.id));
     const d = await request(app).post(`/c/${loja}/pdv/troca`).send({
-      original_sale_ids: [r.body.sale.id], nfce_strategy: 'none', new_items: [], refund_splits: [{ method: 'dinheiro', amount: 100 }],
+      original_sale_ids: [r.body.sale.id], nfce_strategy: 'none', new_items: [], refund_splits: [{ method: 'dinheiro', amount: 60 }],
       returned_items: [{ original_sale_id: r.body.sale.id, original_sale_item_id: novo.id, product_id: vestido, quantity: 1, unit_price: 100 }],
     });
     expect([d.status, d.body.error]).toEqual([201, undefined]);
     expect(d.body.vale_presente.devolvidos[0]).toMatchObject({ devolvido: 40, saldo: 100 });
     expect(d.body.payouts.map((p) => [p.method, p.amount])).toEqual([['dinheiro', 60]]);
+  });
+
+  test('troca entre filiais: a parte do vale volta ao vale da loja que vendeu; na filial ele não é aceito', async () => {
+    const v = await novoVale(100);
+    const compra = await vender({ items: [item()], payments: [usar(v.codigo, 70), { method: 'pix', value: 30 }] });
+    const [i] = await itensDe(compra.body.sale.id);
+    const naFilial = (novos, mais) => request(app).post(`/c/${filial}/pdv/troca`).send({
+      original_sale_ids: [compra.body.sale.id], nfce_strategy: 'none', new_items: novos,
+      returned_items: [{ original_sale_id: compra.body.sale.id, original_sale_item_id: i.id, product_id: vestido, quantity: 1, unit_price: 100 }],
+      ...mais,
+    });
+    // a busca da filial acha a venda e já diz quanto volta ao vale
+    const busca = await request(app).get(`/c/${filial}/pdv/sales-for-troca?q=${compra.body.sale.sale_number || ''}`);
+    const achada = (busca.body.sales || busca.body || []).find((s) => s.id === compra.body.sale.id);
+    expect(achada.vale_presente_devolve).toEqual({ valor: 70, codigo: v.codigo });
+    // o vale só vale na loja que vendeu: não paga a diferença numa troca da filial
+    const caro = { product_name: 'Casaco', quantity: 1, unit_price: 130 };
+    const recusa = await naFilial([caro], { payment_splits: [{ method: 'vale_presente', amount: 30, codigo: v.codigo }] });
+    expect([recusa.status, recusa.body.code]).toEqual([409, 'VALE_DE_OUTRA_LOJA']);
+    expect(await saldo(v.codigo)).toBe(30);
+
+    const doPainel = async (id) => r2((await resultado.resultadoDoPeriodo({ empresas: [id], de: hoje, ate: hoje, client: db })).faturamento);
+    const antes = [await doPainel(loja), await doPainel(filial)];
+    const r = await naFilial([], { refund_splits: [{ method: 'pix', amount: 30 }] });
+    expect([r.status, r.body.error]).toEqual([201, undefined]);
+    expect(r.body.cross_filial).toBe(true);
+    expect(r.body.vale_presente.devolvidos).toMatchObject([{ codigo: v.codigo, devolvido: 70, saldo: 100 }]);
+    expect(r.body.payouts.map((p) => [p.method, p.amount])).toEqual([['pix', 30]]);
+    expect(await saldo(v.codigo)).toBe(100);
+    // o movimento é da loja do vale; a devolução abate a loja que vendeu (como toda troca entre filiais), uma vez só
+    expect(await q(`SELECT company_id, valor::float AS valor FROM vale_presente_movimentos WHERE sale_id = $1`, [r.body.sale.id])).toEqual([{ company_id: loja, valor: 70 }]);
+    expect([await doPainel(loja), await doPainel(filial)]).toEqual([r2(antes[0] - 100), antes[1]]);
+    expect((await request(app).get(`/c/${loja}/pdv/vale-presente/${v.codigo}`)).body.vale_presente.saldo).toBe(100);
+
+    // desfazer a devolução tira do vale de novo
+    const c = await request(app).post(`/c/${loja}/sales/${r.body.sale.id}/cancel`).send({ reason: 'teste' });
+    expect([c.status, c.body.error]).toEqual([200, undefined]);
+    expect(await saldo(v.codigo)).toBe(30);
+    expect([await doPainel(loja), await doPainel(filial)]).toEqual(antes);
   });
 
   test('condição 5, no crediário: a parte paga com o vale volta para ele e abate o faturamento', async () => {
@@ -349,6 +394,7 @@ describe('devolver, trocar e estornar', () => {
     });
     expect([compra.status, compra.body.error]).toEqual([201, undefined]);
     const [i] = await itensDe(compra.body.sale.id);
+    const painel = await painelDeHoje();
     const r = await request(app).post(`/c/${loja}/credit/sales/${compra.body.sale.id}/refund`).send({ items: [{ sale_item_id: i.id, quantity: 1 }] });
     expect([r.status < 300, r.body.error]).toEqual([true, undefined]);
     expect(r.body).toMatchObject({ refund_value: 100, vale_presente: { devolvidos: [{ codigo: v.codigo, devolvido: 100, saldo: 100 }] } });
@@ -356,10 +402,20 @@ describe('devolver, trocar e estornar', () => {
     const [t] = await q(`SELECT type, category, amount FROM transactions WHERE idempotency_key = $1`, ['pdv-vale-devolucao-' + r.body.devolucao_sale_id]);
     expect(t).toMatchObject({ type: 'expense', category: 'Troca - Devolucao' });
     expect(r2(t.amount)).toBe(100);
+    // A parte do vale abate. A do crediário segue a regra de sempre: a mesma
+    // devolução sem vale nenhum não abate o Painel (medido logo abaixo).
+    expect(await painelDeHoje()).toBe(r2(painel - 100));
+    const semVale = await vender({ items: [item()], customer_id: cliente, credit_amount: 100, credit_installments: 1, payments: [{ method: 'crediario', value: 100 }] });
+    const [j] = await itensDe(semVale.body.sale.id);
+    const antesDela = await painelDeHoje();
+    const d = await request(app).post(`/c/${loja}/credit/sales/${semVale.body.sale.id}/refund`).send({ items: [{ sale_item_id: j.id, quantity: 1 }] });
+    expect(d.status).toBeLessThan(300);
+    expect(await painelDeHoje()).toBe(antesDela);
     // desfazer a devolução: o vale perde o que voltou, e o lançamento sai
     const c = await request(app).post(`/c/${loja}/sales/${r.body.devolucao_sale_id}/cancel`).send({ reason: 'x' });
     expect([c.status, c.body.error]).toEqual([200, undefined]);
     expect(await saldo(v.codigo)).toBe(0);
+    expect(await painelDeHoje()).toBe(r2(painel + 100)); // e a venda sem vale, de 100
     expect(await q(`SELECT 1 FROM transactions WHERE idempotency_key = $1`, ['pdv-vale-devolucao-' + r.body.devolucao_sale_id])).toHaveLength(0);
   });
 
@@ -399,9 +455,8 @@ describe('devolver, trocar e estornar', () => {
     const v = await novoVale(60);
     const compra = await vender({ items: [item(blusa, 60)], payments: [usar(v.codigo, 60)] });
     for (const id of [v.saleId, compra.body.sale.id]) {
-      const r = await request(app).patch(`/c/${loja}/sales/${id}`).send({ payment_method: 'pix' });
-      expect(r.status).toBeGreaterThanOrEqual(400);
-      expect(r.status).toBeLessThan(500);
+      const r = await request(app).patch(`/c/${loja}/sales/${id}`).send({ payments: [{ method: 'pix', amount: 60 }] });
+      expect([r.status, r.body.code]).toEqual([409, id === v.saleId ? 'SALE_TYPE_LOCKED' : 'GIFT_CARD_SALE']);
     }
   });
 });
@@ -463,7 +518,7 @@ describe('papel, cupom e caixa', () => {
       const d = r2(Number(b.totais_ao_vivo[k]) - Number(a.totais_ao_vivo[k] || 0));
       if (d) mudou[k] = d;
     }
-    expect(mudou).toEqual({ pix: 40, geral: 40 });
+    expect(mudou).toEqual({ pix: 40, geral: 40, vale_presente_usado: 60 });
     expect(b.dinheiro_em_caixa).toBe(a.dinheiro_em_caixa);
     expect(await doPeriodo()).toBe(r2(antes + 100));
 

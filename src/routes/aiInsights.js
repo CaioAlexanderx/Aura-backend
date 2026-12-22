@@ -24,7 +24,8 @@ router.get('/:context', async (req, res) => {
         }
         const { rows: [sales] } = await db.query(
           `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount),0) AS total
-           FROM sales WHERE company_id=$1 AND created_at >= CURRENT_DATE`, [cid]);
+           FROM sales WHERE company_id=$1 AND created_at >= CURRENT_DATE
+             AND COALESCE(type,'sale') <> 'vale_presente' AND COALESCE(status,'completed') <> 'cancelled'`, [cid]);
         if (parseInt(sales?.cnt) > 0) {
           insights.push({ id: 'today-sales', severity: 'info', agent: 'Vendas',
             title: `${sales.cnt} venda${parseInt(sales.cnt)>1?'s':''} hoje`,
@@ -89,7 +90,8 @@ router.get('/:context', async (req, res) => {
         }
         const { rows: [td] } = await db.query(
           `SELECT COUNT(*) AS cnt, COALESCE(SUM(total_amount),0) AS total
-           FROM sales WHERE company_id=$1 AND created_at >= CURRENT_DATE`, [cid]);
+           FROM sales WHERE company_id=$1 AND created_at >= CURRENT_DATE
+             AND COALESCE(type,'sale') <> 'vale_presente' AND COALESCE(status,'completed') <> 'cancelled'`, [cid]);
         if (parseInt(td?.cnt) > 0) {
           insights.push({ id: 'sales-d', severity: 'info', agent: 'Vendas',
             title: `${td.cnt} venda${parseInt(td.cnt)>1?'s':''} hoje - R$ ${parseFloat(td.total).toFixed(2).replace('.',',')}`,

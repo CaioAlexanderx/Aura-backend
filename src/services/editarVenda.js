@@ -393,6 +393,8 @@ async function carregarContexto(q, { companyId, saleId, lock = false }) {
   if (!r) return null;
   const total = num(r.total_amount);
   const valeUsado = await vale.usadoNaVenda(q, { saleId });
+  const estadoDoVale = num(r.vale_presente_vendido) > 0 ? await vale.vendaComVale(q, { companyId, saleId }) : null;
+  const valeVendidoJaUsado = !!(estadoDoVale && estadoDoVale.ja_usado);
   const pag = derivarPagamentos({
     total, pagamentos: r.pagamentos, debitos: r.debitos, recebiveis: r.recebiveis, parcelas: r.parcelas,
     creditoCliente: r.credito_cliente, valePresente: valeUsado,
@@ -417,7 +419,7 @@ async function carregarContexto(q, { companyId, saleId, lock = false }) {
     nfce: obj(r.nfce),
     produtos: arr(r.produtos).filter(Boolean),
     credito_cliente: num(r.credito_cliente),
-    vale_presente: { vendido: num(r.vale_presente_vendido), usado: valeUsado },
+    vale_presente: { vendido: num(r.vale_presente_vendido), usado: valeUsado, ja_usado: valeVendidoJaUsado },
     renegociada: arr(r.debitos).length > 0 && ((parseInt(r.parcelas_canceladas, 10) || 0) > 0 || (parseInt(r.parcelas_sem_venda, 10) || 0) > 0),
     credit_plan_snapshot: obj(r.credit_plan_snapshot),
     caixa: obj(r.caixa),
@@ -435,7 +437,7 @@ function travaDaVenda(ctx) {
     return { code: 'SALE_TYPE_LOCKED', message: 'A troca não tem “Editar venda”. Para corrigir, use “Cancelar troca” e faça de novo.' };
   }
   if (s.type === vale.TIPO_DA_VENDA) {
-    return { code: 'SALE_TYPE_LOCKED', message: 'A venda de vale-presente não tem “Editar venda”. Para corrigir, cancele a venda e faça de novo.' };
+    return { code: 'SALE_TYPE_LOCKED', message: vale.recusaDaVendaComVale(ctx.vale_presente).error };
   }
   if (s.type !== 'sale') {
     return { code: 'SALE_TYPE_LOCKED', message: 'A devolução não tem “Editar venda”. Para corrigir, cancele a devolução e faça de novo.' };
@@ -482,10 +484,8 @@ function travaDoDinheiro(ctx, perms) {
   // a receita como total - crediario e deixaria o saldo do vale sem par.
   const vp = ctx.vale_presente || {};
   if ((vp.vendido || 0) > 0 || (vp.usado || 0) > 0) {
-    return {
-      code: 'GIFT_CARD_SALE', status: 409,
-      message: 'Esta venda tem vale-presente, então a forma e o cliente ficam como estão. Para corrigir, cancele a venda e faça de novo.',
-    };
+    const recusa = vale.recusaDaVendaComVale(vp);
+    return { code: recusa.code, status: 409, message: recusa.error };
   }
   if (String(ctx.sale.payment_method || '').toLowerCase() === 'sinal') {
     return {

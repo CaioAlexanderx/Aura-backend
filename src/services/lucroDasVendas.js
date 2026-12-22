@@ -75,12 +75,16 @@ function margemPct(lucro, receitaComCusto) {
   return Math.round((num(lucro) / r) * 1000) / 10;
 }
 
+/** Situações sem lucro nem itens na lista e no detalhe. */
+const FORA_DO_LUCRO = ['cancelada', 'troca', 'vale_presente'];
+
 /**
  * Situação de uma venda. `tipo` e `status` como na lista (type, status);
  * itens com e sem custo vindos do rateio.
  */
 function situacaoDaVenda({ tipo, status, itens_com_custo, itens_sem_custo }) {
   if ((status || 'completed') === 'cancelled') return 'cancelada';
+  if (tipo === 'vale_presente') return 'vale_presente'; // so vale (532): nao e venda de produto
   if ((tipo || 'sale') !== 'sale') return 'troca';
   const com = int(itens_com_custo);
   if (com === 0) return 'sem_custo';
@@ -99,7 +103,7 @@ function lucroDaVenda(r) {
   const situacao = situacaoDaVenda({
     tipo, status: r.status, itens_com_custo: r.itens_com_custo, itens_sem_custo: r.itens_sem_custo,
   });
-  if (situacao === 'cancelada' || situacao === 'troca') {
+  if (FORA_DO_LUCRO.includes(situacao)) {
     return {
       situacao, faturamento, custo: null, lucro: null, margem_pct: null,
       receita_com_custo: 0, receita_sem_custo: 0, itens_sem_custo: 0,
@@ -364,7 +368,7 @@ async function anexarLucro(client, { sales, companyIds, conds, vals, comItens = 
       tipo: s.type, status: s.status, total: s.total_amount, devolvido: s.returned_value,
     });
     if (comItens) {
-      const anulada = s.lucro.situacao === 'troca' || s.lucro.situacao === 'cancelada';
+      const anulada = FORA_DO_LUCRO.includes(s.lucro.situacao);
       s.itens = anulada ? [] : (itens.get(k) || []).map(itemDaLista);
     }
   }
@@ -397,6 +401,7 @@ module.exports = {
   centavos,
   margemPct,
   situacaoDaVenda,
+  FORA_DO_LUCRO,
   lucroDaVenda,
   lucroDoTotal,
   lucroDoItem,

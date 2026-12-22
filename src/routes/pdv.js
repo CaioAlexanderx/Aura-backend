@@ -125,6 +125,8 @@ const vendaRapida = require('../services/vendaRapida');
 const creditoDaCliente = require('../services/creditoDaCliente');
 // 22/12/2026 (migration 532): vender e usar vale-presente no Caixa.
 const valePresente = require('../services/valePresente');
+const { activeReturnsOf } = require('../services/credit/refund');
+const { recusaPorDevolucaoAtiva } = require('../utils/recusaPorDevolucaoAtiva');
 // 25/11/2026 (RA-10): Pix pelo Recebe na Aura da venda (cancelamento).
 const recebeVendaPix = require('../services/recebeVendaPix');
 // 17/12/2026 (Perfumaria fase 0, migration 515): tester (nao_vende) e custo
@@ -358,10 +360,10 @@ async function handleSale(req, res, opts = {}) {
     if (valesVendidos.length) {
       const b = req.body;
       if (b.order_id || b.quote_id || b.comanda_id || b.condicional_id || b.service_order_ids?.length) {
-        throw valePresente.erro(422, 'VALE_FORA_DESTA_VENDA', 'O vale-presente é vendido só na venda do Caixa. Tire o vale-presente e venda ele separado.');
+        throw valePresente.erro(422, 'VALE_FORA_DESTA_VENDA', 'Para vender um vale-presente, faça uma venda no Caixa.');
       }
       if (!temProduto && coupon_code) {
-        throw valePresente.erro(422, 'VALE_SEM_DESCONTO', 'Cupom não vale para o vale-presente.');
+        throw valePresente.erro(422, 'VALE_SEM_DESCONTO', 'Cupom de desconto não se aplica a vale-presente.');
       }
     }
   } catch (e) {
@@ -1270,6 +1272,7 @@ async function handleSale(req, res, opts = {}) {
           const nonCredit = payments.find(p => !['crediario', creditoDaCliente.METODO, ...(cashAmount > 0 ? [valePresente.METODO] : [])].includes((p.method || '').toLowerCase()));
           if (nonCredit) payLabel = nonCredit.method;
         }
+        payLabel = valePresente.nomeNaDescricao(payLabel);
         receita = {
           amount: receitaAmount,
           description: sale_date
@@ -1318,6 +1321,7 @@ async function handleSale(req, res, opts = {}) {
         const nonCredit = payments.find(p => !['crediario', creditoDaCliente.METODO, ...(cashAmount > 0 ? [valePresente.METODO] : [])].includes((p.method || '').toLowerCase()));
         if (nonCredit) payLabel = nonCredit.method;
       }
+      payLabel = valePresente.nomeNaDescricao(payLabel);
       const txDesc = offline
         ? `Venda offline - ${itemsSummary} (${payLabel})`
         : sale_date
@@ -1348,7 +1352,7 @@ async function handleSale(req, res, opts = {}) {
       }
       const configDoVale = valePresente.configDaLoja(settingsDoVale);
       if (!configDoVale.ligado) {
-        throw valePresente.erro(422, 'VALE_PRESENTE_DESLIGADO', 'O vale-presente está desligado nas Configurações do Caixa.');
+        throw valePresente.erro(422, 'VALE_PRESENTE_DESLIGADO', 'A venda de vale-presente está desligada nas Configurações do Caixa.');
       }
       valesCriados = await valePresente.gravarVendidos(client, {
         companyId: req.params.id, userId: req.user?.id || null, sale, vendidos: valesVendidos,
@@ -1854,7 +1858,7 @@ router.delete('/sale/:saleId', async (req, res) => {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `SELECT id, customer_id, employee_id, total_amount, coupon_id, status,
+      `SELECT id, customer_id, employee_id, total_amount, coupon_id, status, type,
               to_jsonb(sales)->>'order_id' AS order_id
        FROM sales WHERE id=$1 AND company_id=$2`,
       [req.params.saleId, req.params.id]
@@ -1866,6 +1870,12 @@ router.delete('/sale/:saleId', async (req, res) => {
     // por aqui (o pedido ficaria entregue e o sinal sem destino). B5b reabre.
     const recusaDoPedido = pedidoSaleHooks.recusaDoCancelamento(sale.order_id);
     if (recusaDoPedido) { await client.query('ROLLBACK'); return res.status(409).json(recusaDoPedido); }
+    // 22/12/2026: a mesma recusa de POST /sales/:id/cancel. Com devolucao ou
+    // troca ativa, cancelar repunha de novo o item ja devolvido.
+    if (sale.type !== 'troca' && sale.type !== 'devolucao') {
+      const ativas = await activeReturnsOf(client, { companyId: req.params.id, saleId: req.params.saleId });
+      if (ativas.length) { await client.query('ROLLBACK'); return res.status(409).json(recusaPorDevolucaoAtiva(ativas)); }
+    }
     // 532: vale vendido so se estorna com o saldo intacto; o vale usado nesta
     // compra recebe o saldo de volta.
     const valeDesfeito = await valePresente.desfazerDaVenda(client, {
@@ -1904,7 +1914,8 @@ router.delete('/sale/:saleId', async (req, res) => {
     // trg_sale_update_customer (migration 137) ao mudar status para cancelled.
     // NAO fazer UPDATE customers manual aqui -- o trigger ja cuida (e o UPDATE
     // manual duplicava/dessincronizava a contagem).
-    if (sale.employee_id) {
+    // 532: a venda so de vale nunca somou no contador da vendedora.
+    if (sale.employee_id && sale.type !== valePresente.TIPO_DA_VENDA) {
       await client.query(
         `UPDATE employees SET total_sales=GREATEST(0,COALESCE(total_sales,0)-1),
            total_revenue=GREATEST(0,COALESCE(total_revenue,0)-$1), updated_at=NOW()

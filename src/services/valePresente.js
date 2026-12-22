@@ -98,8 +98,13 @@ function _resetCache() { _tabelas = null; _checadoEm = 0; _erradas.clear(); }
 
 const INDISPONIVEL = () => erro(503, 'VALE_PRESENTE_INDISPONIVEL', 'O vale-presente ainda não está disponível. Tente de novo em instantes.');
 
-/** Leitura que nunca derruba quem chama num banco sem a 532. */
+/**
+ * Leitura que nunca derruba quem chama num banco sem a 532. A conferência vem
+ * ANTES: engolir o 42P01 aqui não basta dentro de uma transação, porque o
+ * Postgres já a abortou e a consulta seguinte de quem chamou dá 25P02.
+ */
 async function lerOuVazio(q, sql, params) {
+  if (!(await disponivel(q))) return [];
   try {
     const r = await q.query(sql, params);
     return (r && r.rows) || [];
@@ -334,7 +339,7 @@ async function conferirUso(client, { companyId, userId, usos, aPagar }) {
       throw erro(422, 'VALE_SALDO_INSUFICIENTE', `Este vale-presente tem ${brl(vale.saldo)} de saldo.`, { saldo: vale.saldo });
     }
     if (valor > resto + 0.004) {
-      throw erro(422, 'VALE_MAIOR_QUE_VENDA', `O vale-presente passa do que falta pagar (${brl(resto)}).`, { falta_pagar: resto });
+      throw erro(422, 'VALE_MAIOR_QUE_VENDA', `O valor do vale-presente passa do que falta pagar (${brl(resto)}).`, { falta_pagar: resto });
     }
     itens.push({ vale, valor: round2(valor) });
     resto = round2(resto - valor);
@@ -681,7 +686,110 @@ async function usadoNaVenda(q, { saleId }) {
   return round2(rows[0] && rows[0].total);
 }
 
+/**
+ * A parte paga com vale, no formato da nota (vale_presente → tPag 12):
+ * [{ method: 'vale_presente', value }], ou [] quando não houve. sale_payments
+ * tem só o dinheiro novo, então somando os dois dá o total dos produtos.
+ * Uma devolução posterior não muda a forma da venda: não entra na conta.
+ */
+async function pagamentoDaVendaNoVale(q, { saleId }) {
+  const value = await usadoNaVenda(q, { saleId });
+  return value > 0 ? [{ method: T.METODO, value }] : [];
+}
+
+// ── Fechamento do caixa ─────────────────────────────────────
+
+/** Quanto das compras do período ($1 loja, $2 de, $3 até) foi pago com vale. Troca fica nas trocas. */
+const SQL_USADO_NO_CAIXA = `(SELECT COALESCE(-SUM(m.valor), 0) FROM vale_presente_movimentos m JOIN sales vs ON vs.id = m.sale_id
+        WHERE m.company_id = $1 AND m.tipo = 'uso' AND m.created_at >= $2 AND m.created_at < $3
+          AND COALESCE(vs.type, 'sale') = 'sale' AND COALESCE(vs.status, 'completed') <> 'cancelled')`;
+
+/** Compras do período pagas inteiras com vale: não têm linha em sale_payments. */
+async function comprasSoNoVale(q, { companyId, de, ate }) {
+  const rows = await lerOuVazio(q,
+    `SELECT COUNT(*)::int AS n FROM (
+       SELECT s.id FROM vale_presente_movimentos m JOIN sales s ON s.id = m.sale_id
+        WHERE m.company_id = $1 AND m.tipo = 'uso' AND m.created_at >= $2 AND m.created_at < $3
+          AND COALESCE(s.type, 'sale') = 'sale' AND COALESCE(s.status, 'completed') <> 'cancelled'
+          AND NOT EXISTS (SELECT 1 FROM sale_payments sp WHERE sp.sale_id = s.id)
+        GROUP BY s.id, s.total_amount HAVING -SUM(m.valor) >= s.total_amount - 0.005) x`,
+    [companyId, de, ate]);
+  return (rows[0] && rows[0].n) || 0;
+}
+
+/** Map(troca → { pago_com_vale?, devolvido_ao_vale? }), só com o que houve. */
+async function valeNasTrocas(q, ids) {
+  const rows = await lerOuVazio(q,
+    `SELECT sale_id, COALESCE(-SUM(valor) FILTER (WHERE tipo = 'uso'), 0) AS pago,
+            COALESCE(SUM(valor) FILTER (WHERE tipo = 'devolucao'), 0) AS voltou
+       FROM vale_presente_movimentos WHERE sale_id = ANY($1::uuid[]) GROUP BY sale_id`, [ids]);
+  return new Map(rows.map((r) => [r.sale_id, {
+    ...(round2(r.pago) > 0 ? { pago_com_vale: round2(r.pago) } : {}),
+    ...(round2(r.voltou) > 0 ? { devolvido_ao_vale: round2(r.voltou) } : {}),
+  }]));
+}
+
+// ── Venda com vale não se edita ─────────────────────────────
+
+// A frase e o código ficam só aqui: "Editar venda", os produtos e o lançamento
+// da venda no Financeiro respondem a mesma coisa.
+const CODIGO_VENDA_COM_VALE = 'GIFT_CARD_SALE';
+const FRASE_VENDA_COM_VALE = 'Esta venda tem vale-presente, então os produtos, a forma de pagamento e o cliente ficam como estão. Para corrigir, cancele a venda e faça de novo.';
+// O vale vendido aqui já foi gasto: a venda também não se cancela (VALE_JA_USADO).
+const FRASE_VALE_JA_USADO = 'O vale-presente desta venda já foi usado, então ela fica como está.';
+/** Corpo do 409 das rotas; estado = o que vendaComVale respondeu. */
+const recusaDaVendaComVale = (estado) => ({
+  error: estado && estado.ja_usado ? FRASE_VALE_JA_USADO : FRASE_VENDA_COM_VALE, code: CODIGO_VENDA_COM_VALE,
+});
+
+/** O 409 do lançamento da venda DO vale; a chave diz qual venda. */
+async function recusaDoLancamentoDoVale(q, { companyId, chave }) {
+  const estado = await vendaComVale(q, { companyId, saleId: String(chave).slice(T.chaveDoLancamento('').length) });
+  return {
+    error: 'Este lançamento vem da venda de um vale-presente no Caixa e não se edita por aqui. ' +
+      (estado && estado.ja_usado ? 'O vale-presente já foi usado, então ele fica como está.' : 'Para desfazer, cancele a venda.'),
+    code: 'VALE_LANCAMENTO_DERIVADO',
+  };
+}
+
+const SQL_TEM_VALE = `(COALESCE((to_jsonb(s)->>'vale_presente_vendido')::numeric, 0) > 0
+        OR EXISTS (SELECT 1 FROM vale_presente_movimentos m WHERE m.sale_id = s.id AND m.tipo = 'uso'))`;
+// A mesma regra do cancelamento: o vale vendido aqui sem o saldo intacto.
+const SQL_JA_USADO = `EXISTS (SELECT 1 FROM vales_presente v WHERE v.sale_id = s.id AND v.cancelado_em IS NULL
+        AND v.valor_inicial <> (SELECT COALESCE(SUM(m.valor), 0) FROM vale_presente_movimentos m WHERE m.vale_id = v.id))`;
+
+/** A venda vendeu ou usou vale-presente? { ja_usado } ou null. */
+async function vendaComVale(q, { companyId, saleId }) {
+  const rows = await lerOuVazio(q,
+    `SELECT ${SQL_JA_USADO} AS ja_usado FROM sales s WHERE s.id = $1 AND s.company_id = $2 AND ${SQL_TEM_VALE}`, [saleId, companyId]);
+  return rows[0] || null;
+}
+
+/**
+ * O lançamento (receita ou "A Receber") de uma venda que vendeu ou usou vale:
+ * os campos que não podem mudar, ou null quando é qualquer outro lançamento.
+ */
+async function lancamentoDeVendaComVale(q, { companyId, txId }) {
+  const rows = await lerOuVazio(q,
+    `SELECT t.amount, t.type, t.status, t.payment_method, s.payment_method AS forma_da_venda,
+            to_char(t.due_date, 'YYYY-MM-DD') AS due_date,
+            to_char(t.paid_at AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD') AS paid_at,
+            ${SQL_JA_USADO} AS ja_usado
+       FROM transactions t
+       JOIN sales s ON s.company_id = t.company_id
+        AND s.id = substring(t.idempotency_key from
+          '^pdv-(?:sale|credit-receivable)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})')::uuid
+      WHERE t.id = $1 AND t.company_id = $2 AND ${SQL_TEM_VALE}`, [txId, companyId]);
+  return rows[0] || null;
+}
+
 // ── Nota fiscal ─────────────────────────────────────────────
+
+/** Leitura só de `sales`, sem tabela nem coluna da 532: nada a conferir antes. */
+async function lerVenda(q, sql, params) {
+  const r = await q.query(sql, params);
+  return (r && r.rows) || [];
+}
 
 /** Linha do carrinho que é um vale-presente, não um produto. */
 function linhaDeVale(it) {
@@ -698,7 +806,7 @@ async function vendaSoDeVale(q, { companyId, saleId, items, tirou }) {
   if (Array.isArray(items) && items.length > 0) return false;
   if (tirou) return true;
   if (!saleId) return false;
-  const rows = await lerOuVazio(q,
+  const rows = await lerVenda(q,
     `SELECT type FROM sales WHERE id::text = $1 AND company_id = $2`, [String(saleId), companyId]);
   return !!(rows[0] && rows[0].type === T.TIPO_DA_VENDA);
 }
@@ -710,7 +818,7 @@ async function vendaSoDeVale(q, { companyId, saleId, items, tirou }) {
  */
 async function pagamentosSemVale(q, { companyId, saleId, payments }) {
   if (!saleId || !Array.isArray(payments) || !payments.length) return null;
-  const rows = await lerOuVazio(q,
+  const rows = await lerVenda(q,
     `SELECT to_jsonb(s)->>'vale_presente_vendido' AS vendido FROM sales s WHERE s.id::text = $1 AND s.company_id = $2`,
     [String(saleId), companyId]);
   const vendido = round2(rows[0] && rows[0].vendido);
@@ -768,6 +876,14 @@ async function repartirPorForma(q, { empresas, de, ate, formas }) {
 module.exports = {
   ...T,
   repartirPorForma,
+  pagamentoDaVendaNoVale,
+  recusaDaVendaComVale,
+  recusaDoLancamentoDoVale,
+  vendaComVale,
+  SQL_USADO_NO_CAIXA,
+  comprasSoNoVale,
+  valeNasTrocas,
+  lancamentoDeVendaComVale,
   CHAVE_LIGADO,
   CHAVE_VALIDADE,
   VALIDADE_PADRAO,

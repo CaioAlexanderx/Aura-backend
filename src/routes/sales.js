@@ -93,6 +93,7 @@ const AppError = require('../errors/AppError');
 const creditLedger = require('../services/creditLedger');
 const valePresente = require('../services/valePresente');
 const { cancelDevolucao, activeReturnsOf } = require('../services/credit/refund');
+const { recusaPorDevolucaoAtiva } = require('../utils/recusaPorDevolucaoAtiva');
 const { hasSaleNumberColumn, saleNumberSelect } = require('../utils/saleNumber');
 const { hasSaleHiddenColumn, visibleInListCond } = require('../utils/saleHidden');
 const matconSaleHooks = require('../services/matconSaleHooks');
@@ -631,7 +632,7 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
       if (res1.e) throw res1.e;
       const det = res1.v;
       corpo.sale.lucro = det.lucro;
-      const anulada = !det.lucro || det.lucro.situacao === 'troca' || det.lucro.situacao === 'cancelada';
+      const anulada = !det.lucro || lucroDasVendas.FORA_DO_LUCRO.includes(det.lucro.situacao);
       corpo.items.forEach(function(it) {
         it.lucro = anulada ? null : (det.porItem.get(String(it.id)) || null);
       });
@@ -878,11 +879,11 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     if (!isTroca && !isDevolucao) {
       const ativas = await activeReturnsOf(client, { companyId: companyId, saleId: saleId });
       if (ativas.length) {
-        const nums = ativas.map(function(a) { return a.sale_number ? '#' + a.sale_number : 'sem numero'; }).join(', ');
-        const e = new Error('Esta venda tem devolução ou troca registrada (' + nums + '). Cancele a devolução ou a troca primeiro.');
+        const corpo = recusaPorDevolucaoAtiva(ativas);
+        const e = new Error(corpo.error);
         e.isRefundError = true;
         e.status = 409;
-        e.body = { error: e.message, code: 'SALE_HAS_ACTIVE_RETURN', returns: ativas };
+        e.body = corpo;
         throw e;
       }
     }

@@ -937,6 +937,28 @@ function normalizeMethodForSalePayments(method) {
   return m;
 }
 
+/**
+ * 532: a tela aberta antes do vale-presente (ou a troca v1) manda devolver em
+ * dinheiro ou Pix também a parte paga com o vale. Acertar os splits em
+ * silêncio faria a caixa entregar o dinheiro e a cliente ficar com o saldo. O
+ * app novo manda em refund_splits só o que resta depois do vale ([] quando não
+ * resta nada), então o pedido é recusado quando o dinheiro passa do resto.
+ * Crédito na loja não sai da gaveta: segue acertado, como antes.
+ */
+function recusarDinheiroDoVale({ refund_splits, formaLegada, resto, volta }) {
+  const splits = Array.isArray(refund_splits) ? refund_splits : [{ method: formaLegada, amount: resto + volta }];
+  const emDinheiro = splits
+    .filter((p) => p && p.method !== 'crediario_credito' && parseFloat(p.amount) > 0)
+    .reduce((s, p) => s + parseFloat(p.amount), 0);
+  if (emDinheiro <= resto + 0.05) return;
+  const brl = (n) => 'R$ ' + n.toFixed(2).replace('.', ',');
+  throw new TrocaV2Error(409, {
+    error: `Esta compra foi paga com vale-presente. ${brl(volta)} voltam para o vale-presente.`,
+    code: 'VALE_NAO_VOLTA_EM_DINHEIRO',
+    volta_ao_vale: volta, resto,
+  });
+}
+
 async function insertTrocaPayouts(client, trocaSaleId, companyId, sessaoId, customerId, refundSplits, userId) {
   if (!refundSplits || !refundSplits.length) return [];
   const inserted = [];
@@ -1185,6 +1207,7 @@ async function handle(req, res) {
         falta = parseFloat((falta - plano.total).toFixed(2));
       }
       if (voltaAoVale.total > 0) {
+        recusarDinheiroDoVale({ refund_splits: (req.body || {}).refund_splits, formaLegada, resto: falta, volta: voltaAoVale.total });
         _refundSplits = falta > 0.005 ? balanceSplits(_refundSplits, falta, formaLegada || 'dinheiro') : [];
       }
     }

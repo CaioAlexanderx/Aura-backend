@@ -572,7 +572,7 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     if (await valePresente.vendaSoDeVale(db, { companyId: req.params.id, saleId: sale_id, items, tirou })) {
       return res.status(200).json({
         skipped: true, reason: 'somente_vale_presente', nfce: null, tipo,
-        message: 'Venda so de vale-presente: nao ha nota a emitir. A nota sai na compra paga com ele.',
+        message: 'Esta venda é só de vale-presente, então não tem nota fiscal. A nota fiscal sai na compra paga com ele.',
       });
     }
   } catch (e) {
