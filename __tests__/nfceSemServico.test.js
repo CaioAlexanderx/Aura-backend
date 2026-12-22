@@ -36,7 +36,7 @@ const MATRIZ = '00000000-0000-0000-0000-0000000000a1';   // matriz do grupo
 const auth = { Authorization: `Bearer ${jwt.sign({ id: 'u1', role: 'client', plan: 'negocio' }, SECRET, { expiresIn: '1h' })}` };
 
 const P_CAMISETA = '11111111-1111-4111-8111-111111111111'; // NCM e perfil no cadastro
-const P_SEM_NCM  = '22222222-2222-4222-8222-222222222222'; // NCM 00000000 no cadastro
+const P_MEIA  = '22222222-2222-4222-8222-222222222222'; // NCM 00000000 no cadastro
 const S_AJUSTE   = '33333333-3333-4333-8333-333333333333'; // servico (unit srv)
 const P_GRUPO    = '44444444-4444-4444-8444-444444444444'; // compartilhado da matriz
 const S_GRUPO    = '55555555-5555-4555-8555-555555555555'; // servico compartilhado da matriz
@@ -47,7 +47,7 @@ const S_NA_NFCE  = '88888888-8888-4888-8888-888888888888'; // servico que o cada
 
 const PRODUCTS = [
   { id: P_CAMISETA, company_id: CID, ncm: '61091000', tax_profile: 'simples_st', unit: 'UN', is_group_shared: false },
-  { id: P_SEM_NCM,  company_id: CID, ncm: '00000000', tax_profile: null, unit: null, is_group_shared: false },
+  { id: P_MEIA,  company_id: CID, ncm: '61159500', tax_profile: null, unit: null, is_group_shared: false },
   { id: S_AJUSTE,   company_id: CID, ncm: null, tax_profile: null, unit: 'srv', is_group_shared: false },
   { id: P_GRUPO,    company_id: MATRIZ, ncm: '33049910', tax_profile: 'simples_outros', unit: 'UN', is_group_shared: true },
   { id: S_GRUPO,    company_id: MATRIZ, ncm: null, tax_profile: null, unit: 'srv', is_group_shared: true },
@@ -181,7 +181,7 @@ const GOLDEN_CASES = {
     body: {
       items: [
         { product_id: P_CAMISETA, product_name: 'Camiseta', quantity: 2, unit_price: 59.9, discount: 9.8, barcode: '7891234567895' },
-        { product_id: P_SEM_NCM, product_name: 'Meia', quantity: 3, unit_price: 12.5 },
+        { product_id: P_MEIA, product_name: 'Meia', quantity: 3, unit_price: 12.5 },
         { product_name: 'Item avulso', quantity: 1, price: 7, ncm: '96032100', unit: 'PC' },
       ],
       payments: [{ method: 'pix', value: 100 }, { method: 'crediario', value: 54.5 }],
@@ -201,7 +201,7 @@ const GOLDEN_CASES = {
     body: {
       items: [
         { product_id: P_CAMISETA, product_name: 'Camiseta', quantity: 1, unit_price: 50 },
-        { product_id: P_SEM_NCM, product_name: 'Meia', quantity: 1, unit_price: 30 },
+        { product_id: P_MEIA, product_name: 'Meia', quantity: 1, unit_price: 30 },
       ],
       payments: [{ method: 'pix', value: 40 }, { method: 'dinheiro', value: 40, change: 10 }],
       sale_id: 'venda-3', tipo: 'nfce',
@@ -225,7 +225,7 @@ const GOLDEN_CASES = {
   nfe_55_gateway: {
     config: CONFIG_GATEWAY, env: { NUVEM_FISCAL_CLIENT_ID: 'x', NUVEM_FISCAL_CLIENT_SECRET: 'y' },
     body: {
-      items: [{ product_id: P_SEM_NCM, product_name: 'Meia', quantity: 10, unit_price: 5 }],
+      items: [{ product_id: P_MEIA, product_name: 'Meia', quantity: 10, unit_price: 5 }],
       payment_method: 'boleto', recipient_cnpj: '11444777000161', customer_name: 'Empresa X',
       sale_id: 'venda-6', tipo: 'nfe',
     },
@@ -331,7 +331,7 @@ describe('venda mista (produto + servico)', () => {
     // Venda 43,33 = produto 33,33 + servico 10. Pix 20 + crediario 23,33.
     const res = await emitir({
       items: [
-        { product_id: P_SEM_NCM, product_name: 'Meia', quantity: 1, unit_price: 33.33 },
+        { product_id: P_MEIA, product_name: 'Meia', quantity: 1, unit_price: 33.33 },
         { product_id: S_AJUSTE, product_name: 'Ajuste', quantity: 1, unit_price: 10 },
       ],
       payments: [{ method: 'pix', value: 20 }, { method: 'crediario', value: 23.33 }],
@@ -439,11 +439,19 @@ describe('item compartilhado do grupo (is_group_shared)', () => {
       ],
       payment_method: 'pix', sale_id: 'grupo-1', tipo: 'nfce',
     });
-    expect(res.status).toBe(201);
-    const [grupo, outra] = ctx.captured.payloads[0].items;
-    expect(grupo).toEqual(expect.objectContaining({ ncm: '33049910', csosn: '900' })); // simples_outros
-    // produto de outra empresa sem compartilhar: continua invisivel (como antes)
-    expect(outra).toEqual(expect.objectContaining({ ncm: '00000000', csosn: '102' }));
+    // produto de outra empresa sem compartilhar: continua invisivel, e sem o
+    // NCM dele a nota espera inteira (22/12/2026). So ele e citado.
+    expect(res.status).toBe(422);
+    expect(res.body.produtos).toEqual([{ product_id: P_OUTRA, nome: 'Nao compartilhado' }]);
+    expect(ctx.captured.payloads).toHaveLength(0);
+
+    ctx.db.query.mockClear();
+    const soGrupo = await emitir({
+      items: [{ product_id: P_GRUPO, product_name: 'Batom do grupo', quantity: 1, unit_price: 30 }],
+      payment_method: 'pix', sale_id: 'grupo-1b', tipo: 'nfce',
+    });
+    expect(soGrupo.status).toBe(201);
+    expect(ctx.captured.payloads[0].items[0]).toEqual(expect.objectContaining({ ncm: '33049910', csosn: '900' })); // simples_outros
     expect(ctx.captured.xml[0]).toMatch(/<NCM>33049910<\/NCM>/);
     const sqlProdutos = ctx.db.query.mock.calls.map(([s]) => String(s)).filter((s) => /FROM products/.test(s));
     expect(sqlProdutos).toHaveLength(1);

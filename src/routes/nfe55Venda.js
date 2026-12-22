@@ -39,6 +39,7 @@ const db = require('../config/database');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { logAuditAction } = require('../middleware/auditLog');
 const nfe55Venda = require('../services/nfe55Venda');
+const { descartarPendente } = require('../services/ncmDaNota');
 const engine = require('../services/sefazSp/nfe55Venda');
 const rejectionCatalog = require('../services/sefazSp/rejectionCatalog');
 const { extrairProtNFe } = require('../services/sefazSp/nfeProc');
@@ -401,6 +402,8 @@ router.post('/venda/:saleId/emitir', requireAuth, requireRole('client', 'analyst
     await gravarResultado(emission.id, {
       status, protocolo: r.protocolo, cStat: r.codigo_status, motivo: r.motivo_status, protXml: r.prot_xml,
     });
+    // A venda ganhou a NF-e: a NFC-e que esperava o NCM sai da lista.
+    if (status === 'autorizada') await descartarPendente((sql, p) => db.query(sql, p), saleId);
     const { rows: fin } = await db.query('SELECT * FROM nfce_emissions WHERE id = $1', [emission.id]);
     const nota = semXml(fin[0] || { ...emission, status });
 

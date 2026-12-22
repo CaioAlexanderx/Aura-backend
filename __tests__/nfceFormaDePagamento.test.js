@@ -198,6 +198,7 @@ describe('nota do pedido on-line', () => {
     const dbClient = {
       query: jest.fn(async (sql) => {
         if (/FROM digital_orders WHERE/.test(sql)) return { rows: [{ id: 'p-1', company_id: CID, payment_method: forma, total: 100 }] };
+        if (/FROM products/.test(sql)) return { rows: [{ id: PRODUTO, ncm: '61091000', unit: 'par' }] };
         if (/FROM digital_order_items/.test(sql)) return { rows: [{ product_id: PRODUTO, product_name: 'Camiseta', quantity: 1, unit_price: 100, total_price: 100 }] };
         if (/FROM nfce_config/.test(sql)) return { rows: [{ ...CONFIG, provider: null }] };
         if (/FROM companies WHERE/.test(sql)) return { rows: [{ ...EMPRESA }] };
@@ -208,5 +209,6 @@ describe('nota do pedido on-line', () => {
     await emitForDigitalOrder({ orderId: 'p-1', dbClient });
     expect(emitNfce).toHaveBeenCalledTimes(1);
     expect(emitNfce.mock.calls[0][1].payment_method).toBe(tPag);
+    expect(emitNfce.mock.calls[0][1].items[0]).toEqual(expect.objectContaining({ ncm: '61091000', unit: 'PAR' }));
   });
 });

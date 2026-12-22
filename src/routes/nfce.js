@@ -70,6 +70,7 @@ const {
 } = require('../services/sefazSp/endpoints');
 // 10/11/2026: servico (unit 'srv') fora da NFC-e; item do grupo acha o NCM.
 const { productVisibilityWhere }   = require('../utils/companyGroup');
+const ncmDaNota = require('../services/ncmDaNota');
 const { separarServicos, totaisDosItens, pagamentosDosProdutos } = require('../services/nfceSemServico');
 // 22/12/2026: vale-presente (tPag 12, venda so de vale sem nota, carrinho misto).
 const valePresente = require('../services/valePresente');
@@ -548,6 +549,7 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     tipo = 'nfce',
     delivery_id,
     discount_amount,
+    nota_pendente_id,
   } = req.body;
 
   // 532: vale-presente nao e mercadoria, nao tem nota (parecer fiscal de
@@ -625,6 +627,21 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
             nota: { id: nfeVenda.id, tipo: nfeVenda.tipo, numero: nfeVenda.numero, serie: nfeVenda.serie, status: nfeVenda.status, chave_acesso: nfeVenda.chave_acesso || null },
           });
         }
+      }
+    }
+
+    // Nota pendente aberta pela lista de notas (a do pedido online nao tem
+    // venda): se ela ja saiu, devolve a mesma nota em vez de emitir outra.
+    const pendenteId = !delivery_id && ehUuid(nota_pendente_id) ? nota_pendente_id : null;
+    if (pendenteId) {
+      const { rows: jaSaiu } = await db.query(
+        `SELECT * FROM nfce_emissions
+          WHERE id=$1 AND company_id=$2 AND status IN ('autorizada','processando')`,
+        [pendenteId, req.params.id]
+      );
+      if (jaSaiu.length) {
+        const e = jaSaiu[0];
+        return res.status(200).json({ nfce: e, tipo: e.tipo, pdf_url: e.pdf_url, xml_url: e.xml_url, qr_code: e.qr_code, url_consulta: e.url_consulta, idempotent: true });
       }
     }
 
@@ -871,6 +888,32 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
       return res.status(422).json({ error: motivo, code: 'NFCE_UF_NAO_SUPORTADA' });
     }
 
+    // ── 22/12/2026: produto sem NCM nao vai para a nota ──────────────────
+    // Antes ele saia como 00000000. A nota inteira espera, SEM reservar
+    // numero, e a venda (ja gravada) segue valendo. Regra e textos em
+    // services/ncmDaNota.js. Se a leitura do cadastro falhou, nao da para
+    // saber: segue o caminho de sempre, que nao transmite (erro + 502).
+    const formaGravada = temLista || paymentsNota.length > 1 ? JSON.stringify(paymentsNota) : paymentsNota[0].method;
+    const ncmDoItem = (i) => ncmDaNota.ncmValido(i.ncm) || ncmDaNota.ncmValido((productById.get(i.product_id) || {}).ncm);
+    const semNcm = productLookupErr ? [] : ncmDaNota.produtosSemNcm(itensNota, ncmDoItem);
+    if (semNcm.length) {
+      const mensagem = ncmDaNota.mensagemSemNcm(semNcm);
+      let pendente = null;
+      // Nota da entrega (Matcon) e nota avulsa: a tela aberta mostra o motivo.
+      if (!delivery_id && (sale_id || pendenteId)) {
+        pendente = await ncmDaNota.guardarPendente((sql, p) => db.query(sql, p), {
+          companyId: req.params.id, saleId: sale_id || null, id: pendenteId, tipo, transactionId: transaction_id,
+          customerCpf: customer_cpf, customerName: customer_name, itens: itensNota,
+          totalProdutos: totalProducts, totalDesconto: totalDiscount, totalNota: totalNfce,
+          formaDePagamento: formaGravada, userId: req.user.id, mensagem,
+        });
+      }
+      return res.status(422).json({
+        error: mensagem, code: ncmDaNota.CODIGO_SEM_NCM, produtos: semNcm,
+        nfce: pendente ? { id: pendente.id, status: 'pendente', numero: null } : null,
+      });
+    }
+
     // ── #3 (02/06/2026): reserva ATOMICA do numero ANTES de transmitir ──
     // Retransmissao da MESMA venda+tipo apos rejeicao reusa o numero ja
     // reservado (so nota autorizada/denegada consome numero na SEFAZ).
@@ -921,20 +964,42 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
       `${String(numero).padStart(9,'0')}1${'0'.repeat(8)}1`;
     let chaveAcessoTmp = buildChaveTmp(serieNF, numeroNF);
 
-    const { rows: created } = await db.query(
-      `INSERT INTO nfce_emissions
+    const valoresDaNota =
+      [req.params.id, sale_id||null, transaction_id||null, numeroNF, serieNF, chaveAcessoTmp,
+       customer_cpf||null, customer_name||null, JSON.stringify(itensNota),
+       totalProducts, totalDiscount, totalNfce,
+       // Uma forma so, sem lista da tela: grava o nome, como sempre.
+       formaGravada, payment_change||0, req.user.id, tipo];
+    // A nota estava pendente por falta de NCM: a mesma linha vira a nota (o
+    // pedido online aponta para o id dela). Se outra chamada chegou antes,
+    // nada volta daqui e a nota entra em linha nova, como sempre.
+    let created = [];
+    const pendente = delivery_id ? null : await ncmDaNota.acharPendente((sql, p) => db.query(sql, p), {
+      companyId: req.params.id, saleId: sale_id || null, id: pendenteId, tipo,
+    });
+    if (pendente) {
+      ({ rows: created } = await db.query(
+        `UPDATE nfce_emissions
+            SET sale_id=COALESCE($2,sale_id), transaction_id=COALESCE($3,transaction_id), numero=$4, serie=$5,
+                chave_acesso=$6, status='processando', customer_cpf=$7, customer_name=$8, items=$9,
+                total_products=$10, total_discount=$11, total_nfce=$12, payment_method=$13, payment_change=$14,
+                emitted_by=$15, error_message=NULL, created_at=NOW()
+          WHERE id=$17 AND company_id=$1 AND tipo=$16 AND status='pendente' AND numero IS NULL
+          RETURNING *`,
+        [...valoresDaNota, pendente.id]
+      ));
+    }
+    if (!created.length) {
+      ({ rows: created } = await db.query(
+        `INSERT INTO nfce_emissions
          (company_id, sale_id, transaction_id, numero, serie, chave_acesso, status,
           customer_cpf, customer_name, items, total_products, total_discount, total_nfce,
           payment_method, payment_change, emitted_by, tipo)
        VALUES ($1,$2,$3,$4,$5,$6,'processando',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
        RETURNING *`,
-      [req.params.id, sale_id||null, transaction_id||null, numeroNF, serieNF, chaveAcessoTmp,
-       customer_cpf||null, customer_name||null, JSON.stringify(itensNota),
-       totalProducts, totalDiscount, totalNfce,
-       // Uma forma so, sem lista da tela: grava o nome, como sempre.
-       temLista || paymentsNota.length > 1 ? JSON.stringify(paymentsNota) : paymentsNota[0].method,
-       payment_change||0, req.user.id, tipo]
-    );
+        valoresDaNota
+      ));
+    }
     const emission = created[0];
 
     // Matcon: liga a nota a entrega ANTES de transmitir — se a SEFAZ
@@ -956,23 +1021,21 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
       try {
         // Produtos lidos la em cima (regra de visibilidade do grupo).
         if (productLookupErr) throw productLookupErr;
-        const ncmByProductId = new Map();
         const taxProfileByProductId = new Map(); // S3.2
         for (const p of productById.values()) {
-          const n = (p.ncm||'').trim();
-          if (n && n !== '00000000') ncmByProductId.set(p.id, n);
           if (p.tax_profile) taxProfileByProductId.set(p.id, p.tax_profile);
         }
 
         const crtCompany = company.tax_regime === 'mei' ? 4
           : (company.tax_regime === 'lucro_presumido' || company.tax_regime === 'lucro_real') ? 3 : 1;
         const nfItems = itensNota.map(i => {
-          const ncmFromItem = (i.ncm && String(i.ncm).trim()!=='00000000') ? String(i.ncm).trim() : null;
-          const ncmFromDb   = ncmByProductId.get(i.product_id);
           const base = {
             code: String(i.product_id||i.code||''), name: i.product_name||i.name||'',
             description: i.description||i.product_name||i.name||'',
-            ncm: ncmFromItem||ncmFromDb||'00000000', cfop: i.cfop||'5102', unit: i.unit||'UN',
+            // So a linha de frete chega aqui sem NCM (o resto parou la em cima).
+            ncm: ncmDoItem(i)||'00000000', cfop: i.cfop||'5102',
+            // A unidade e a do cadastro; sem ela, a que veio no item.
+            unit: ncmDaNota.unidadeDaNota((productById.get(i.product_id) || {}).unit, i.unit),
             quantity: Number(i.quantity||1), price: Number(i.unit_price||i.price||0),
             discount: Number(i.discount)||0,
             barcode: i.barcode||undefined,

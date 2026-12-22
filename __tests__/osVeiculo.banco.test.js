@@ -512,7 +512,7 @@ describe('7. fiscal ponta a ponta', () => {
     expect(JSON.stringify(r)).not.toMatch(/Oleo|Pastilha/);
   });
 
-  test('peca digitada (sem cadastro): aviso antes; na NFC-e sai com NCM 00000000', async () => {
+  test('peca digitada (sem cadastro): aviso antes; a NFC-e fica pendente e nada vai a Sefaz', async () => {
     const r = await request(app).post(so()).send(corpo({
       jobs: [],
       items: [
@@ -531,15 +531,11 @@ describe('7. fiscal ponta a ponta', () => {
     try {
       mockEnviado.length = 0;
       const e = await emitir(r.body.caixa.itens, uuid());
-      expect(e.status).toBeLessThan(300);
-      expect(mockEnviado).toHaveLength(1);
-      const itens = mockEnviado[0].items;
-      expect(itens).toHaveLength(2);
-      const doEstoque = itens.find((i) => i.code === P.pastilha);
-      const digitada = itens.find((i) => i.code === '');
-      expect(doEstoque.ncm).toBe('87083090');
-      // A Aura nao barra: sai como mercadoria sem NCM (a Sefaz recusa, 778).
-      expect(digitada).toEqual(expect.objectContaining({ ncm: '00000000', cfop: '5102', name: 'Parafuso digitado' }));
+      // 22/12/2026: antes saia com 00000000 e a Sefaz recusava (778).
+      expect(e.status).toBe(422);
+      expect(e.body.produtos).toEqual([{ product_id: null, nome: 'Parafuso digitado' }]);
+      expect(e.body.error).toContain('foi digitado, sem cadastro');
+      expect(mockEnviado).toHaveLength(0);
     } finally {
       if (env.id === undefined) delete process.env.NUVEM_FISCAL_CLIENT_ID; else process.env.NUVEM_FISCAL_CLIENT_ID = env.id;
       if (env.secret === undefined) delete process.env.NUVEM_FISCAL_CLIENT_SECRET; else process.env.NUVEM_FISCAL_CLIENT_SECRET = env.secret;

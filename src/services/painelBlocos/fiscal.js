@@ -12,7 +12,7 @@ async function calcular({ hoje, periodo = 7, db = b.pool, empresas } = {}) {
     b.opcional(
       db,
       `SELECT company_id, ${b.diaBRT('created_at')} AS dia,
-              COUNT(*) AS emitidas,
+              COUNT(*) FILTER (WHERE status IS DISTINCT FROM 'pendente') AS emitidas,
               COUNT(*) FILTER (WHERE status IN ${REJEITADA}) AS rejeitadas
          FROM nfce_emissions
         WHERE created_at >= ${b.desde(periodo)}

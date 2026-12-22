@@ -48,7 +48,7 @@ const CONFIG_ROW = {
 };
 
 const EMIT_BODY = {
-  items: [{ product_name: 'Item', quantity: 1, unit_price: 10 }],
+  items: [{ product_name: 'Item', quantity: 1, unit_price: 10, ncm: '61091000' }],
   payments: [{ method: 'dinheiro', value: 10 }],
   tipo: 'nfce',
 };

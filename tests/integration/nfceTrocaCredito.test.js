@@ -84,7 +84,7 @@ function buildApp(dbMock) {
 // Troca: devolveu R$ 189,90; leva tenis de 339,99 com 20,00 de desconto no
 // item + 10,00 de desconto da troca rateado (= 30,00 no item). Nota: 309,99.
 // Cliente paga 120,09 no pix; o credito da devolucao cobre 189,90.
-const ITENS_DA_TROCA = [{ product_id: 'p9', product_name: 'Tenis novo', quantity: 1, unit_price: 339.99, discount: 30 }];
+const ITENS_DA_TROCA = [{ product_id: 'p9', product_name: 'Tenis novo', ncm: '64041100', quantity: 1, unit_price: 339.99, discount: 30 }];
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -113,7 +113,7 @@ describe('NFC-e da troca com valor a pagar (tq-39)', () => {
   test('corpo antigo (so o liquido nos pagamentos) continua recusado com 400', async () => {
     const a = buildApp(makeDb());
     const res = await supertest(a).post(`/c/${CID}/nfce/emit`).set(auth).send({
-      items: [{ product_id: 'p9', product_name: 'Tenis novo', quantity: 1, unit_price: 339.99 }],
+      items: [{ product_id: 'p9', product_name: 'Tenis novo', ncm: '64041100', quantity: 1, unit_price: 339.99 }],
       payments: [{ method: 'pix', value: 150.09 }],
       sale_id: 'troca-1', tipo: 'nfce',
     });
@@ -126,7 +126,7 @@ describe('NFC-e da troca com valor a pagar (tq-39)', () => {
     sefazSp.emitNfce.mockResolvedValueOnce(OK_RESULT);
     const a = buildApp(makeDb());
     const res = await supertest(a).post(`/c/${CID}/nfce/emit`).set(auth).send({
-      items: [{ product_id: 'p9', product_name: 'Tenis novo', quantity: 1, unit_price: 100 }],
+      items: [{ product_id: 'p9', product_name: 'Tenis novo', ncm: '64041100', quantity: 1, unit_price: 100 }],
       payments: [{ method: 'cartao_credito', value: 30 }, { method: 'cartao_debito', value: 20 }, { method: 'credito_troca', value: 50 }],
       sale_id: 'troca-2', tipo: 'nfce',
     });
@@ -139,7 +139,7 @@ describe('NFC-e da troca com valor a pagar (tq-39)', () => {
     sefazSp.emitNfce.mockResolvedValueOnce(OK_RESULT);
     const a = buildApp(makeDb());
     await supertest(a).post(`/c/${CID}/nfce/emit`).set(auth).send({
-      items: [{ product_id: 'p1', product_name: 'Item', quantity: 1, unit_price: 10 }],
+      items: [{ product_id: 'p1', product_name: 'Item', ncm: '64041100', quantity: 1, unit_price: 10 }],
       payments: [{ method: 'crediario', value: 10 }],
       sale_id: 'venda-3', tipo: 'nfce',
     });
