@@ -73,6 +73,7 @@ const { productVisibilityWhere }   = require('../utils/companyGroup');
 const { separarServicos, totaisDosItens, pagamentosDosProdutos } = require('../services/nfceSemServico');
 // 22/12/2026: vale-presente (tPag 12, venda so de vale sem nota, carrinho misto).
 const valePresente = require('../services/valePresente');
+const { tPagDaForma, pagamentosDaNota } = require('../services/formaDaNota');
 // 13/11/2026: desconto da venda (cupom + manual) rateado nos itens da nota.
 const { itensComDescontoDaVenda, ehUuid, MENSAGEM_DESCONTO_TOTAL } = require('../services/descontoDaVendaNaNfce');
 // 18/12/2026 (Perfumaria fase 2, migration 517): kit aberto na nota.
@@ -127,23 +128,10 @@ function consultaUrlByUf(uf) {
 //     tributos; o credito e forma de pagamento).
 //   - cartao_credito/cartao_debito (nomes do wizard da troca) caiam no
 //     default '01' (Dinheiro). Agora '03'/'04'.
-function paymentCode(method) {
-  const map = {
-    dinheiro: '01', cheque: '02', credito: '03', debito: '04',
-    cartao: '03', boleto: '15', pix: '17',
-    cartao_credito: '03', cartao_debito: '04',
-    crediario: '05', // Credito Loja (tPag 05, a prazo -- indPag=1)
-    credito_troca: '05', // Credito Loja da devolucao (tPag 05, a vista -- indPag=0)
-    // INC-2026-11-17-03: credito da cliente usado no Caixa -- Credito Loja,
-    // a vista (indPag 0, o default abaixo para tudo que nao e crediario).
-    credito_cliente: '05',
-    // 22/12/2026: compra paga com vale-presente (tPag 12). Antes cairia no
-    // default '01' (Dinheiro), errado.
-    vale_presente: '12',
-    outros: '99',
-  };
-  return map[method] || '01';
-}
+//
+// 22/12/2026: a tabela mora em services/formaDaNota.js. Forma desconhecida
+// e 99 (Outros), nunca 01.
+const paymentCode = tPagDaForma;
 
 function extractProvFields(resp) {
   if (!resp) return {};
@@ -779,13 +767,15 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     // total dos produtos, vao como vieram; se bate com o total da venda,
     // cada forma entra na proporcao total da nota / total da venda (soma
     // fecha exata no vNF; regra e motivo em services/nfceSemServico.js).
-    let paymentsNota = payments;
-    // 532: a emissao propria monta o pagamento so pela lista (sem lista, sai 01
-    // Dinheiro). A compra inteira no vale-presente vai como lista de uma linha.
-    if (!(Array.isArray(payments) && payments.length) && String(payment_method || '').toLowerCase() === valePresente.METODO) {
-      paymentsNota = [{ method: valePresente.METODO, value: totalNfce }];
-    }
-    let paymentsErr = validatePayments(payments, totalNfce);
+    //
+    // 22/12/2026: sem a lista (uma forma so), ela sai da venda gravada, com a
+    // parte paga em vale-presente. Antes o emissor proprio recebia "undefined"
+    // e escrevia 01 (Dinheiro).
+    const temLista = Array.isArray(payments) && payments.length > 0; // lista vazia e como nao mandar
+    let paymentsNota = temLista ? payments : await pagamentosDaNota(db, {
+      companyId: req.params.id, saleId: sale_id, formaDoCorpo: payment_method, totalNota: totalNfce,
+    });
+    let paymentsErr = temLista ? validatePayments(payments, totalNfce) : null;
     // 532: a soma nao bateu e a venda tem vale-presente vendido: o dinheiro do
     // vale sai dos pagamentos e a nota fica so com o dos produtos.
     if (paymentsErr) {
@@ -941,7 +931,8 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
       [req.params.id, sale_id||null, transaction_id||null, numeroNF, serieNF, chaveAcessoTmp,
        customer_cpf||null, customer_name||null, JSON.stringify(itensNota),
        totalProducts, totalDiscount, totalNfce,
-       Array.isArray(paymentsNota) ? JSON.stringify(paymentsNota) : (payment_method||'dinheiro'),
+       // Uma forma so, sem lista da tela: grava o nome, como sempre.
+       temLista || paymentsNota.length > 1 ? JSON.stringify(paymentsNota) : paymentsNota[0].method,
        payment_change||0, req.user.id, tipo]
     );
     const emission = created[0];

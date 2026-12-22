@@ -29,6 +29,8 @@ const { abrir } = require('./helpers/bancoRevertido');
 const db = require('../src/config/database');
 const nfseAutomatica = require('../src/services/nfseAutomatica');
 const vale = require('../src/services/valePresente');
+const { pagamentosDaNota, tPagDaForma } = require('../src/services/formaDaNota');
+const { resultadoDoPeriodo } = require('../src/services/resultadoDoPeriodo');
 
 jest.setTimeout(60000);
 
@@ -275,11 +277,15 @@ describe('crediário: devolver o que foi pago com o vale', () => {
     const somas = async () => (await q(
       `SELECT (SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE company_id = $1 AND category = 'Troca - Devolucao')::float AS lancado,
               (SELECT COALESCE(SUM(-total_amount), 0) FROM sales WHERE company_id = $1 AND type = 'devolucao' AND status <> 'cancelled')::float AS devolvido`, [loja]))[0];
-    const antes = await somas();
+    const hoje = (await q(`SELECT to_char(now() AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD') AS d`))[0].d;
+    const faturamento = async () => (await resultadoDoPeriodo({ empresas: [loja], de: hoje, ate: hoje, client: db })).faturamento;
+    const [antes, faturou] = [await somas(), await faturamento()];
     const r = await request(app).post(`${c}/credit/sales/${s}/refund`).send({ items: [{ sale_item_id: i.id, quantity: 1 }] });
     expect([r.status, r.body.error]).toEqual([201, undefined]);
     const depois = await somas();
     expect([depois.lancado - antes.lancado, depois.devolvido - antes.devolvido]).toEqual([100, 100]);
+    // o Faturamento cai os R$ 200 da peça, uma vez só
+    expect(faturou - (await faturamento())).toBeCloseTo(200, 2);
     expect(await q(`SELECT type, total_amount::float AS total FROM sales WHERE exchange_of_sale_id = $1`, [s])).toEqual([{ type: 'devolucao', total: -100 }]);
     expect(await q(`SELECT amount::float AS valor, idempotency_key AS chave FROM transactions WHERE company_id = $1 AND idempotency_key LIKE '%' || $2 || '%'`, [loja, r.body.devolucao_sale_id]))
       .toEqual([{ valor: 100, chave: 'pdv-vale-devolucao-' + r.body.devolucao_sale_id }]);
@@ -318,6 +324,41 @@ describe('a parte do vale para a nota (sem payments[] no corpo)', () => {
     expect(await naNota(y)).toEqual([{ method: 'vale_presente', value: 60 }]);
     expect((await request(app).post(`${c}/sales/${y}/cancel`).send({ reason: 'x' })).status).toBe(200);
     expect(await naNota(y)).toEqual([]);
+  });
+
+  test('nota emitida depois, sem a lista: vale em 12 e o resto na forma de verdade', async () => {
+    const lista = async (sale, totalNota) => (await pagamentosDaNota(db, { companyId: loja, saleId: sale.sale.id, formaDoCorpo: 'dinheiro', totalNota }))
+      .map((p) => [tPagDaForma(p.method), p.value]);
+    const v = await novoVale(500);
+    // parte no vale, parte no Pix
+    const pix = await vender({ items: [item(A, 60), item(B, 40)], payments: [usar(v.codigo, 70), { method: 'pix', value: 30 }] });
+    expect(await lista(pix, 100)).toEqual([['17', 30], ['12', 70]]);
+    // só metade da venda vai na nota (o resto é serviço): na proporção
+    expect(await lista(pix, 50)).toEqual([['17', 15], ['12', 35]]);
+    // inteira no vale
+    expect(await lista(await vender({ items: [item(A, 60)], payments: [usar(v.codigo, 60)] }), 60)).toEqual([['12', 60]]);
+    // vale e crediário: a dívida em 05
+    const cred = await vender({
+      items: [item(A, 60), item(B, 40)], customer_id: cliente, credit_amount: 40, credit_installments: 1,
+      payments: [usar(v.codigo, 60), { method: 'crediario', value: 40 }],
+    });
+    expect(await lista(cred, 100)).toEqual([['05', 40], ['12', 60]]);
+    // a parcela recebida depois em Pix não vira forma da venda
+    await q(`INSERT INTO sale_payments (sale_id, company_id, method, amount) VALUES ($1, $2, 'pix', 40)`, [cred.sale.id, loja]);
+    expect(await lista(cred, 100)).toEqual([['05', 40], ['12', 60]]);
+    // vale, entrada em Pix e crediário
+    const tres = await vender({
+      items: [item(A, 60), item(B, 40)], customer_id: cliente, credit_amount: 30, credit_installments: 1,
+      payments: [usar(v.codigo, 50), { method: 'pix', value: 20 }, { method: 'crediario', value: 30 }],
+    });
+    expect(await lista(tres, 100)).toEqual([['17', 20], ['05', 30], ['12', 50]]);
+    // produto e vale vendido no mesmo carrinho: só o dinheiro do produto, sem 12
+    const misto = await vender({ items: [item(A, 60)], vales_presente: [{ valor: 50 }], payments: [{ method: 'debito', value: 80 }, { method: 'pix', value: 30 }] });
+    const doMisto = await lista(misto, 60);
+    expect(doMisto.reduce((t, [, x]) => t + x, 0)).toBeCloseTo(60, 2);
+    expect(doMisto.map(([t]) => t)).toEqual(['04']);
+    // venda comum: como antes
+    expect(await lista(await vender({ items: [item(A, 60)], payment_method: 'pix' }), 60)).toEqual([['17', 60]]);
   });
 });
 

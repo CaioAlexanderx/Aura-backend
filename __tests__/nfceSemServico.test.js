@@ -390,8 +390,8 @@ describe('venda mista (produto + servico)', () => {
     const payload = ctx.captured.payloads[0];
     expect(payload.items.map((i) => i.name)).toEqual(['Camiseta']);
     expect(payload.total_value).toBe(50);
-    expect(payload.payments).toBeUndefined();
-    expect(ctx.captured.xml[0]).toMatch(/<vPag>50\.00<\/vPag>/);
+    expect(payload.payments).toEqual([{ method: '03', value: 50, indPag: 0 }]);
+    expect(ctx.captured.xml[0]).toMatch(/<tPag>03<\/tPag><vPag>50\.00<\/vPag>/);
   });
 });
 

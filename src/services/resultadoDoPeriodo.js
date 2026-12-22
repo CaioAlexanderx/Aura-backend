@@ -10,7 +10,9 @@
 //   Faturamento  vendas concluídas do período (sales type 'sale', não
 //                canceladas; total_amount já tem o desconto) + 'Troca - Venda'
 //                − 'Troca - Devolucao' e 'devolucao' (os lançamentos
-//                confirmados que a trocaV2 e a devolução manual gravam). A troca não entra pela sales: total_amount
+//                confirmados que a trocaV2 e a devolução manual gravam) e −
+//                a devolução de venda no crediário (sales type 'devolucao';
+//                veja DEVOLUCOES_DO_CREDIARIO). A troca não entra pela sales: total_amount
 //                da troca é o valor do produto novo (CLAUDE.md, armadilha 5).
 //   Custos       CMV: Σ sale_items.unit_cost × quantity dos itens COM custo
 //                dessas vendas. Custo 0 e custo vazio contam como "sem custo"
@@ -99,6 +101,25 @@ const VENDAS_DO_PERIODO = `
      AND s.created_at >= ($2::date::timestamp AT TIME ZONE 'America/Sao_Paulo')
      AND s.created_at <  (($3::date + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo')`;
 
+// Devolução de venda no crediário (services/credit/refund.js), 22/12/2026: a
+// venda original continua inteira e a devolução é só uma linha de sales com
+// type 'devolucao', sem lançamento em transactions. Sem ela aqui, a peça
+// devolvida seguia no Faturamento e no limite do MEI. Entra como a categoria
+// 'devolucao' (abate o Faturamento, fora de Despesas), no dia da devolução.
+// Não conta duas vezes: a troca e a parte que volta ao vale-presente gravam
+// 'Troca - Devolucao' em transactions e não passam por esta linha.
+// Fluxo novo que criar sales type 'devolucao' NÃO pode gravar também um
+// lançamento de devolução pelo mesmo valor: contaria duas vezes.
+const DEVOLUCOES_DO_CREDIARIO = `
+  SELECT s.company_id, 'expense'::text AS type, ABS(s.total_amount)::numeric AS amount,
+         'devolucao'::text AS cat, (s.created_at AT TIME ZONE 'America/Sao_Paulo')::date AS dia
+    FROM sales s
+   WHERE s.company_id = ANY($1::uuid[])
+     AND s.type = 'devolucao'
+     AND COALESCE(s.status, 'completed') <> 'cancelled'
+     AND s.created_at >= ($2::date::timestamp AT TIME ZONE 'America/Sao_Paulo')
+     AND s.created_at <  (($3::date + 1)::timestamp AT TIME ZONE 'America/Sao_Paulo')`;
+
 // Pedaços do rateio, exportados (09/12/2026) para o lucro por venda
 // (services/lucroDasVendas.js) fazer a MESMA conta. O texto do SQL daqui
 // continua idêntico ao de antes.
@@ -179,12 +200,14 @@ const SQL_LANCAMENTOS = `
                                         AND NOT (cat = ANY($6::text[]))
                                         AND NOT (cat = ANY($7::text[]))), 0)                AS despesas
     FROM (
-      SELECT company_id, type, amount::numeric AS amount, lower(btrim(COALESCE(category, ''))) AS cat
+      SELECT company_id, type::text AS type, amount::numeric AS amount, lower(btrim(COALESCE(category, ''))) AS cat
         FROM transactions
        WHERE company_id = ANY($1::uuid[])
          AND status = 'confirmed'
          AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) >= $2::date
          AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) <= $3::date
+      UNION ALL
+      SELECT d.company_id, d.type, d.amount, d.cat FROM (${DEVOLUCOES_DO_CREDIARIO}) d
     ) t
    GROUP BY company_id`;
 
@@ -208,13 +231,15 @@ const SQL_FATURAMENTO_POR_MES = `
            COALESCE(SUM(amount) FILTER (WHERE type = 'income'  AND cat = ANY($4::text[])), 0) AS troca_venda,
            COALESCE(SUM(amount) FILTER (WHERE type = 'expense' AND cat = ANY($5::text[])), 0) AS troca_devolucao
       FROM (
-        SELECT company_id, type, amount::numeric AS amount, lower(btrim(COALESCE(category, ''))) AS cat,
+        SELECT company_id, type::text AS type, amount::numeric AS amount, lower(btrim(COALESCE(category, ''))) AS cat,
                COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) AS dia
           FROM transactions
          WHERE company_id = ANY($1::uuid[])
            AND status = 'confirmed'
            AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) >= $2::date
            AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) <= $3::date
+        UNION ALL
+        SELECT d.company_id, d.type, d.amount, d.cat, d.dia FROM (${DEVOLUCOES_DO_CREDIARIO}) d
       ) t
      GROUP BY 1, 2
   )

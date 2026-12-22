@@ -13,10 +13,8 @@
 
 const nuvemfiscal = require('./nuvemfiscal');
 
-function paymentCode(method) {
-  const map = { pix: '17', credito: '03', debito: '04', dinheiro: '01', vale_presente: '12', outros: '99' };
-  return map[method] || '01';
-}
+// 22/12/2026: mesma tabela do /nfce/emit; forma desconhecida e 99, nunca 01.
+const { tPagDaForma: paymentCode } = require('./formaDaNota');
 
 async function emitForDigitalOrder({ orderId, dbClient }) {
   const { rows: orders } = await dbClient.query(
@@ -67,7 +65,7 @@ async function emitForDigitalOrder({ orderId, dbClient }) {
   const customerName  = order.customer_name       || null;
   const customerCpf   = order.customer_cpf_cnpj   || null;
   const paymentMethod = order.payment_method === 'pix'         ? 'pix'
-                      : order.payment_method === 'on_delivery' ? 'dinheiro'
+                      : order.payment_method === 'on_delivery' ? 'outros' /* pago na entrega: nao sabemos a forma */
                       : order.payment_method || 'dinheiro';
 
   const { rows: created } = await dbClient.query(
