@@ -453,7 +453,7 @@ async function executarBancada(opcoes, deps) {
       log(`   Não enviado: o fluxo montou diferente do pedido — ${div.join('; ')}`);
       continue;
     }
-    const errosLocais = validarEntrada(entrada, { semNumero: true });
+    const errosLocais = validarEntrada(entrada, { semNumero: true, tecnico: true });
     if (errosLocais.length) {
       Object.assign(r, { status: 'nao_montado', motivo: errosLocais.join(' ') });
       log('   Não montado (validação local):');
@@ -462,7 +462,7 @@ async function executarBancada(opcoes, deps) {
     }
     if (caso.campoAlterado) {
       const alterada = { ...entrada, ibscbs: { ...entrada.ibscbs, ...caso.campoAlterado } };
-      const barraria = validarEntrada(alterada, { semNumero: true });
+      const barraria = validarEntrada(alterada, { semNumero: true, tecnico: true });
       log(`   Campo alterado no XML: ${Object.entries(caso.campoAlterado).map(([k, x]) => `${k} ${x}`).join(', ')}`
         + `${barraria.length ? ` (a Aura barraria: ${barraria.join(' ')})` : ''}`);
     }

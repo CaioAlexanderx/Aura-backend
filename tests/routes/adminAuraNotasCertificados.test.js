@@ -279,6 +279,31 @@ describe('GET /admin/aura-notas/:companyId — requisitos', () => {
   });
 });
 
+describe('GET /admin/aura-notas/:companyId — reforma (F2-1 entrega B)', () => {
+  const ANTES = { ...process.env };
+  afterEach(() => {
+    for (const k of ['NFSE_NACIONAL_LEIAUTE_102', 'NFSE_NACIONAL_LEIAUTE_102_EMPRESAS', 'NFSE_NACIONAL_SEFIN_URL_PRODUCAO']) {
+      if (ANTES[k] === undefined) delete process.env[k]; else process.env[k] = ANTES[k];
+    }
+  });
+
+  test('códigos do serviço padrão (01.05 → 100501) e a chave do 1.02, só leitura', async () => {
+    process.env.NFSE_NACIONAL_LEIAUTE_102 = 'producao_restrita';
+    const r = await comStaff(request(app).get('/admin/aura-notas/' + SO_NFSE));
+    expect(r.body.reforma).toMatchObject({
+      ambiente: 'producao_restrita', leiaute_102: true, ctribnac_padrao: '010501',
+      codigos: { CST: '000', cClassTrib: '000001', cIndOp: '100501' },
+      chaves: { producao_restrita: true, producao: false, producao_sem_endereco: false },
+    });
+  });
+
+  test('sem a chave: a loja segue no 1.01', async () => {
+    delete process.env.NFSE_NACIONAL_LEIAUTE_102;
+    const r = await comStaff(request(app).get('/admin/aura-notas/' + SO_NFSE));
+    expect(r.body.reforma.leiaute_102).toBe(false);
+  });
+});
+
 describe('PUT /admin/aura-notas/:companyId/nfse — regras do lojista', () => {
   const put = (cid, body) => comStaff(request(app).put(`/admin/aura-notas/${cid}/nfse`)).send(body);
 

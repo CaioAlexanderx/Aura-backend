@@ -59,7 +59,8 @@ const repo = require('./repo');
 const {
   buildDps, validarEntrada, hojeBR, paraLatin1, leiauteDoAmbiente, leiauteForcado, LEIAUTE_102,
 } = require('./dpsBuilder');
-const { grupoDaNota } = require('./ibscbs');
+const { grupoDaNota, pendenciasDoGrupo } = require('./ibscbs');
+const { usa102 } = require('./leiaute102');
 const { buildCancelamento, COD_CANCELAMENTO } = require('./eventoBuilder');
 const {
   resolverRegime, avaliarAptidao, avaliarPassos, sugestaoDaEmpresa, faltasParaLigar, CODIGOS_PREFEITURA, SERIE_TESTE,
@@ -70,7 +71,7 @@ const {
   NfseNacionalError, NfseNacionalTransportError, DPS_NUMERO_JA_USADO, mensagemDpsNumeroJaUsado, temDpsNumeroJaUsado,
 } = require('./errors');
 const { conferirNfseComDps } = require('./conferenciaDps');
-const { lerNfse } = require('./nfseParser');
+const { lerNfse, versaoDaDps } = require('./nfseParser');
 const { gerarDanfsePdf } = require('./danfseLocal');
 const { pendenciaDaSerieAntesDaPrimeiraNota } = require('./config');
 const municipio = require('./municipio');
@@ -87,6 +88,25 @@ const onlyDigits = (v) => String(v == null ? '' : v).replace(/\D/g, '');
 
 // ── utilidades ─────────────────────────────────────────────
 
+/** Endereços da nota já montada: os do leiaute da DPS assinada (xml_dps). */
+function exigirAmbienteDaNota(row) {
+  return exigirAmbiente(row.ambiente, { leiaute102: versaoDaDps(row.xml_dps) === '1.02' });
+}
+
+/**
+ * IBS/CBS (entrega B): pendência do grupo vira erro com texto gentil para a
+ * loja (sem código fiscal) e o detalhe técnico separado, para a equipe.
+ * Lança antes de reservar o número: nada é gasto nem enviado.
+ */
+function exigirGrupoSemPendencia(entrada) {
+  if (!entrada || !entrada.ibscbs) return;
+  const p = pendenciasDoGrupo(entrada.ibscbs, entrada.tomador, { dCompet: entrada.dCompet });
+  if (!p.length) return;
+  const texto = p.filter((x) => !x.repetido).map((x) => x.texto).join(' ');
+  throw new NfseNacionalError(texto, 'IBSCBS_PENDENTE',
+    p.map(({ codigo, texto: t, detalhe_tecnico: d }) => ({ codigo, texto: t, detalhe_tecnico: d })));
+}
+
 function exigirLigado() {
   if (!nacionalHabilitado()) {
     throw new NfseNacionalError(
@@ -96,8 +116,12 @@ function exigirLigado() {
   }
 }
 
-function exigirAmbiente(ambiente) {
-  const ep = getEndpoints(ambiente);
+/**
+ * Endereços do ambiente, com a trava da produção. `leiaute102`: a empresa
+ * (ou a nota) está no 1.02 — na produção, o endereço do 1.02 (leiaute102.js).
+ */
+function exigirAmbiente(ambiente, { leiaute102 = false } = {}) {
+  const ep = getEndpoints(ambiente, { leiaute102 });
   if (ep.ambiente === 'producao' && !producaoHabilitada()) {
     throw new NfseNacionalError(
       'Emissão em PRODUÇÃO ainda não liberada neste servidor (NFSE_NACIONAL_PRODUCAO). Nada foi enviado.',
@@ -206,8 +230,9 @@ function descricaoDoServico(nota, item) {
  * leiaute nesta nota (vai na entrada e vale também na retomada) e
  * `forcarIbscbs` manda o grupo no Simples antes de 2027.
  */
-function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null, leiaute = null, forcarIbscbs = false }) {
+function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null, leiaute = null, forcarIbscbs = false, companyId = null }) {
   const regime = resolverRegime(config);
+  const empresa = companyId || (company && company.id) || null;
   const doItem = (col) => (item && item[col] != null && item[col] !== '' ? item[col] : null);
   const t = nota.tomador;
   const tomador = t && (t.doc || t.nome) ? {
@@ -226,7 +251,7 @@ function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null, leiau
   const cTribNac = String(nota.ctribnac || doItem('nfse_ctribnac') || config.ctribnac_padrao || '');
   const ni = nota.ibscbs || {};
   const ibscbs = grupoDaNota({
-    versao: (leiaute != null ? leiauteForcado(tpAmb, leiaute) : leiauteDoAmbiente(tpAmb)).versao,
+    versao: (leiaute != null ? leiauteForcado(tpAmb, leiaute) : leiauteDoAmbiente(tpAmb, process.env, { companyId: empresa })).versao,
     forcar: forcarIbscbs === true,
     opSimpNac: regime.opSimpNac,
     dCompet,
@@ -242,6 +267,8 @@ function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null, leiau
   });
   return {
     tpAmb,
+    // empresa: o leiaute 1.02 da produção é por empresa (leiaute102.js)
+    ...(empresa ? { companyId: String(empresa) } : {}),
     ...(leiaute != null ? { leiaute } : {}),
     dhEmi,
     dCompet,
@@ -451,7 +478,7 @@ async function montarETransmitir(db, row, entrada, env, ctx, { ajustarXml = null
   let built;
   let signedXml;
   try {
-    built = buildDps({ ...entrada, serie: row.dps_serie, nDPS: String(row.dps_number) });
+    built = buildDps({ companyId: row.company_id, ...entrada, serie: row.dps_serie, nDPS: String(row.dps_number) });
     if (typeof ajustarXml === 'function') built = { ...built, xml: ajustarXml(built.xml) };
     signedXml = XML_DECL + signElementById(built.xml, {
       elementName: 'infDPS', keyPem: cert.keyPem, certDerBase64: cert.certDerBase64,
@@ -463,13 +490,16 @@ async function montarETransmitir(db, row, entrada, env, ctx, { ajustarXml = null
   // XML e transmitted_at ANTES do POST: se o processo cair no meio, a
   // próxima tentativa sabe que precisa consultar antes de reenviar.
   await repo.marcarTransmitindo(db, row.id, { idDps: built.idDps, xml: signedXml });
-  return transmitir(db, { ...row, dps_id: built.idDps, xml_dps: signedXml }, signedXml, env.ep, cert, ctx);
+  // endereço do leiaute que saiu: na produção o 1.02 vai para o endereço dele
+  const ep = env.ep.leiaute102 === (built.versao === '1.02') ? env.ep
+    : exigirAmbiente(env.ep.ambiente, { leiaute102: built.versao === '1.02' });
+  return transmitir(db, { ...row, dps_id: built.idDps, xml_dps: signedXml }, signedXml, ep, cert, ctx);
 }
 
 /** Nota da mesma chave em 'pendente'/'erro': retoma sem renumerar. */
 async function retomar(db, rowCurta, env, ctx) {
   const row = await repo.buscarPorId(db, rowCurta.company_id, rowCurta.id);
-  const ep = exigirAmbiente(row.ambiente);
+  const ep = exigirAmbienteDaNota(row);
   if (row.transmitted_at && row.xml_dps && row.dps_id) {
     const cert = await abrirCertificado(db, row.company_id, env.company.cnpj);
     let achou;
@@ -527,7 +557,9 @@ async function emitir(db, { companyId, idempotencyKey, nota = {} }, ctx = {}) {
   if (!apt.apta) {
     throw new NfseNacionalError('Configuração da NFS-e incompleta: ' + apt.pendencias.join(' '), 'CONFIG_NAO_APTA', apt.pendencias);
   }
-  const ep = exigirAmbiente(config.ambiente);
+  const ep = exigirAmbiente(config.ambiente, {
+    leiaute102: usa102({ ambiente: getEndpoints(config.ambiente).ambiente, companyId }),
+  });
   if (breaker.isOpen(companyId)) {
     throw new NfseNacionalError(
       'O Sistema Nacional NFS-e não respondeu nas últimas tentativas. Nova tentativa liberada em alguns minutos.',
@@ -567,7 +599,8 @@ async function emitir(db, { companyId, idempotencyKey, nota = {} }, ctx = {}) {
     }
   }
 
-  const entrada = montarEntrada({ nota, config, company, tpAmb: ep.tpAmb, dhEmi: comMargem(ctx), item });
+  const entrada = montarEntrada({ nota, config, company, tpAmb: ep.tpAmb, dhEmi: comMargem(ctx), item, companyId });
+  exigirGrupoSemPendencia(entrada);
   if (entrada.valores.tpRetISSQN === 2 && entrada.prestador.opSimpNac === 3 && entrada.valores.pAliq == null) {
     throw new NfseNacionalError(
       'Esta nota tem Retenção do ISSQN pelo cliente, e ainda falta a Alíquota do ISSQN no Simples Nacional. '
@@ -612,13 +645,15 @@ async function cancelar(db, { companyId, nfseId, cMotivo = 9, xMotivo, leiaute =
     }));
     throw new NfseNacionalError(MSG_NOTA_NAO_CONFERIDA, 'NOTA_NAO_CONFERIDA', { resultado: daAura.resultado });
   }
-  const ep = exigirAmbiente(row.ambiente);
+  const ep = exigirAmbienteDaNota(row);
   const { company } = await repo.carregarContexto(db, companyId);
   const ev = buildCancelamento({
     tpAmb: ep.tpAmb, chave: row.chave_acesso, cnpjAutor: company && company.cnpj,
     cMotivo, xMotivo, dhEvento: comMargem(ctx),
     // a bancada força o leiaute das notas dela (o evento sai na mesma versão)
-    versao: (leiaute != null ? leiauteForcado(ep.tpAmb, leiaute) : leiauteDoAmbiente(ep.tpAmb)).versao,
+    // o evento sai na versão da DPS da nota (1.01 ou 1.02), para o mesmo endereço dela
+    versao: leiaute != null ? leiauteForcado(ep.tpAmb, leiaute).versao
+      : (versaoDaDps(row.xml_dps) || leiauteDoAmbiente(ep.tpAmb, process.env, { companyId }).versao),
   });
   const cert = await abrirCertificado(db, companyId, company.cnpj);
   const signedXml = XML_DECL + signElementById(ev.xml, {
@@ -665,7 +700,7 @@ async function consultar(db, { companyId, nfseId }, ctx = {}) {
   exigirLigado();
   const row = await repo.buscarPorId(db, companyId, nfseId);
   if (!row || row.provider !== 'nacional') throw new NfseNacionalError('NFS-e não encontrada.', 'NOT_FOUND');
-  const ep = exigirAmbiente(row.ambiente);
+  const ep = exigirAmbienteDaNota(row);
   // Nota marcada como de outro emissor: a consulta nunca muda status nem XML.
   if (temDpsNumeroJaUsado(row)) return { nota: row };
   const pelaDps = !SERVIVEIS.has(row.status);
@@ -1162,7 +1197,7 @@ async function emitirNaBancada(db, {
   const entrada = montarEntradaDaBancada({
     nota: notaTeste, config, company, dhEmi: comMargem(ctx), leiaute, forcarIbscbs, ajustarEntrada,
   });
-  const erros = validarEntrada(entrada, { semNumero: true });
+  const erros = validarEntrada(entrada, { semNumero: true, tecnico: true }); // bancada: só a equipe
   if (erros.length) throw new NfseNacionalError('Dados da nota inválidos: ' + erros.join(' '), 'INVALID_INPUT', erros);
   const reserva = await repo.reservar(db, {
     companyId, key, fp: fingerprint(notaTeste), entrada, nota: notaTeste, ambiente: ep.ambiente, serieTeste: SERIE_TESTE,

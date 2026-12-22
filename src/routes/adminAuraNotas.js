@@ -62,6 +62,22 @@ const { ENDPOINTS: SEFAZ_SP_ENDPOINTS_65 } = require('../services/sefazSp/endpoi
 const { salvarConfigNfse } = require('./nfse');
 const { normalizarSerie } = require('../services/nfseNacional/dpsBuilder');
 const { normalizarAmbiente } = require('../services/nfseNacional/endpoints');
+// F2-1 entrega B (22/12/2026): códigos da reforma e a chave do 1.02, só para a equipe.
+const { codigosSugeridos } = require('../services/nfseNacional/ibscbs');
+const leiaute102 = require('../services/nfseNacional/leiaute102');
+
+/** Reforma na tela da equipe: leiaute que a loja usa e os três códigos do serviço padrão. */
+function reformaDaLoja(cid, nfseRow) {
+  const ambiente = normalizarAmbiente((nfseRow && nfseRow.ambiente) || 'producao_restrita');
+  const ctrib = nfseRow && nfseRow.ctribnac_padrao ? String(nfseRow.ctribnac_padrao) : null;
+  return {
+    ambiente,
+    leiaute_102: leiaute102.usa102({ ambiente, companyId: cid }),
+    chaves: leiaute102.situacao(),
+    ctribnac_padrao: ctrib,
+    codigos: ctrib ? codigosSugeridos(ctrib) : null,
+  };
+}
 
 // ── Staff-gate: só contas internas da Aura (is_staff no JWT) ──────────────
 function requireStaff(req, res, next) {
@@ -544,6 +560,8 @@ router.get('/:companyId', async (req, res) => {
         nfce: req_.requisitosNfce({ company: reqCompany, nfce: nfceRow, certRow }),
         nfse: req_.requisitosNfse({ company: reqCompany, nfse: nfseRow, certRow }),
       },
+      // F2-1 entrega B: CST, cClassTrib e indicador de operação (só leitura)
+      reforma: reformaDaLoja(cid, nfseRow),
     });
   } catch (err) {
     console.error('[aura-notas] GET /:companyId error:', err.message);

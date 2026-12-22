@@ -148,34 +148,142 @@ function grupoDaNota({ versao, opSimpNac, dCompet, cTribNac, tomador, explicito 
   };
 }
 
-/** Pendências do grupo, em português (vazia = ok). */
-function validarGrupo(g, tomador) {
+// ── tabela oficial de CST e cClassTrib (entrega B, 22/12/2026) ──
+//
+// tabelaCstCClassTrib.json: Informe Técnico 2025.002 v1.71 (abas "CST
+// 2026-09-01" e "cClass 2026-09-01" do Portal Nacional da NF-e), dado
+// público oficial, copiado sem alterar valores (18 CST, 173 classificações).
+// Antes de enviar: o par tem de existir na tabela, valer para NFS-e
+// (indNFSe = 1, E0958) e estar vigente na competência.
+const TABELA = require('./tabelaCstCClassTrib.json');
+const CST_OFICIAL = new Map(TABELA.cst.map((c) => [String(c['CST-IBS/CBS']), c]));
+const CCLASSTRIB_OFICIAL = new Map(TABELA.cClassTrib.map((c) => [String(c.cClassTrib), c]));
+
+/** Linha oficial da classificação (ou null). */
+function classificacaoOficial(cClassTrib) {
+  return CCLASSTRIB_OFICIAL.get(String(cClassTrib || '')) || null;
+}
+
+/**
+ * O par CST/cClassTrib existe na tabela oficial, vale para NFS-e e está
+ * vigente na competência? @returns {null | string} detalhe técnico do problema
+ */
+function problemaNaTabela(CST, cClassTrib, dCompet = null) {
+  if (!CST_OFICIAL.has(String(CST))) return `o CST ${CST} não existe na tabela oficial (IT 2025.002 v1.71).`;
+  const c = classificacaoOficial(cClassTrib);
+  if (!c) return `o cClassTrib ${cClassTrib} não existe na tabela oficial (IT 2025.002 v1.71).`;
+  if (String(c['CST-IBS/CBS']) !== String(CST)) return `o cClassTrib ${cClassTrib} é do CST ${c['CST-IBS/CBS']}, não do ${CST} (E0959).`;
+  if (String(c.indNFSe) !== '1') return `o cClassTrib ${cClassTrib} não vale para NFS-e na tabela oficial (indNFSe 0, E0958).`;
+  const dia = String(dCompet || '').slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(dia)) {
+    if (c.dIniVig && dia < String(c.dIniVig)) return `o cClassTrib ${cClassTrib} só vale a partir de ${c.dIniVig}.`;
+    if (c.dFimVig && dia > String(c.dFimVig)) return `o cClassTrib ${cClassTrib} deixou de valer em ${c.dFimVig}.`;
+  }
+  return null;
+}
+
+// ── pendências: texto gentil para a loja + detalhe técnico para a equipe ──
+//
+// Condição 3 da Nina (21/12): a loja nunca vê CST, cClassTrib, cIndOp nem
+// código de erro. `texto` vai para a tela de quem emite; `detalhe_tecnico`
+// (com o campo e o código da regra) só para a equipe e a bancada.
+
+const TEXTO = Object.freeze({
+  // o que a loja resolve: dados do cliente
+  SEM_ENDERECO: 'Falta o endereço do cliente para essa nota. Complete o endereço dele e tente de novo.',
+  SEM_DOCUMENTO: 'Falta o CPF ou CNPJ do cliente para essa nota. Complete os dados dele e tente de novo.',
+  SEM_DOCUMENTO_E_ENDERECO: 'Para essa nota, precisamos do CPF ou CNPJ e do endereço do cliente. Complete os dados dele e tente de novo.',
+  // o que só a equipe resolve: cadastro fiscal do serviço
+  AJUSTE_DO_SERVICO: 'Não deu para emitir essa nota agora: o cadastro do serviço precisa de um ajuste. '
+    + 'Fale com o suporte da Aura que a gente resolve com você.',
+});
+
+/** Códigos de pendência que a loja resolve completando o cliente. */
+const PENDENCIAS_DO_CLIENTE = new Set(['SEM_ENDERECO', 'SEM_DOCUMENTO', 'SEM_DOCUMENTO_E_ENDERECO']);
+
+const temDoc = (t) => { const d = onlyDigits(t && t.doc); return d.length === 11 || d.length === 14; };
+
+function pendenciaDoCliente(tomador) {
+  const comDoc = temDoc(tomador);
+  const comEndereco = tomadorCompleto({ ...(tomador || {}), doc: '00000000000' });
+  const codigo = !comDoc && !comEndereco ? 'SEM_DOCUMENTO_E_ENDERECO' : (!comDoc ? 'SEM_DOCUMENTO' : 'SEM_ENDERECO');
+  return { codigo, texto: TEXTO[codigo] };
+}
+
+/**
+ * Pendências do grupo (vazia = ok).
+ * @returns {{ codigo, texto, detalhe_tecnico }[]}
+ */
+function pendenciasDoGrupo(g, tomador, { dCompet = null } = {}) {
   if (!g) return [];
-  const e = [];
-  if (![0, 1].includes(Number(g.indFinal))) e.push('CBS + IBS: indicador de consumo final deve ser 0 ou 1.');
-  if (!/^\d{3}$/.test(String(g.CST || ''))) e.push('CBS + IBS: o CST deve ter 3 dígitos.');
-  if (!/^\d{6}$/.test(String(g.cClassTrib || ''))) e.push('CBS + IBS: a classificação tributária deve ter 6 dígitos.');
-  else if (String(g.cClassTrib).slice(0, 3) !== String(g.CST)) e.push('CBS + IBS: a classificação tributária tem de começar pelo CST (E0959).');
-  if (/^\d{3}$/.test(String(g.CST || '')) && !CST_TRIBUTADO.has(String(g.CST)) && !CST_SEM_TRIBUTACAO.has(String(g.CST))) {
-    e.push(`CBS + IBS: o CST ${g.CST} ainda não é emitido por este emissor.`);
-  } else if (tributado(g.CST)) {
+  const out = [];
+  const doServico = (detalhe) => out.push({ codigo: 'AJUSTE_DO_SERVICO', texto: TEXTO.AJUSTE_DO_SERVICO, detalhe_tecnico: `CBS + IBS: ${detalhe}` });
+  const CST = String(g.CST || '');
+  const cClassTrib = String(g.cClassTrib || '');
+  if (![0, 1].includes(Number(g.indFinal))) doServico('indicador de consumo final (indFinal) deve ser 0 ou 1.');
+  if (!/^\d{3}$/.test(CST)) doServico('o CST deve ter 3 dígitos.');
+  if (!/^\d{6}$/.test(cClassTrib)) doServico('a classificação tributária (cClassTrib) deve ter 6 dígitos.');
+  else if (cClassTrib.slice(0, 3) !== CST) doServico('a classificação tributária (cClassTrib) tem de começar pelo CST (E0959).');
+  else {
+    const p = problemaNaTabela(CST, cClassTrib, dCompet);
+    if (p) doServico(p);
+  }
+  if (/^\d{3}$/.test(CST) && !CST_TRIBUTADO.has(CST) && !CST_SEM_TRIBUTACAO.has(CST)) {
+    doServico(`o CST ${CST} ainda não é emitido por este emissor.`);
+  } else if (tributado(CST)) {
     if (!/^\d{6}$/.test(String(g.cIndOp || ''))) {
-      e.push('CBS + IBS: falta o indicador de operação (cIndOp) deste serviço.');
+      doServico('falta o indicador de operação (cIndOp) deste serviço.');
     } else if (String(g.cIndOp).startsWith('02')) {
-      e.push('CBS + IBS: operação com imóvel ainda não é emitida por este emissor (E0932).');
+      doServico('operação com imóvel ainda não é emitida por este emissor (E0932).');
     } else if (LOCAL_NO_DESTINATARIO.has(String(g.cIndOp))) {
-      e.push('CBS + IBS: operação com local no endereço do destinatário ainda não é emitida por este emissor.');
+      doServico(`operação com local no endereço do destinatário (cIndOp ${g.cIndOp}) ainda não é emitida por este emissor.`);
     } else if (localNoAdquirente(g.cIndOp) && !tomadorCompleto(tomador)) {
-      e.push('CBS + IBS: para este serviço o cliente precisa de CPF ou CNPJ e endereço completo (E0239).');
+      const pc = pendenciaDoCliente(tomador);
+      out.push({ ...pc, detalhe_tecnico: `CBS + IBS: com o cIndOp ${g.cIndOp} o cliente precisa de CPF ou CNPJ e endereço completo (E0239).` });
     }
   } else if (g.cIndOp) {
-    e.push('CBS + IBS: sem tributação não vai indicador de operação (E0859).');
+    doServico('sem tributação não vai indicador de operação (E0859).');
   }
-  return e;
+  // o mesmo texto gentil uma vez só; os detalhes ficam todos
+  const vistos = new Set();
+  return out.map((x) => {
+    const repetido = vistos.has(x.texto);
+    vistos.add(x.texto);
+    return { ...x, repetido };
+  });
+}
+
+/**
+ * Pendências do grupo em texto (vazia = ok): o gentil (padrão, para a loja,
+ * sem repetir) ou o técnico (`tecnico`, bancada e equipe).
+ */
+function validarGrupo(g, tomador, { tecnico = false, dCompet = null } = {}) {
+  const p = pendenciasDoGrupo(g, tomador, { dCompet });
+  return tecnico ? p.map((x) => x.detalhe_tecnico) : p.filter((x) => !x.repetido).map((x) => x.texto);
+}
+
+/** Os três códigos que a equipe vê para um serviço (sugestão, sem tomador). */
+function codigosSugeridos(cTribNac, { explicito = {} } = {}) {
+  const CST = String(explicito.CST || CST_PADRAO);
+  const cClassTrib = String(explicito.cClassTrib || (CST === CST_PADRAO ? CCLASSTRIB_PADRAO : ''));
+  const c = classificacaoOficial(cClassTrib);
+  return {
+    CST,
+    cClassTrib,
+    cIndOp: tributado(CST) ? (explicito.cIndOp || cIndOpPadrao(cTribNac) || null) : null,
+    cIndOp_entregue_fora: tributado(CST) ? (explicito.cIndOp || cIndOpPadrao(cTribNac, { entregueFora: true }) || null) : null,
+    nome_cclasstrib: c ? c['Nome cClassTrib'] : null,
+    origem: {
+      CST: explicito.CST ? 'servico' : 'padrao',
+      cClassTrib: explicito.cClassTrib ? 'servico' : 'padrao',
+      cIndOp: explicito.cIndOp ? 'servico' : (NO_BALCAO[itemDoCTribNac(cTribNac)] ? 'balcao' : 'anexo_viii'),
+    },
+  };
 }
 
 module.exports = {
   IBSCBS_SIMPLES_DESDE, CST_PADRAO, CST_TRIBUTADO, CST_SEM_TRIBUTACAO, LOCAL_NO_DESTINATARIO, meiComGrupo, CCLASSTRIB_PADRAO, DOMICILIO_DO_ADQUIRENTE,
   NO_BALCAO, itemDoCTribNac, cIndOpDoItem, cIndOpPadrao, localNoAdquirente, tomadorCompleto,
-  grupoVai, grupoDaNota, validarGrupo,
+  grupoVai, grupoDaNota, validarGrupo, pendenciasDoGrupo, problemaNaTabela, classificacaoOficial, codigosSugeridos,
+  TEXTO, PENDENCIAS_DO_CLIENTE,
 };

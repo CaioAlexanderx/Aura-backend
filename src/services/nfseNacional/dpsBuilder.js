@@ -52,7 +52,8 @@
 //   último em infDPS, depois de valores. Ligado POR CHAVE, ambiente a
 //   ambiente: NFSE_NACIONAL_LEIAUTE_102 = lista com 'producao_restrita'
 //   e/ou 'producao' (lida a cada chamada). Vazia = tudo como antes; tirar o
-//   ambiente da lista é o caminho de volta. A bancada
+//   ambiente da lista é o caminho de volta. Na PRODUÇÃO vale também, por
+//   empresa, NFSE_NACIONAL_LEIAUTE_102_EMPRESAS (entrega B, leiaute102.js). A bancada
 //   (scripts/nfse102-bancada.js) força o 1.02 só nas notas dela, pelo campo
 //   `leiaute` da entrada (leiauteForcado), sem mexer na chave.
 // Grupo IBSCBS (ibscbs.js): opcional no XSD; o Anexo I diz que "para
@@ -71,6 +72,7 @@ const { isValidCnpj, isValidCpf } = require('../../utils/cpfCnpj');
 const { isoBR } = require('../sefazSp/nfeHelpers');
 const { NfseNacionalError } = require('./errors');
 const { validarGrupo } = require('./ibscbs');
+const { usa102, ambientesCom102 } = require('./leiaute102');
 
 const NFSE_NS = 'http://www.sped.fazenda.gov.br/nfse';
 const VERSAO_LEIAUTE = '1.01'; // padrão; o 1.02 vem de LEIAUTES[...].versao
@@ -85,21 +87,20 @@ const LEIAUTES = {
 const LEIAUTE_102 = 'v1.02-PRODREST-20261208';
 const AMBIENTE_DO_TPAMB = { 1: 'producao', 2: 'producao_restrita' };
 
-/** Ambientes com o 1.02 ligado pela chave NFSE_NACIONAL_LEIAUTE_102 (lida a cada chamada). */
-function ambientesCom102(env = process.env) {
-  return new Set(String(env.NFSE_NACIONAL_LEIAUTE_102 || '')
-    .split(/[,;\s]+/).map((x) => x.trim().toLowerCase()).filter(Boolean));
-}
 const LEIAUTE_POR_AMBIENTE = {
   1: 'v1.01-20260209',          // produção: NT 009 ainda não implantada
   2: 'v1.01-PRODREST-20261124', // produção restrita: NT 009 desde 20/10/2026, indDest desde 24/11/2026
 };
 
-/** Leiaute que a Sefin Nacional valida em cada ambiente (tpAmb 1 ou 2). */
-function leiauteDoAmbiente(tpAmb, env = process.env) {
+/**
+ * Leiaute que a Sefin Nacional valida em cada ambiente (tpAmb 1 ou 2), para
+ * esta empresa. 1.02 pelas chaves de leiaute102.js: produção restrita pelo
+ * ambiente; produção só para a empresa da lista e com o endereço do 1.02.
+ */
+function leiauteDoAmbiente(tpAmb, env = process.env, { companyId = null } = {}) {
   const id = LEIAUTE_POR_AMBIENTE[Number(tpAmb)];
   if (!id) throw new NfseNacionalError('Ambiente inválido (tpAmb deve ser 1 ou 2).', 'INVALID_INPUT');
-  if (ambientesCom102(env).has(AMBIENTE_DO_TPAMB[Number(tpAmb)])) return LEIAUTES[LEIAUTE_102];
+  if (usa102({ ambiente: AMBIENTE_DO_TPAMB[Number(tpAmb)], companyId, env })) return LEIAUTES[LEIAUTE_102];
   return LEIAUTES[id];
 }
 
@@ -125,10 +126,10 @@ function leiauteForcado(tpAmb, id) {
   return l;
 }
 
-/** Leiaute da entrada: o forçado (entrada.leiaute) ou o do ambiente pela chave. */
+/** Leiaute da entrada: o forçado (entrada.leiaute) ou o do ambiente e da empresa (entrada.companyId) pelas chaves. */
 function leiauteDaEntrada(input, env = process.env) {
   if (input && input.leiaute != null) return leiauteForcado(input.tpAmb, input.leiaute);
-  return leiauteDoAmbiente(input && input.tpAmb, env);
+  return leiauteDoAmbiente(input && input.tpAmb, env, { companyId: input && input.companyId });
 }
 
 const onlyDigits = (v) => String(v == null ? '' : v).replace(/\D/g, '');
@@ -204,7 +205,7 @@ function buildIdDps({ cLocEmi, cnpj, cpf, serie, nDPS }) {
  * (vazia = ok). `semNumero` valida tudo menos série/número (usado ANTES de
  * reservar o número, para dado inválido nunca gastar numeração).
  */
-function validarEntrada(input, { semNumero = false } = {}) {
+function validarEntrada(input, { semNumero = false, tecnico = false } = {}) {
   const e = [];
   const p = input.prestador || {};
   const s = input.servico || {};
@@ -279,7 +280,8 @@ function validarEntrada(input, { semNumero = false } = {}) {
   if (!isDataISO(input.dCompet)) e.push('Data de competência deve estar no formato AAAA-MM-DD.');
   else if (input.dhEmi && input.dCompet > hojeBR(input.dhEmi)) e.push('Data de competência não pode ser depois da emissão (E0015).');
 
-  if (input.ibscbs) e.push(...validarGrupo(input.ibscbs, input.tomador));
+  // IBS/CBS: texto gentil para a loja; `tecnico` (bancada, equipe) traz o código
+  if (input.ibscbs) e.push(...validarGrupo(input.ibscbs, input.tomador, { tecnico, dCompet: input.dCompet }));
 
   const t = input.tomador;
   if (t) {

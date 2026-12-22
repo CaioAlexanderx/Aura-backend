@@ -9,8 +9,9 @@
 //   GET  /config                                   liga do servidor + opt-in da empresa
 //   PUT  /config            { emissao_automatica } liga/desliga o opt-in
 //   GET  /origem/:tipo/:origemId                   situação das notas (tela de venda/OS concluída)
-//   POST /origem/:tipo/:origemId/emitir            "Emitir NFS-e" (idempotente; corpo opcional { tomador })
-//   POST /origem/:tipo/:origemId/completar         { tomador: { doc, nome, email?, fone? } } e emite
+//   POST /origem/:tipo/:origemId/emitir            "Emitir NFS-e" (idempotente; corpo opcional { tomador, entregue_fora })
+//   POST /origem/:tipo/:origemId/completar         { tomador: { doc?, nome?, email?, fone?, endereco? }, entregue_fora? } e emite
+//                                                  (endereco só para esta nota; doc ou endereco obrigatório)
 //   POST /origem/:tipo/:origemId/tentar-de-novo    nova tentativa (erro, rejeitada ou cancelada)
 //   GET  /origem/:tipo/:origemId/segunda-via       notas emitidas + links; ?nfse_id=&formato=pdf devolve o PDF
 //
@@ -35,6 +36,8 @@
 // GET /origem/... (e a resposta das escritas) também traz emite, tem_servico
 // e pode_emitir (emite + serviço + venda válida / OS entregue): o app mostra
 // "Emitir NFS-e" na origem ainda sem nota quando pode_emitir.
+// Entrega B: leiaute_102 (a loja emite no 1.02 agora) — só com ele o app
+// mostra a caixinha "Serviço entregue fora da loja"; no 1.01, a tela de sempre.
 // ============================================================
 'use strict';
 
@@ -170,12 +173,22 @@ router.get('/origem/:tipo/:origemId', requireAuth, origemValida, async (req, res
 function tomadorDoCorpo(body) {
   const t = (body && body.tomador) || null;
   if (!t || typeof t !== 'object') return null;
+  // endereço digitado no app: vale SÓ para esta nota (fica no registro da
+  // prestação), nunca é gravado no cadastro do cliente (entrega B, 22/12)
+  const endereco = auto.enderecoValido(t.endereco);
   return {
     doc: t.doc != null ? String(t.doc) : null,
     nome: t.nome != null ? String(t.nome) : null,
     email: t.email != null ? String(t.email) : null,
     fone: t.fone != null ? String(t.fone) : null,
+    ...(endereco ? { endereco } : {}),
   };
+}
+
+/** "Serviço entregue fora da loja": true/false do corpo; ausente = null (vale a tentativa anterior). */
+function entregueForaDoCorpo(body) {
+  const v = body ? body.entregue_fora : undefined;
+  return typeof v === 'boolean' ? v : null;
 }
 
 async function processarManual(req, { forcar }) {
@@ -184,6 +197,7 @@ async function processarManual(req, { forcar }) {
     tipo: req.params.tipo,
     id: req.params.origemId,
     tomador: tomadorDoCorpo(req.body),
+    entregueFora: entregueForaDoCorpo(req.body),
     forcar,
     cfg: req.nfseCfg,
   });
@@ -215,11 +229,13 @@ router.post('/origem/:tipo/:origemId/emitir', requireAuth, requireWrite, origemV
 
 router.post('/origem/:tipo/:origemId/completar', requireAuth, requireWrite, origemValida, exigirLojaEmissora, async (req, res) => {
   const t = tomadorDoCorpo(req.body);
-  if (!t || !t.doc) {
+  // só o endereço (serviço entregue fora): o documento e o nome vêm do
+  // cadastro do cliente da venda/OS; sem eles, a nota volta pedindo
+  if (!t || (!t.doc && !t.endereco)) {
     return res.status(400).json({ error: 'Informe o CPF/CNPJ de quem contratou o serviço.', code: 'SEM_TOMADOR' });
   }
   // só o documento é conferido aqui; o nome pode vir do cadastro do cliente
-  const conf = auto.resolverTomador(t, { full_name: t.nome || 'conferência' });
+  const conf = t.doc ? auto.resolverTomador(t, { full_name: t.nome || 'conferência' }) : { ok: true };
   if (!conf.ok && conf.codigo !== 'SEM_NOME') return res.status(422).json({ error: conf.motivo, code: conf.codigo });
   try {
     const r = await processarManual(req, { forcar: false });

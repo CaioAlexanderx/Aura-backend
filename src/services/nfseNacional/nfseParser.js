@@ -270,4 +270,127 @@ function lerDanfse(xml) {
   };
 }
 
-module.exports = { lerNfse, lerDps, lerDanfse };
+/**
+ * Atributo versao do elemento <DPS> (assinada ou embutida na NFS-e): "1.01",
+ * "1.02" ou null. Só lê o atributo; não valida o XML.
+ */
+function versaoDaDps(xml) {
+  const m = String(xml || '').match(/<(?:[A-Za-z_][\w.-]*:)?DPS\b[^>]*?\sversao\s*=\s*["']([^"']+)["']/);
+  return m ? m[1].trim() : null;
+}
+
+// ── DANFSe v2.1 (NT 008 v1.03.01, nota autorizada no leiaute 1.02) ──
+//
+// Tudo o que lerDanfse lê, mais os campos do modelo v2.1: emitente da DPS,
+// finalidade, destinatário, intermediário, os grupos IBSCBS da DPS (o que a
+// Aura enviou) e da NFS-e (o que a Sefin calculou) e os três campos do
+// Simples (regApIBSCBSSN, cAtvSN, gTribSN, vReceitaBrutaSN). Os do Simples
+// ainda NÃO estão no XSD 1.02 publicado (08/12): ficam null até virem no XML.
+
+const RE_ID_NFSE_V21 = /^NFS([0-9A-Z]{50})$/;
+
+function lerIbscbsNfse(no) {
+  const g = primeiro(no);
+  if (!g || typeof g !== 'object') return null;
+  const val = primeiro(g.valores) || {};
+  const uf = primeiro(val.uf) || {};
+  const mun = primeiro(val.mun) || {};
+  const fed = primeiro(val.fed) || {};
+  const tot = primeiro(g.totCIBS) || {};
+  const gIBS = primeiro(tot.gIBS) || {};
+  const gUF = primeiro(gIBS.gIBSUFTot) || {};
+  const gMun = primeiro(gIBS.gIBSMunTot) || {};
+  const gCBS = primeiro(tot.gCBS) || {};
+  const gSN = primeiro(tot.gTribSN) || {};
+  return {
+    cLocalidadeIncid: vazioANull(g.cLocalidadeIncid),
+    xLocalidadeIncid: vazioANull(g.xLocalidadeIncid),
+    vBC: num(val.vBC),
+    vCalcAjusteBCIBSCBS: num(val.vCalcAjusteBCIBSCBS),
+    vReceitaBrutaSN: num(val.vReceitaBrutaSN),
+    pIBSUF: num(uf.pIBSUF), pRedAliqUF: num(uf.pRedAliqUF), pAliqEfetUF: num(uf.pAliqEfetUF),
+    pIBSMun: num(mun.pIBSMun), pRedAliqMun: num(mun.pRedAliqMun), pAliqEfetMun: num(mun.pAliqEfetMun),
+    pCBS: num(fed.pCBS), pRedAliqCBS: num(fed.pRedAliqCBS), pAliqEfetCBS: num(fed.pAliqEfetCBS),
+    vTotNF: num(tot.vTotNF),
+    vIBSTot: num(gIBS.vIBSTot), vIBSUF: num(gUF.vIBSUF), vIBSMun: num(gMun.vIBSMun),
+    vCBS: num(gCBS.vCBS),
+    pIBSSN: num(gSN.pIBSSN), vIBSSN: num(gSN.vIBSSN), pCBSSN: num(gSN.pCBSSN), vCBSSN: num(gSN.vCBSSN),
+  };
+}
+
+/** Leitura completa para o DANFSe v2.1. Lança se o XML não tem infNFSe. */
+function lerDanfseV21(xml) {
+  const base = lerDanfse(xml);
+  const doc = parser.parse(String(xml || ''));
+  const nfse = doc.NFSe || {};
+  const inf = primeiro(nfse.infNFSe) || {};
+  const dpsNo = primeiro(inf.DPS) || {};
+  const infDps = primeiro(dpsNo.infDPS) || {};
+  const prest = primeiro(infDps.prest) || {};
+  const regTrib = primeiro(prest.regTrib) || {};
+  const serv = primeiro(infDps.serv) || {};
+  const cServ = primeiro(serv.cServ) || {};
+  const infoCompl = primeiro(serv.infoCompl) || {};
+  const valD = primeiro(infDps.valores) || {};
+  const trib = primeiro(valD.trib) || {};
+  const tribMun = primeiro(trib.tribMun) || {};
+  const exigSusp = primeiro(tribMun.exigSusp) || {};
+  const tribFed = primeiro(trib.tribFed) || {};
+  const piscofins = primeiro(tribFed.piscofins) || {};
+  const ajusteBC = primeiro(valD.vAjusteBC) || {};
+  const valN = primeiro(inf.valores) || {};
+  const ibsDps = primeiro(infDps.IBSCBS) || null;
+  const ibsDpsTrib = ibsDps ? (primeiro((primeiro(ibsDps.valores) || {}).trib) || {}) : {};
+  const id = txt(inf['@_Id']) || '';
+  const m = id.match(RE_ID_NFSE_V21);
+  return {
+    ...base,
+    chaveAcesso: base.chaveAcesso || (m ? m[1] : null),
+    versaoNfse: vazioANull(nfse['@_versao']),
+    versaoDps: vazioANull(dpsNo['@_versao']),
+    verCalcIBSCBS: vazioANull(inf.verCalcIBSCBS),
+    dps: {
+      ...base.dps,
+      tpEmit: vazioANull(infDps.tpEmit),
+      finNFSe: vazioANull(infDps.finNFSe),
+      indDest: vazioANull(infDps.indDest),
+    },
+    prestadorDps: {
+      ...lerPessoa(infDps.prest, { enderecoEm: 'end' }),
+      opSimpNac: vazioANull(regTrib.opSimpNac),
+      regApTribSN: vazioANull(regTrib.regApTribSN),
+      regApIBSCBSSN: vazioANull(regTrib.regApIBSCBSSN),
+      regEspTrib: vazioANull(regTrib.regEspTrib),
+    },
+    destinatario: lerPessoa(infDps.dest, { enderecoEm: 'end' }),
+    intermediario: lerPessoa(infDps.interm, { enderecoEm: 'end' }),
+    servicoV21: {
+      cAtvSN: vazioANull(cServ.cAtvSN),
+      docRef: vazioANull(infoCompl.docRef),
+      xPed: vazioANull(infoCompl.xPed),
+      idDocTec: vazioANull(infoCompl.idDocTec),
+    },
+    tribMunV21: {
+      cPaisResult: vazioANull(tribMun.cPaisResult),
+      tpImunidade: vazioANull(tribMun.tpImunidade),
+      tpSusp: vazioANull(exigSusp.tpSusp),
+      nProcesso: vazioANull(exigSusp.nProcesso),
+    },
+    valoresV21: {
+      vCalcAjusteBCISSQN: num(valN.vCalcAjusteBCISSQN),
+      vAjusteBCISSQN: num(ajusteBC.vAjusteBCISSQN),
+      tpBM: vazioANull(valN.tpBM),
+      vCalcBM: num(valN.vCalcBM),
+      cstPisCofins: vazioANull(piscofins.CST),
+    },
+    ibscbsDps: ibsDps ? {
+      indFinal: vazioANull(ibsDps.indFinal),
+      cIndOp: vazioANull(ibsDps.cIndOp),
+      CST: vazioANull(ibsDpsTrib.CST),
+      cClassTrib: vazioANull(ibsDpsTrib.cClassTrib),
+    } : null,
+    ibscbsNfse: lerIbscbsNfse(inf.IBSCBS),
+  };
+}
+
+module.exports = { lerNfse, lerDps, lerDanfse, lerDanfseV21, versaoDaDps };

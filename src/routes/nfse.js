@@ -45,7 +45,7 @@ const nacional = require('../services/nfseNacional');
 const { validarCamposNacional, validarRetencao, validarOutroEmissor } = require('../services/nfseNacional/config');
 const { normalizarSerie } = require('../services/nfseNacional/dpsBuilder');
 const { producaoHabilitada, normalizarAmbiente } = require('../services/nfseNacional/endpoints');
-const { NfseNacionalError, httpStatusDe } = require('../services/nfseNacional/errors');
+const { NfseNacionalError, httpStatusDe, detalhesParaResposta } = require('../services/nfseNacional/errors');
 const { podeServirNota } = require('../services/nfseNacional/notaDaAura');
 
 const requireWrite = requireRole('client', 'analyst', 'admin');
@@ -62,7 +62,9 @@ const NACIONAL_CAMPOS = [
 function sendNacionalError(res, where, err) {
   console.error(`[nfse nacional ${where}]`, err.code, err.message);
   const body = { error: err.message, code: err.code };
-  if (Array.isArray(err.details)) body.detalhes = err.details;
+  // detalhe técnico do IBS/CBS (códigos fiscais): só para a equipe (entrega B)
+  const staff = !!(res.req && res.req.user && res.req.user.is_staff === true);
+  if (Array.isArray(err.details)) body.detalhes = detalhesParaResposta(err.details, { staff });
   return res.status(httpStatusDe(err.code)).json(body);
 }
 
@@ -101,6 +103,8 @@ function notaNacionalDoCorpo(body) {
     // nota não trouxe (nota → item → padrão da empresa).
     product_id: b.product_id || undefined,
     source_type: b.source_type || undefined,
+    // "Serviço entregue fora da loja" (leiaute 1.02): o IBS vai para o domicílio de quem compra
+    ibscbs: b.entregue_fora === true ? { entregue_fora: true } : undefined,
     tomador: temTomador ? {
       doc: b.recipient_doc,
       nome: b.recipient_name,
@@ -713,6 +717,22 @@ router.post('/', requireAuth, requireWrite, async (req, res) => {
   } finally {
     if (!released) client.release();
   }
+});
+
+// GET /ibscbs/codigos — F2-1 entrega B (22/12/2026): os três códigos da
+// reforma (CST, cClassTrib, indicador de operação) de um serviço, SÓ para a
+// equipe (is_staff), na seção NFS-e do cadastro do item. A loja não vê
+// código fiscal (condição 3 da Nina): para ela, 404 como rota que não existe.
+// Query: ctribnac (6 dígitos) e, se o item tiver, cst / cclasstrib / cindop.
+router.get('/ibscbs/codigos', requireAuth, (req, res) => {
+  if (!req.user || req.user.is_staff !== true) return res.status(404).json({ error: 'Não encontrado' });
+  const ctrib = String(req.query.ctribnac || '').replace(/\D/g, '');
+  if (!/^\d{6}$/.test(ctrib)) return res.status(400).json({ error: 'ctribnac deve ter 6 dígitos' });
+  const so = (v, re) => (re.test(String(v || '')) ? String(v) : undefined);
+  const { codigosSugeridos } = require('../services/nfseNacional/ibscbs'); // eslint-disable-line global-require
+  return res.json(codigosSugeridos(ctrib, {
+    explicito: { CST: so(req.query.cst, /^\d{3}$/), cClassTrib: so(req.query.cclasstrib, /^\d{6}$/), cIndOp: so(req.query.cindop, /^\d{6}$/) },
+  }));
 });
 
 // GET / — listar
