@@ -51,6 +51,7 @@ const router  = express.Router({ mergeParams: true });
 const db      = require('../config/database');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const { logAuditAction }           = require('../middleware/auditLog');
+const regimeReconferir             = require('../services/regimeReconferir');
 const nuvemfiscal                  = require('../services/nuvemfiscal');
 const sefazSp                      = require('../services/sefazSp');
 const engineBreaker                = require('../services/sefazSp/engineBreaker');
@@ -325,16 +326,21 @@ router.get('/config', requireAuth, async (req, res) => {
 // POST /config, mas nfce_config nunca teve essa coluna. O regime de verdade
 // é companies.tax_regime (enum mei | simples_nacional | lucro_presumido |
 // lucro_real), o mesmo que vira o CRT na emissão (ver crtCompany em /emit).
+// 21/12/2026 (F1-2 parte C): a tela oferece MEI ('mei', o valor do enum).
+// Antes o MEI lia "simples" e escolher Simples mantinha o MEI, porque não
+// havia como mostrar nem escolher MEI; agora cada opção grava o que diz.
 const REGIME_PARA_TAX_REGIME = {
+  mei: 'mei',
   simples: 'simples_nacional',
   presumido: 'lucro_presumido',
   real: 'lucro_real',
 };
 
 function regimeDoTaxRegime(taxRegime) {
+  if (taxRegime === 'mei') return 'mei';
   if (taxRegime === 'lucro_presumido') return 'presumido';
   if (taxRegime === 'lucro_real') return 'real';
-  return 'simples'; // mei, simples_nacional e vazio: CSOSN (família do Simples)
+  return 'simples'; // simples_nacional e vazio: CSOSN (família do Simples)
 }
 
 async function regimeDaEmpresa(companyId) {
@@ -346,15 +352,15 @@ async function regimeDaEmpresa(companyId) {
   }
 }
 
-// Grava SÓ companies.tax_regime. MEI que escolhe "Simples Nacional" continua
-// MEI (MEI já é do Simples; trocar mudaria o CRT de 4 para 1).
+// Grava SÓ companies.tax_regime. A escolha da lojista vale: tira a marca de
+// "conferir o regime na Receita" (services/regimeReconferir).
 async function salvarRegime(req, regime) {
   const companyId = req.params.id;
   const { rows } = await db.query('SELECT tax_regime FROM companies WHERE id=$1', [companyId]);
   if (!rows.length) return null;
   const atual = rows[0].tax_regime;
-  let novo = REGIME_PARA_TAX_REGIME[regime];
-  if (regime === 'simples' && atual === 'mei') novo = 'mei';
+  const novo = REGIME_PARA_TAX_REGIME[regime];
+  await regimeReconferir.limparMarca(db, companyId);
   if (novo !== atual) {
     await db.query(
       'UPDATE companies SET tax_regime=$1, updated_at=NOW() WHERE id=$2',
@@ -432,7 +438,7 @@ router.post('/config', requireAuth, requireRole('client','analyst','admin'), asy
   }
 
   if (regime !== undefined && !REGIME_PARA_TAX_REGIME[regime]) {
-    return res.status(400).json({ error: 'regime inválido (use "simples", "presumido" ou "real")' });
+    return res.status(400).json({ error: 'Regime inválido. Use "mei", "simples", "presumido" ou "real".' });
   }
 
   let serieSefazSp;

@@ -115,20 +115,46 @@ describe('POST /nfce/config — só o regime', () => {
     expect(db.state.company.tax_regime).toBe('lucro_real');
   });
 
-  test('MEI que escolhe "Simples Nacional" continua MEI (CRT não muda)', async () => {
+  // 21/12/2026 (F1-2 parte C): a tela oferece MEI. Antes o MEI lia
+  // "simples" e escolher Simples mantinha o MEI; agora cada opção grava o
+  // que diz.
+  test('loja do Simples escolhe MEI: grava mei (CRT 4 na emissão)', async () => {
+    const db = makeDb({ config: CONFIG_PRODUCAO, taxRegime: 'simples_nacional' });
+    const res = await post(buildApp(db), { regime: 'mei' });
+    expect(res.status).toBe(200);
+    expect(db.state.company.tax_regime).toBe('mei');
+    expect(res.body.regime).toBe('mei');
+    expect(db.state.audit).toEqual([{ action: 'tax_regime.changed',
+      metadata: { de: 'simples_nacional', para: 'mei', origem: 'nfe_regime_fiscal' } }]);
+  });
+
+  test('MEI que escolhe "Simples Nacional": grava simples_nacional', async () => {
     const db = makeDb({ config: CONFIG_PRODUCAO, taxRegime: 'mei' });
     const res = await post(buildApp(db), { regime: 'simples' });
     expect(res.status).toBe(200);
-    expect(db.state.company.tax_regime).toBe('mei');
-    expect(db.query.mock.calls.some((c) => /UPDATE companies/.test(c[0]))).toBe(false);
-    expect(db.state.audit).toEqual([]);
+    expect(db.state.company.tax_regime).toBe('simples_nacional');
     expect(res.body.regime).toBe('simples');
+  });
+
+  test('MEI que escolhe MEI: nada muda', async () => {
+    const db = makeDb({ config: CONFIG_PRODUCAO, taxRegime: 'mei' });
+    const res = await post(buildApp(db), { regime: 'mei' });
+    expect(res.status).toBe(200);
+    expect(db.query.mock.calls.some((c) => /UPDATE companies SET tax_regime/.test(c[0]))).toBe(false);
+    expect(db.state.audit).toEqual([]);
+  });
+
+  test('escolher o regime tira a marca de conferir na Receita', async () => {
+    const db = makeDb({ config: CONFIG_PRODUCAO, taxRegime: 'simples_nacional' });
+    await post(buildApp(db), { regime: 'mei' });
+    expect(db.query.mock.calls.some((c) => /SET regime_reconferir_desde = NULL/.test(c[0]))).toBe(true);
   });
 
   test('regime inválido → 400 sem gravar nada', async () => {
     const db = makeDb({ config: CONFIG_PRODUCAO });
-    const res = await post(buildApp(db), { regime: 'mei' });
+    const res = await post(buildApp(db), { regime: 'pessoa_fisica' });
     expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/"mei"/);
     expect(db.query).not.toHaveBeenCalled();
   });
 });
@@ -234,10 +260,10 @@ describe('GET /nfce/config — regime vem de companies.tax_regime', () => {
     expect(res.body.regime).toBe('real');
   });
 
-  test('sem config: regime no topo (MEI lê como simples)', async () => {
+  test('sem config: regime no topo (MEI lê como mei)', async () => {
     const db = makeDb({ config: null, taxRegime: 'mei' });
     const res = await supertest(buildApp(db)).get(`/c/${CID}/nfce/config`).set(auth);
     expect(res.body.config).toBeNull();
-    expect(res.body.regime).toBe('simples');
+    expect(res.body.regime).toBe('mei');
   });
 });
