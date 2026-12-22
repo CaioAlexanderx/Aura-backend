@@ -63,7 +63,7 @@ async function comColunasFiscais(montarSql, params) {
 async function carregarConfig(companyId) {
   try {
     const { rows } = await db.query(
-      `SELECT company_id, provider, is_active, ctribnac_padrao, cnbs_padrao,
+      `SELECT company_id, provider, is_active, ambiente, ctribnac_padrao, cnbs_padrao,
               emissao_automatica, emissao_automatica_desde
          FROM nfse_config WHERE company_id = $1`,
       [companyId]

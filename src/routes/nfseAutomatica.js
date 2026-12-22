@@ -36,6 +36,8 @@
 // GET /origem/... (e a resposta das escritas) também traz emite, tem_servico
 // e pode_emitir (emite + serviço + venda válida / OS entregue): o app mostra
 // "Emitir NFS-e" na origem ainda sem nota quando pode_emitir.
+// Entrega B: leiaute_102 (a loja emite no 1.02 agora) — só com ele o app
+// mostra a caixinha "Serviço entregue fora da loja"; no 1.01, a tela de sempre.
 // ============================================================
 'use strict';
 

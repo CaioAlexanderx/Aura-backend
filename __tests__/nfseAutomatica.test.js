@@ -1271,4 +1271,41 @@ describe('endereço do cliente e serviço entregue fora da loja (F2-1 entrega B,
       endereco: { logradouro: 'Rua Imaginaria', numero: '120', bairro: 'Centro', cidade: 'Jacareí', uf: 'SP', cep: '12300000' },
     });
   });
+
+  describe('leiaute_102 na situação: a caixinha só aparece no 1.02', () => {
+    const CHAVES = ['NFSE_NACIONAL_LEIAUTE_102', 'NFSE_NACIONAL_LEIAUTE_102_EMPRESAS', 'NFSE_NACIONAL_SEFIN_URL_PRODUCAO'];
+    let antes;
+    beforeEach(() => { antes = CHAVES.map((k) => process.env[k]); CHAVES.forEach((k) => { delete process.env[k]; }); });
+    afterEach(() => { CHAVES.forEach((k, i) => { if (antes[i] === undefined) delete process.env[k]; else process.env[k] = antes[i]; }); });
+    const situacao = async () => {
+      venda({ itens: [SRV('a', 100)], total: 100 });
+      return (await request(app()).get(`${base}/origem/venda/${VENDA}`)).body;
+    };
+
+    test('loja no 1.01 (sem a chave): leiaute_102 false', async () => {
+      expect((await situacao()).leiaute_102).toBe(false);
+    });
+
+    test('produção restrita com a chave: leiaute_102 true', async () => {
+      process.env.NFSE_NACIONAL_LEIAUTE_102 = 'producao_restrita';
+      mockMem.cfg.get(C1).ambiente = 'producao_restrita';
+      expect((await situacao()).leiaute_102).toBe(true);
+    });
+
+    test('produção: só com a loja na lista e o endereço do 1.02', async () => {
+      process.env.NFSE_NACIONAL_LEIAUTE_102 = 'producao';
+      mockMem.cfg.get(C1).ambiente = 'producao';
+      expect((await situacao()).leiaute_102).toBe(false);
+      process.env.NFSE_NACIONAL_LEIAUTE_102_EMPRESAS = C1;
+      expect((await situacao()).leiaute_102).toBe(false); // falta o endereço
+      process.env.NFSE_NACIONAL_SEFIN_URL_PRODUCAO = 'https://sefin.nfse.gov.br/v2';
+      expect((await situacao()).leiaute_102).toBe(true);
+    });
+
+    test('loja que não emite: leiaute_102 false', async () => {
+      process.env.NFSE_NACIONAL_LEIAUTE_102 = 'producao_restrita';
+      mockMem.cfg.get(C1).is_active = false;
+      expect((await situacao()).leiaute_102).toBe(false);
+    });
+  });
 });

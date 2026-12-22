@@ -80,7 +80,8 @@ const {
   NfseNacionalError, DPS_NUMERO_JA_USADO, temDpsNumeroJaUsado, mensagemDpsNumeroJaUsado,
 } = require('./nfseNacional/errors');
 const { hojeBR } = require('./nfseNacional/dpsBuilder');
-const { nacionalHabilitado } = require('./nfseNacional/endpoints');
+const { nacionalHabilitado, normalizarAmbiente } = require('./nfseNacional/endpoints');
+const { usa102 } = require('./nfseNacional/leiaute102');
 const { isValidCpf, isValidCnpj } = require('../utils/cpfCnpj');
 const { vaiNaNfse } = require('./notaDoItem'); // migration 442: o item escolhe a nota
 const { PENDENCIAS_DO_CLIENTE } = require('./nfseNacional/ibscbs');
@@ -128,6 +129,16 @@ function optInAtivo(cfg) {
  */
 function lojaEmite(cfg) {
   return !!(cfg && cfg.is_active === true && cfg.provider === 'nacional' && nacionalHabilitado());
+}
+
+/**
+ * A loja emite no leiaute 1.02 agora? (chaves de leiaute102.js + o ambiente
+ * da config.) A caixinha "Serviço entregue fora da loja" só aparece com o
+ * 1.02: no 1.01 a DPS não leva o grupo IBS/CBS e a caixinha não muda nada.
+ */
+function lojaNo102(cfg, companyId, env = process.env) {
+  if (!lojaEmite(cfg)) return false;
+  return usa102({ ambiente: normalizarAmbiente(cfg.ambiente || 'producao_restrita'), companyId, env });
 }
 
 // ── mensagens (chegam à tela da lojista) ─────────────────────
@@ -858,13 +869,16 @@ async function situacaoDaOrigem({ companyId, tipo, id, consultarPendentes = fals
       }
     }
   }
-  const emite = lojaEmite(await repo.carregarConfig(companyId));
+  const cfg = await repo.carregarConfig(companyId);
+  const emite = lojaEmite(cfg);
   return {
     origem: { tipo, id },
     ...resumo,
     emite,
     tem_servico: temServico,
     pode_emitir: emite && temServico && elegivel,
+    // a caixinha "entregue fora" só aparece no 1.02 (no 1.01 a tela é a de sempre)
+    leiaute_102: lojaNo102(cfg, companyId),
     // caixinha "Serviço entregue fora da loja" (entrega B): o que a última
     // tentativa usou e o endereço do cadastro do cliente (sem documento)
     entregue_fora: rows.some((r) => r.nota && r.nota.ibscbs && r.nota.ibscbs.entregue_fora === true),
@@ -893,7 +907,7 @@ module.exports = {
   aoFinalizarVenda, aoConcluirOs, aoReceberPagamento,
   // núcleo (rotas e testes)
   processarVenda, processarOs, processarPagamento, situacaoDaOrigem, emitirManual,
-  ligadaNoServidor, optInAtivo, lojaEmite,
+  ligadaNoServidor, optInAtivo, lojaEmite, lojaNo102,
   STATUS_OS_QUE_EMITE, UMA_NOTA_PELO_TOTAL_NO_PRIMEIRO_GATILHO, CTRIBNAC_SEM_CODIGO,
   // regras puras
   resolverTomador, tomadorDaVendaDoCorpo, agruparPorCodigo, chaveDeIdempotencia, estadoDoRegistro, resumirOrigem,

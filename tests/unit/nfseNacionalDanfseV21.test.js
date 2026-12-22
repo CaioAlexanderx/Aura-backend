@@ -47,7 +47,8 @@ describe('qual impresso', () => {
     const viaDespacho = await gerarDanfsePdf(xml, { compress: false });
     const direto = await desenharPdf(montarDanfse(lerDanfse(xml)), { compress: false });
     // data de criação e /ID do trailer mudam a cada geração
-    const semData = (b) => b.toString('latin1').replace(/\/CreationDate \(D:[^)]*\)/g, '').replace(/\/ID \[[^\]]*\]/g, '');
+    // (a data pode vir em linha própria, fora do "/CreationDate": tira toda "(D:...)")
+    const semData = (b) => b.toString('latin1').replace(/\(D:\d{14}Z?[^)]*\)/g, '').replace(/\/ID \[[^\]]*\]/g, '');
     expect(semData(viaDespacho)).toBe(semData(direto));
     expect(textoDoPdf(viaDespacho)).not.toContain('DANFSe v2.1');
   });
@@ -156,8 +157,20 @@ describe('IBS/CBS, Simples e totais', () => {
     expect(valorDe(m, 'total', 'Total do IBS/CBS')).toBe('R$ 13,08');
     expect(valorDe(m, 'total', 'Valor Líquido da NFS-e')).toBe('R$ 150,00');
     const liq = campos(bloco(m, 'total')).find((c) => c.rotulo === 'Valor Líquido da NFS-e + IBS/CBS');
-    expect(liq.valor).toBe('R$ 163,08');
+    // formato real: a Sefin calcula IBS/CBS, mas o total da nota vem igual ao líquido
+    expect(liq.valor).toBe('R$ 150,00');
     expect(liq.sombreado).toBe(true);
+  });
+
+  test('líquido + IBS/CBS é lido do vTotNF do XML, nunca somado pelo código', () => {
+    const xml = fx.nfseXml({ competencia: '2027-01-15' }).replace('<vTotNF>150.00</vTotNF>', '<vTotNF>149.99</vTotNF>');
+    const m = montarDanfseV21(lerDanfseV21(xml));
+    expect(valorDe(m, 'total', 'Valor Líquido da NFS-e + IBS/CBS')).toBe('R$ 149,99');
+    expect(valorDe(m, 'total', 'Valor Líquido da NFS-e')).toBe('R$ 150,00');
+    expect(valorDe(m, 'total', 'Total do IBS/CBS')).toBe('R$ 13,08');
+    // sem o vTotNF no XML, fica o traço (não inventa 150,00 + 13,08)
+    const semTot = montarDanfseV21(lerDanfseV21(xml.replace('<vTotNF>149.99</vTotNF>', '')));
+    expect(valorDe(semTot, 'total', 'Valor Líquido da NFS-e + IBS/CBS')).toBe('-');
   });
 
   test('PIS/Cofins de débito próprio: aparece em 12/2026, some em 01/2027', () => {
@@ -199,7 +212,7 @@ describe('PDF', () => {
     expect(bruto).not.toMatch(/\/JavaScript|\/JS\b|\/OpenAction|\/Launch/);
     const texto = textoDoPdf(pdf).replace(/\s+/g, ' ');
     for (const t of ['NFS-e SEM VALIDADE JURÍDICA', 'PRESTADOR / FORNECEDOR', FRASE.TOMADOR, 'TRIBUTAÇÃO IBS / CBS',
-      'SIMPLES NACIONAL', 'Total do IBS/CBS', 'Valor Líquido da NFS-e + IBS/CBS', 'R$ 151,47',
+      'SIMPLES NACIONAL', 'Total do IBS/CBS', 'Valor Líquido da NFS-e + IBS/CBS', 'R$ 150,00',
       'Alíquota no Simples Nacional: 6,00%', 'PIS - Débito Apuração Própria']) {
       expect(texto).toContain(t);
     }

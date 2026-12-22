@@ -69,7 +69,9 @@ function ibscbsNfse(competencia) {
   const vMun = de2027 ? '0.07' : '0.00';
   const vIBS = de2027 ? '0.14' : '0.15';
   const vCBS = de2027 ? '12.94' : '1.32';
-  const vTot = de2027 ? '163.08' : '151.47';
+  // Formato real da Sefin (produção restrita, 22/12/2026): calcula IBS e CBS,
+  // mas não soma por fora; vTotNF vem igual ao líquido (vLiq 150,00).
+  const vTot = '150.00';
   return '<IBSCBS>'
     + `<cLocalidadeIncid>${IBGE}</cLocalidadeIncid><xLocalidadeIncid>Jacareí</xLocalidadeIncid>`
     + '<valores><vBC>147.00</vBC>' // 150,00 menos o ISSQN (3,00)
