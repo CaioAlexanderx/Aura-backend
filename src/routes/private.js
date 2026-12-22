@@ -256,6 +256,9 @@ router.use('/nfse', require('./nfse'));
 // ou ZIP com o XML autorizado de cada nota). Mesmo acesso da lista de Notas;
 // gate do módulo "nfe" lido do banco dentro do router. GET nunca grava.
 router.use('/notas/relatorio', require('./relatorioNotas'));
+// 21/12/2026 (F1-4): contador das 150 notas do Essencial. Só leitura, sempre
+// 200; nunca trava emissão (services/limiteDeNotas.js).
+router.use('/notas/limite', require('./limiteDeNotas').companyRouter);
 router.use('/storage', require('./storage'));
 router.use('/obligations', require('./fiscalObligations'));
 router.use('/obligations', require('./fiscalPdf'));

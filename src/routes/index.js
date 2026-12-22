@@ -43,6 +43,8 @@ router.use('/me', require('./meStudio'));
 router.use('/me', require('./mePedidos'));
 // 25/11/2026 (C2 / R14): condicionais de todas as lojas (GET /me/condicionais).
 router.use('/me', require('./meCondicionais'));
+// 21/12/2026 (F1-4): limite de notas do Essencial, uma linha por CNPJ (GET /me/notas/limite).
+router.use('/me', require('./limiteDeNotas').meRouter);
 // Fase 1 · consentimento (340): GET /me/whatsapp/consent/summary.
 router.use('/me', require('./customerConsent').meRouter);
 
