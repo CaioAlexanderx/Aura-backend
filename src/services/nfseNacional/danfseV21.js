@@ -130,7 +130,8 @@ function fmtDoc(v) {
   if (d.length === 11) return d.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4');
   return String(v);
 }
-const fmtCep = (v) => { const d = soDigitos(v); return d.length === 8 ? `${d.slice(0, 2)}.${d.slice(2, 5)}-${d.slice(5)}` : (vazio(v) ? null : String(v)); };
+const fmtCep = (v) => { let d = soDigitos(v); if (d.length === 7) d = `0${d}`; // a Sefin devolve CEP sem o zero da frente (ex.: 5334000)
+  return d.length === 8 ? `${d.slice(0, 2)}.${d.slice(2, 5)}-${d.slice(5)}` : (vazio(v) ? null : String(v)); };
 function fmtFone(v) {
   const d = soDigitos(v);
   if (d.length === 11) return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`;

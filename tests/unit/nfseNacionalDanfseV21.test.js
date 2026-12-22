@@ -228,3 +228,12 @@ describe('PDF', () => {
     expect([...pos].sort((a, b) => a - b)).toEqual(pos);
   });
 });
+
+describe('CEP do emitente', () => {
+  test('a Sefin devolve o CEP sem o zero da frente: o impresso repõe o zero', () => {
+    const xml = fx.nfseXml({}).replace('<CEP>12300000</CEP></enderNac>', '<CEP>1310100</CEP></enderNac>');
+    const texto = textoDoModelo(montarDanfseV21(lerDanfseV21(xml)));
+    expect(texto).toContain('01.310-100');
+    expect(texto).not.toContain('1310100');
+  });
+});
