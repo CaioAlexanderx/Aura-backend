@@ -104,7 +104,19 @@ function decryptBuffer(enc, iv) {
   }
 }
 
+// ---------- Subchave derivada (ap-54b) ----------
+
+/**
+ * Subchave de 32 bytes derivada da CERT_MASTER_KEY por HKDF-SHA256, para um
+ * uso só (`info`). A chave-mestra nunca sai daqui; quem recebe a subchave não
+ * consegue voltar à mestra nem decifrar os segredos com ela.
+ */
+function deriveSubkey(info) {
+  if (typeof info !== 'string' || !info) throw new Error('deriveSubkey: info obrigatório');
+  return Buffer.from(crypto.hkdfSync('sha256', getMasterKey(), Buffer.alloc(0), Buffer.from(info, 'utf8'), 32));
+}
+
 module.exports = {
   hasMasterKey, encryptString, decryptString, isEncrypted,
-  encryptBuffer, decryptBuffer,
+  encryptBuffer, decryptBuffer, deriveSubkey,
 };

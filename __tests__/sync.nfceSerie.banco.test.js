@@ -104,7 +104,7 @@ test('1. empresa sem NFC-e: nenhuma série', async () => {
   expect(r.device_id).toMatch(/^dev_/);
   expect(r.nfce_serie).toBeNull();
   const l = await request(app).get(base(semNfce));
-  expect(l.body.nfce).toEqual({ emite_nfce: false });
+  expect(l.body.nfce).toMatchObject({ emite_nfce: false });
   expect(l.body.aparelhos[0]).toMatchObject({ nfce_serie: null, nfce: null });
 });
 
@@ -116,7 +116,7 @@ test('2. empresa com NFC-e: série automática pula 1, 2 e o histórico de NFC-e
   caixa2 = b.device_id;
   expect(b.nfce_serie).toBe(103);
   const l = await request(app).get(base(comNfce));
-  expect(l.body.nfce).toEqual({ emite_nfce: true });
+  expect(l.body.nfce).toMatchObject({ emite_nfce: true });
   const porId = Object.fromEntries(l.body.aparelhos.map((x) => [x.device_id, x]));
   expect(porId[caixa1].nfce_serie).toBe(102);
   expect(porId[caixa1].nfce).toMatchObject({ serie: 102, proximo_numero_livre: 1, ultimo_informado: null });

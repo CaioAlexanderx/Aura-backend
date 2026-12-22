@@ -5,6 +5,7 @@
 //           filtro de ruido (404, health), contexto por request
 // ============================================================
 const Sentry = require('@sentry/node');
+const { limparSegredosFiscais } = require('../utils/limparSegredosFiscais');
 
 const IS_PROD    = process.env.NODE_ENV === 'production';
 const IS_STAGING = process.env.NODE_ENV === 'staging';
@@ -45,6 +46,8 @@ function initSentry() {
 
     // Filtra ruido antes de enviar ao Sentry
     beforeSend(event, hint) {
+      // ap-54b: certificado A1, senha e CSC nunca vão para o Sentry.
+      event = limparSegredosFiscais(event);
       const err = hint && hint.originalException;
       if (!err) return event;
       // Erros esperados de negocio — nao precisam ir ao Sentry
@@ -57,6 +60,14 @@ function initSentry() {
       const url = (event.request && event.request.url) || '';
       if (url.includes('/health')) return null;
       return event;
+    },
+
+    // ap-54b: breadcrumbs também passam pela limpeza.
+    beforeBreadcrumb(breadcrumb) {
+      if (breadcrumb && breadcrumb.data) {
+        return limparSegredosFiscais({ breadcrumbs: [breadcrumb] }).breadcrumbs[0];
+      }
+      return breadcrumb;
     },
 
     // Nao rastreia health checks e rota raiz
