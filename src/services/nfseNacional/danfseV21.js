@@ -31,8 +31,9 @@
 // Desvios conhecidos (sem como cumprir no servidor, ditos no PR):
 //   * fontes: Helvetica (métrica da Arial) no lugar de Arial/Microsoft Sans
 //     Serif, que não existem no Linux do servidor;
-//   * logomarca da NFS-e: o arquivo oficial não está no repositório; o
-//     quadro leva o texto "NFS-e" até a imagem ser adicionada;
+//   * logomarca da NFS-e: arquivo oficial do gov.br (item 2.4.3), em
+//     assets/logo-nfse-horizontal.png, reduzido a 960 px de largura para o
+//     PDF não pesar; sem o arquivo, o quadro volta ao texto "NFS-e";
 //   * nome do município do tomador/destinatário: o XML só traz o código
 //     IBGE (o nome só vem para emissão, prestação e incidência). Quando o
 //     código é um desses, o nome sai; senão, traço. A UF sai sempre, pelos
@@ -42,6 +43,8 @@
 // ============================================================
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const PDFDocument = require('pdfkit');
 const QRCode = require('qrcode');
 const { lerDanfseV21, versaoDaDps } = require('./nfseParser');
@@ -444,6 +447,16 @@ const ALT_CAB = 1.16 * CM;
 const COR = { texto: '#000000', cinza: '#f2f2f2', aviso: '#ff0000', marca: '#a6a6a6' }; // 5% de cinza; M100/Y100; K35
 const PAD = 2.2;
 const F = { rot: 'Helvetica-Bold', txt: 'Helvetica' };
+// Logomarca oficial da NFS-e (2.4.3), lida uma vez. null = texto "NFS-e".
+let logoCache;
+function logoNfse() {
+  if (logoCache === undefined) {
+    try { logoCache = fs.readFileSync(path.join(__dirname, 'assets', 'logo-nfse-horizontal.png')); } catch (_) { logoCache = null; }
+  }
+  return logoCache;
+}
+const LOGO_PROPORCAO = 960 / 195;
+
 // Faixa abaixo da borda para o crédito da Aura (rodapeAura.js): o quadro sobe
 // só isto, tirado das Informações complementares (2.5.3).
 const ALT_RODAPE_AURA = 0.3 * CM;
@@ -511,7 +524,14 @@ async function desenharPdfV21(m, { compress = true, rodapeAura } = {}) {
       doc.rect(x0, y, LARG, ALT_CAB).fill(COR.cinza).fillColor(COR.texto);
       const wLogo = 4.0 * CM;
       const wCentro = 10.19 * CM;
-      doc.font(F.rot).fontSize(16).text('NFS-e', x0 + 0.3 * CM, y + 0.38 * CM, { lineBreak: false });
+      const logo = logoNfse();
+      if (logo) {
+        const wImg = 3.4 * CM;
+        const hImg = wImg / LOGO_PROPORCAO;
+        doc.image(logo, x0 + 0.3 * CM, y + (ALT_CAB - hImg) / 2, { width: wImg, height: hImg });
+      } else {
+        doc.font(F.rot).fontSize(16).text('NFS-e', x0 + 0.3 * CM, y + 0.38 * CM, { lineBreak: false });
+      }
       doc.font(F.rot).fontSize(9);
       const tY = y + (m.cabecalho.semValidade ? 0.14 * CM : 0.3 * CM);
       doc.text(textoPdf(m.cabecalho.titulo), x0 + wLogo + 1.2 * CM, tY, { width: wCentro, align: 'center' });
