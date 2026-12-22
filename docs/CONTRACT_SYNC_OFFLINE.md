@@ -533,6 +533,31 @@ local pelo do servidor no que guarda. É a rede de segurança para a resposta do
 então a cliente desce de novo no próximo pull. Cliente juntada com a de **outra loja do mesmo dono** não
 desce (a descida é só da própria empresa): o aparelho fica com a cópia local, já com o `server_id`.
 
+**Crediário da cliente (ap-30b, migration 530).** Toda `cliente` (carga e pull) desce com
+`dados.crediario`, o crédito dela **nesta loja** (o mesmo `company_id` que o servidor usa na venda
+offline, `conferirCrediario`):
+
+```json
+"crediario": { "limite": 500.00, "saldo_devedor": 100.00, "bloqueado": false, "motivo_bloqueio": null }
+```
+
+- `limite`: `credit_limit` do perfil desta loja. **0 = sem limite** (como a ficha). Sem perfil: 0.
+- `saldo_devedor`: saldo do razão (`customer_credit_balances`) desta loja. Negativo = crédito a favor.
+- `bloqueado` / `motivo_bloqueio`: bloqueio manual (`status = 'blocked'`). Online recusa a venda.
+- Mudou o crédito (venda a prazo, pagamento, estorno, troca, unificação, limite, bloqueio): o gatilho
+  `sync_registrar_crediario()` (migration 530, em `customer_credit_transactions` e
+  `customer_credit_profiles`) grava `cliente`/`upsert`, e a cliente desce de novo no pull. Perfil que só
+  mudou `credit_used`, score ou contadores não grava. Lançamento desta loja numa cliente de **outra**
+  loja do mesmo dono não grava (essa cliente não desce aqui).
+- Cliente que desceu antes do ap-30b fica sem `crediario` até descer de novo: o aparelho trata como
+  "não sei" (não bloqueia; o servidor confere na chegada).
+- O fim do pull (`tem_mais: false`) traz também `"crediario_loja": { "max_parcelas": 12, "juros_pct": 2.5 }`
+  (`credit_plan_configs`; sem linha: o teto geral 500 e juros 0; tabela ausente: campo omitido). O
+  aparelho guarda a última recebida.
+- **Saldo no aparelho** = `saldo_devedor` + o crediário das vendas da fila ainda não confirmadas para a
+  cliente (com juros quando a venda tem mais de 1 parcela ou vencimento, como `createCreditSale`):
+  duas vendas offline não usam o mesmo limite.
+
 ```json
 { "entidade": "produtos",
   "itens": [ { "id": "...", "dados": { "name": "Camiseta", "price": 50, "barcode": "789...", "stock_qty": 3, "...": "..." }, "atualizado_em": "..." } ],
@@ -565,7 +590,7 @@ desce (a descida é só da própria empresa): o aparelho fica com a cópia local
 }
 ```
 
-- Entidades da fase 1: `produto`, `variante`, `categoria`, `cliente`, `vendedor`, `promocao`, `forma_pagamento`, `config_caixa`, `saldo`, `crediario_limite`.
+- Entidades da fase 1: `produto`, `variante`, `categoria`, `cliente`, `vendedor`, `promocao`, `forma_pagamento`, `config_caixa`, `saldo`. O limite do crediário desce dentro da `cliente` (`dados.crediario`, ap-30b), não como entidade própria.
 - **Cadastro e saldo separados** (ap-08a, ap-10): saldo muda a cada venda e não pode arrastar o cadastro inteiro. Saldo tem gatilho próprio (abaixo).
 - `remover` vale também para arquivado (`is_active = false`) e para o que mudou de empresa.
   **`remover` de produto remove as variantes dele e os saldos delas no aparelho.** E todo `upsert` de produto desce
