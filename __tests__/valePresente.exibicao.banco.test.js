@@ -24,6 +24,7 @@ jest.mock('../src/config/database', () => {
 const express = require('express');
 const request = require('supertest');
 const { abrir } = require('./helpers/bancoRevertido');
+const { criarColunasDeProducao } = require('./helpers/colunasDeProducao');
 const db = require('../src/config/database');
 const nfseAutomatica = require('../src/services/nfseAutomatica');
 const vale = require('../src/services/valePresente');
@@ -38,6 +39,7 @@ const q = (sql, params) => banco.q(sql, params);
 beforeAll(async () => {
   for (const m of ['log', 'warn']) jest.spyOn(console, m).mockImplementation(() => {});
   banco = await abrir(db);
+  await criarColunasDeProducao(banco.q);
   jest.spyOn(nfseAutomatica, 'aoFinalizarVenda').mockReturnValue(false);
   vale._resetCache();
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Dona')`, [mockDono, `fx-${mockDono}@example.test`]);

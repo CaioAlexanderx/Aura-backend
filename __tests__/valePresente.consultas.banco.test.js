@@ -29,6 +29,7 @@ jest.mock('../src/middleware/auth', () => ({
 }));
 const db = require('../src/config/database');
 const { abrir } = require('./helpers/bancoRevertido');
+const { criarColunasDeProducao } = require('./helpers/colunasDeProducao');
 const { SEM_VALE, SEM_VALE_T } = require('../src/utils/valePresenteTexto');
 
 jest.setTimeout(90000);
@@ -91,17 +92,10 @@ const SEM_EFEITO_HOJE = {
 beforeAll(async () => {
   for (const m of ['log', 'warn', 'error']) jest.spyOn(console, m).mockImplementation(() => {});
   banco = await abrir(db);
+  await criarColunasDeProducao(banco.q);
   const { q } = banco;
   hoje = (await q(`SELECT ((NOW() AT TIME ZONE 'America/Sao_Paulo')::date)::text AS d`))[0].d;
   mes = hoje.slice(0, 7);
-  // Colunas e tabelas que o código já usava e as migrations não criam: sem
-  // elas a consulta falha antes de chegar ao filtro. Somem no ROLLBACK.
-  await q('ALTER TABLE transactions ADD COLUMN IF NOT EXISTS date DATE, ADD COLUMN IF NOT EXISTS customer_id UUID, ADD COLUMN IF NOT EXISTS retention_iss NUMERIC');
-  await q('CREATE TABLE IF NOT EXISTS employee_goals (id UUID, company_id UUID, employee_id UUID, reference_month DATE, goal_amount NUMERIC, bonus_pct NUMERIC)');
-  await q('CREATE TABLE IF NOT EXISTS recurring_transactions (company_id UUID, type TEXT, description TEXT, amount NUMERIC, category TEXT, day_of_month INT, is_active BOOLEAN)');
-  await q('CREATE TABLE IF NOT EXISTS client_health_scores (company_id UUID, score INT, risk_level TEXT, activity_score INT, usage_score INT, payment_score INT, adoption_score INT)');
-  await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS cnae_code TEXT, ADD COLUMN IF NOT EXISTS address TEXT');
-  await q(`ALTER TABLE employees ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'active'`);
   await q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Dona')`, [dono, `fx-${dono}@example.test`]);
   await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan, pdv_settings) VALUES ($1, $2, 'Loja Teste', 'Loja Teste', 'expansao', '{"caixa_enabled":true}')`, [loja, dono]);
   await q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty) VALUES ($1, $2, 'Vestido', 100, 40, 500)`, [vestido, loja]);

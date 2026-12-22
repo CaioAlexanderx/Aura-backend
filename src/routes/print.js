@@ -52,6 +52,8 @@ const { buildCondicionalHtml } = require('../utils/buildCondicionalHtml');
 // 22/12/2026 (532): papel do vale-presente e o saldo no rodape do cupom.
 const valePresente = require('../services/valePresente');
 const { comVales, documentoDosVales } = require('../utils/buildValePresenteHtml');
+// Formas que sempre deixam linha em sale_payments: sozinhas, nao ha vale na venda.
+const FORMAS_COM_LINHA = ['dinheiro', 'pix', 'cartao', 'credito', 'debito'];
 const { buildWarrantyHtml } = require('../utils/buildWarrantyHtml');
 const { buildCarneA4Html, classifyInstallments } = require('../utils/buildCarneA4Html');
 const { buildCarne58Html } = require('../utils/buildCarne58Html');
@@ -157,16 +159,45 @@ async function _loadSaleData(saleId, companyId) {
     const usado = await creditoDaCliente.usadoNaVenda(db, { companyId, saleId });
     if (usado > 0) payments = [...payments, { method: 'credito_cliente', amount: usado }];
   }
+  let installments = [];
+  const isCrediario = String(saleRows[0].payment_method || '').toLowerCase() === 'crediario'
+    || payments.some(p => String(p.method || '').toLowerCase() === 'crediario');
+  // 14/09/2026: parcelas do crediario para o cupom. So consulta quando a
+  // venda (ou parte dela) foi no crediario -- credit_installments guarda o
+  // sale_id. Data ja formatada no SQL para nao depender do fuso do Node.
+  if (isCrediario) {
+    try {
+      const { rows } = await db.query(
+        `SELECT installment_number, total_installments, amount_due,
+                to_char(due_date, 'DD/MM/YYYY') AS due_date_br
+           FROM credit_installments
+          WHERE sale_id = $1 AND company_id = $2 AND status <> 'cancelled'
+          ORDER BY installment_number ASC`,
+        [saleId, companyId]
+      );
+      installments = rows;
+    } catch (e) {
+      if (e.code !== '42P01' && e.code !== '42703') throw e;
+    }
+  }
   // 532: vale-presente vendido ou usado na venda. So consulta quando a venda
-  // pode ter um: vendeu (coluna), a forma e o vale, ou as formas do caixa nao
-  // fecham o total. O cupom da venda comum nao muda.
+  // pode ter um: vendeu (coluna), a forma e o vale, ou (compra mista) as formas
+  // do caixa nao fecham o total ou o resto nao deixou linha (crediario,
+  // credito). O cupom da venda comum nao muda; na compra mista, a falha desta
+  // leitura nao o derruba.
   const valorDosVales = parseFloat(saleRows[0].vale_presente_vendido) || 0;
   let vale = null;
   let sale = saleRows[0];
   let itens = items;
-  if (valorDosVales > 0 || metodoDaVenda === valePresente.METODO
-      || payments.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0) + 0.005 < (parseFloat(sale.total_amount) || 0)) {
+  if (valorDosVales > 0 || metodoDaVenda === valePresente.METODO) {
     vale = await valePresente.daVenda(db, { companyId, saleId });
+  } else if ((payments.length > 0 || !FORMAS_COM_LINHA.includes(metodoDaVenda))
+      && payments.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0) + 0.005 < (parseFloat(sale.total_amount) || 0)) {
+    try {
+      vale = await valePresente.daVenda(db, { companyId, saleId });
+    } catch (e) {
+      console.error('[print] vale-presente da venda nao lido:', e.message);
+    }
   }
   if (vale && vale.usados.length) {
     const usado = vale.usados.reduce((s, v) => s + v.usado, 0);
@@ -189,27 +220,6 @@ async function _loadSaleData(saleId, companyId) {
       total_amount: ((parseFloat(sale.total_amount) || 0) + valorDosVales).toFixed(2),
       customer_name: sale.customer_name || (vale.comprador && vale.comprador.name) || null,
     };
-  }
-  let installments = [];
-  const isCrediario = String(saleRows[0].payment_method || '').toLowerCase() === 'crediario'
-    || payments.some(p => String(p.method || '').toLowerCase() === 'crediario');
-  // 14/09/2026: parcelas do crediario para o cupom. So consulta quando a
-  // venda (ou parte dela) foi no crediario -- credit_installments guarda o
-  // sale_id. Data ja formatada no SQL para nao depender do fuso do Node.
-  if (isCrediario) {
-    try {
-      const { rows } = await db.query(
-        `SELECT installment_number, total_installments, amount_due,
-                to_char(due_date, 'DD/MM/YYYY') AS due_date_br
-           FROM credit_installments
-          WHERE sale_id = $1 AND company_id = $2 AND status <> 'cancelled'
-          ORDER BY installment_number ASC`,
-        [saleId, companyId]
-      );
-      installments = rows;
-    } catch (e) {
-      if (e.code !== '42P01' && e.code !== '42703') throw e;
-    }
   }
   // 19/11/2026 (INC-2026-11-19-01): so a venda de troca consulta o credito
   // que ela lancou na ficha. Venda comum: nenhuma ida a mais, HTML igual.

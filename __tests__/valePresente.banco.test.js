@@ -25,6 +25,7 @@ jest.mock('../src/config/database', () => {
 const express = require('express');
 const request = require('supertest');
 const { abrir } = require('./helpers/bancoRevertido');
+const { criarColunasDeProducao } = require('./helpers/colunasDeProducao');
 const db = require('../src/config/database');
 const nfseAutomatica = require('../src/services/nfseAutomatica');
 const resultado = require('../src/services/resultadoDoPeriodo');
@@ -41,6 +42,7 @@ const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 beforeAll(async () => {
   for (const m of ['log', 'warn']) jest.spyOn(console, m).mockImplementation(() => {});
   banco = await abrir(db);
+  await criarColunasDeProducao(banco.q);
   nfse = jest.spyOn(nfseAutomatica, 'aoFinalizarVenda').mockReturnValue(false);
   hoje = (await q(`SELECT ((NOW() AT TIME ZONE 'America/Sao_Paulo')::date)::text AS d`))[0].d;
   for (const [id, nome] of [[mockDono, 'Dona'], [outroDono, 'Outro']]) {
@@ -501,6 +503,12 @@ describe('papel, cupom e caixa', () => {
     const compra = await vender({ items: [item(vestido, 91.9)], payments: [usar(v.codigo, 91.9)] });
     const cupom = (await request(app).get(`/c/${loja}/print/receipt/${compra.body.sale.id}`)).text;
     for (const t of [`Vale-presente ${v.codigo}`, 'Usado: R$ 91,90', 'Saldo: R$ 8,10', 'Guarde para usar o saldo.']) expect(cupom).toContain(t);
+    // O resto sem linha em sale_payments (crediário): o cupom mostra as duas formas.
+    const w = await novoVale(100);
+    const mista = await vender({ items: [item(vestido, 60)], customer_id: cliente, credit_amount: 20, credit_installments: 1, payment_method: 'crediario', payments: [usar(w.codigo, 40), { method: 'crediario', value: 20 }] });
+    expect([mista.status, mista.body.error]).toEqual([201, undefined]);
+    const doisJeitos = (await request(app).get(`/c/${loja}/print/receipt/${mista.body.sale.id}`)).text;
+    for (const t of [`Vale-presente ${w.codigo}`, 'Usado: R$ 40,00', '<td>Crediario</td>', '<td>Vale-presente</td>', 'R$20.00']) expect(doisJeitos).toContain(t);
     const comum = await vender({ items: [item()], payment_method: 'pix' });
     expect((await request(app).get(`/c/${loja}/print/receipt/${comum.body.sale.id}?vale=1`)).text).not.toMatch(/vale-presente/i);
     expect((await request(app).get(`/c/${loja}/print/vale-presente/${comum.body.sale.id}`)).status).toBe(404);

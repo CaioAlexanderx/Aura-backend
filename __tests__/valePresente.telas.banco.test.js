@@ -19,6 +19,7 @@ jest.mock('../src/config/database', () => {
 });
 const db = require('../src/config/database');
 const { abrir } = require('./helpers/bancoRevertido');
+const { criarColunasDeProducao } = require('./helpers/colunasDeProducao');
 
 jest.setTimeout(60000);
 const dono = uuid(); const loja = uuid(); const vestido = uuid();
@@ -29,6 +30,7 @@ const c = (resto) => `/api/v1/companies/${loja}${resto}`;
 beforeAll(async () => {
   for (const m of ['log', 'warn', 'error']) jest.spyOn(console, m).mockImplementation(() => {});
   banco = await abrir(db);
+  await criarColunasDeProducao(banco.q);
   hoje = (await banco.q(`SELECT ((NOW() AT TIME ZONE 'America/Sao_Paulo')::date)::text AS d`))[0].d;
   mes = hoje.slice(0, 7);
   await banco.q(`INSERT INTO users (id, email, password_hash, full_name) VALUES ($1, $2, 'x', 'Dona')`, [dono, `fx-${dono}@example.test`]);
@@ -36,8 +38,6 @@ beforeAll(async () => {
     .catch(() => banco.q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan) VALUES ($1, $2, 'Loja Teste', 'Loja Teste', 'expansao')`, [loja, dono]));
   await banco.q(`INSERT INTO products (id, company_id, name, price, cost_price, stock_qty) VALUES ($1, $2, 'Vestido', 100, 40, 500)`, [vestido, loja]);
   // Tabelas que existem em produção e não nas migrations: vazias, some no ROLLBACK.
-  await banco.q(`CREATE TABLE IF NOT EXISTS employee_goals (id UUID, company_id UUID, employee_id UUID, reference_month DATE, goal_amount NUMERIC, bonus_pct NUMERIC)`);
-  await banco.q(`CREATE TABLE IF NOT EXISTS recurring_transactions (company_id UUID, type TEXT, description TEXT, amount NUMERIC, category TEXT, day_of_month INT, is_active BOOLEAN)`);
   ({ app } = require('../src/index'));
 });
 afterAll(async () => { if (banco) await banco.fechar(); });
