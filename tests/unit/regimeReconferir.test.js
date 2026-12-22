@@ -102,14 +102,19 @@ describe('reconferirRegimesPendentes', () => {
     expect(resumo.disponivel).toBe(false);
   });
 
-  test('empresa com nota autorizada fica de fora (SELECT e UPDATE)', async () => {
+  test('empresa com nota autorizada ou cancelada fica de fora (SELECT e UPDATE)', async () => {
     const db = bancoCom([{ id: 'c1', cnpj: CNPJ, tax_regime: 'simples_nacional', regime_reconferir_desde: new Date() }]);
     await svc.reconferirRegimesPendentes({ db, lookup: async () => receita('mei'), auditar: jest.fn() });
-    const [sel, upd] = [db.query.mock.calls[0][0], db.query.mock.calls.find((c) => /SET tax_regime/.test(c[0]))[0]];
-    for (const sql of [sel, upd]) {
-      expect(limpo(sql)).toContain("NOT EXISTS (SELECT 1 FROM nfce_emissions e WHERE e.company_id = c.id AND e.status = 'autorizada')");
-      expect(limpo(sql)).toContain("NOT EXISTS (SELECT 1 FROM nfse n WHERE n.company_id = c.id AND n.status = 'autorizada')");
+    const sel = db.query.mock.calls[0];
+    const upd = db.query.mock.calls.find((c) => /SET tax_regime/.test(c[0]));
+    for (const [sql, params, p] of [[sel[0], sel[1], '$2'], [upd[0], upd[1], '$3']]) {
+      expect(limpo(sql)).toContain(`NOT EXISTS (SELECT 1 FROM nfce_emissions e WHERE e.company_id = c.id AND lower(btrim(COALESCE(e.status, ''))) = ANY(${p}::text[]))`);
+      expect(limpo(sql)).toContain(`NOT EXISTS (SELECT 1 FROM nfse n WHERE n.company_id = c.id AND lower(btrim(COALESCE(n.status, ''))) = ANY(${p}::text[]))`);
+      expect(params[Number(p.slice(1)) - 1]).toBe(svc.STATUS_DE_NOTA_QUE_SAIU);
     }
+    const { STATUS_GRUPOS } = require('../../src/services/relatorioNotas');
+    expect(svc.STATUS_DE_NOTA_QUE_SAIU).toEqual([...STATUS_GRUPOS.autorizada, ...STATUS_GRUPOS.cancelada]);
+    expect(svc.STATUS_DE_NOTA_QUE_SAIU).toEqual(expect.arrayContaining(['autorizada', 'autorizado', 'emitida', 'cancelada']));
   });
 
   test('o log nao leva o CNPJ', async () => {

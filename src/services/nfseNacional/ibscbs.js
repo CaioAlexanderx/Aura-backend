@@ -152,24 +152,24 @@ function grupoDaNota({ versao, opSimpNac, dCompet, cTribNac, tomador, explicito 
 function validarGrupo(g, tomador) {
   if (!g) return [];
   const e = [];
-  if (![0, 1].includes(Number(g.indFinal))) e.push('IBS/CBS: indicador de consumo final deve ser 0 ou 1.');
-  if (!/^\d{3}$/.test(String(g.CST || ''))) e.push('IBS/CBS: o CST deve ter 3 dígitos.');
-  if (!/^\d{6}$/.test(String(g.cClassTrib || ''))) e.push('IBS/CBS: a classificação tributária deve ter 6 dígitos.');
-  else if (String(g.cClassTrib).slice(0, 3) !== String(g.CST)) e.push('IBS/CBS: a classificação tributária tem de começar pelo CST (E0959).');
+  if (![0, 1].includes(Number(g.indFinal))) e.push('CBS + IBS: indicador de consumo final deve ser 0 ou 1.');
+  if (!/^\d{3}$/.test(String(g.CST || ''))) e.push('CBS + IBS: o CST deve ter 3 dígitos.');
+  if (!/^\d{6}$/.test(String(g.cClassTrib || ''))) e.push('CBS + IBS: a classificação tributária deve ter 6 dígitos.');
+  else if (String(g.cClassTrib).slice(0, 3) !== String(g.CST)) e.push('CBS + IBS: a classificação tributária tem de começar pelo CST (E0959).');
   if (/^\d{3}$/.test(String(g.CST || '')) && !CST_TRIBUTADO.has(String(g.CST)) && !CST_SEM_TRIBUTACAO.has(String(g.CST))) {
-    e.push(`IBS/CBS: o CST ${g.CST} ainda não é emitido por este emissor.`);
+    e.push(`CBS + IBS: o CST ${g.CST} ainda não é emitido por este emissor.`);
   } else if (tributado(g.CST)) {
     if (!/^\d{6}$/.test(String(g.cIndOp || ''))) {
-      e.push('IBS/CBS: falta o indicador de operação (cIndOp) deste serviço.');
+      e.push('CBS + IBS: falta o indicador de operação (cIndOp) deste serviço.');
     } else if (String(g.cIndOp).startsWith('02')) {
-      e.push('IBS/CBS: operação com imóvel ainda não é emitida por este emissor (E0932).');
+      e.push('CBS + IBS: operação com imóvel ainda não é emitida por este emissor (E0932).');
     } else if (LOCAL_NO_DESTINATARIO.has(String(g.cIndOp))) {
-      e.push('IBS/CBS: operação com local no endereço do destinatário ainda não é emitida por este emissor.');
+      e.push('CBS + IBS: operação com local no endereço do destinatário ainda não é emitida por este emissor.');
     } else if (localNoAdquirente(g.cIndOp) && !tomadorCompleto(tomador)) {
-      e.push('IBS/CBS: para este serviço o cliente precisa de CPF ou CNPJ e endereço completo (E0239).');
+      e.push('CBS + IBS: para este serviço o cliente precisa de CPF ou CNPJ e endereço completo (E0239).');
     }
   } else if (g.cIndOp) {
-    e.push('IBS/CBS: sem tributação não vai indicador de operação (E0859).');
+    e.push('CBS + IBS: sem tributação não vai indicador de operação (E0859).');
   }
   return e;
 }

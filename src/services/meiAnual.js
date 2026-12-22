@@ -147,6 +147,25 @@ function numerosDoAno(ano) {
   };
 }
 
+/**
+ * Salário mínimo do ano (piso do pró-labore e prévia da guia GPS), da mesma
+ * TABELA. O ano escolhe a linha como em anoDaTabela. Linha com o salário
+ * ainda não confirmado (null): o último confirmado antes dela, marcado com
+ * `confirmado: false`. Nunca um número inventado.
+ * @returns {{ valor: number|null, ano_da_tabela: number, confirmado: boolean }}
+ */
+function salarioMinimoDoAno(ano, tabela = TABELA) {
+  const anos = Object.keys(tabela).map(Number).sort((a, b) => a - b);
+  const a = parseInt(ano, 10);
+  let i = 0;
+  if (Number.isFinite(a)) anos.forEach((x, k) => { if (x <= a) i = k; });
+  for (let k = i; k >= 0; k--) {
+    const valor = tabela[anos[k]].salario_minimo;
+    if (valor != null) return { valor, ano_da_tabela: anos[k], confirmado: k === i };
+  }
+  return { valor: null, ano_da_tabela: anos[i], confirmado: false };
+}
+
 // ── Atividade da loja ──────────────────────────────────────────
 
 /** 'comercio' | 'servico' | 'ambos' a partir do código novo ou do antigo. */
@@ -486,6 +505,7 @@ module.exports = {
   competenciaDoVencimento,
   anoDaTabela,
   numerosDoAno,
+  salarioMinimoDoAno,
   normalizarAtividade,
   atividadeLegado,
   classificarCnae,

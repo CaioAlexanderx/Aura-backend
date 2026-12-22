@@ -137,7 +137,7 @@ const db = {
       return {
         rows: [{
           id: AURA, cnpj: CNPJ_TOMADORA, legal_name: 'Tomadora Teste Ltda', ibge_code: '3524402', address_zip: '12327000',
-          address_street: 'Rua Um', address_number: '10', address_neighborhood: 'Centro',
+          address_street: 'Rua Um', address_number: '10', address_district: 'Centro', neighborhood: null,
         }],
       };
     }
@@ -158,10 +158,10 @@ beforeEach(() => {
 });
 afterAll(() => { delete process.env.NFSE_NACIONAL_ENABLED; });
 
-async function rodar({ executar, casos = [1, 2, 3, 4, 5, 6, 7], agora = '2027-01-10T13:00:00Z', transport = sefinFalso() } = {}) {
+async function rodar({ executar, casos = [1, 2, 3, 4, 5, 6, 7], agora = '2027-01-10T13:00:00Z', transport = sefinFalso(), semIm = false } = {}) {
   const saida = [];
   const r = await bancada.executarBancada(
-    { empresa: CID, casos, executar, tomadorEmpresa: AURA },
+    { empresa: CID, casos, executar, tomadorEmpresa: AURA, semIm },
     { db, log: (s) => saida.push(String(s)), agora: () => new Date(agora), transport, env: {} }
   );
   return { ...r, saida: saida.join('\n'), transport };
@@ -175,6 +175,8 @@ describe('argumentos', () => {
     expect(bancada.lerArgs(['--empresa', CID, '--executar']).executar).toBe(true);
     expect(bancada.lerArgs(['--empresa', 'x']).erros.length).toBe(1);
     expect(bancada.lerArgs(['--empresa', CID, '--casos', '8']).erros.length).toBe(1);
+    expect(bancada.lerArgs(['--empresa', CID]).semIm).toBe(false);
+    expect(bancada.lerArgs(['--empresa', CID, '--sem-im', '--executar']).semIm).toBe(true);
   });
 
   test('competência: o dia no mês corrente, o último dia num mês passado, nada num mês futuro', () => {
@@ -263,6 +265,25 @@ describe('execução (--executar)', () => {
     expect(repo.__state.config.teste_next_dps_number).toBe(8);
     expect(saida).toMatch(/Adiado: .*E0015/);
     expect(ungz(transport.posts()[0].body.dpsXmlGZipB64)).toContain('<dCompet>2026-12-21</dCompet>');
+  });
+
+  test('--sem-im: a DPS sai sem a IM do prestador (E0120 da produção restrita); sem a opção, a IM vai', async () => {
+    repo.__reset({ config: configBase({ inscricao_municipal: '123456' }), company: { id: CID, cnpj: CNPJ, nome: 'Loja Teste', address_city: 'Jacareí' } });
+    const com = await rodar({ executar: true, casos: [1, 3] });
+    const dpsCom = com.transport.posts().map((p) => ungz(p.body.dpsXmlGZipB64));
+    expect(dpsCom).toHaveLength(2);
+    dpsCom.forEach((x) => expect(x).toMatch(/<prest>.*<IM>123456<\/IM>/));
+
+    repo.__reset({ config: configBase({ inscricao_municipal: '123456' }), company: { id: CID, cnpj: CNPJ, nome: 'Loja Teste', address_city: 'Jacareí' } });
+    const sem = await rodar({ executar: true, casos: [1, 3], semIm: true });
+    const dpsSem = sem.transport.posts().map((p) => ungz(p.body.dpsXmlGZipB64));
+    expect(dpsSem).toHaveLength(2);
+    dpsSem.forEach((x) => expect(x).not.toContain('<IM>'));
+    // o caso 3 continua sem o cNBS (os dois ajustes juntos)
+    expect(dpsSem[1]).toContain('<cTribNac>130301</cTribNac>');
+    expect(dpsSem[1]).not.toContain('<cNBS>');
+    expect(sem.saida).toMatch(/Inscrição Municipal do prestador: fora da DPS/);
+    expect(sem.resultados.map((r) => r.status)).toEqual(['autorizada', 'autorizada']);
   });
 
   test('sem nota autorizada na execução, o cancelamento não é montado', async () => {

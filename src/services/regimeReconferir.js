@@ -13,7 +13,8 @@
 // configuração da nota, onboarding) também tira a marca: a escolha dela vale
 // e a segunda tentativa não passa por cima.
 //
-// Empresa que já tem nota autorizada (nfce_emissions ou nfse) fica de fora:
+// Empresa que já tem nota autorizada ou cancelada (nfce_emissions ou nfse)
+// fica de fora:
 // o regime já saiu em nota, e ligar a nota (nfceAtivacao) não grava o regime
 // nem tira a marca. A marca dela fica; ela só não é consultada nem mudada.
 //
@@ -30,8 +31,13 @@ const LIMITE_PADRAO = 10;          // o cnpj.ws aceita 3 consultas por minuto
 const DESISTIR_APOS_DIAS = 30;     // depois disso a marca sai (fica o regime gravado)
 const ESPERA_SEM_COLUNA_MS = 10 * 60 * 1000;
 
-const SEM_NOTA_AUTORIZADA = `NOT EXISTS (SELECT 1 FROM nfce_emissions e WHERE e.company_id = c.id AND e.status = 'autorizada')
-          AND NOT EXISTS (SELECT 1 FROM nfse n WHERE n.company_id = c.id AND n.status = 'autorizada')`;
+// Nota que saiu: os grupos "autorizada" e "cancelada" do relatório de notas
+// (services/relatorioNotas.STATUS_GRUPOS), porque a cancelada foi autorizada
+// antes. Inclui as variações ('emitida', 'autorizado', 'cancelado'...).
+const { STATUS_GRUPOS } = require('./relatorioNotas');
+const STATUS_DE_NOTA_QUE_SAIU = [...STATUS_GRUPOS.autorizada, ...STATUS_GRUPOS.cancelada];
+const semNotaQueSaiu = (p) => `NOT EXISTS (SELECT 1 FROM nfce_emissions e WHERE e.company_id = c.id AND lower(btrim(COALESCE(e.status, ''))) = ANY(${p}::text[]))
+          AND NOT EXISTS (SELECT 1 FROM nfse n WHERE n.company_id = c.id AND lower(btrim(COALESCE(n.status, ''))) = ANY(${p}::text[]))`;
 
 let semColunaAte = 0;
 function colunaAusente() { return Date.now() < semColunaAte; }
@@ -108,10 +114,10 @@ async function reconferirRegimesPendentes({
       `SELECT c.id, c.cnpj, c.tax_regime, c.regime_reconferir_desde
          FROM companies c
         WHERE c.regime_reconferir_desde IS NOT NULL
-          AND ${SEM_NOTA_AUTORIZADA}
+          AND ${semNotaQueSaiu('$2')}
         ORDER BY c.regime_reconferir_desde ASC
         LIMIT $1`,
-      [limite]
+      [limite, STATUS_DE_NOTA_QUE_SAIU]
     ));
   } catch (e) {
     if (anotarSemColuna(e)) return { ...resumo, disponivel: false };
@@ -139,9 +145,9 @@ async function reconferirRegimesPendentes({
           `UPDATE companies c
               SET tax_regime = $2::tax_regime, regime_reconferir_desde = NULL, updated_at = NOW()
             WHERE c.id = $1 AND c.regime_reconferir_desde IS NOT NULL
-              AND ${SEM_NOTA_AUTORIZADA}
+              AND ${semNotaQueSaiu('$3')}
             RETURNING c.id`,
-          [c.id, decisao.regime]
+          [c.id, decisao.regime, STATUS_DE_NOTA_QUE_SAIU]
         );
         if (!gravada.length) continue; // a lojista escolheu o regime, ou saiu nota, no meio do caminho
         if (decisao.regime !== c.tax_regime) {
@@ -181,5 +187,6 @@ module.exports = {
   marcarParaReconferir,
   limparMarca,
   reconferirRegimesPendentes,
+  STATUS_DE_NOTA_QUE_SAIU,
   _esquecerColunaAusente,
 };
