@@ -47,12 +47,20 @@
 //   aparelho da empresa) que viraram ela no cliente.criar. O aparelho apaga a
 //   cópia local com esse id (local = 1) e fica com a do servidor. Sem a
 //   tabela, `ids_locais` desce vazio.
+//
+// CREDIÁRIO DA CLIENTE (ap-30b, migration 530)
+//   A cliente desce com `crediario` { limite, saldo_devedor, bloqueado,
+//   motivo_bloqueio }, o crédito dela NESTA loja: o Caixa do PC confere o
+//   limite sem internet. O gatilho da 530 grava um upsert da cliente a cada
+//   mudança no razão ou no perfil de crédito. O fim do pull (tem_mais false)
+//   traz `crediario_loja` { max_parcelas, juros_pct }.
 // ============================================================
 'use strict';
 
 const AppError = require('../../errors/AppError');
 const { lerMudancas, cursorDoInstante } = require('./cursor');
 const { pinParaOAparelho } = require('./pinOperador');
+const { MAX_INSTALLMENTS_CEILING } = require('../credit/terms');
 
 const RE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PAGINA_PADRAO = 500;
@@ -81,8 +89,17 @@ const COLUNAS_VARIANTE = `v.id, v.product_id, v.sku_suffix, v.price_override, v.
 
 const COLUNAS_CATEGORIA = 'c.id, c.company_id, c.name, c.color, c.parent_id, c.sort_order, c.type, c.updated_at';
 
+// ap-30b (crediário no Caixa offline): o crédito da cliente NESTA loja ($1),
+// a mesma conta que o servidor faz na venda offline (vendaOffline.js,
+// conferirCrediario): perfil (limite, bloqueio) e saldo do razão. Sem perfil
+// = limite 0 (sem limite) e não bloqueada. Tabelas antigas (099, 136): sem
+// fallback. A migration 530 faz a mudança de crédito descer no pull.
 const COLUNAS_CLIENTE = `c.id, c.company_id, c.name, c.cpf_cnpj, c.phone, c.email, c.birth_date,
-  c.is_active, c.updated_at`;
+  c.is_active, c.updated_at,
+  (SELECT json_build_object('limite', cp.credit_limit, 'status', cp.status, 'motivo', cp.blocked_reason)
+     FROM customer_credit_profiles cp WHERE cp.company_id = $1 AND cp.customer_id = c.id) AS credito_perfil,
+  (SELECT cb.balance FROM customer_credit_balances cb
+     WHERE cb.company_id = $1 AND cb.customer_id = c.id) AS credito_saldo`;
 
 // ap-13a (migration 509): ids locais do aparelho que viraram esta cliente.
 // Só os desta empresa (o mapa é por empresa da operação).
@@ -204,7 +221,12 @@ function paraItem(singular, r, deviceId = null) {
     delete dados.pin_algoritmo; delete dados.pin_iteracoes; delete dados.pin_sal; delete dados.pin_hash;
     dados.pin = pin;
   }
-  if (singular === 'cliente') dados.ids_locais = Array.isArray(r.ids_locais) ? r.ids_locais.map(String) : [];
+  if (singular === 'cliente') {
+    dados.ids_locais = Array.isArray(r.ids_locais) ? r.ids_locais.map(String) : [];
+    dados.crediario = crediarioDaCliente(r.credito_perfil, r.credito_saldo);
+    delete dados.credito_perfil;
+    delete dados.credito_saldo;
+  }
   if (singular === 'produto') {
     dados.price = num(dados.price);
     dados.card_price = num(dados.card_price);
@@ -229,6 +251,47 @@ function paraItem(singular, r, deviceId = null) {
     dados.stock_qty = num(dados.stock_qty);
   }
   return { id: String(r.id), dados, atualizado_em: atualizadoEm || null };
+}
+
+const c2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+
+/**
+ * ap-30b: o crédito da cliente nesta loja, como desce para o PC.
+ *   limite: 0 = sem limite (como a ficha e o servidor);
+ *   saldo_devedor: saldo do razão (negativo = crédito a favor);
+ *   bloqueado / motivo_bloqueio: bloqueio manual (online recusa a venda).
+ */
+function crediarioDaCliente(perfil, saldo) {
+  const p = perfil && typeof perfil === 'object' ? perfil : null;
+  return {
+    limite: c2(p ? p.limite : 0),
+    saldo_devedor: c2(saldo),
+    bloqueado: !!(p && p.status === 'blocked'),
+    motivo_bloqueio: p && p.status === 'blocked' ? (p.motivo || null) : null,
+  };
+}
+
+/**
+ * ap-30b: condições do crediário da loja (credit_plan_configs), para o PC
+ * mostrar o máximo de parcelas e estimar o débito com juros. Sem a linha:
+ * o padrão do servidor (teto geral, juros 0). Tabela ausente: null.
+ */
+async function crediarioDaLoja(db, companyId) {
+  let row = null;
+  try {
+    const { rows } = await db.query(
+      'SELECT max_installments, interest_rate FROM credit_plan_configs WHERE company_id = $1', [companyId]);
+    row = rows[0] || null;
+  } catch (e) {
+    if (e && (e.code === '42P01' || e.code === '42703')) return null;
+    throw e;
+  }
+  const max = row ? parseInt(row.max_installments, 10) : NaN;
+  return {
+    max_parcelas: Number.isSafeInteger(max) && max > 0 ? Math.min(max, MAX_INSTALLMENTS_CEILING) : MAX_INSTALLMENTS_CEILING,
+    // interest_rate é fração (0,02 = 2%); no contrato vai em pontos (juros_pct).
+    juros_pct: row ? Math.round((Number(row.interest_rate) || 0) * 10000) / 100 : 0,
+  };
 }
 
 function erroEntidade() {
@@ -357,9 +420,16 @@ async function pull(db, { companyId, deviceId = null, cursor, limite, env = proc
   const rank = (m) => (m.acao === 'remover' ? RANK_REMOVER[m.entidade] : RANK_UPSERT[m.entidade]);
   mudancas.sort((a, b) => rank(a) - rank(b));
 
-  return { mudancas, cursor: lida.proximo_cursor, tem_mais: lida.tem_mais };
+  // ap-30b: condições do crediário da loja, no fim da descida (tem_mais
+  // false). O PC guarda a última que recebeu.
+  const crediarioLoja = lida.tem_mais ? undefined : await crediarioDaLoja(db, companyId);
+
+  return {
+    mudancas, cursor: lida.proximo_cursor, tem_mais: lida.tem_mais,
+    ...(crediarioLoja ? { crediario_loja: crediarioLoja } : {}),
+  };
 }
 
 function _esquecerTabelaDePin() { for (const k of Object.keys(semTabelaAte)) delete semTabelaAte[k]; }
 
-module.exports = { ENTIDADES, snapshot, pull, idDoSaldo, paraItem, lerPagina, tokenDaPagina, _esquecerTabelaDePin };
+module.exports = { ENTIDADES, snapshot, pull, idDoSaldo, paraItem, crediarioDaCliente, crediarioDaLoja, lerPagina, tokenDaPagina, _esquecerTabelaDePin };
