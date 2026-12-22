@@ -158,10 +158,10 @@ beforeEach(() => {
 });
 afterAll(() => { delete process.env.NFSE_NACIONAL_ENABLED; });
 
-async function rodar({ executar, casos = [1, 2, 3, 4, 5, 6, 7], agora = '2027-01-10T13:00:00Z', transport = sefinFalso(), semIm = false } = {}) {
+async function rodar({ executar, casos = [1, 2, 3, 4, 5, 6, 7], agora = '2027-01-10T13:00:00Z', transport = sefinFalso(), semIm = false, semGrupo = false } = {}) {
   const saida = [];
   const r = await bancada.executarBancada(
-    { empresa: CID, casos, executar, tomadorEmpresa: AURA, semIm },
+    { empresa: CID, casos, executar, tomadorEmpresa: AURA, semIm, semGrupo },
     { db, log: (s) => saida.push(String(s)), agora: () => new Date(agora), transport, env: {} }
   );
   return { ...r, saida: saida.join('\n'), transport };
@@ -177,6 +177,8 @@ describe('argumentos', () => {
     expect(bancada.lerArgs(['--empresa', CID, '--casos', '8']).erros.length).toBe(1);
     expect(bancada.lerArgs(['--empresa', CID]).semIm).toBe(false);
     expect(bancada.lerArgs(['--empresa', CID, '--sem-im', '--executar']).semIm).toBe(true);
+    expect(bancada.lerArgs(['--empresa', CID]).semGrupo).toBe(false);
+    expect(bancada.lerArgs(['--empresa', CID, '--sem-grupo']).semGrupo).toBe(true);
   });
 
   test('competência: o dia no mês corrente, o último dia num mês passado, nada num mês futuro', () => {
@@ -284,6 +286,21 @@ describe('execução (--executar)', () => {
     expect(dpsSem[1]).not.toContain('<cNBS>');
     expect(sem.saida).toMatch(/Inscrição Municipal do prestador: fora da DPS/);
     expect(sem.resultados.map((r) => r.status)).toEqual(['autorizada', 'autorizada']);
+  });
+
+  test('--sem-grupo: loja do Simples em competência de 2026 sai SEM o grupo IBSCBS; sem a opção, o grupo é forçado', async () => {
+    const forcado = await rodar({ executar: true, casos: [1], agora: '2026-12-22T13:00:00Z' });
+    const dpsF = forcado.transport.posts().map((p) => ungz(p.body.dpsXmlGZipB64));
+    expect(dpsF).toHaveLength(1);
+    expect(dpsF[0]).toContain('<IBSCBS>');
+
+    const sem = await rodar({ executar: true, casos: [1], agora: '2026-12-22T13:00:00Z', semGrupo: true });
+    const dpsS = sem.transport.posts().map((p) => ungz(p.body.dpsXmlGZipB64));
+    expect(dpsS).toHaveLength(1);
+    expect(dpsS[0]).toContain('versao="1.02"');
+    expect(dpsS[0]).not.toContain('<IBSCBS>');
+    expect(sem.saida).toMatch(/Grupo IBSCBS: não forçado/);
+    expect(sem.saida).toMatch(/Totais IBS\/CBS no retorno: totCIBS/);
   });
 
   test('sem nota autorizada na execução, o cancelamento não é montado', async () => {
