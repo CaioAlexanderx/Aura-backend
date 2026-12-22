@@ -163,6 +163,57 @@ describe('resultadoDoPeriodo — banco real', () => {
     expect(r.por_empresa.map((e) => [e.nome, e.faturamento, e.lucro_bruto])).toEqual([['Loja A', 255, 50], ['Loja B', 50, 40]]);
   });
 
+  // 22/12/2026: a devolução de venda no crediário é só uma linha de sales
+  // (type 'devolucao'), sem lançamento. Loja nova para não mexer na conta de A.
+  describe('devolução de venda no crediário abate o faturamento', () => {
+    const C = uuid();
+    const nov = { empresas: [C], de: '2026-11-01', ate: '2026-11-30' };
+    const itens = [{ produto: P1, qtd: 1, preco: 200, custo: 20, nome: 'Vestido' }];
+    const devolucao = (total, quando, status) => venda(C, { total, quando, status, type: 'devolucao', itens: [] });
+    const faturamento = async () => (await R.resultadoDoPeriodo({ ...nov, client })).faturamento;
+
+    beforeEach(async () => {
+      await client.query('SAVEPOINT devolucao');
+      await client.query(
+        `INSERT INTO companies (id, owner_id, legal_name, trade_name, is_primary) VALUES ($1, $2, 'C LTDA', 'Loja C', false)`,
+        [C, dono]
+      );
+      await venda(C, { total: 200, quando: '2026-11-03T14:00:00-03:00', itens });
+    });
+    afterEach(async () => { await client.query('ROLLBACK TO SAVEPOINT devolucao'); });
+
+    test('parcial e total, no dia da devolução em São Paulo, e fora de Despesas', async () => {
+      expect(await faturamento()).toBe(200);
+      await devolucao(80, '2026-11-30T23:30:00-03:00');
+      const r = await R.resultadoDoPeriodo({ ...nov, client });
+      expect(r.faturamento).toBe(120);
+      expect(r.trocas).toEqual({ entrou: 0, devolvido: 80 });
+      expect(r.despesas).toBe(0);
+      await devolucao(120, '2026-11-20T10:00:00-03:00');
+      expect(await faturamento()).toBe(0);
+    });
+
+    test('devolução cancelada não abate', async () => {
+      await devolucao(200, '2026-11-20T10:00:00-03:00', 'cancelled');
+      expect(await faturamento()).toBe(200);
+    });
+
+    test('parte no vale-presente e parte no crediário: abate R$ 200, uma vez só', async () => {
+      await devolucao(100, '2026-11-20T10:00:00-03:00');
+      await lancamento(C, 'expense', 'Troca - Devolucao', 100, '2026-11-20');
+      expect(await faturamento()).toBe(0);
+    });
+
+    test('mês a mês (Painel e fechamento do MEI): abate no mês da devolução e fecha com o período', async () => {
+      await devolucao(50, '2026-12-05T10:00:00-03:00');
+      await devolucao(30, '2026-11-30T23:30:00-03:00');
+      const ano = await R.faturamentoPorMes({ empresa: C, de: '2026-01-01', ate: '2026-12-31', client });
+      expect(ano.por_mes.slice(10)).toEqual([170, -50]);
+      expect(ano.faturamento).toBe(120);
+      expect((await R.resultadoDoPeriodo({ empresas: [C], de: '2026-01-01', ate: '2026-12-31', client })).faturamento).toBe(120);
+    });
+  });
+
   test('loja sem nada no período: zeros e lucro null', async () => {
     const r = await R.resultadoDoPeriodo({ empresas: [B], de: '2026-01-01', ate: '2026-01-31', client });
     expect(r.faturamento).toBe(0);
