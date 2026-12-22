@@ -357,7 +357,15 @@ async function salvarConfigNfse(companyId, body) {
     if (erros.length) return { status: 400, json: { error: erros.join(' '), code: 'INVALID_INPUT', detalhes: erros } };
     Object.assign(data, nac);
     // alíquota do ISSQN retido: só com cliente que retém e ME/EPP do Simples
-    const errosRet = validarRetencao(existing, data);
+    // com op_simp_nac vazio o regime sai do cadastro da empresa (22/12/2026);
+    // só lê a empresa quando a coluna não decide sozinha
+    let empresaRegime = null;
+    const opFinal = data.op_simp_nac !== undefined ? data.op_simp_nac : (existing && existing.op_simp_nac);
+    if (data.aliquota_iss_retencao_sn != null && opFinal == null) {
+      const { rows: co } = await db.query('SELECT tax_regime FROM companies WHERE id = $1', [companyId]);
+      empresaRegime = co[0] || null;
+    }
+    const errosRet = validarRetencao(existing, data, empresaRegime);
     if (errosRet.length) return { status: 400, json: { error: errosRet.join(' '), code: 'INVALID_INPUT', detalhes: errosRet } };
     if (providerFinal === 'nacional' && body.serie_confirmada === true) {
       data.serie_confirmada_em = new Date();

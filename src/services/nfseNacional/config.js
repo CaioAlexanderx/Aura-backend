@@ -643,7 +643,7 @@ const CADASTRO_PREFEITURA = new Set(['sim', 'nao', 'nao_sei']);
  * verdadeiro e ME/EPP do Simples (opSimpNac 3). Dizer que nenhum cliente
  * retém apaga a alíquota. Muta `data` (limpeza) e devolve os erros.
  */
-function validarRetencao(existing, data) {
+function validarRetencao(existing, data, company = null) {
   const final = { ...(existing || {}), ...data };
   const erros = [];
   if (data.cliente_retem_iss === false) data.aliquota_iss_retencao_sn = null;
@@ -651,7 +651,7 @@ function validarRetencao(existing, data) {
   if (aliq != null) {
     if (final.cliente_retem_iss !== true) {
       erros.push('A Alíquota do ISSQN no Simples Nacional só é usada quando algum cliente faz a Retenção do ISSQN.');
-    } else if (resolverRegime(final).opSimpNac !== 3) {
+    } else if (resolverRegime(final, company).opSimpNac !== 3) {
       erros.push('A Alíquota do ISSQN no Simples Nacional só vale para ME/EPP optante pelo Simples Nacional.');
     }
   }

@@ -7,7 +7,7 @@
 // ============================================================
 'use strict';
 
-const { resolverRegime, regimeDaNfse, faltasParaLigar } = require('../../src/services/nfseNacional/config');
+const { resolverRegime, regimeDaNfse, faltasParaLigar, validarRetencao } = require('../../src/services/nfseNacional/config');
 
 describe('resolverRegime', () => {
   test('a coluna explícita vence o cadastro', () => {
@@ -33,6 +33,13 @@ describe('resolverRegime', () => {
     expect(faltasParaLigar({ op_simp_nac: null }, { tax_regime: 'mei' })).toEqual([]);
     expect(faltasParaLigar({ op_simp_nac: null }, { tax_regime: 'simples_nacional' }).length).toBeGreaterThan(0);
   });
+});
+
+test('alíquota do ISSQN retido no Simples: a loja MEI pelo cadastro não salva; ME/EPP salva', () => {
+  const dados = () => ({ cliente_retem_iss: true, aliquota_iss_retencao_sn: 2 });
+  expect(validarRetencao({ op_simp_nac: null }, dados(), { tax_regime: 'mei' })).toHaveLength(1);
+  expect(validarRetencao({ op_simp_nac: null }, dados(), { tax_regime: 'simples_nacional' })).toEqual([]);
+  expect(validarRetencao({ op_simp_nac: 2 }, dados(), { tax_regime: 'simples_nacional' })).toHaveLength(1);
 });
 
 describe('regimeDaNfse (só a equipe vê)', () => {
