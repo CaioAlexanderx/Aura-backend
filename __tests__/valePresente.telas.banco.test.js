@@ -100,3 +100,80 @@ test('listas: Financeiro mostra a entrada com o nome certo, sem somar; Vendas mo
   expect(v.body.sales.filter((s) => s.type === 'vale_presente').map((s) => s.vale_presente_vendido)).toEqual([777.77]);
   expect(Number(v.body.stats.revenue)).toBeCloseTo(877.77, 2);
 });
+
+// ── Complemento do parecer (22/12/2026) ─────────────────────
+// O dinheiro do vale é adiantamento da cliente: vira receita só quando o vale é usado.
+const pegar = async (rota) => {
+  const r = await request(app).get(rota).set(auth);
+  expect([rota, r.status]).toEqual([rota, 200]);
+  return r;
+};
+const r2 = (n) => Math.round(Number(n) * 100) / 100;
+/**
+ * O DRE que a lojista vê (simples e completo) é montado no app com a lista de
+ * lançamentos confirmados, sem a linha do vale (utils/dreReport.ts): a lista
+ * precisa trazer idempotency_key, numa loja e no consolidado.
+ */
+async function doApp() {
+  const saida = {};
+  for (const [nome, rota] of [['dreDoApp', c('/transactions?limit=100')], ['dreDoAppConsolidado', '/api/v1/me/transactions?limit=100']]) {
+    const { body } = await pegar(rota);
+    const conf = (body.transactions || body.data || body.items).filter((t) => t.status === 'confirmed' && !String(t.idempotency_key || '').startsWith('pdv-vale-presente-'));
+    const soma = (tipo) => r2(conf.filter((t) => t.type === tipo).reduce((x, t) => x + Number(t.amount), 0));
+    saida[nome] = soma('income'); saida[nome + 'Resultado'] = r2(soma('income') - soma('expense'));
+  }
+  return saida;
+}
+/** Receita e despesa em cada DRE, no faturamento e no resumo do Financeiro; e as formas de pagamento. */
+async function numeros() {
+  const dre = (await pegar(c('/dre'))).body;
+  const simples = (await pegar(c('/dre-simples/evolution'))).body.months.find((m) => m.month === mes) || {};
+  const mensal = (await pegar(c('/dre/monthly'))).body.find((m) => m.month === mes) || {};
+  const csv = (await pegar(c('/export/dre?format=csv'))).text;
+  const lista = (await pegar(c('/transactions?limit=100'))).body;
+  const vendas = (await pegar(c('/sales/analytics'))).body;
+  const porForma = (corpo) => Object.fromEntries(corpo.by_payment.map((p) => [p.method, r2(p.total_revenue)]));
+  const formas = porForma(vendas);
+  expect(porForma((await pegar('/api/v1/me/sales/analytics')).body)).toEqual(formas); // uma loja e consolidado
+  return {
+    dre: r2(dre.income.total), dreDespesas: r2(dre.expenses.total), dreLucro: r2(dre.summary.lucro_liquido),
+    simples: r2(simples.receita || 0), simplesDespesa: r2(simples.despesa || 0),
+    mensal: r2(mensal.receita || 0), mensalDespesa: r2(mensal.despesa || 0),
+    csvResultado: r2((csv.match(/Resultado L[^\d-]*(-?[\d.]+)/) || [])[1] || 0),
+    csvTemVale: /Vale-presente vendido/.test(csv),
+    entrou: r2(lista.summary.income), saiu: r2(lista.summary.expenses),
+    pix: formas.pix || 0, vale: formas.vale_presente || 0,
+    ...(await doApp()),
+    linhas: (lista.transactions || lista.data || lista.items).map((t) => ({ tipo: t.type, categoria: t.category, valor: r2(t.amount) })),
+  };
+}
+const RECEITAS = ['dreDoApp', 'dreDoAppResultado', 'dreDoAppConsolidado', 'dreDoAppConsolidadoResultado', 'mensal', 'csvResultado', 'entrou'];
+// Rotas antigas, sem tela no app, com conta própria de receita: o vale não pode
+// mudar o resultado delas em relação à mesma compra toda em Pix.
+const ANTIGAS = ['dre', 'dreLucro', 'simples'];
+const soNumeros = ({ linhas, ...n }) => n;
+
+test('compra de R$ 100 com R$ 60 de vale e R$ 40 em Pix: receita de R$ 100 nos DREs, e só R$ 40 em Pix', async () => {
+  const v = await vender({ items: [], vales_presente: [{ valor: 60 }], payment_method: 'pix' });
+  const a = await numeros();
+  await vender({ items: [{ product_id: vestido, quantity: 1, unit_price: 100 }], payments: [
+    { method: 'vale_presente', value: 60, codigo: v.vale_presente.vendidos[0].codigo }, { method: 'pix', value: 40 }] });
+  const b = await numeros();
+  await vender({ items: [{ product_id: vestido, quantity: 1, unit_price: 100 }], payment_method: 'pix' });
+  const d = await numeros(); // a mesma compra, toda em Pix
+  expect(RECEITAS.map((k) => [k, r2(b[k] - a[k])])).toEqual(RECEITAS.map((k) => [k, 100]));
+  for (const k of [...RECEITAS, ...ANTIGAS]) expect([k, r2(b[k] - a[k])]).toEqual([k, r2(d[k] - b[k])]);
+  expect([r2(b.pix - a.pix), r2(b.vale - a.vale)]).toEqual([40, 60]);
+  expect([b.saiu, b.dreDespesas, b.csvTemVale]).toEqual([a.saiu, a.dreDespesas, false]);
+});
+
+test('vender e estornar o vale: nada soma em receita, nada vira despesa, e a entrada sai do Financeiro', async () => {
+  const a = await numeros();
+  const v = await vender({ items: [], vales_presente: [{ valor: 90 }], payment_method: 'pix' });
+  const vendido = await numeros();
+  expect(soNumeros(vendido)).toEqual(soNumeros(a));
+  expect(vendido.linhas.filter((l) => l.valor === 90)).toEqual([{ tipo: 'income', categoria: 'Vale-presente vendido', valor: 90 }]);
+  const r = await request(app).post(c(`/sales/${v.sale.id}/cancel`)).set(auth).send({ reason: 'teste' });
+  expect(r.status).toBe(200);
+  expect(await numeros()).toEqual(a);
+});

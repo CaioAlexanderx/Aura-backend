@@ -406,6 +406,30 @@ describe('devolver, trocar e estornar', () => {
   });
 });
 
+describe('NF-e 55', () => {
+  test('condições 1, 2 e 3: venda só de vale não tem nota; a mista leva só os produtos; paga com vale é tPag 12', async () => {
+    const nfe = require('../src/services/nfe55Venda');
+    // Colunas que existem em produção e não nas migrations; somem no ROLLBACK.
+    await q('ALTER TABLE companies ADD COLUMN IF NOT EXISTS ibge_code TEXT, ADD COLUMN IF NOT EXISTS inscricao_estadual TEXT');
+    await q(`UPDATE companies SET cnpj='11222333000181', tax_regime='simples_nacional', address_state='SP', ibge_code='3524402', inscricao_estadual='111222333444' WHERE id=$1`, [loja]);
+    await q(`UPDATE products SET ncm='61091000' WHERE company_id=$1`, [loja]);
+    await q(`DELETE FROM nfce_config WHERE company_id=$1`, [loja]);
+    await q(`INSERT INTO nfce_config (company_id, is_active, uf, ambiente) VALUES ($1, true, 'SP', 'homologacao')`, [loja]);
+    const montar = (saleId) => nfe.montarNotaDaVenda(db, { companyId: loja, saleId, body: {}, buscarIbge: async () => null });
+
+    const v = await novoVale(100);
+    expect((await montar(v.saleId)).bloqueio).toMatchObject({ status: 422, code: 'NFE_SEM_PRODUTOS' });
+    const compra = await vender({ items: [item(vestido, 120)], payments: [usar(v.codigo, 91.9), { method: 'pix', value: 28.1 }] });
+    const nota = await montar(compra.body.sale.id);
+    expect(nota.bloqueio).toBeFalsy();
+    expect(nota.nfeData.payments.map((p) => [p.method, p.value]).sort()).toEqual([['12', 91.9], ['17', 28.1]]);
+    const mista = await vender({ items: [item(vestido, 100)], vales_presente: [{ valor: 50 }], payments: [{ method: 'dinheiro', value: 60 }, { method: 'pix', value: 90 }] });
+    const daMista = await montar(mista.body.sale.id);
+    expect(daMista.nfeData.items).toHaveLength(1);
+    expect(daMista.nfeData.payments.map((p) => [p.method, p.value]).sort()).toEqual([['01', 10], ['17', 90]]);
+  });
+});
+
 describe('papel, cupom e caixa', () => {
   test('condição 7: o papel do vale, o cupom com ele no fim e o saldo no rodapé', async () => {
     const v = await novoVale(100, { para_quem: 'Marina' });
@@ -427,6 +451,28 @@ describe('papel, cupom e caixa', () => {
     expect((await request(app).get(`/c/${loja}/print/vale-presente/${comum.body.sale.id}`)).status).toBe(404);
   });
 
+  test('fechamento: compra de R$ 100 com R$ 60 de vale e R$ 40 em Pix só põe R$ 40 no caixa', async () => {
+    const st = async () => (await request(app).get(`/c/${loja}/caixa/status`)).body.sessao_ativa;
+    const v = await novoVale(60);
+    const a = await st(); const antes = await doPeriodo();
+    const compra = await vender({ items: [item(vestido, 100)], payments: [usar(v.codigo, 60), { method: 'pix', value: 40 }] });
+    expect(compra.status).toBe(201);
+    const b = await st();
+    const mudou = {};
+    for (const k of Object.keys(b.totais_ao_vivo)) {
+      const d = r2(Number(b.totais_ao_vivo[k]) - Number(a.totais_ao_vivo[k] || 0));
+      if (d) mudou[k] = d;
+    }
+    expect(mudou).toEqual({ pix: 40, geral: 40 });
+    expect(b.dinheiro_em_caixa).toBe(a.dinheiro_em_caixa);
+    expect(await doPeriodo()).toBe(r2(antes + 100));
+
+    // estornar a venda de um vale tira o dinheiro dele do caixa, na mesma forma
+    const outro = await novoVale(70);
+    expect((await request(app).post(`/c/${loja}/sales/${outro.saleId}/cancel`).send({ reason: 'x' })).status).toBe(200);
+    expect((await st()).totais_ao_vivo).toEqual(b.totais_ao_vivo);
+  });
+
   test('fechamento: o dinheiro do vale está na gaveta e na forma, fora de Vendas, em linha própria', async () => {
     const st = async () => (await request(app).get(`/c/${loja}/caixa/status`)).body.sessao_ativa;
     const a = await st();
@@ -436,6 +482,8 @@ describe('papel, cupom e caixa', () => {
     expect(r2(b.totais_ao_vivo.dinheiro - a.totais_ao_vivo.dinheiro)).toBe(100);
     expect(r2(b.dinheiro_em_caixa - a.dinheiro_em_caixa)).toBe(100);
     expect(r2(b.totais_ao_vivo.outros)).toBe(r2(a.totais_ao_vivo.outros));
+    // o total de entradas de dinheiro soma a entrada do vale
+    expect(r2(b.totais_ao_vivo.geral - a.totais_ao_vivo.geral)).toBe(100);
     const vendas = await doPeriodo();
     const f = await request(app).post(`/c/${loja}/caixa/fechar`).send({ dinheiro_contado: b.dinheiro_em_caixa });
     expect(f.status).toBeLessThan(300);

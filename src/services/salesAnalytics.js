@@ -18,6 +18,7 @@
 // ============================================================
 
 const db = require('../config/database');
+const { repartirPorForma } = require('./valePresente');
 
 // Expressao SQL do valor LIQUIDO da venda no agregado de faturamento:
 //   venda normal -> total_amount
@@ -236,11 +237,13 @@ async function getByPaymentMethod(companyId, startDate, endDate) {
     ORDER BY total_revenue DESC
   `, [companyId, startDate, endDate]);
 
-  return rows.map(r => ({
+  const formas = rows.map(r => ({
     method:        r.method,
     total_sales:   r.total_sales,
     total_revenue: parseFloat(r.total_revenue),
   }));
+  // 532: na compra paga com vale-presente, cada forma fica com o que pagou.
+  return repartirPorForma(db, { empresas: [companyId], de: startDate, ate: endDate, formas });
 }
 
 /**

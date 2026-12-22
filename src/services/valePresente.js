@@ -577,7 +577,7 @@ async function desfazerDaVenda(client, { companyId, saleId, userId }) {
   if (!tocados || !tocados.length) return null;
   const resumo = { vales_cancelados: 0, saldo_devolvido: 0, devolucao_desfeita: 0 };
   const jaUsado = (code) => {
-    const e = erro(409, code, 'Este vale-presente já foi usado. Por isso não dá para cancelar.');
+    const e = erro(409, code, 'O vale-presente já foi usado. Por isso a venda não pode ser cancelada.');
     // Formato que o /sales/:id/cancel repassa com code e status.
     e.isRefundError = true;
     e.status = 409;
@@ -726,8 +726,48 @@ async function pagamentosSemVale(q, { companyId, saleId, payments }) {
   ];
 }
 
+/**
+ * "Vendas por forma de pagamento" (Vendas, relatórios e assistente) põe a venda
+ * inteira na forma do cabeçalho. Numa compra de R$ 100 com R$ 60 de vale e
+ * R$ 40 em Pix isso daria R$ 100 em Pix, e só R$ 40 são dinheiro novo. Aqui a
+ * compra paga com vale é repartida pelo que cada forma pagou. A soma não muda.
+ *
+ * @param {Array<{method, total_sales, total_revenue}>} formas linhas prontas
+ */
+async function repartirPorForma(q, { empresas, de, ate, formas }) {
+  const SP = `AT TIME ZONE 'America/Sao_Paulo'`;
+  const rows = await lerOuVazio(q,
+    `WITH u AS (
+       SELECT s.id, COALESCE(s.payment_method, 'nao informado') AS cabecalho, -SUM(m.valor) AS usado
+         FROM vale_presente_movimentos m JOIN sales s ON s.id = m.sale_id
+        WHERE m.company_id = ANY($1::uuid[]) AND m.tipo = 'uso'
+          AND COALESCE(s.type, 'sale') = 'sale' AND COALESCE(s.status, 'completed') <> 'cancelled'
+          AND (s.created_at ${SP}) >= $2::timestamp AND (s.created_at ${SP}) < $3::timestamp
+        GROUP BY s.id
+     ), p AS (SELECT u.cabecalho, sp.method, sp.amount FROM u JOIN sale_payments sp ON sp.sale_id = u.id)
+     SELECT method, SUM(v) AS muda FROM (
+       SELECT '${T.METODO}' AS method, usado AS v FROM u
+       UNION ALL SELECT cabecalho, -usado FROM u
+       UNION ALL SELECT method, amount FROM p
+       UNION ALL SELECT cabecalho, -amount FROM p
+     ) x GROUP BY method HAVING SUM(v) <> 0`,
+    [empresas, de, ate]
+  );
+  if (!rows.length) return formas;
+  const saida = formas.map((f) => ({ ...f }));
+  for (const r of rows) {
+    let f = saida.find((x) => x.method === r.method);
+    if (!f) { f = { method: r.method, total_sales: 0, total_revenue: 0 }; saida.push(f); }
+    f.total_revenue = round2(f.total_revenue + Number(r.muda));
+  }
+  return saida
+    .filter((f) => f.total_sales > 0 || Math.abs(f.total_revenue) > 0.004)
+    .sort((a, b) => b.total_revenue - a.total_revenue);
+}
+
 module.exports = {
   ...T,
+  repartirPorForma,
   CHAVE_LIGADO,
   CHAVE_VALIDADE,
   VALIDADE_PADRAO,

@@ -65,6 +65,7 @@ const router = require('express').Router();
 const { requireAuth, requirePlan } = require('../middleware/auth');
 const db = require('../config/database');
 const { resolvePeriod } = require('../services/salesAnalytics');
+const { repartirPorForma } = require('../services/valePresente');
 const { hasSaleNumberColumn, saleNumberSelect } = require('../utils/saleNumber');
 const { hasSaleHiddenColumn, visibleInListCond } = require('../utils/saleHidden');
 const attribution = require('../services/marketingAttribution');
@@ -1179,6 +1180,16 @@ router.get('/sales/analytics', async (req, res) => {
       ),
     ]);
 
+    // 532: na compra paga com vale-presente, cada forma fica com o que pagou.
+    const porForma = await repartirPorForma(db, {
+      empresas: companyIds, de: startDate, ate: endDate,
+      formas: byPaymentRes.rows.map(r => ({
+        method:        r.method,
+        total_sales:   r.total_sales,
+        total_revenue: parseFloat(r.total_revenue),
+      })),
+    });
+
     const sumRow = summaryRes.rows[0] || {};
 
     const totalRevenue = parseFloat(sumRow.total_revenue) || 0;
@@ -1217,11 +1228,7 @@ router.get('/sales/analytics', async (req, res) => {
         total_revenue: parseFloat(r.total_revenue),
         avg_ticket:    parseFloat(parseFloat(r.avg_ticket).toFixed(2)),
       })),
-      by_payment: byPaymentRes.rows.map(r => ({
-        method:        r.method,
-        total_sales:   r.total_sales,
-        total_revenue: parseFloat(r.total_revenue),
-      })),
+      by_payment: porForma,
       company_count: companies.length,
       filtered_company_id: filterCompanyId,
     });
