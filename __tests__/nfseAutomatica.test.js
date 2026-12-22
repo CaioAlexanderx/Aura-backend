@@ -584,7 +584,9 @@ describe('tomador junto com a venda do Caixa (migration 440)', () => {
     await rodarFila();
     expect(nacional.emitir).toHaveBeenCalledTimes(1);
     expect(nacional.emitir.mock.calls[0][1].nota.tomador).toMatchObject({ doc: CNPJ, nome: 'Loja X Ltda' });
-    expect(repo.buscarCliente).not.toHaveBeenCalled(); // doc e nome já vieram
+    // doc e nome já vieram; o cadastro só é lido pelo endereço (entrega B) e,
+    // sendo de outra pessoa (outro documento), o endereço dele não entra
+    expect(nacional.emitir.mock.calls[0][1].nota.tomador.endereco).toBeUndefined();
     expect(mockMem.clientes.get(CLI).cpf_cnpj).toBe(CPF); // cadastro intacto
   });
 
@@ -1175,6 +1177,98 @@ describe('blindagem de 11/11/2026 na emissão automática', () => {
     await rodarFila();
     expect([...mockMem.regs.values()][0]).toMatchObject({
       status: 'erro', motivo: MSG_SERIE_ANTES_DA_PRIMEIRA_NOTA, motivo_codigo: 'SERIE_NAO_RESPONDIDA',
+    });
+  });
+});
+
+describe('endereço do cliente e serviço entregue fora da loja (F2-1 entrega B, 22/12/2026)', () => {
+  function app() {
+    const a = express();
+    a.use(express.json());
+    a.use('/companies/:id/nfse/automatica', require('../src/routes/nfseAutomatica'));
+    return a;
+  }
+  const base = `/companies/${C1}/nfse/automatica`;
+  const ENDERECO = { street: 'Rua Imaginaria', number: '120', complement: 'Casa 2', neighborhood: 'Centro', zip_code: '12300-000', city: 'Jacareí', state: 'SP', codigo_municipio_ibge: '3524402' };
+  const pendenciaSemEndereco = () => new NfseNacionalError(
+    'Falta o endereço do cliente para essa nota. Complete o endereço dele e tente de novo.',
+    'IBSCBS_PENDENTE',
+    [{ codigo: 'SEM_ENDERECO', texto: 'Falta o endereço do cliente para essa nota. Complete o endereço dele e tente de novo.', detalhe_tecnico: 'CBS + IBS: E0239' }],
+  );
+  let warn;
+  beforeEach(() => {
+    warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    auto._setBuscarIbge(async (cep) => (cep === '12300000'
+      ? { ibge: '3524402', logradouro: 'Rua das Flores', bairro: 'Centro', municipio: 'Jacareí', uf: 'SP' }
+      : null));
+  });
+  afterEach(() => { warn.mockRestore(); auto._setBuscarIbge(null); });
+
+  test('o endereço do cadastro do cliente vai junto na nota automática', async () => {
+    Object.assign(mockMem.clientes.get(CLI), ENDERECO);
+    venda({ itens: [SRV('a', 100)], total: 100 });
+    auto.aoFinalizarVenda({ companyId: C1, saleId: VENDA });
+    await rodarFila();
+    expect(nacional.emitir.mock.calls[0][1].nota.tomador).toMatchObject({
+      doc: CPF,
+      endereco: { logradouro: 'Rua Imaginaria', numero: '120', complemento: 'Casa 2', bairro: 'Centro', cep: '12300000', cMun: '3524402' },
+    });
+    expect(nacional.emitir.mock.calls[0][1].nota.ibscbs).toBeUndefined();
+  });
+
+  test('venda de balcão sem cliente emite sem tomador e sem pedir nada', async () => {
+    venda({ itens: [SRV('a', 100)], total: 100, customer: null });
+    auto.aoFinalizarVenda({ companyId: C1, saleId: VENDA });
+    await rodarFila();
+    expect(nacional.emitir).toHaveBeenCalledTimes(1);
+    expect(nacional.emitir.mock.calls[0][1].nota.tomador).toBeUndefined();
+    expect([...mockMem.regs.values()][0].status).toBe('emitida');
+  });
+
+  test('"entregue fora" vai na nota; sem endereço vira pendente_dados com o texto gentil', async () => {
+    venda({ itens: [SRV('a', 100)], total: 100 });
+    nacional.emitir.mockRejectedValueOnce(pendenciaSemEndereco());
+    const r = await request(app()).post(`${base}/origem/venda/${VENDA}/emitir`).send({ entregue_fora: true });
+    expect(nacional.emitir.mock.calls[0][1].nota.ibscbs).toEqual({ entregue_fora: true });
+    expect(r.body).toMatchObject({ estado: 'pendente_dados', acao: 'completar_dados', entregue_fora: true });
+    const reg = [...mockMem.regs.values()][0];
+    expect(reg).toMatchObject({ status: 'pendente_dados', motivo_codigo: 'SEM_ENDERECO' });
+    expect(reg.motivo).not.toMatch(/E\d{4}|CST|cIndOp|cClassTrib/);
+    expect(warn.mock.calls.map((c) => c.join(' ')).join('\n')).toContain('E0239'); // detalhe só no log
+  });
+
+  test('completar só com o endereço (CEP + número) emite, guarda o "entregue fora" e não mexe no cadastro', async () => {
+    venda({ itens: [SRV('a', 100)], total: 100 });
+    nacional.emitir.mockRejectedValueOnce(pendenciaSemEndereco());
+    await request(app()).post(`${base}/origem/venda/${VENDA}/emitir`).send({ entregue_fora: true });
+
+    const r = await request(app()).post(`${base}/origem/venda/${VENDA}/completar`)
+      .send({ tomador: { endereco: { cep: '12300-000', numero: '45', complemento: 'Apto 3' } } });
+    expect(r.status).toBe(200);
+    expect(r.body.estado).toBe('emitida');
+    const nota = nacional.emitir.mock.calls[1][1].nota;
+    expect(nota.ibscbs).toEqual({ entregue_fora: true });
+    expect(nota.tomador).toMatchObject({
+      doc: CPF, nome: 'Maria Souza',
+      endereco: { logradouro: 'Rua das Flores', numero: '45', complemento: 'Apto 3', bairro: 'Centro', cep: '12300000', cMun: '3524402' },
+    });
+    expect(mockMem.clientes.get(CLI).street).toBeUndefined(); // só para esta nota
+  });
+
+  test('completar sem documento e sem endereço: 400', async () => {
+    venda({ itens: [SRV('a', 100)], total: 100 });
+    const r = await request(app()).post(`${base}/origem/venda/${VENDA}/completar`).send({ tomador: {} });
+    expect(r.status).toBe(400);
+  });
+
+  test('situação traz o resumo do cliente para a caixinha (nome, endereço, completo?)', async () => {
+    Object.assign(mockMem.clientes.get(CLI), ENDERECO);
+    venda({ itens: [SRV('a', 100)], total: 100 });
+    const r = await request(app()).get(`${base}/origem/venda/${VENDA}`);
+    expect(r.body.entregue_fora).toBe(false);
+    expect(r.body.cliente).toMatchObject({
+      nome: 'Maria Souza', tem_documento: true, endereco_completo: true,
+      endereco: { logradouro: 'Rua Imaginaria', numero: '120', bairro: 'Centro', cidade: 'Jacareí', uf: 'SP', cep: '12300000' },
     });
   });
 });

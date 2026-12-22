@@ -594,3 +594,55 @@ describe('GET / — nota de teste fica fora da lista', () => {
     expect(db.query.mock.calls[0][0]).not.toMatch(/IS DISTINCT FROM 'teste'/);
   });
 });
+
+describe('reforma (F2-1 entrega B, 22/12/2026): código fiscal só para a equipe', () => {
+  function comConfigNacional() {
+    const client = { query: jest.fn().mockResolvedValue({ rows: [] }), release: jest.fn() };
+    db.connect.mockReturnValueOnce(client);
+    db.query.mockResolvedValueOnce({ rows: [{ company_id: 'c1', is_active: true, provider: 'nacional' }] });
+    return client;
+  }
+  const staff = { Authorization: `Bearer ${jwt.sign({ id: 'u9', role: 'client', is_staff: true }, process.env.JWT_SECRET, { expiresIn: '1h' })}` };
+  const pendencia = () => new NfseNacionalError(
+    'Falta o endereço do cliente para essa nota. Complete o endereço dele e tente de novo.',
+    'IBSCBS_PENDENTE',
+    [{ codigo: 'SEM_ENDERECO', texto: 'Falta o endereço do cliente para essa nota. Complete o endereço dele e tente de novo.', detalhe_tecnico: 'CBS + IBS: com o cIndOp 100301 o cliente precisa de CPF ou CNPJ e endereço completo (E0239).' }],
+  );
+
+  test('pendência de IBS/CBS: 422 com o texto gentil; a loja não recebe o detalhe técnico', async () => {
+    comConfigNacional();
+    nacional.emitir.mockRejectedValueOnce(pendencia());
+    const res = await request(app()).post(BASE).set(auth).send({ idempotency_key: 'k', service_description: 'x', service_amount: 10 });
+    expect(res.status).toBe(422);
+    expect(res.body.error).toBe('Falta o endereço do cliente para essa nota. Complete o endereço dele e tente de novo.');
+    expect(res.body.detalhes).toEqual([{ codigo: 'SEM_ENDERECO', texto: expect.any(String) }]);
+    expect(JSON.stringify(res.body)).not.toMatch(/E0239|cIndOp/);
+  });
+
+  test('a equipe recebe o detalhe técnico', async () => {
+    comConfigNacional();
+    nacional.emitir.mockRejectedValueOnce(pendencia());
+    const res = await request(app()).post(BASE).set(staff).send({ idempotency_key: 'k', service_description: 'x', service_amount: 10 });
+    expect(res.body.detalhes[0].detalhe_tecnico).toMatch(/E0239/);
+  });
+
+  test('"entregue fora" do corpo vai para a nota', async () => {
+    comConfigNacional();
+    nacional.emitir.mockResolvedValueOnce({ nota: notaAutorizada });
+    await request(app()).post(BASE).set(auth).send({ idempotency_key: 'k', service_description: 'x', service_amount: 10, entregue_fora: true });
+    expect(nacional.emitir.mock.calls[0][1].nota.ibscbs).toEqual({ entregue_fora: true });
+  });
+
+  test('GET /ibscbs/codigos: equipe vê CST, cClassTrib e indicador; loja recebe 404', async () => {
+    let res = await request(app()).get(`${BASE}/ibscbs/codigos?ctribnac=130501`).set(staff);
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ CST: '000', cClassTrib: '000001', cIndOp: '050101', cIndOp_entregue_fora: '100301' });
+    res = await request(app()).get(`${BASE}/ibscbs/codigos?ctribnac=010501&cindop=100501`).set(staff);
+    expect(res.body).toMatchObject({ cIndOp: '100501', origem: { cIndOp: 'servico' } });
+    res = await request(app()).get(`${BASE}/ibscbs/codigos?ctribnac=130501`).set(auth);
+    expect(res.status).toBe(404);
+    expect(JSON.stringify(res.body)).not.toMatch(/CST|cClassTrib/);
+    res = await request(app()).get(`${BASE}/ibscbs/codigos?ctribnac=13`).set(staff);
+    expect(res.status).toBe(400);
+  });
+});

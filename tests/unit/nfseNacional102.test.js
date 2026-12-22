@@ -78,7 +78,8 @@ describe('leiaute 1.02 por chave', () => {
     expect(leiauteDoAmbiente(1, ENV_102).id).toBe('v1.01-20260209');
     const ambos = { NFSE_NACIONAL_LEIAUTE_102: ' Producao_Restrita, producao ' };
     expect([...ambientesCom102(ambos)].sort()).toEqual(['producao', 'producao_restrita']);
-    expect(leiauteDoAmbiente(1, ambos).versao).toBe('1.02');
+    // produção: além do ambiente, a empresa na lista e o endereço do 1.02 (entrega B, leiaute102.test.js)
+    expect(leiauteDoAmbiente(1, ambos).versao).toBe('1.01');
   });
 
   test('os esquemas 1.02 não usam construções fora do alcance do xsdLite', () => {
@@ -168,7 +169,8 @@ describe('DPS 1.02 — XSD oficial', () => {
 });
 
 describe('grupo IBSCBS — regras que dependem de nós', () => {
-  const pend = (over) => validarEntrada(entrada(over)).join(' ');
+  // detalhe técnico (equipe, bancada): o texto da loja não leva código (leiaute102.test.js)
+  const pend = (over) => validarEntrada(entrada(over), { tecnico: true }).join(' ');
 
   test('E0239: cIndOp no domicílio de quem compra exige CPF/CNPJ e endereço', () => {
     const g = grupo({ cIndOp: '100301' });
@@ -237,7 +239,7 @@ describe('grupoDaNota — quando vai e com que valores', () => {
   test('entregue fora: 13.05 volta ao Anexo VIII (100301) e aí exige cliente completo (E0239)', () => {
     const g = ibscbs.grupoDaNota({ ...base, cTribNac: '130501', explicito: { entregueFora: true } });
     expect(g.cIndOp).toBe('100301');
-    expect(ibscbs.validarGrupo(g, null).join(' ')).toMatch(/E0239/);
+    expect(ibscbs.validarGrupo(g, null, { tecnico: true }).join(' ')).toMatch(/E0239/);
     expect(ibscbs.validarGrupo(g, { doc: CPF, endereco: ENDERECO })).toEqual([]);
   });
 

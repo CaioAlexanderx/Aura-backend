@@ -26,6 +26,9 @@
 // trocam a base do Sefin do ambiente, sem redeploy. Só vale endereço https
 // do host oficial DAQUELE ambiente; qualquer outro é ignorado (com aviso) e
 // fica o padrão. Apagar a chave é o caminho de volta.
+// Entrega B (22/12/2026): na PRODUÇÃO a chave vale só para a empresa (ou a
+// nota) no leiaute 1.02 — getEndpoints(amb, { leiaute102 }); as outras
+// lojas seguem em /SefinNacional. Ver leiaute102.js.
 //
 // LIGA GERAL: NFSE_NACIONAL_ENABLED=true. Desligada (padrão), o provider
 // nacional recusa QUALQUER chamada ao Sefin/ADN com erro claro — depois do
@@ -54,15 +57,27 @@ const SEFIN_HOST = {
   producao: 'sefin.nfse.gov.br',
 };
 
-/** Base do Sefin do ambiente: a da chave, se for do host oficial; senão a padrão. */
-function sefinDoAmbiente(amb, env = process.env) {
+/**
+ * Base do Sefin da chave do ambiente, se for um endereço https do host
+ * oficial DAQUELE ambiente; senão null (chave vazia ou inválida). Sem aviso.
+ */
+function sefinDaChave(amb, env = process.env) {
   const v = String(env[SEFIN_CHAVE[amb]] || '').trim().replace(/\/+$/, '');
-  if (!v) return SEFIN[amb];
+  if (!v) return null;
   const prefixo = `https://${SEFIN_HOST[amb]}/`;
   const caminho = v.slice(prefixo.length);
   if (v.startsWith(prefixo) && /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._-]+)*$/.test(caminho)
       && !caminho.split('/').some((p) => /^\.+$/.test(p))) return v;
-  console.warn(`[nfse nacional] ${SEFIN_CHAVE[amb]} ignorada: não é um endereço https de ${SEFIN_HOST[amb]}`);
+  return null;
+}
+
+/** Base do Sefin do ambiente: a da chave, se for do host oficial; senão a padrão. */
+function sefinDoAmbiente(amb, env = process.env) {
+  const v = sefinDaChave(amb, env);
+  if (v) return v;
+  if (String(env[SEFIN_CHAVE[amb]] || '').trim()) {
+    console.warn(`[nfse nacional] ${SEFIN_CHAVE[amb]} ignorada: não é um endereço https de ${SEFIN_HOST[amb]}`);
+  }
   return SEFIN[amb];
 }
 
@@ -90,9 +105,16 @@ function tpAmbDe(ambiente) {
   return normalizarAmbiente(ambiente) === 'producao' ? 1 : 2;
 }
 
-function getEndpoints(ambiente) {
+/**
+ * Endereços do ambiente. Na PRODUÇÃO a chave NFSE_NACIONAL_SEFIN_URL_PRODUCAO
+ * é o endereço do leiaute 1.02 (o /v2 só aceita o 1.02): vale só com
+ * `leiaute102` (empresa no 1.02 ao montar a DPS, ou nota com DPS 1.02 —
+ * leiaute102.js). Na produção restrita a chave vale sempre (entrega A).
+ */
+function getEndpoints(ambiente, { leiaute102 = false, env = process.env } = {}) {
   const amb = normalizarAmbiente(ambiente);
-  return { ambiente: amb, tpAmb: tpAmbDe(amb), sefin: sefinDoAmbiente(amb), danfse: ADN_DANFSE[amb] };
+  const sefin = amb === 'producao' && !leiaute102 ? SEFIN.producao : sefinDoAmbiente(amb, env);
+  return { ambiente: amb, tpAmb: tpAmbDe(amb), sefin, danfse: ADN_DANFSE[amb], leiaute102: leiaute102 === true };
 }
 
 // Hosts da PRODUÇÃO RESTRITA (sem valor fiscal). A bancada
@@ -130,7 +152,7 @@ function exigirProducaoRestrita(ep) {
 }
 
 module.exports = {
-  SEFIN, ADN_DANFSE, SEFIN_CHAVE, SEFIN_HOST, sefinDoAmbiente,
+  SEFIN, ADN_DANFSE, SEFIN_CHAVE, SEFIN_HOST, sefinDoAmbiente, sefinDaChave,
   nacionalHabilitado, producaoHabilitada,
   normalizarAmbiente, tpAmbDe, getEndpoints,
   HOSTS_PRODUCAO_RESTRITA, urlDaProducaoRestrita, exigirProducaoRestrita,

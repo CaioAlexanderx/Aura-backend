@@ -50,6 +50,8 @@ const STATUS_POR_CODIGO = {
   DPS_NUMERO_JA_USADO: 409,
   NOTA_NAO_CONFERIDA: 409,
   SERIE_NAO_RESPONDIDA: 409,
+  // entrega B: pendência do grupo IBS/CBS (texto gentil; detalhe só para a equipe)
+  IBSCBS_PENDENTE: 422,
 };
 
 function httpStatusDe(code) {
@@ -83,7 +85,22 @@ function temDpsNumeroJaUsado(nota) {
   return String(nota.rejection_reason || '').trim().startsWith(DPS_NUMERO_JA_USADO);
 }
 
+/**
+ * Detalhes do erro para a resposta da API: `detalhe_tecnico` (CST,
+ * cClassTrib, cIndOp, código da regra) só vai para a equipe (is_staff).
+ */
+function detalhesParaResposta(details, { staff = false } = {}) {
+  if (!Array.isArray(details)) return undefined;
+  if (staff) return details;
+  return details.map((d) => {
+    if (!d || typeof d !== 'object') return d;
+    const { detalhe_tecnico: _omitido, ...resto } = d;
+    return resto;
+  });
+}
+
 module.exports = {
+  detalhesParaResposta,
   NfseNacionalError, NfseNacionalTransportError, httpStatusDe,
   DPS_NUMERO_JA_USADO, mensagemDpsNumeroJaUsado, temDpsNumeroJaUsado,
 };

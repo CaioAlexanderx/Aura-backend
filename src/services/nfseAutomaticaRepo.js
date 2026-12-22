@@ -183,12 +183,28 @@ async function vendasDasParcelas(companyId, installmentIds) {
   return rows.map((r) => r.sale_id);
 }
 
+// Endereço do cliente (entrega B do leiaute 1.02): a NFS-e leva o endereço
+// do cadastro. codigo_municipio_ibge é da migration 450: sem ela (42703) lê
+// sem a coluna e o código sai do CEP.
+const COLS_CLIENTE = 'id, name, full_name, cpf_cnpj, email, phone, '
+  + 'street, number, address_number, complement, neighborhood, city, state, zip_code, postal_code';
+let _colunaIbgeDoCliente = true;
+
 async function buscarCliente(customerId) {
   if (!customerId) return null;
-  const { rows } = await db.query(
-    `SELECT id, name, full_name, cpf_cnpj, email, phone FROM customers WHERE id = $1`,
-    [customerId]
-  );
+  if (_colunaIbgeDoCliente) {
+    try {
+      const { rows } = await db.query(
+        `SELECT ${COLS_CLIENTE}, codigo_municipio_ibge FROM customers WHERE id = $1`,
+        [customerId]
+      );
+      return rows[0] || null;
+    } catch (err) {
+      if (err.code !== '42703') throw err;
+      _colunaIbgeDoCliente = false;
+    }
+  }
+  const { rows } = await db.query(`SELECT ${COLS_CLIENTE} FROM customers WHERE id = $1`, [customerId]);
   return rows[0] || null;
 }
 
@@ -337,5 +353,5 @@ module.exports = {
   buscarRegistro, reivindicar, retomar, anotarVinculo, gravar, removerSemCodigo,
   ligarNotaAOrigem, notaPorChave, listarPorOrigens,
   schemaAusente,
-  _resetCache: () => { _colunasFiscaisDoItem = null; _colunaNotaDoItem = null; _colunaTomadorDaVenda = null; },
+  _resetCache: () => { _colunasFiscaisDoItem = null; _colunaNotaDoItem = null; _colunaTomadorDaVenda = null; _colunaIbgeDoCliente = true; },
 };

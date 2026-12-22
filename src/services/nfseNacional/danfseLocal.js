@@ -419,6 +419,12 @@ async function desenharPdf(modelo, { compress = true } = {}) {
  * @returns {Promise<Buffer>} PDF
  */
 async function gerarDanfsePdf(nfseXml, { cancelada = false, compress = true } = {}) {
+  // Nota autorizada no leiaute 1.02 sai no DANFSe v2.1 (NT 008 v1.03.01);
+  // a do 1.01 continua exatamente neste impresso. require tardio: o v2.1
+  // reaproveita textoPdf daqui.
+  // eslint-disable-next-line global-require
+  const v21 = require('./danfseV21');
+  if (v21.ehLeiaute102(nfseXml)) return v21.gerarDanfseV21Pdf(nfseXml, { cancelada, compress });
   const modelo = montarDanfse(lerDanfse(nfseXml), { cancelada });
   return desenharPdf(modelo, { compress });
 }

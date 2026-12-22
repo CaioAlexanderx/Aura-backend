@@ -61,6 +61,10 @@ function startServer() {
     const { enderecoDaApi, avisarSeNaoConfigurado } = require('./config/enderecoDaApi');
     console.log('   API:     ' + enderecoDaApi());
     avisarSeNaoConfigurado(console.warn);
+    // NFS-e leiaute 1.02 (F2-1 entrega B, condição 4 da Nina): 'producao' na
+    // chave sem o endereço do 1.02 = aviso aqui, uma vez, e ninguém no 1.02.
+    try { require('./services/nfseNacional/leiaute102').avisarChavesNoBoot(process.env, console.warn); }
+    catch (e) { console.error('[nfse nacional] aviso das chaves do 1.02 falhou:', e.message); }
     console.log('   Release: ' + (env.GIT_SHA || 'local'));
     console.log('   Health:  http://localhost:' + env.PORT + '/health\n');
 

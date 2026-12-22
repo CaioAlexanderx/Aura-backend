@@ -48,6 +48,17 @@
 // Nenhum deles cria ou altera cadastro de cliente. Nenhum com documento:
 // a nota sai sem tomador (consumidor não identificado, decisão 2).
 //
+// Endereço do tomador (entrega B do leiaute 1.02, condição 1 da Nina,
+// 22/12/2026): a nota leva o endereço do cadastro do cliente (rua, número,
+// complemento, bairro, CEP; o código IBGE do cadastro ou, sem ele, pelo
+// CEP no ViaCEP). O endereço digitado no app (/completar) vale SÓ para a
+// nota (fica em nfse_automatica.tomador) e vence o do cadastro; nunca é
+// gravado no cliente. O endereço do cadastro só entra quando o tomador é o
+// próprio cliente (mesmo documento). Venda de balcão segue sem exigir CPF
+// nem endereço: só a nota "entregue fora da loja" (nota.ibscbs.entregue_fora)
+// cai no domicílio de quem compra e pede o cliente completo — pendência
+// gentil (pendente_dados) que o app completa e emite.
+//
 // Ligas da AUTOMÁTICA: NFSE_AUTOMATICA_ENABLED=true no servidor E nfse_config.
 // emissao_automatica=true na empresa (provider 'nacional', ativa). Com
 // qualquer uma desligada os gatilhos não fazem nem uma consulta ao banco.
@@ -72,6 +83,11 @@ const { hojeBR } = require('./nfseNacional/dpsBuilder');
 const { nacionalHabilitado } = require('./nfseNacional/endpoints');
 const { isValidCpf, isValidCnpj } = require('../utils/cpfCnpj');
 const { vaiNaNfse } = require('./notaDoItem'); // migration 442: o item escolhe a nota
+const { PENDENCIAS_DO_CLIENTE } = require('./nfseNacional/ibscbs');
+const { ibgePeloCep } = require('./ibgePeloCep');
+
+// ViaCEP (código IBGE pelo CEP) é injetável nos testes.
+let buscarIbge = (cep) => ibgePeloCep(cep);
 
 // ── DECISÕES DO DONO EM 10/11/2026 — cada uma num ponto só ──────────────
 // (a) A OS dispara a nota quando passa para este status (não 'pronta').
@@ -128,11 +144,86 @@ const MSG = {
 function mensagemDoEmissor(err) {
   const m = String((err && err.message) || '').trim();
   // série/número já usados por outro emissor: a mensagem do emissor já diz o que fazer
-  if (err && (err.code === DPS_NUMERO_JA_USADO || err.code === 'SERIE_NAO_RESPONDIDA') && m) return m;
+  if (err && (err.code === DPS_NUMERO_JA_USADO || err.code === 'SERIE_NAO_RESPONDIDA' || err.code === 'IBSCBS_PENDENTE') && m) return m;
   return m ? `Não conseguimos emitir a NFS-e: ${m}` : MSG.INESPERADO;
 }
 
 // ── regras puras ─────────────────────────────────────────────
+
+const texto = (v) => {
+  const t = v == null ? '' : String(v).trim().replace(/\s+/g, ' ');
+  return t || null;
+};
+
+/**
+ * Endereço do tomador no formato do emissor ({ logradouro, numero,
+ * complemento, bairro, cep, cMun, cidade, uf }) ou null se não veio nada.
+ */
+function enderecoValido(e) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+  const r = {
+    logradouro: texto(e.logradouro),
+    numero: texto(e.numero),
+    complemento: texto(e.complemento),
+    bairro: texto(e.bairro),
+    cep: onlyDigits(e.cep).slice(0, 8) || null,
+    cMun: onlyDigits(e.cMun || e.codigo_municipio || e.codigo_municipio_ibge).slice(0, 7) || null,
+    cidade: texto(e.cidade || e.municipio),
+    uf: texto(e.uf) ? texto(e.uf).toUpperCase().slice(0, 2) : null,
+  };
+  return Object.values(r).some((v) => v != null) ? r : null;
+}
+
+/** Endereço do cadastro do cliente (customers) no formato do emissor. */
+function enderecoDoCliente(c) {
+  if (!c) return null;
+  return enderecoValido({
+    logradouro: c.street, numero: c.number || c.address_number, complemento: c.complement,
+    bairro: c.neighborhood, cep: c.zip_code || c.postal_code, cMun: c.codigo_municipio_ibge,
+    cidade: c.city, uf: c.state,
+  });
+}
+
+/** Rua, número, bairro e CEP: o resto (IBGE, cidade) sai do CEP. */
+function enderecoCompleto(e) {
+  return !!(e && e.logradouro && e.numero && e.bairro && /^\d{8}$/.test(String(e.cep || '')));
+}
+
+/**
+ * Completa pelo CEP (ViaCEP) o código IBGE e, se faltarem, rua, bairro e
+ * cidade. Falha de rede: fica como está (a nota que precisa do endereço
+ * vira pendência gentil; a de balcão sai sem ele, como hoje).
+ */
+async function completarPeloCep(e) {
+  if (!e || !/^\d{8}$/.test(String(e.cep || ''))) return e;
+  if (/^\d{7}$/.test(String(e.cMun || '')) && e.logradouro && e.bairro) return e;
+  let v = null;
+  try { v = await buscarIbge(e.cep); } catch (_) { v = null; }
+  if (!v) return e;
+  return {
+    ...e,
+    cMun: /^\d{7}$/.test(String(e.cMun || '')) ? e.cMun : v.ibge,
+    logradouro: e.logradouro || v.logradouro || null,
+    bairro: e.bairro || v.bairro || null,
+    cidade: e.cidade || v.municipio || null,
+    uf: e.uf || v.uf || null,
+  };
+}
+
+/**
+ * O completado agora sobre o de antes (tentativa anterior ou Caixa): só o
+ * endereço (serviço entregue fora) mantém o documento e o nome de antes; só
+ * o documento mantém o endereço de antes quando é a mesma pessoa.
+ */
+function mesclarTomador(novo, anterior) {
+  if (!novo) return anterior || null;
+  if (!anterior) return novo;
+  const docNovo = onlyDigits(novo.doc);
+  const docAntes = onlyDigits(anterior.doc);
+  if (!docNovo) return { ...anterior, endereco: novo.endereco || anterior.endereco || null };
+  if (!novo.endereco && anterior.endereco && (!docAntes || docAntes === docNovo)) return { ...novo, endereco: anterior.endereco };
+  return novo;
+}
 
 /**
  * Tomador da nota: o informado pelo app vale mais que o cadastro do cliente.
@@ -145,6 +236,9 @@ function mensagemDoEmissor(err) {
  */
 function resolverTomador(informado, cliente, opts = {}) {
   const fonte = informado && onlyDigits(informado.doc) ? informado : null;
+  // endereço digitado para esta nota (pode vir sem documento: o documento
+  // então é o do cadastro do cliente)
+  const enderecoInformado = enderecoValido(informado && informado.endereco);
   const doc = onlyDigits(fonte ? fonte.doc : cliente && cliente.cpf_cnpj);
   const nomeDoCliente = (cliente && (cliente.full_name || cliente.name)) || '';
   const nome = String((fonte && fonte.nome) || nomeDoCliente || '').trim();
@@ -161,11 +255,15 @@ function resolverTomador(informado, cliente, opts = {}) {
   if (!nome || onlyDigits(nome) === nome.replace(/\s/g, '')) {
     return { ok: false, codigo: 'SEM_NOME', motivo: MSG.SEM_NOME };
   }
+  // cadastro do cliente: só quando o tomador é ele mesmo (mesmo documento)
+  const doCadastro = cliente && onlyDigits(cliente.cpf_cnpj) === doc ? enderecoDoCliente(cliente) : null;
+  const endereco = enderecoInformado || doCadastro;
   return {
     ok: true,
     tomador: {
       doc,
       nome: nome.slice(0, 300),
+      ...(endereco ? { endereco } : {}),
       // e-mail fora do formato derrubaria a DPS inteira: sem ele a nota sai igual
       email: /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) && email.length <= 80 ? email : null,
       fone: fone.length >= 10 && fone.length <= 13 ? fone : null,
@@ -378,7 +476,7 @@ function registroDaNota(n) {
 async function emitirGrupo(ctx, grupo) {
   const {
     companyId, origemTipo, origemId, gatilho, ref, customerId, competencia, tomadorInformado, forcar,
-    tomadorDaVenda = null, issRetido = false,
+    tomadorDaVenda = null, issRetido = false, entregueFora = null,
   } = ctx;
   const { row, vez } = await pegarVez({
     companyId, origemTipo, origemId, ctribnac: grupo.ctribnac, gatilho,
@@ -399,13 +497,23 @@ async function emitirGrupo(ctx, grupo) {
   // com a venda > o cadastro do cliente. Sem documento em nenhum: a nota sai
   // sem tomador (consumidor não identificado). A automática hoje não retém
   // ISSQN; se um dia retiver (issRetido), o tomador volta a ser obrigatório.
-  const informado = tomadorInformado || row.tomador || tomadorDaVenda || null;
-  const cliente = informado && informado.doc && informado.nome ? null : await repo.buscarCliente(customerId);
+  const informado = mesclarTomador(tomadorInformado, row.tomador || tomadorDaVenda || null);
+  // o cadastro do cliente também dá o endereço (entrega B): só não é lido
+  // quando o informado já traz documento, nome e endereço
+  const cliente = informado && informado.doc && informado.nome && informado.endereco
+    ? null : await repo.buscarCliente(customerId);
   const tom = resolverTomador(informado, cliente, { exigir: issRetido === true });
+  if (tom.ok && tom.tomador && tom.tomador.endereco) {
+    tom.tomador = { ...tom.tomador, endereco: await completarPeloCep(tom.tomador.endereco) };
+  }
+  // "Serviço entregue fora da loja": o pedido de agora; sem pedido, o da
+  // tentativa anterior desta prestação (tentar de novo não desliga)
+  const fora = entregueFora != null ? entregueFora === true
+    : !!(row.nota && row.nota.ibscbs && row.nota.ibscbs.entregue_fora === true);
   if (!tom.ok) {
     await repo.gravar(row.id, {
       status: 'pendente_dados', motivo: tom.motivo, motivo_codigo: tom.codigo,
-      tomador: tomadorInformado || row.tomador || tomadorDaVenda || null,
+      tomador: informado,
     });
     return { ctribnac: grupo.ctribnac, acao: 'pendente_dados', registro_id: row.id, motivo: tom.motivo };
   }
@@ -420,6 +528,7 @@ async function emitirGrupo(ctx, grupo) {
     source_type: SOURCE_TYPE[origemTipo],
     ...(tom.tomador ? { tomador: tom.tomador } : {}),
     ...(issRetido === true ? { iss_retido: true } : {}),
+    ...(fora ? { ibscbs: { entregue_fora: true } } : {}),
   };
   // Dados mudaram desde a tentativa anterior (tomador completado, venda
   // editada): chave nova — a mesma chave com outros dados o emissor recusa.
@@ -447,7 +556,7 @@ async function emitirGrupo(ctx, grupo) {
   const key = chaveDeIdempotencia(origemTipo, origemId, grupo.ctribnac, tentativa);
   await repo.gravar(row.id, {
     nota, idempotency_key: key, tentativa,
-    tomador: tomadorInformado || row.tomador || tomadorDaVenda || null,
+    tomador: informado,
   });
 
   try {
@@ -459,6 +568,18 @@ async function emitirGrupo(ctx, grupo) {
     return { ctribnac: grupo.ctribnac, acao: status, registro_id: row.id, nfse_id: n.id || null, motivo };
   } catch (err) {
     const conhecido = err instanceof NfseNacionalError;
+    if (conhecido && err.code === 'IBSCBS_PENDENTE') {
+      // detalhe técnico (CST, cIndOp, regra) só no log da equipe; a loja vê o texto gentil
+      console.warn('[nfse automatica] pendência IBS/CBS:', JSON.stringify({
+        company_id: companyId, origem_tipo: origemTipo, origem_id: origemId, ctribnac: grupo.ctribnac,
+        detalhes: (err.details || []).map((d) => d.detalhe_tecnico),
+      }));
+      const doCliente = (err.details || []).find((d) => PENDENCIAS_DO_CLIENTE.has(d.codigo));
+      if (doCliente && (err.details || []).every((d) => PENDENCIAS_DO_CLIENTE.has(d.codigo))) {
+        await repo.gravar(row.id, { status: 'pendente_dados', motivo: err.message, motivo_codigo: doCliente.codigo });
+        return { ctribnac: grupo.ctribnac, acao: 'pendente_dados', registro_id: row.id, motivo: err.message };
+      }
+    }
     if (!conhecido) console.error('[nfse automatica] emissão falhou:', err && err.message);
     const motivo = conhecido ? mensagemDoEmissor(err) : MSG.INESPERADO;
     let nfseId = null;
@@ -479,7 +600,7 @@ async function emitirGrupo(ctx, grupo) {
  * @returns {{ acao, motivo?, grupos? }}
  */
 async function processarVenda(p) {
-  const { companyId, saleId, gatilho, ref = null, manual = false, forcar = false, tomador = null } = p;
+  const { companyId, saleId, gatilho, ref = null, manual = false, forcar = false, tomador = null, entregueFora = null } = p;
   const cfg = p.cfg !== undefined ? p.cfg : await repo.carregarConfig(companyId);
   if (!manual && !optInAtivo(cfg)) return { acao: 'nada', motivo: 'desligada' };
   const venda = await repo.buscarVenda(companyId, saleId);
@@ -495,7 +616,7 @@ async function processarVenda(p) {
   const ctx = {
     companyId, origemTipo: 'venda', origemId: venda.id, gatilho, ref,
     customerId: venda.customer_id, competencia: hojeBR(venda.created_at ? new Date(venda.created_at) : new Date()),
-    tomadorInformado: tomador, forcar,
+    tomadorInformado: tomador, forcar, entregueFora,
     tomadorDaVenda: tomadorValido(p.tomadorDaVenda) || tomadorValido(venda.nfse_tomador),
   };
   return emitirPrestacao(ctx, agruparPorCodigo(itens, cfg, fator));
@@ -535,7 +656,7 @@ async function emitirPrestacao(ctx, { grupos, semCodigo, itensSemCodigo }) {
  * a da venda (processarVenda com gatilho 'os').
  */
 async function processarOs(p) {
-  const { companyId, osId, gatilho = 'os', manual = false, forcar = false, tomador = null } = p;
+  const { companyId, osId, gatilho = 'os', manual = false, forcar = false, tomador = null, entregueFora = null } = p;
   const cfg = p.cfg !== undefined ? p.cfg : await repo.carregarConfig(companyId);
   if (!manual && !optInAtivo(cfg)) return { acao: 'nada', motivo: 'desligada' };
   const os = await repo.buscarOs(companyId, osId);
@@ -547,7 +668,7 @@ async function processarOs(p) {
     const linhasVenda = await repo.itensDaVenda(companyId, os.sale_id);
     if (linhasVenda.some(vaiNaNfse)) {
       return processarVenda({
-        companyId, saleId: os.sale_id, gatilho, ref: os.id, manual: true, forcar, tomador, cfg,
+        companyId, saleId: os.sale_id, gatilho, ref: os.id, manual: true, forcar, tomador, cfg, entregueFora,
       });
     }
   }
@@ -556,7 +677,7 @@ async function processarOs(p) {
   const ctx = {
     companyId, origemTipo: 'os', origemId: os.id, gatilho, ref: null,
     customerId: os.customer_id, competencia: hojeBR(os.delivered_at ? new Date(os.delivered_at) : new Date()),
-    tomadorInformado: tomador, forcar,
+    tomadorInformado: tomador, forcar, entregueFora,
   };
   return emitirPrestacao(ctx, agruparPorCodigo(itens, cfg, 1));
 }
@@ -580,14 +701,17 @@ async function processarPagamento({ companyId, saleIds = [], installmentIds = []
  * "Emitir NFS-e" / completar / tentar de novo, pela lojista. Recusa (sem
  * tocar no banco além da config) se a loja não emite NFS-e. Não olha a flag
  * nem o opt-in da automática.
- * @param p { companyId, tipo: 'venda'|'os', id, tomador?, forcar?, cfg? }
+ * @param p { companyId, tipo: 'venda'|'os', id, tomador?, forcar?, cfg?, entregueFora? }
+ *   entregueFora  "Serviço entregue fora da loja" (true/false); ausente =
+ *                 o da tentativa anterior desta prestação
  * @returns {{ acao, motivo?, ... }}  acao 'recusada' + codigo LOJA_NAO_EMITE
  */
 async function emitirManual(p) {
   const { companyId, tipo, id, tomador = null, forcar = false } = p;
+  const entregueFora = typeof p.entregueFora === 'boolean' ? p.entregueFora : null;
   const cfg = p.cfg !== undefined ? p.cfg : await repo.carregarConfig(companyId);
   if (!lojaEmite(cfg)) return { acao: 'recusada', codigo: 'LOJA_NAO_EMITE', motivo: MSG.LOJA_NAO_EMITE };
-  const base = { companyId, gatilho: 'manual', manual: true, forcar, tomador, cfg };
+  const base = { companyId, gatilho: 'manual', manual: true, forcar, tomador, cfg, entregueFora };
   if (tipo === 'os') return processarOs({ ...base, osId: id });
   return processarVenda({ ...base, saleId: id });
 }
@@ -704,15 +828,18 @@ async function situacaoDaOrigem({ companyId, tipo, id, consultarPendentes = fals
   const origens = [{ tipo, id }];
   let elegivel = false;
   let os = null;
+  let customerId = null;
   if (tipo === 'os') {
     os = await repo.buscarOs(companyId, id);
     if (!os) return null;
     if (os.sale_id) origens.push({ tipo: 'venda', id: os.sale_id });
     elegivel = os.status === STATUS_OS_QUE_EMITE;
+    customerId = os.customer_id || null;
   } else {
     const venda = await repo.buscarVenda(companyId, id);
     if (!venda) return null;
     elegivel = venda.status !== 'cancelled' && venda.type !== 'troca';
+    customerId = venda.customer_id || null;
   }
   let rows = await repo.listarPorOrigens(companyId, origens);
   // GET de "Emitindo…": nota pendente há mais de 60 s → pergunta ao gov.br
@@ -738,6 +865,26 @@ async function situacaoDaOrigem({ companyId, tipo, id, consultarPendentes = fals
     emite,
     tem_servico: temServico,
     pode_emitir: emite && temServico && elegivel,
+    // caixinha "Serviço entregue fora da loja" (entrega B): o que a última
+    // tentativa usou e o endereço do cadastro do cliente (sem documento)
+    entregue_fora: rows.some((r) => r.nota && r.nota.ibscbs && r.nota.ibscbs.entregue_fora === true),
+    cliente: emite && temServico ? resumoDoCliente(await repo.buscarCliente(customerId)) : null,
+  };
+}
+
+/** Cliente da venda/OS para a tela: nome e endereço do cadastro (sem CPF/CNPJ). */
+function resumoDoCliente(c) {
+  if (!c) return null;
+  const e = enderecoDoCliente(c);
+  const doc = onlyDigits(c.cpf_cnpj);
+  return {
+    nome: String(c.full_name || c.name || '').trim() || null,
+    tem_documento: doc.length === 11 || doc.length === 14,
+    endereco: e ? {
+      logradouro: e.logradouro, numero: e.numero, complemento: e.complemento, bairro: e.bairro,
+      cidade: e.cidade, uf: e.uf, cep: e.cep,
+    } : null,
+    endereco_completo: enderecoCompleto(e),
   };
 }
 
@@ -750,8 +897,9 @@ module.exports = {
   STATUS_OS_QUE_EMITE, UMA_NOTA_PELO_TOTAL_NO_PRIMEIRO_GATILHO, CTRIBNAC_SEM_CODIGO,
   // regras puras
   resolverTomador, tomadorDaVendaDoCorpo, agruparPorCodigo, chaveDeIdempotencia, estadoDoRegistro, resumirOrigem,
-  itemDaOs, itemDaVenda,
+  itemDaOs, itemDaVenda, mesclarTomador, enderecoValido, enderecoDoCliente, enderecoCompleto, completarPeloCep, resumoDoCliente,
   MSG, TIPOS, PENDENTE_PARADO_MS,
   _resetConsultas: () => _ultimaConsulta.clear(),
   _setAgendador: (fn) => { agendar = fn || ((f) => setImmediate(f)); },
+  _setBuscarIbge: (fn) => { buscarIbge = fn || ((cep) => ibgePeloCep(cep)); },
 };
