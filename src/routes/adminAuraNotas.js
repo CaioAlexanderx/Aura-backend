@@ -65,9 +65,10 @@ const { normalizarAmbiente } = require('../services/nfseNacional/endpoints');
 // F2-1 entrega B (22/12/2026): códigos da reforma e a chave do 1.02, só para a equipe.
 const { codigosSugeridos } = require('../services/nfseNacional/ibscbs');
 const leiaute102 = require('../services/nfseNacional/leiaute102');
+const { regimeDaNfse } = require('../services/nfseNacional/config');
 
 /** Reforma na tela da equipe: leiaute que a loja usa e os três códigos do serviço padrão. */
-function reformaDaLoja(cid, nfseRow) {
+function reformaDaLoja(cid, nfseRow, company = null) {
   const ambiente = normalizarAmbiente((nfseRow && nfseRow.ambiente) || 'producao_restrita');
   const ctrib = nfseRow && nfseRow.ctribnac_padrao ? String(nfseRow.ctribnac_padrao) : null;
   return {
@@ -76,6 +77,7 @@ function reformaDaLoja(cid, nfseRow) {
     chaves: leiaute102.situacao(),
     ctribnac_padrao: ctrib,
     codigos: ctrib ? codigosSugeridos(ctrib) : null,
+    regime: regimeDaNfse(nfseRow, company),
   };
 }
 
@@ -561,7 +563,7 @@ router.get('/:companyId', async (req, res) => {
         nfse: req_.requisitosNfse({ company: reqCompany, nfse: nfseRow, certRow }),
       },
       // F2-1 entrega B: CST, cClassTrib e indicador de operação (só leitura)
-      reforma: reformaDaLoja(cid, nfseRow),
+      reforma: reformaDaLoja(cid, nfseRow, company),
     });
   } catch (err) {
     console.error('[aura-notas] GET /:companyId error:', err.message);

@@ -231,7 +231,7 @@ function descricaoDoServico(nota, item) {
  * `forcarIbscbs` manda o grupo no Simples antes de 2027.
  */
 function montarEntrada({ nota, config, company, tpAmb, dhEmi, item = null, leiaute = null, forcarIbscbs = false, companyId = null }) {
-  const regime = resolverRegime(config);
+  const regime = resolverRegime(config, company);
   const empresa = companyId || (company && company.id) || null;
   const doItem = (col) => (item && item[col] != null && item[col] !== '' ? item[col] : null);
   const t = nota.tomador;
@@ -1021,7 +1021,7 @@ async function emitirTeste(db, { companyId, idempotencyKey }, ctx = {}) {
       } else {
         // Teste sem valor fiscal: sem o percentual do Simples ainda (ele é
         // pedido no último passo), vai 0,00; não optante vai com tributos 0.
-        const { opSimpNac } = resolverRegime(config);
+        const { opSimpNac } = resolverRegime(config, company);
         const cfgTeste = { ...config, p_tot_trib_sn: config.p_tot_trib_sn != null ? config.p_tot_trib_sn : 0 };
         const nota = { ...NOTA_TESTE, ...(opSimpNac === 1 ? { tot_trib: { fed: 0, est: 0, mun: 0 } } : {}) };
         const entrada = montarEntrada({ nota, config: cfgTeste, company, tpAmb: ep.tpAmb, dhEmi: comMargem(ctx) });
@@ -1077,7 +1077,7 @@ async function avaliarLigar(db, companyId, configFinal) {
   if (av.passos.teste.estado !== 'ok') {
     motivos.push('Antes de ligar, emita a nota de teste: ela confere, sem valor fiscal, que o gov.br aceita as suas notas.');
   }
-  motivos.push(...faltasParaLigar(cfg));
+  motivos.push(...faltasParaLigar(cfg, company));
   return { ok: motivos.length === 0, motivos, passos: av.passos };
 }
 

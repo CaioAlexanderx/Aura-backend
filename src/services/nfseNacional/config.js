@@ -27,17 +27,19 @@ const temTexto = (v) => typeof v === 'string' && v.trim() !== '';
 
 /**
  * Situação no Simples (opSimpNac 1/2/3) e regime de apuração.
- * Coluna explícita primeiro; senão deduz do regime_tributario/optante antigos.
+ * Coluna explícita (nfse_config.op_simp_nac) primeiro; vazia, deduz do
+ * cadastro da empresa (companies.tax_regime, o regime da Receita). O
+ * regime_tributario da configuração não é mais lido (22/12/2026): podia
+ * divergir do cadastro (loja MEI com 'simples_nacional' ali) e, com a coluna
+ * vazia, a nota do MEI sairia como ME/EPP. Sem nenhum dos dois, vale o
+ * optante antigo; sem ele, ME/EPP.
+ * @param {object} config  linha de nfse_config
+ * @param {object} [company] linha de companies (tax_regime)
  */
-function resolverRegime(config = {}) {
+function resolverRegime(config = {}, company = null) {
   let op = config.op_simp_nac != null ? Number(config.op_simp_nac) : null;
-  if (!op) {
-    const r = String(config.regime_tributario || '').toLowerCase();
-    if (r === 'mei') op = 2;
-    else if (r === 'normal' || r === 'lucro_presumido' || r === 'lucro_real') op = 1;
-    else if (r.startsWith('simples')) op = 3;
-    else op = config.optante_simples_nacional === false ? 1 : 3;
-  }
+  if (!op) op = opSimpNacDoRegime(company && company.tax_regime);
+  if (!op) op = config.optante_simples_nacional === false ? 1 : 3;
   let regAp = config.reg_ap_trib_sn != null ? Number(config.reg_ap_trib_sn) : null;
   if (op === 3 && !regAp) regAp = 1;
   if (op !== 3) regAp = null;
@@ -80,7 +82,7 @@ function avaliarPendencias({ config, company, certInfo, now }) {
   const serie = normalizarSerie(config.serie || '1');
   if (!serie || Number(serie) < 1 || Number(serie) > 49999) pend.push('Série da DPS fora da faixa 1–49999.');
 
-  const { opSimpNac } = resolverRegime(config);
+  const { opSimpNac } = resolverRegime(config, company);
   if (opSimpNac === 3) {
     const p = Number(config.p_tot_trib_sn);
     if (config.p_tot_trib_sn == null || !Number.isFinite(p) || p < 0 || p >= 100) {
@@ -368,9 +370,9 @@ function passoTeste(config, basePronta) {
  * alíquota do ISSQN retido no Simples só é pedida a quem diz que algum
  * cliente retém — e nunca vem preenchida.
  */
-function faltasParaLigar(config) {
+function faltasParaLigar(config, company = null) {
   const f = [];
-  const { opSimpNac } = resolverRegime(config);
+  const { opSimpNac } = resolverRegime(config, company);
   if (opSimpNac !== 3) return f;
   const p = Number(config.p_tot_trib_sn);
   if (config.p_tot_trib_sn == null || !Number.isFinite(p) || p < 0 || p >= 100) {
@@ -387,14 +389,14 @@ function faltasParaLigar(config) {
   return f;
 }
 
-function passoLigar(config, { testeOk, producaoLiberada }) {
+function passoLigar(config, { testeOk, producaoLiberada, company = null }) {
   const emProducao = String(config.ambiente || '').trim().toLowerCase() === 'producao';
   if (config.is_active && config.provider === 'nacional' && emProducao) {
     if (!producaoLiberada) return passo('travado', MSG_PRODUCAO_AGUARDANDO, { aguardando_aura: true });
     return passo('ok', 'NFS-e ligada nesta loja.');
   }
   if (!testeOk) return passo('travado', 'Libera depois que a nota de teste passar.');
-  const faltas = faltasParaLigar(config);
+  const faltas = faltasParaLigar(config, company);
   if (faltas.length) return passo('falta', faltas[0], { faltas });
   if (!producaoLiberada) return passo('travado', MSG_PRODUCAO_AGUARDANDO, { aguardando_aura: true });
   return passo('falta', 'Falta só ligar a NFS-e.');
@@ -418,7 +420,7 @@ function avaliarPassos({ config, company, certInfo, now = new Date(), producaoLi
   };
   const basePronta = ['certificado', 'dados_fiscais', 'codigo_padrao', 'serie'].every((k) => passos[k].estado === 'ok');
   passos.teste = passoTeste(cfg, basePronta);
-  passos.ligar = passoLigar(cfg, { testeOk: passos.teste.estado === 'ok', producaoLiberada });
+  passos.ligar = passoLigar(cfg, { testeOk: passos.teste.estado === 'ok', producaoLiberada, company });
   const proximo = PASSOS.find((k) => passos[k].estado === 'problema')
     // a prefeitura só vira pendência quando o teste volta com aviso dela
     || PASSOS.find((k) => k !== 'prefeitura' && passos[k].estado === 'falta') || null;
@@ -429,7 +431,7 @@ function avaliarPassos({ config, company, certInfo, now = new Date(), producaoLi
     total: PASSOS.length,
     proximo,
     base_pronta: basePronta,
-    pronta_para_ligar: basePronta && passos.teste.estado === 'ok' && faltasParaLigar(cfg).length === 0,
+    pronta_para_ligar: basePronta && passos.teste.estado === 'ok' && faltasParaLigar(cfg, company).length === 0,
     emitindo: passos.ligar.estado === 'ok',
     producao_liberada: !!producaoLiberada,
   };
@@ -445,6 +447,19 @@ function opSimpNacDoRegime(taxRegime) {
   if (r.startsWith('simples')) return 3;
   if (r === 'lucro_presumido' || r === 'lucro_real' || r === 'normal') return 1;
   return null;
+}
+
+/**
+ * Situação no Simples da NFS-e (coluna explícita) contra o cadastro da Receita.
+ * Na virada do ano o MEI que estoura o limite vira ME: a conferência diária
+ * corrige o cadastro e a coluna continua em 2. A nota não troca sozinha; a
+ * equipe vê a divergência aqui (22/12/2026, pedido do Financeiro).
+ */
+function regimeDaNfse(nfseRow, company) {
+  const coluna = nfseRow && nfseRow.op_simp_nac != null ? Number(nfseRow.op_simp_nac) : null;
+  const cadastro = (company && company.tax_regime) || null;
+  const doCadastro = opSimpNacDoRegime(cadastro);
+  return { coluna, cadastro, do_cadastro: doCadastro, diverge: coluna != null && doCadastro != null && coluna !== doCadastro };
 }
 
 /**
@@ -645,7 +660,7 @@ function validarRetencao(existing, data) {
 
 module.exports = {
   resolverRegime, avaliarAptidao, avaliarPassos, validarCamposNacional, validarRetencao, validarOutroEmissor,
-  faltasParaLigar, faixaDaSerie, sugestaoDaEmpresa, opSimpNacDoRegime,
+  faltasParaLigar, faixaDaSerie, sugestaoDaEmpresa, opSimpNacDoRegime, regimeDaNfse,
   pendenciaDaSerieAntesDaPrimeiraNota, MSG_SERIE_ANTES_DA_PRIMEIRA_NOTA,
   PASSOS, CODIGOS_PREFEITURA, SERIE_TESTE,
   ERROS_SO_DO_AMBIENTE_DE_TESTES, AVISO_SO_DO_AMBIENTE_DE_TESTES, aceitoComAvisoDoAmbienteDeTestes, codigosDoErro,
