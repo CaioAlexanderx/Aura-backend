@@ -261,6 +261,9 @@ router.use('/notas/relatorio', require('./relatorioNotas'));
 router.use('/notas/limite', require('./limiteDeNotas').companyRouter);
 router.use('/storage', require('./storage'));
 router.use('/obligations', require('./fiscalObligations'));
+// 22/12/2026 (F1-5): fechamento do mês do MEI (com nota e sem nota, mês a
+// mês). Só leitura; fora do MEI responde { e_mei: false }.
+router.use('/mei/fechamento', require('./fechamentoMei'));
 router.use('/obligations', require('./fiscalPdf'));
 router.use('/', require('./obligationsReport'));
 router.use('/guides', require('./guides'));
