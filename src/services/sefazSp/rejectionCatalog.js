@@ -32,7 +32,7 @@ const CATALOG = {
   // ── cadastro da empresa na Receita (20/12/2026). 180: duas em 16/12/2026 ──
   '180': {
     titulo: 'O regime da sua empresa na Aura está diferente do que consta na Receita',
-    acao: 'A gente corrige para você: fale com o suporte.',
+    acao: 'A gente corrige para você: fale com o suporte. A venda está salva.',
     quem: 'aura',
   },
   '179': {
@@ -58,7 +58,7 @@ const CATALOG = {
   },
   '203': {
     titulo: 'A Sefaz ainda não liberou a sua empresa para emitir',
-    acao: 'Faça o credenciamento no portal dela e teste de novo.',
+    acao: 'Faça o credenciamento no portal da Sefaz do seu estado, ou fale com o seu contador. Depois, tente de novo.',
     quem: 'config',
   },
   '156': {

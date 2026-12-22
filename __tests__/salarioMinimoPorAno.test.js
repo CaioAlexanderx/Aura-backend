@@ -76,3 +76,75 @@ describe('GET /obligations/gps/pdf sem pró-labore lançado nem valor fixo', () 
     expect(res.text).not.toContain('1.518,00');
   });
 });
+
+describe('GET /guides/pro_labore: piso do pró-labore sugerido', () => {
+  const token = jwt.sign({ id: 'u1', role: 'client', plan: 'negocio' }, process.env.JWT_SECRET, { expiresIn: '1h' });
+  let app;
+  let db;
+
+  beforeAll(() => {
+    ({ app } = require('../src/index'));
+    db = require('../src/config/database');
+  });
+
+  beforeEach(() => {
+    db.query.mockReset();
+    // Sem receita e sem pró-labore: o sugerido é o próprio piso.
+    db.query.mockImplementation(async (sql, params = []) => {
+      const s = String(sql);
+      if (/owner_id = \$2/.test(s)) return { rows: params[0] === 'c1' && params[1] === 'u1' ? [{ role: 'owner', is_sandbox: false }] : [] };
+      if (/FROM guide_configs/.test(s)) return { rows: [{ slug: 'pro_labore', is_active: true }] };
+      return { rows: [] };
+    });
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  test('usa o salário mínimo do ano do período (2026 e 2027 cada um o seu)', async () => {
+    const espiao = jest.spyOn(M, 'salarioMinimoDoAno').mockImplementation((ano) => ({ valor: ano === 2027 ? 1700 : 1621, ano_da_tabela: ano, confirmado: true }));
+    const get = (periodo) => request(app).get(`/api/v1/companies/c1/guides/pro_labore?period=${periodo}`).set({ Authorization: `Bearer ${token}` });
+    const de2026 = await get('2026-12');
+    expect(de2026.status).toBe(200);
+    expect(de2026.body.values.valor_prolabore_sugerido.raw).toBe(1621);
+    const de2027 = await get('2027-01');
+    expect(de2027.body.values.valor_prolabore_sugerido.raw).toBe(1700);
+    expect(espiao.mock.calls.map((c) => c[0])).toEqual([2026, 2027]);
+  });
+
+  test('sem espião: 2026 dá R$ 1.621, não mais o 1.518 fixo', async () => {
+    const res = await request(app).get('/api/v1/companies/c1/guides/pro_labore?period=2026-06').set({ Authorization: `Bearer ${token}` });
+    expect(res.status).toBe(200);
+    expect(res.body.values.valor_prolabore_sugerido.raw).toBe(1621);
+  });
+});
+
+describe('gps_inss_pf: o piso no texto da guia', () => {
+  const { gps_inss_pf } = require('../src/services/obligationReportHandlersPF');
+  let db;
+
+  beforeAll(() => { db = require('../src/config/database'); });
+
+  beforeEach(() => {
+    db.query.mockReset();
+    db.query.mockImplementation(async (sql) => (/FROM companies/.test(String(sql))
+      ? { rows: [{ id: 'c1', legal_name: 'Consultório Teste', cnpj: '' }] }
+      : { rows: [{ total: 0 }] }));
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  const piso = (texto) => /PISO: .*/.exec(texto)[0].replace(/\u00a0/g, ' ');
+
+  test('competência de 2026: valor e ano reais, em reais no padrão brasileiro', async () => {
+    jest.useFakeTimers({ now: new Date('2026-07-10T12:00:00-03:00'), doNotFake: ['nextTick', 'setImmediate'] });
+    const r = await gps_inss_pf('c1');
+    expect(piso(r.content)).toBe('PISO: 1 salario minimo (R$ 1.621,00 em 2026)');
+  });
+
+  test('competência de 2027 (salário ainda não confirmado): diz o ano do valor usado', async () => {
+    jest.useFakeTimers({ now: new Date('2027-02-10T12:00:00-03:00'), doNotFake: ['nextTick', 'setImmediate'] });
+    const r = await gps_inss_pf('c1');
+    expect(piso(r.content)).toBe('PISO: 1 salario minimo (R$ 1.621,00 em 2026; o de 2027 ainda não foi confirmado)');
+    expect(r.content).not.toContain('1.518');
+  });
+});

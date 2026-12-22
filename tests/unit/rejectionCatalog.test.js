@@ -63,13 +63,14 @@ describe('textos fechados da fase 1 (203 e 180)', () => {
 
   test('203, falta de credenciamento', () => {
     const r = lookup('203');
-    expect(frase(r)).toBe('A Sefaz ainda não liberou a sua empresa para emitir. Faça o credenciamento no portal dela e teste de novo.');
+    expect(r.titulo).toBe('A Sefaz ainda não liberou a sua empresa para emitir');
+    expect(r.acao).toBe('Faça o credenciamento no portal da Sefaz do seu estado, ou fale com o seu contador. Depois, tente de novo.');
     expect(r.quem).toBe('config');
   });
 
   test('180, regime diferente da Receita', () => {
     const r = lookup('180');
-    expect(frase(r)).toBe('O regime da sua empresa na Aura está diferente do que consta na Receita. A gente corrige para você: fale com o suporte.');
+    expect(frase(r)).toBe('O regime da sua empresa na Aura está diferente do que consta na Receita. A gente corrige para você: fale com o suporte. A venda está salva.');
     expect(r.quem).toBe('aura');
   });
 });
