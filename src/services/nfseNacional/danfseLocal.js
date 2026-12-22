@@ -326,8 +326,17 @@ function desenharRodape(doc, rodape) {
     .text(textoPdf(rodape), MARGEM, y, { width: LARGURA, align: 'center', lineBreak: false });
 }
 
-function novaPagina(doc, modelo) {
+// crédito da Aura (rodapeAura.js): abaixo do rodapé de sempre, na margem de baixo
+const Y_RODAPE_AURA = A4.h - 9;
+
+function pePagina(doc, modelo) {
   desenharRodape(doc, modelo.rodape);
+  // eslint-disable-next-line global-require
+  if (modelo.rodapeAura) require('./rodapeAura').desenharRodapeAura(doc, Y_RODAPE_AURA, A4.w, textoPdf);
+}
+
+function novaPagina(doc, modelo) {
+  pePagina(doc, modelo);
   doc.addPage();
   return MARGEM;
 }
@@ -404,7 +413,7 @@ async function desenharPdf(modelo, { compress = true } = {}) {
           .text(textoPdf(`Chave de acesso: ${modelo.consulta.chave}`), MARGEM + PAD, doc.y + 3, { width: LARGURA - PAD * 2 });
       }
 
-      desenharRodape(doc, modelo.rodape);
+      pePagina(doc, modelo);
       doc.end();
     } catch (err) {
       reject(err);
@@ -418,14 +427,16 @@ async function desenharPdf(modelo, { compress = true } = {}) {
  * @param {{ cancelada?: boolean, compress?: boolean }} [opts]
  * @returns {Promise<Buffer>} PDF
  */
-async function gerarDanfsePdf(nfseXml, { cancelada = false, compress = true } = {}) {
+async function gerarDanfsePdf(nfseXml, { cancelada = false, compress = true, rodapeAura } = {}) {
   // Nota autorizada no leiaute 1.02 sai no DANFSe v2.1 (NT 008 v1.03.01);
   // a do 1.01 continua exatamente neste impresso. require tardio: o v2.1
   // reaproveita textoPdf daqui.
   // eslint-disable-next-line global-require
   const v21 = require('./danfseV21');
-  if (v21.ehLeiaute102(nfseXml)) return v21.gerarDanfseV21Pdf(nfseXml, { cancelada, compress });
-  const modelo = montarDanfse(lerDanfse(nfseXml), { cancelada });
+  if (v21.ehLeiaute102(nfseXml)) return v21.gerarDanfseV21Pdf(nfseXml, { cancelada, compress, rodapeAura });
+  // eslint-disable-next-line global-require
+  const { rodapeAuraLigado } = require('./rodapeAura');
+  const modelo = { ...montarDanfse(lerDanfse(nfseXml), { cancelada }), rodapeAura: rodapeAuraLigado(rodapeAura) };
   return desenharPdf(modelo, { compress });
 }
 
