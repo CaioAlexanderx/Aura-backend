@@ -88,3 +88,22 @@ describe('impresso da nota do 1.01', () => {
     expect(paginas(com)).toBe(paginas(sem));
   });
 });
+
+describe('logomarca oficial da NFS-e no cabeçalho do v2.1 (2.4.3)', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const arq = path.join(__dirname, '../../src/services/nfseNacional/assets/logo-nfse-horizontal.png');
+
+  test('o arquivo oficial está no repositório e é PNG', () => {
+    const b = fs.readFileSync(arq);
+    expect(b.subarray(1, 4).toString('latin1')).toBe('PNG');
+    expect(b.readUInt32BE(16)).toBe(960);
+    expect(b.readUInt32BE(20)).toBe(195);
+  });
+
+  test('o cabeçalho leva a imagem no lugar do texto "NFS-e"', async () => {
+    const pdf = await gerarDanfsePdf(fx.nfseXml(), { compress: false });
+    expect(pdf.toString('latin1')).toMatch(/\/Subtype \/Image/);
+    expect(textoDoPdf(pdf).split('\n').map((l) => l.trim())).not.toContain('NFS-e');
+  });
+});
