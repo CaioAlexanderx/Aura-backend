@@ -135,7 +135,7 @@ describe('NFC-e do Caixa', () => {
     expect(r.status).toBe(422);
     expect(r.body).toMatchObject({
       code: 'NFCE_PRODUTO_SEM_NCM', produtos: [{ product_id: tenis, nome: 'Tenis' }], nfce: { status: 'pendente', numero: null },
-      error: 'A nota ficou pendente: falta o NCM de "Tenis". Preencha no produto e emita a nota.',
+      error: 'A nota ficou pendente: falta o NCM de "Tenis". Preencha no cadastro do produto e emita a nota.',
     });
     expect(mockXml).toHaveLength(0);
     expect(await contadores()).toEqual(antes);
@@ -280,7 +280,7 @@ describe('nota automatica do pedido online', () => {
     expect(pendente).toMatchObject({ status: 'pendente', numero: null, sale_id: null });
     expect(pendente.error_message).toContain('falta o NCM de "Tenis"');
     const aviso = lojaEvents.emit.mock.calls.find(([tipo]) => tipo === 'loja_nfce_falhou');
-    expect(aviso[2].body).toBe(`O cliente pediu nota fiscal. ${pendente.error_message}`);
+    expect(aviso[2].body).toBe(`O cliente pediu nota fiscal, e ela está pendente: ${pendente.error_message.replace('A nota ficou pendente: ', '')}`);
 
     await porNcm(tenis, '64041100');
     const reemitir = () => request(app).post(`/c/${loja}/nfce/emit`).send({
@@ -304,7 +304,10 @@ describe('regras puras', () => {
     'NCM %s vira %s', (de, para) => expect(ncmValido(de)).toBe(para));
   test('a frase cita ate tres produtos e conta o resto', () => {
     const p = (n) => ({ product_id: vestido, nome: n });
-    expect(mensagemSemNcm([{ product_id: null, nome: 'Parafuso' }])).toContain('"Parafuso" foi digitado, sem cadastro: cadastre no Estoque com o NCM');
+    const P = (nome, product_id = 'x') => ({ product_id, nome });
+    expect(mensagemSemNcm([P('Parafuso', null)])).toBe('A nota ficou pendente: "Parafuso" foi digitado na venda, sem cadastro, e está sem NCM. Cadastre no Estoque com o NCM, troque o item na venda e emita a nota.');
+    expect(mensagemSemNcm([P('A'), P('B'), P('C'), P('D')])).toBe('A nota ficou pendente: falta o NCM de "A", "B", "C" e mais 1. Preencha no cadastro de cada produto e emita a nota.');
+    expect(mensagemSemNcm([P('A'), P('Parafuso', null)])).toBe('A nota ficou pendente: falta o NCM de "A" e "Parafuso". "Parafuso" foi digitado na venda, sem cadastro: cadastre no Estoque com o NCM, troque o item na venda e emita a nota.');
     expect(mensagemSemNcm([p('A'), p('B')])).toContain('falta o NCM de "A" e "B".');
     expect(mensagemSemNcm([p('A'), p('B'), p('C'), p('D'), p('E')])).toContain('falta o NCM de "A", "B", "C" e mais 2.');
   });

@@ -534,7 +534,7 @@ describe('7. fiscal ponta a ponta', () => {
       // 22/12/2026: antes saia com 00000000 e a Sefaz recusava (778).
       expect(e.status).toBe(422);
       expect(e.body.produtos).toEqual([{ product_id: null, nome: 'Parafuso digitado' }]);
-      expect(e.body.error).toContain('foi digitado, sem cadastro');
+      expect(e.body.error).toContain('foi digitado na venda, sem cadastro');
       expect(mockEnviado).toHaveLength(0);
     } finally {
       if (env.id === undefined) delete process.env.NUVEM_FISCAL_CLIENT_ID; else process.env.NUVEM_FISCAL_CLIENT_ID = env.id;

@@ -130,7 +130,7 @@ async function handle(client, {
   const { produtos: itensNota, servicos } = separarServicos(returnedItems || [], productById);
   if (servicos.length && !itensNota.length) {
     throw new TrocaDevolucao55Error(422, {
-      error: 'Só serviço foi devolvido: não há nota de devolução de produto para emitir.',
+      error: 'Só serviço foi devolvido, então não há nota fiscal de devolução para emitir.',
       code: 'DEVOLUCAO_SO_DE_SERVICO',
     });
   }

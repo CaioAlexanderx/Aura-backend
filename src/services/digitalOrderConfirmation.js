@@ -328,7 +328,7 @@ function avisarDepoisDaConfirmacao(order, r) {
     if (r.nfceResult && r.nfceResult.status === 'pendente') {
       lojaEvents.emit('loja_nfce_falhou',
         { id: orderId, company_id: order.company_id },
-        { body: `O cliente pediu nota fiscal. ${r.nfceResult.error_message}` });
+        { body: `O cliente pediu nota fiscal, e ela está pendente: ${String(r.nfceResult.error_message || '').replace(/^A nota ficou pendente: /, '')}` });
     } else if (nfceFalhou) {
       lojaEvents.emit('loja_nfce_falhou',
         { id: orderId, company_id: order.company_id },

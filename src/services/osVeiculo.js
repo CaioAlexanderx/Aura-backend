@@ -79,8 +79,8 @@ const MSG = {
   TITULO_OBRIGATORIO: 'Dê um nome ao serviço (ex.: Pastilhas e discos dianteiros).',
   MECANICO_NAO_ENCONTRADO: 'Mecânico não encontrado nesta loja.',
   PECA_NAO_ENCONTRADA: 'Peça não encontrada no estoque desta loja.',
-  PECA_SEM_NCM: 'Peça do estoque sem NCM no cadastro: a nota fiscal fica pendente. Preencha o NCM no cadastro da peça antes de cobrar no Caixa.',
-  PECA_DIGITADA_SEM_NCM: 'Peça digitada, sem cadastro no estoque, não tem NCM e a nota fiscal fica pendente. Cadastre a peça no estoque (com NCM) antes de cobrar no Caixa.',
+  PECA_SEM_NCM: 'Peça do estoque sem NCM: a nota fiscal fica pendente. Preencha o NCM no cadastro da peça antes de cobrar no Caixa.',
+  PECA_DIGITADA_SEM_NCM: 'Peça digitada, sem cadastro no estoque, fica sem NCM, e a nota fiscal fica pendente. Cadastre a peça no estoque, com o NCM, antes de cobrar no Caixa.',
 };
 
 class ErroOsVeiculo extends Error {
