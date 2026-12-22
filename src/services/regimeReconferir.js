@@ -13,6 +13,10 @@
 // configuração da nota, onboarding) também tira a marca: a escolha dela vale
 // e a segunda tentativa não passa por cima.
 //
+// Empresa que já tem nota autorizada (nfce_emissions ou nfse) fica de fora:
+// o regime já saiu em nota, e ligar a nota (nfceAtivacao) não grava o regime
+// nem tira a marca. A marca dela fica; ela só não é consultada nem mudada.
+//
 // Sem a coluna (backend no ar antes da migration) nada aqui lança: marcar e
 // limpar viram no-op e a segunda tentativa devolve { disponivel: false }.
 // Os logs levam só o id da empresa, nunca o CNPJ.
@@ -25,6 +29,9 @@ const PRAZO_RECONFERIR_MS = 10000; // fora do cadastro: cabe a cadeia inteira de
 const LIMITE_PADRAO = 10;          // o cnpj.ws aceita 3 consultas por minuto
 const DESISTIR_APOS_DIAS = 30;     // depois disso a marca sai (fica o regime gravado)
 const ESPERA_SEM_COLUNA_MS = 10 * 60 * 1000;
+
+const SEM_NOTA_AUTORIZADA = `NOT EXISTS (SELECT 1 FROM nfce_emissions e WHERE e.company_id = c.id AND e.status = 'autorizada')
+          AND NOT EXISTS (SELECT 1 FROM nfse n WHERE n.company_id = c.id AND n.status = 'autorizada')`;
 
 let semColunaAte = 0;
 function colunaAusente() { return Date.now() < semColunaAte; }
@@ -98,10 +105,11 @@ async function reconferirRegimesPendentes({
   let rows;
   try {
     ({ rows } = await db.query(
-      `SELECT id, cnpj, tax_regime, regime_reconferir_desde
-         FROM companies
-        WHERE regime_reconferir_desde IS NOT NULL
-        ORDER BY regime_reconferir_desde ASC
+      `SELECT c.id, c.cnpj, c.tax_regime, c.regime_reconferir_desde
+         FROM companies c
+        WHERE c.regime_reconferir_desde IS NOT NULL
+          AND ${SEM_NOTA_AUTORIZADA}
+        ORDER BY c.regime_reconferir_desde ASC
         LIMIT $1`,
       [limite]
     ));
@@ -128,13 +136,14 @@ async function reconferirRegimesPendentes({
 
       if (decisao.conferido && decisao.regime) {
         const { rows: gravada } = await db.query(
-          `UPDATE companies
+          `UPDATE companies c
               SET tax_regime = $2::tax_regime, regime_reconferir_desde = NULL, updated_at = NOW()
-            WHERE id = $1 AND regime_reconferir_desde IS NOT NULL
-            RETURNING id`,
+            WHERE c.id = $1 AND c.regime_reconferir_desde IS NOT NULL
+              AND ${SEM_NOTA_AUTORIZADA}
+            RETURNING c.id`,
           [c.id, decisao.regime]
         );
-        if (!gravada.length) continue; // a lojista escolheu o regime no meio do caminho
+        if (!gravada.length) continue; // a lojista escolheu o regime, ou saiu nota, no meio do caminho
         if (decisao.regime !== c.tax_regime) {
           resumo.corrigidas += 1;
           await auditar(null, c.id, 'tax_regime.changed',

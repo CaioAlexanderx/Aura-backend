@@ -15,10 +15,10 @@ function bancoCom(empresas) {
   const estado = { empresas: empresas.map((e) => ({ ...e })) };
   const query = jest.fn(async (sql, params) => {
     const s = limpo(sql);
-    if (s.startsWith('SELECT id, cnpj, tax_regime, regime_reconferir_desde FROM companies')) {
+    if (s.startsWith('SELECT c.id, c.cnpj, c.tax_regime, c.regime_reconferir_desde FROM companies c')) {
       return { rows: estado.empresas.filter((e) => e.regime_reconferir_desde).map((e) => ({ ...e })) };
     }
-    if (s.startsWith('UPDATE companies SET tax_regime = $2::tax_regime, regime_reconferir_desde = NULL')) {
+    if (s.startsWith('UPDATE companies c SET tax_regime = $2::tax_regime, regime_reconferir_desde = NULL')) {
       const e = estado.empresas.find((x) => x.id === params[0] && x.regime_reconferir_desde);
       if (!e) return { rows: [] };
       e.tax_regime = params[1]; e.regime_reconferir_desde = null;
@@ -100,6 +100,16 @@ describe('reconferirRegimesPendentes', () => {
     const db = { query: jest.fn(async () => { throw Object.assign(new Error('column does not exist'), { code: '42703' }); }) };
     const resumo = await svc.reconferirRegimesPendentes({ db, lookup: jest.fn() });
     expect(resumo.disponivel).toBe(false);
+  });
+
+  test('empresa com nota autorizada fica de fora (SELECT e UPDATE)', async () => {
+    const db = bancoCom([{ id: 'c1', cnpj: CNPJ, tax_regime: 'simples_nacional', regime_reconferir_desde: new Date() }]);
+    await svc.reconferirRegimesPendentes({ db, lookup: async () => receita('mei'), auditar: jest.fn() });
+    const [sel, upd] = [db.query.mock.calls[0][0], db.query.mock.calls.find((c) => /SET tax_regime/.test(c[0]))[0]];
+    for (const sql of [sel, upd]) {
+      expect(limpo(sql)).toContain("NOT EXISTS (SELECT 1 FROM nfce_emissions e WHERE e.company_id = c.id AND e.status = 'autorizada')");
+      expect(limpo(sql)).toContain("NOT EXISTS (SELECT 1 FROM nfse n WHERE n.company_id = c.id AND n.status = 'autorizada')");
+    }
   });
 
   test('o log nao leva o CNPJ', async () => {
