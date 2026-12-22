@@ -402,20 +402,20 @@ describe('devolver, trocar e estornar', () => {
     const [t] = await q(`SELECT type, category, amount FROM transactions WHERE idempotency_key = $1`, ['pdv-vale-devolucao-' + r.body.devolucao_sale_id]);
     expect(t).toMatchObject({ type: 'expense', category: 'Troca - Devolucao' });
     expect(r2(t.amount)).toBe(100);
-    // A parte do vale abate. A do crediário segue a regra de sempre: a mesma
-    // devolução sem vale nenhum não abate o Painel (medido logo abaixo).
-    expect(await painelDeHoje()).toBe(r2(painel - 100));
+    // As duas partes abatem, uma vez só: a do vale pelo lançamento, a do
+    // crediário pela linha de devolução (Aura-backend#1305). Sem vale, idem.
+    expect(await painelDeHoje()).toBe(r2(painel - 200));
     const semVale = await vender({ items: [item()], customer_id: cliente, credit_amount: 100, credit_installments: 1, payments: [{ method: 'crediario', value: 100 }] });
     const [j] = await itensDe(semVale.body.sale.id);
     const antesDela = await painelDeHoje();
     const d = await request(app).post(`/c/${loja}/credit/sales/${semVale.body.sale.id}/refund`).send({ items: [{ sale_item_id: j.id, quantity: 1 }] });
     expect(d.status).toBeLessThan(300);
-    expect(await painelDeHoje()).toBe(antesDela);
+    expect(await painelDeHoje()).toBe(r2(antesDela - 100));
     // desfazer a devolução: o vale perde o que voltou, e o lançamento sai
     const c = await request(app).post(`/c/${loja}/sales/${r.body.devolucao_sale_id}/cancel`).send({ reason: 'x' });
     expect([c.status, c.body.error]).toEqual([200, undefined]);
     expect(await saldo(v.codigo)).toBe(0);
-    expect(await painelDeHoje()).toBe(r2(painel + 100)); // e a venda sem vale, de 100
+    expect(await painelDeHoje()).toBe(painel); // a venda sem vale, de 100, entrou e voltou
     expect(await q(`SELECT 1 FROM transactions WHERE idempotency_key = $1`, ['pdv-vale-devolucao-' + r.body.devolucao_sale_id])).toHaveLength(0);
   });
 
