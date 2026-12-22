@@ -239,7 +239,7 @@ async function carregarTomadora(db, id, cnpjEmitente, deps) {
     nome: c.legal_name || c.trade_name,
     endereco: {
       cMun, cep: onlyDigits(c.address_zip), logradouro: c.address_street, numero: c.address_number,
-      bairro: c.address_neighborhood, complemento: c.address_complement || null,
+      bairro: c.address_district || c.neighborhood, complemento: c.address_complement || null,
     },
   };
   if (!tomador.nome || !tomadorCompleto(tomador)) {

@@ -137,7 +137,7 @@ const db = {
       return {
         rows: [{
           id: AURA, cnpj: CNPJ_TOMADORA, legal_name: 'Tomadora Teste Ltda', ibge_code: '3524402', address_zip: '12327000',
-          address_street: 'Rua Um', address_number: '10', address_neighborhood: 'Centro',
+          address_street: 'Rua Um', address_number: '10', address_district: 'Centro', neighborhood: null,
         }],
       };
     }
