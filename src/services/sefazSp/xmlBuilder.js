@@ -372,10 +372,11 @@ function buildTotalXml(items, { crt, tpAmb } = {}) {
     + '</total>';
 }
 
-function buildPagXml(payments, totalFallback) {
+// formaUnica: tPag de quem nao manda a lista (o mesmo que o gateway ja lia).
+function buildPagXml(payments, totalFallback, formaUnica) {
   const list = (Array.isArray(payments) && payments.length)
     ? payments
-    : [{ method: '01', value: totalFallback }];
+    : [{ method: formaUnica || '01', value: totalFallback }];
 
   let troco = 0;
   const det = list.map((p) => {
@@ -488,7 +489,7 @@ function buildInfNfe(company, nfceData, opts = {}) {
     + buildDetXml(nfceData.items, { crt, tpAmb })
     + buildTotalXml(nfceData.items, { crt, tpAmb })
     + '<transp>' + tag('modFrete', '9') + '</transp>'
-    + buildPagXml(nfceData.payments, totalValue)
+    + buildPagXml(nfceData.payments, totalValue, nfceData.payment_method)
     + buildInfAdicXml({ observacoes: nfceData.observacoes, infAdFisco: nfceData.infAdFisco })
     + buildInfRespTecXml(opts.respTec)
     + '</infNFe>';
