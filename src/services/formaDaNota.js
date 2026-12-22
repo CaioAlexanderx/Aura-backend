@@ -11,10 +11,15 @@
 // das parcelas (Pix, dinheiro), não a forma da venda. Por isso a divisão
 // gravada só é usada quando a venda não é crediário e a soma fecha com o
 // total dela. Fora disso vale sales.payment_method, pelo total da nota.
+//
+// Vale-presente: sale_payments só tem o dinheiro novo. A parte paga com o vale
+// vem do razão dele (tPag 12) e a parte no crediário, da dívida que a venda
+// gerou (05). A nota nunca diz vale além do que o vale pagou.
 // ============================================================
 'use strict';
 
 const { pagamentosDosProdutos } = require('./nfceSemServico');
+const { pagamentoDaVendaNoVale } = require('./valePresente');
 
 const TPAG = {
   dinheiro: '01', cheque: '02',
@@ -42,6 +47,45 @@ function tPagDaForma(forma) {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const centavos = (v) => Math.round(Number(v) * 100);
 
+/** A parte paga com vale-presente. Falha de leitura não derruba a emissão. */
+async function parteNoVale(db, saleId) {
+  try {
+    return await pagamentoDaVendaNoVale(db, { saleId });
+  } catch (e) {
+    console.error('[nfce] vale-presente da venda nao lido:', e.message);
+    return [];
+  }
+}
+
+/**
+ * A compra paga em parte com o vale: dinheiro do dia + dívida + vale.
+ * Os recebimentos das parcelas também caem em sale_payments, depois; por isso
+ * do dinheiro só entram as primeiras linhas, até o que não é dívida nem vale.
+ */
+async function pagamentosComVale(db, { saleId, daVenda, lista, vale, total, usado }) {
+  let divida = 0;
+  try {
+    const { rows } = await db.query(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM customer_credit_transactions WHERE sale_id = $1 AND type = 'debit'`, [saleId]);
+    divida = centavos((rows[0] && rows[0].total) || 0);
+  } catch (e) {
+    console.error('[nfce] divida da venda nao lida:', e.message);
+  }
+  divida = Math.min(divida, total - usado);
+  let falta = total - usado - divida;
+  const partes = [];
+  for (const p of lista) {
+    const c = Math.min(centavos(p.value), falta);
+    if (c <= 0) break;
+    partes.push({ method: p.method, value: c / 100 });
+    falta -= c;
+  }
+  // Sem o registro do resto: a forma da venda, ou Outros. Nunca vale.
+  if (falta > 0) partes.push({ method: daVenda && daVenda !== 'vale_presente' ? daVenda : 'outros', value: falta / 100 });
+  if (divida > 0) partes.push({ method: 'crediario', value: divida / 100 });
+  return [...partes, ...vale];
+}
+
 /**
  * Lista de pagamentos da nota para quem não mandou `payments[]`.
  * Falha de leitura não derruba a emissão: vale a forma do corpo.
@@ -61,10 +105,15 @@ async function pagamentosDaNota(db, { companyId, saleId, formaDoCorpo, totalNota
     const venda = rows && rows[0];
     if (!venda) return forma(formaDoCorpo);
     const daVenda = String(venda.payment_method || '').trim().toLowerCase();
-    const lista = Array.isArray(venda.pagamentos) ? venda.pagamentos : [];
-    if (daVenda !== 'crediario' && lista.length > 1) {
+    const total = centavos(venda.total_amount);
+    const vale = await parteNoVale(db, saleId);
+    const usado = vale.reduce((s, p) => s + centavos(p.value), 0);
+    let lista = Array.isArray(venda.pagamentos) ? venda.pagamentos : [];
+    const comVale = usado > 0 && usado < total;
+    if (comVale) lista = await pagamentosComVale(db, { saleId, daVenda, lista, vale, total, usado });
+    if ((comVale || daVenda !== 'crediario') && lista.length > 1) {
       const soma = lista.reduce((s, p) => s + centavos(p.value), 0);
-      if (Math.abs(soma - centavos(venda.total_amount)) <= 1) {
+      if (Math.abs(soma - total) <= 1) {
         const partes = pagamentosDosProdutos(lista, totalNota);
         if (partes.length) return partes;
       }

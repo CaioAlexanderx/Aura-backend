@@ -12,6 +12,8 @@
 // - IRPF_PF_ANUAL     -> irpf_pf_anual
 // ============================================================
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const db = require('../config/database');
 const meiAnual = require('./meiAnual');
 
@@ -46,7 +48,7 @@ async function sumIncomeBetween(companyId, start, end) {
   const { rows } = await db.query(
     `SELECT COALESCE(SUM(amount), 0) AS total
      FROM transactions
-     WHERE company_id = $1 AND type = 'income' AND created_at >= $2 AND created_at <= $3`,
+     WHERE company_id = $1 AND type = 'income' AND ${SEM_VALE} AND created_at >= $2 AND created_at <= $3`,
     [companyId, start, end]
   );
   return parseFloat(rows[0].total);
@@ -265,7 +267,7 @@ async function livro_caixa_pf(companyId) {
   const { rows: trans } = await db.query(
     `SELECT created_at, type, amount, description, category
      FROM transactions
-     WHERE company_id = $1 AND created_at >= $2 AND created_at <= $3
+     WHERE company_id = $1 AND ${SEM_VALE} AND created_at >= $2 AND created_at <= $3
      ORDER BY created_at`,
     [companyId, start, end]
   );

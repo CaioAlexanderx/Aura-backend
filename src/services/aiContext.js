@@ -10,6 +10,8 @@
 //   - procedimentos_mes: status 'concluido'
 //   - price_total (nao final_price, col correta)
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const db = require('../config/database');
 
 // opts (02/11/2026, permissão estoque_consulta):
@@ -23,7 +25,7 @@ async function getContextData(companyId, context, opts = {}) {
       case 'financeiro': {
         const { rows: [bal] } = await db.query(
           `SELECT
-             COALESCE(SUM(CASE WHEN type='income'  AND status='confirmed' THEN amount ELSE 0 END), 0) AS income,
+             COALESCE(SUM(CASE WHEN type='income' AND ${SEM_VALE}  AND status='confirmed' THEN amount ELSE 0 END), 0) AS income,
              COALESCE(SUM(CASE WHEN type='expense' AND status='confirmed' THEN amount ELSE 0 END), 0) AS expenses
            FROM transactions
            WHERE company_id=$1
@@ -118,6 +120,7 @@ async function getContextData(companyId, context, opts = {}) {
         const { rows: trend } = await db.query(
           `SELECT DATE(created_at) AS dia, COUNT(*) AS vendas, SUM(total_amount) AS valor
            FROM sales WHERE company_id=$1 AND status != 'cancelled'
+             AND COALESCE(type, 'sale') <> 'vale_presente'
              AND created_at >= NOW() - INTERVAL '14 days'
            GROUP BY DATE(created_at) ORDER BY dia`, [companyId]);
         data.tendencia_vendas_14d = trend.map(r => ({

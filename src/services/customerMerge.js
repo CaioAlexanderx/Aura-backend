@@ -52,6 +52,8 @@ const OWNER_REFS = [
   { table: 'hub_conversations', column: 'customer_id', label: 'conversas do hub' },
   { table: 'digital_orders', column: 'customer_id', label: 'pedidos online' },
   { table: 'troca_payouts', column: 'customer_id', label: 'devolucoes de troca' },
+  // Migration 532: quem comprou o vale-presente.
+  { table: 'vales_presente', column: 'comprador_id', label: 'vales-presente' },
   { table: 'nfse', column: 'customer_id', label: 'notas de servico' },
   { table: 'service_orders', column: 'customer_id', label: 'ordens de servico' },
   // Migration 521 (Mecanica fase 1): a garagem do cliente. Placa repetida

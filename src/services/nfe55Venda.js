@@ -38,6 +38,7 @@ const {
 } = require('./descontoDaVendaNaNfce');
 const { separarServicos, pagamentosDosProdutos } = require('./nfceSemServico');
 const { ibgePeloCep } = require('./ibgePeloCep');
+const { usadoNaVenda: usadoEmVale } = require('./valePresente');
 const { CNPJ_REQUIRED_CODE, CNPJ_REQUIRED_MSG } = require('./documentoEmpresa');
 const { prazoDeCancelamento } = require('./nfcePrazoCancelamento');
 
@@ -202,6 +203,18 @@ async function lerPagamentosDaVenda(db, saleId) {
       `SELECT method, amount FROM sale_payments WHERE sale_id = $1 ORDER BY created_at, id`,
       [saleId]
     );
+    // 532: vale-presente usado na compra (tPag 12). Nao entra em
+    // sale_payments; so a venda que usou vale ganha a linha.
+    const vale = await usadoEmVale(db, { saleId });
+    if (vale > 0) {
+      rows.push({ method: 'vale_presente', amount: vale });
+      const { rows: cred } = await db.query(
+        `SELECT CASE WHEN payment_method = 'credito_cliente' THEN 'credito_cliente' ELSE 'crediario' END AS method, amount
+           FROM customer_credit_transactions WHERE sale_id = $1 AND type = 'debit'`,
+        [saleId]
+      );
+      return [...rows, ...((cred && cred.length) ? cred : [])];
+    }
     // INC-2026-11-17-03: o credito da cliente usado na venda nao entra em
     // sale_payments (nao e dinheiro de hoje), mas e forma de pagamento da
     // nota: Credito Loja (05). So consulta quando a venda tem formas no caixa
@@ -518,6 +531,8 @@ function validNcm(n) {
 const TPAG = {
   dinheiro: '01', cheque: '02', credito: '03', cartao: '03', cartao_credito: '03',
   debito: '04', cartao_debito: '04', crediario: '05', fiado: '05', credito_troca: '05', credito_cliente: '05',
+  // 22/12/2026: compra paga com vale-presente.
+  vale_presente: '12',
   boleto: '15', pix: '17', outros: '99',
 };
 const A_PRAZO = new Set(['crediario', 'fiado']);

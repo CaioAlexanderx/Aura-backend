@@ -616,7 +616,7 @@ async function processarVenda(p) {
   if (!manual && !optInAtivo(cfg)) return { acao: 'nada', motivo: 'desligada' };
   const venda = await repo.buscarVenda(companyId, saleId);
   if (!venda) return { acao: 'nada', motivo: 'venda_nao_encontrada' };
-  if (venda.status === 'cancelled' || venda.type === 'troca') return { acao: 'nada', motivo: 'venda_fora' };
+  if (venda.status === 'cancelled' || venda.type === 'troca' || venda.type === 'vale_presente') return { acao: 'nada', motivo: 'venda_fora' };
   if (!manual && anteriorAoOptIn(cfg, venda.created_at)) return { acao: 'nada', motivo: 'anterior_ao_opt_in' };
 
   const linhas = await repo.itensDaVenda(companyId, saleId);
@@ -849,7 +849,7 @@ async function situacaoDaOrigem({ companyId, tipo, id, consultarPendentes = fals
   } else {
     const venda = await repo.buscarVenda(companyId, id);
     if (!venda) return null;
-    elegivel = venda.status !== 'cancelled' && venda.type !== 'troca';
+    elegivel = venda.status !== 'cancelled' && venda.type !== 'troca' && venda.type !== 'vale_presente';
     customerId = venda.customer_id || null;
   }
   let rows = await repo.listarPorOrigens(companyId, origens);

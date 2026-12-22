@@ -4,13 +4,15 @@
 // FIX: employees query unified (sales only, no UNION ALL dupe)
 // FIX: timezone SP, period filter consistency
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+var { SEM_VALE } = require('../utils/valePresenteTexto');
 var router = require('express').Router({ mergeParams: true });
 var db = require('../config/database');
 var { requireAuth } = require('../middleware/auth');
 
 // Filter to exclude cancelled sales in all employee/sales queries
-var CANCEL_FILTER = "AND COALESCE(s.status,'completed') != 'cancelled'";
-var CANCEL_FILTER_NO_ALIAS = "AND COALESCE(status,'completed') != 'cancelled'";
+var CANCEL_FILTER = "AND COALESCE(s.status,'completed') != 'cancelled' AND COALESCE(s.type,'sale') <> 'vale_presente'";
+var CANCEL_FILTER_NO_ALIAS = "AND COALESCE(status,'completed') != 'cancelled' AND COALESCE(type,'sale') <> 'vale_presente'";
 
 var MONTH_MAP = { Jan: 'Jan', Feb: 'Fev', Mar: 'Mar', Apr: 'Abr', May: 'Mai', Jun: 'Jun', Jul: 'Jul', Aug: 'Ago', Sep: 'Set', Oct: 'Out', Nov: 'Nov', Dec: 'Dez' };
 var DOW_MAP = { Sun: 'Dom', Mon: 'Seg', Tue: 'Ter', Wed: 'Qua', Thu: 'Qui', Fri: 'Sex', Sat: 'Sab' };
@@ -50,12 +52,12 @@ router.get('/', requireAuth, async function(req, res) {
   try {
     var monthly;
     if (period === 'week') {
-      monthly = (await db.query("SELECT TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','YYYY-MM-DD') AS month, TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','DD/MM') AS label, COALESCE(SUM(amount) FILTER(WHERE type='income'),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa, COUNT(*) FILTER(WHERE type='income') AS qtd_vendas, 1 AS dias_com_venda FROM transactions WHERE company_id=$1 AND " + dateSQL + " GROUP BY month, label ORDER BY month ASC", [cid])).rows;
+      monthly = (await db.query("SELECT TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','YYYY-MM-DD') AS month, TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','DD/MM') AS label, COALESCE(SUM(amount) FILTER(WHERE type='income' AND " + SEM_VALE + "),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa, COUNT(*) FILTER(WHERE type='income' AND " + SEM_VALE + ") AS qtd_vendas, 1 AS dias_com_venda FROM transactions WHERE company_id=$1 AND " + dateSQL + " GROUP BY month, label ORDER BY month ASC", [cid])).rows;
     } else {
-      monthly = (await db.query("SELECT TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','YYYY-MM') AS month, TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','Mon/YY') AS label, COALESCE(SUM(amount) FILTER(WHERE type='income'),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa, COUNT(*) FILTER(WHERE type='income') AS qtd_vendas, COUNT(DISTINCT DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) FILTER(WHERE type='income') AS dias_com_venda FROM transactions WHERE company_id=$1 AND " + dateSQL + " GROUP BY month, label ORDER BY month ASC", [cid])).rows;
+      monthly = (await db.query("SELECT TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','YYYY-MM') AS month, TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','Mon/YY') AS label, COALESCE(SUM(amount) FILTER(WHERE type='income' AND " + SEM_VALE + "),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa, COUNT(*) FILTER(WHERE type='income' AND " + SEM_VALE + ") AS qtd_vendas, COUNT(DISTINCT DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) FILTER(WHERE type='income' AND " + SEM_VALE + ") AS dias_com_venda FROM transactions WHERE company_id=$1 AND " + dateSQL + " GROUP BY month, label ORDER BY month ASC", [cid])).rows;
     }
 
-    var currentMonth = (await db.query("SELECT COALESCE(SUM(amount) FILTER(WHERE type='income'),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa, COUNT(*) FILTER(WHERE type='income') AS qtd_vendas, COUNT(*) AS total_lancamentos, COUNT(DISTINCT DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) FILTER(WHERE type='income') AS dias_com_venda FROM transactions WHERE company_id=$1 AND " + dateSQL, [cid])).rows;
+    var currentMonth = (await db.query("SELECT COALESCE(SUM(amount) FILTER(WHERE type='income' AND " + SEM_VALE + "),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa, COUNT(*) FILTER(WHERE type='income' AND " + SEM_VALE + ") AS qtd_vendas, COUNT(*) AS total_lancamentos, COUNT(DISTINCT DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) FILTER(WHERE type='income' AND " + SEM_VALE + ") AS dias_com_venda FROM transactions WHERE company_id=$1 AND " + dateSQL, [cid])).rows;
 
     var prevSQL;
     if (period === 'week') { prevSQL = "created_at >= NOW() - INTERVAL '14 days' AND created_at < NOW() - INTERVAL '7 days'"; }
@@ -63,9 +65,9 @@ router.get('/', requireAuth, async function(req, res) {
     else if (period === 'month') { prevSQL = "created_at >= (date_trunc('month', NOW() AT TIME ZONE 'America/Sao_Paulo') - INTERVAL '1 month') AT TIME ZONE 'America/Sao_Paulo' AND created_at < (date_trunc('month', NOW() AT TIME ZONE 'America/Sao_Paulo') AT TIME ZONE 'America/Sao_Paulo')"; }
     else { prevSQL = "created_at >= date_trunc('month',NOW())-INTERVAL '1 month' AND created_at < date_trunc('month',NOW())"; }
 
-    var prevMonth = (await db.query("SELECT COALESCE(SUM(amount) FILTER(WHERE type='income'),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa, COUNT(*) FILTER(WHERE type='income') AS qtd_vendas FROM transactions WHERE company_id=$1 AND " + prevSQL, [cid])).rows;
+    var prevMonth = (await db.query("SELECT COALESCE(SUM(amount) FILTER(WHERE type='income' AND " + SEM_VALE + "),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa, COUNT(*) FILTER(WHERE type='income' AND " + SEM_VALE + ") AS qtd_vendas FROM transactions WHERE company_id=$1 AND " + prevSQL, [cid])).rows;
 
-    var dayOfWeek = (await db.query("SELECT EXTRACT(DOW FROM created_at AT TIME ZONE 'America/Sao_Paulo')::int AS dow, TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','Dy') AS label, COUNT(*) AS vendas, COALESCE(SUM(amount),0) AS faturamento, ROUND(AVG(amount)::numeric,2) AS ticket_medio FROM transactions WHERE company_id=$1 AND type='income' AND " + dateSQL + " GROUP BY dow, label ORDER BY dow", [cid])).rows;
+    var dayOfWeek = (await db.query("SELECT EXTRACT(DOW FROM created_at AT TIME ZONE 'America/Sao_Paulo')::int AS dow, TO_CHAR(created_at AT TIME ZONE 'America/Sao_Paulo','Dy') AS label, COUNT(*) AS vendas, COALESCE(SUM(amount),0) AS faturamento, ROUND(AVG(amount)::numeric,2) AS ticket_medio FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND " + dateSQL + " GROUP BY dow, label ORDER BY dow", [cid])).rows;
 
     // ================================================================
     // EMPLOYEES — sales only, excludes cancelled
@@ -86,17 +88,17 @@ router.get('/', requireAuth, async function(req, res) {
     } catch (_) {}
 
     var topCustomers = [];
-    try { topCustomers = (await db.query("SELECT description AS cliente, COUNT(*) AS compras, SUM(amount) AS total_gasto, ROUND(AVG(amount)::numeric,2) AS ticket_medio, MIN(created_at) AS primeira_compra, MAX(created_at) AS ultima_compra FROM transactions WHERE company_id=$1 AND type='income' AND " + dateSQL + " AND description LIKE 'Venda %' GROUP BY description HAVING COUNT(*) >= 2 ORDER BY total_gasto DESC LIMIT 20", [cid])).rows; } catch (_) {}
+    try { topCustomers = (await db.query("SELECT description AS cliente, COUNT(*) AS compras, SUM(amount) AS total_gasto, ROUND(AVG(amount)::numeric,2) AS ticket_medio, MIN(created_at) AS primeira_compra, MAX(created_at) AS ultima_compra FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND " + dateSQL + " AND description LIKE 'Venda %' GROUP BY description HAVING COUNT(*) >= 2 ORDER BY total_gasto DESC LIMIT 20", [cid])).rows; } catch (_) {}
 
-    var velocityRows = (await db.query("SELECT (SELECT ROUND(AVG(daily_total)::numeric,2) FROM (SELECT DATE(created_at AT TIME ZONE 'America/Sao_Paulo'), SUM(amount) AS daily_total FROM transactions WHERE company_id=$1 AND type='income' AND created_at >= NOW()-INTERVAL '30 days' GROUP BY DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) d30) AS avg_dia_30d, (SELECT ROUND(AVG(daily_total)::numeric,2) FROM (SELECT DATE(created_at AT TIME ZONE 'America/Sao_Paulo'), SUM(amount) AS daily_total FROM transactions WHERE company_id=$1 AND type='income' AND created_at >= NOW()-INTERVAL '7 days' GROUP BY DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) d7) AS avg_dia_7d, (SELECT ROUND(AVG(daily_count)::numeric,1) FROM (SELECT DATE(created_at AT TIME ZONE 'America/Sao_Paulo'), COUNT(*) AS daily_count FROM transactions WHERE company_id=$1 AND type='income' AND created_at >= NOW()-INTERVAL '30 days' GROUP BY DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) c30) AS avg_vendas_dia_30d", [cid])).rows;
+    var velocityRows = (await db.query("SELECT (SELECT ROUND(AVG(daily_total)::numeric,2) FROM (SELECT DATE(created_at AT TIME ZONE 'America/Sao_Paulo'), SUM(amount) AS daily_total FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND created_at >= NOW()-INTERVAL '30 days' GROUP BY DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) d30) AS avg_dia_30d, (SELECT ROUND(AVG(daily_total)::numeric,2) FROM (SELECT DATE(created_at AT TIME ZONE 'America/Sao_Paulo'), SUM(amount) AS daily_total FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND created_at >= NOW()-INTERVAL '7 days' GROUP BY DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) d7) AS avg_dia_7d, (SELECT ROUND(AVG(daily_count)::numeric,1) FROM (SELECT DATE(created_at AT TIME ZONE 'America/Sao_Paulo'), COUNT(*) AS daily_count FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND created_at >= NOW()-INTERVAL '30 days' GROUP BY DATE(created_at AT TIME ZONE 'America/Sao_Paulo')) c30) AS avg_vendas_dia_30d", [cid])).rows;
 
-    var ticketDist = (await db.query("SELECT CASE WHEN amount<50 THEN 'Ate R$50' WHEN amount<100 THEN 'R$50-100' WHEN amount<150 THEN 'R$100-150' WHEN amount<200 THEN 'R$150-200' WHEN amount<300 THEN 'R$200-300' WHEN amount<500 THEN 'R$300-500' ELSE 'Acima R$500' END AS faixa, COUNT(*) AS vendas, COALESCE(SUM(amount),0) AS faturamento, ROUND(AVG(amount)::numeric,2) AS ticket_medio FROM transactions WHERE company_id=$1 AND type='income' AND " + dateSQL + " GROUP BY faixa ORDER BY MIN(amount)", [cid])).rows;
+    var ticketDist = (await db.query("SELECT CASE WHEN amount<50 THEN 'Ate R$50' WHEN amount<100 THEN 'R$50-100' WHEN amount<150 THEN 'R$100-150' WHEN amount<200 THEN 'R$150-200' WHEN amount<300 THEN 'R$200-300' WHEN amount<500 THEN 'R$300-500' ELSE 'Acima R$500' END AS faixa, COUNT(*) AS vendas, COALESCE(SUM(amount),0) AS faturamento, ROUND(AVG(amount)::numeric,2) AS ticket_medio FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND " + dateSQL + " GROUP BY faixa ORDER BY MIN(amount)", [cid])).rows;
 
-    var weeklyTrend = (await db.query("SELECT TO_CHAR(date_trunc('week',created_at AT TIME ZONE 'America/Sao_Paulo'),'DD/MM') AS semana, date_trunc('week',created_at AT TIME ZONE 'America/Sao_Paulo') AS week_start, COUNT(*) AS vendas, COALESCE(SUM(amount),0) AS faturamento, ROUND(AVG(amount)::numeric,2) AS ticket_medio FROM transactions WHERE company_id=$1 AND type='income' AND " + dateSQL + " GROUP BY semana, week_start ORDER BY week_start", [cid])).rows;
+    var weeklyTrend = (await db.query("SELECT TO_CHAR(date_trunc('week',created_at AT TIME ZONE 'America/Sao_Paulo'),'DD/MM') AS semana, date_trunc('week',created_at AT TIME ZONE 'America/Sao_Paulo') AS week_start, COUNT(*) AS vendas, COALESCE(SUM(amount),0) AS faturamento, ROUND(AVG(amount)::numeric,2) AS ticket_medio FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND " + dateSQL + " GROUP BY semana, week_start ORDER BY week_start", [cid])).rows;
 
     var incomeCategories = [], expenseCategories = [];
     try {
-      incomeCategories = (await db.query("SELECT COALESCE(category,'Outros') AS category, COALESCE(SUM(amount),0) AS total, COUNT(*)::int AS count FROM transactions WHERE company_id=$1 AND type='income' AND " + dateSQL + " GROUP BY category ORDER BY total DESC", [cid])).rows;
+      incomeCategories = (await db.query("SELECT COALESCE(category,'Outros') AS category, COALESCE(SUM(amount),0) AS total, COUNT(*)::int AS count FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND " + dateSQL + " GROUP BY category ORDER BY total DESC", [cid])).rows;
       expenseCategories = (await db.query("SELECT COALESCE(category,'Outros') AS category, COALESCE(SUM(amount),0) AS total, COUNT(*)::int AS count FROM transactions WHERE company_id=$1 AND type='expense' AND " + dateSQL + " GROUP BY category ORDER BY total DESC", [cid])).rows;
     } catch (_) {}
 

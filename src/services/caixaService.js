@@ -107,6 +107,7 @@
 const pool = require('../config/database');
 const AppError = require('../errors/AppError');
 const { rotuloDaVariante } = require('./nomeDaCor');
+const valePresente = require('./valePresente');
 
 const TIPOS_DE_MOVIMENTO = ['sangria', 'suprimento'];
 const MOTIVO_MAX = 200;
@@ -276,10 +277,17 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
   // sale_payment apontando para a sale original com a sessao_id ativa.
   // Sem este filtro, o caixa fechado contaria o recebimento DUAS vezes
   // (uma via sale_payments por método, outra via total_outros).
+  // 532: quanto das compras da sessao foi pago com vale-presente, na mesma ida.
+  const temVale = await valePresente.disponivel(pool).catch(() => false);
   const { rows: txRows } = await pool.query(
     `SELECT COALESCE(SUM(amount), 0)::numeric(12,2) AS total,
+            ${temVale ? valePresente.SQL_USADO_NO_CAIXA : '0'} AS vale_presente_usado,
             -- B4b: loja sem pedido do balcao nao faz consulta a mais.
-            EXISTS (SELECT 1 FROM digital_orders d WHERE d.company_id = $1 AND d.origem = 'balcao') AS tem_pedido_do_balcao
+            EXISTS (SELECT 1 FROM digital_orders d WHERE d.company_id = $1 AND d.origem = 'balcao') AS tem_pedido_do_balcao,
+            -- 532: loja que nao vendeu vale-presente na sessao nao faz consulta a mais.
+            EXISTS (SELECT 1 FROM transactions v WHERE v.company_id = $1
+                     AND v.idempotency_key LIKE 'pdv-vale-presente-%'
+                     AND v.paid_at >= $2 AND v.paid_at < $3) AS tem_vale_presente
      FROM transactions t
      WHERE company_id = $1
        AND type = 'income'
@@ -291,6 +299,8 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
          OR (
            idempotency_key NOT LIKE 'pdv-sale-%'
            AND idempotency_key NOT LIKE 'pdv-troca-%'
+           -- 532: o vale vendido entra na forma em que foi pago (abaixo).
+           AND idempotency_key NOT LIKE 'pdv-vale-presente-%'
            AND idempotency_key NOT LIKE 'pdv-credit-receivable-%'
            -- B4b: so o sinal do pedido do BALCAO sai daqui (entra na forma,
            -- abaixo). O sinal do orcamento dos Personalizados usa a mesma
@@ -348,6 +358,31 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
     fiado:          fiadoVendas,
     outros:         parseFloat(txRows[0]?.total || 0),
   };
+
+  // 532 (22/12/2026): vale-presente vendido. O dinheiro entrou hoje, entao soma
+  // na forma em que foi pago (e no dinheiro esperado na gaveta), mas nao e
+  // venda: total_vendas nao muda e o fechamento mostra a linha separada
+  // "Vale-presente vendido".
+  let valePresenteVendido = 0;
+  if (txRows[0] && txRows[0].tem_vale_presente) {
+    try {
+      const { rows: vpRows } = await pool.query(
+        `SELECT method, COALESCE(SUM(amount), 0)::numeric(12,2) AS total
+           FROM vale_presente_pagamentos
+          WHERE company_id = $1
+            AND (sessao_id = $2
+                 OR (sessao_id IS NULL AND created_at >= $3 AND created_at < $4))
+          GROUP BY method`,
+        [companyId, sessaoId, openedAt, until]
+      );
+      for (const row of vpRows) {
+        spRows.push(row);
+        valePresenteVendido += parseFloat(row.total) || 0;
+      }
+    } catch (err) {
+      if (err.code !== '42P01' && err.code !== '42703') throw err;
+    }
+  }
 
   for (const row of spRows) {
     const val = parseFloat(row.total);
@@ -429,6 +464,11 @@ async function calcularTotais(companyId, sessaoId, openedAt, closedAt) {
   totais.devolucoes = Math.round(devolucoes * 100) / 100;
   // B4b: informativo, JÁ SOMADO nas formas acima. Só aparece quando houve.
   if (sinais) totais.sinais_pedido = sinais;
+  // 532: idem. So aparece quando houve.
+  if (valePresenteVendido > 0) totais.vale_presente_vendido = r2(valePresenteVendido);
+  // Informativo: nenhum dinheiro entrou por aqui (entrou quando o vale foi vendido).
+  const valePresenteUsado = r2(txRows[0] && txRows[0].vale_presente_usado);
+  if (valePresenteUsado > 0) totais.vale_presente_usado = valePresenteUsado;
   return totais;
 }
 
@@ -582,10 +622,12 @@ async function calcularMetricas(companyId, sessaoId, openedAt, closedAt) {
               OR (sp.sessao_id IS NULL
                   AND s.created_at >= $3 AND s.created_at < $4))
          AND COALESCE(s.status, 'completed') <> 'cancelled'
-         AND COALESCE(s.type, 'sale') <> 'troca'`,
+         AND COALESCE(s.type, 'sale') NOT IN ('troca', 'vale_presente')`,
       [companyId, sessaoId, openedAt, until]
     );
     result.sales_count = rows[0]?.c || 0;
+    // 532: a compra paga inteira com vale-presente nao tem sale_payments.
+    result.sales_count += await valePresente.comprasSoNoVale(pool, { companyId, de: openedAt, ate: until });
   } catch (err) {
     // tabela ausente ou schema diferente — segue silenciosamente
   }
@@ -598,7 +640,7 @@ async function calcularMetricas(companyId, sessaoId, openedAt, closedAt) {
          AND s.created_at >= $2
          AND s.created_at < $3
          AND COALESCE(s.status, 'completed') <> 'cancelled'
-         AND COALESCE(s.type, 'sale') <> 'troca'`,
+         AND COALESCE(s.type, 'sale') NOT IN ('troca', 'vale_presente')`,
       [companyId, openedAt, until]
     );
     result.total_vendas = parseFloat(rows[0]?.total || 0);
@@ -624,7 +666,7 @@ async function calcularMetricas(companyId, sessaoId, openedAt, closedAt) {
          AND s.created_at >= $2
          AND s.created_at < $3
          AND COALESCE(s.status, 'completed') <> 'cancelled'
-         AND COALESCE(s.type, 'sale') <> 'troca'
+         AND COALESCE(s.type, 'sale') NOT IN ('troca', 'vale_presente')
          AND taxa.product_id IS NULL
          AND taxa.product_name_snapshot ILIKE 'Taxa de serviço (%'`,
       [companyId, openedAt, until]
@@ -780,6 +822,10 @@ async function listarTrocasDaSessao(companyId, sessaoId) {
       [ids, companyId]
     );
 
+    // 532: o que foi pago com vale-presente ou voltou para ele nao esta em
+    // recebido nem em devolvido_cliente (nenhum dinheiro mexeu na gaveta).
+    const noVale = await valePresente.valeNasTrocas(pool, ids);
+
     const resumo = trocasVazias().trocas_resumo;
     const trocas = trocaRows.map((t) => {
       const devolvidos = devRows
@@ -807,6 +853,8 @@ async function listarTrocasDaSessao(companyId, sessaoId) {
       resumo.pecas_levadas += levados.reduce((s, l) => s + l.total_price, 0);
       resumo.diferenca_recebida += recebido.total;
       resumo.devolvido_cliente += devolvido_cliente.total;
+      const vale = noVale.get(t.id) || {};
+      for (const k of Object.keys(vale)) resumo[k] = (resumo[k] || 0) + vale[k];
 
       return {
         id: t.id,
@@ -817,6 +865,7 @@ async function listarTrocasDaSessao(companyId, sessaoId) {
         recebido,
         devolvido_cliente,
         credito_carteira,
+        ...vale,
       };
     });
 
@@ -1104,6 +1153,8 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
     vendas_outras_datas,
     // B4b: só quando a sessão teve sinal de pedido (já somado nas formas).
     ...(totais.sinais_pedido ? { sinais_pedido: totais.sinais_pedido } : {}),
+    ...(totais.vale_presente_vendido ? { vale_presente_vendido: totais.vale_presente_vendido } : {}),
+    ...(totais.vale_presente_usado ? { vale_presente_usado: totais.vale_presente_usado } : {}),
   };
 }
 
@@ -1363,6 +1414,8 @@ async function relatorioDaSessaoFechada(companyId, sessao) {
   // B4b: os sinais de pedido da sessão (já somados nas formas do snapshot).
   // Só aparece quando houve: a sessão sem pedido responde como antes.
   if (totais && totais.sinais_pedido) out.sinais_pedido = totais.sinais_pedido;
+  if (totais && totais.vale_presente_vendido) out.vale_presente_vendido = totais.vale_presente_vendido;
+  if (totais && totais.vale_presente_usado) out.vale_presente_usado = totais.vale_presente_usado;
   return out;
 }
 

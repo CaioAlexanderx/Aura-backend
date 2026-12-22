@@ -26,6 +26,8 @@
 //   - aqui ja inclui totals e delta agregados, sem precisar recalcular no client
 // ============================================================
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE_T } = require('../utils/valePresenteTexto');
 const express = require('express');
 const db = require('../config/database');
 const { requireAuth } = require('../middleware/auth');
@@ -147,7 +149,7 @@ async function fetchDailySeries(companyIds, start, end) {
   const sql = `
     SELECT
       d.day::date AS date,
-      COALESCE(SUM(CASE WHEN t.type='income' AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS income,
+      COALESCE(SUM(CASE WHEN t.type='income' AND ${SEM_VALE_T} AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS income,
       COALESCE(SUM(CASE WHEN t.type='expense' AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS expenses
     FROM generate_series($2::date, $3::date, '1 day') AS d(day)
     LEFT JOIN transactions t

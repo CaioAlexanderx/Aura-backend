@@ -17,6 +17,8 @@
 //   Guias por funcionário:  'employee:UUID'    ex: 'employee:abc-123'
 // ============================================================
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const express = require('express');
 const router  = express.Router({ mergeParams: true });
 const db      = require('../config/database');
@@ -79,7 +81,7 @@ async function computeGuideValues(slug, companyId, period) {
            COALESCE(SUM(CASE WHEN category IN ('product','commerce') OR category IS NULL THEN amount ELSE 0 END),0) AS comercio,
            COALESCE(SUM(CASE WHEN category = 'service' THEN amount ELSE 0 END),0) AS servicos
          FROM transactions
-         WHERE company_id=$1 AND type='income' AND date>=$2 AND date<=$3`,
+         WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND date>=$2 AND date<=$3`,
         [companyId, start, end]
       );
       const comercio = parseFloat(rec.rows[0]?.comercio || 0);
@@ -87,7 +89,7 @@ async function computeGuideValues(slug, companyId, period) {
 
       const issR = await db.query(
         `SELECT COALESCE(SUM(retention_iss),0) AS total FROM transactions
-         WHERE company_id=$1 AND type='income' AND date>=$2 AND date<=$3
+         WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND date>=$2 AND date<=$3
            AND retention_iss IS NOT NULL AND retention_iss > 0`,
         [companyId, start, end]
       );
@@ -96,7 +98,7 @@ async function computeGuideValues(slug, companyId, period) {
       const frR = await db.query(
         `SELECT
            COALESCE(SUM(CASE WHEN type='expense' AND category='payroll' THEN amount ELSE 0 END),0) AS folha,
-           COALESCE(SUM(CASE WHEN type='income' THEN amount ELSE 0 END),0) AS fat
+           COALESCE(SUM(CASE WHEN type='income' AND ${SEM_VALE} THEN amount ELSE 0 END),0) AS fat
          FROM transactions
          WHERE company_id=$1
            AND date>=($2::date - INTERVAL '11 months')::date
@@ -130,7 +132,7 @@ async function computeGuideValues(slug, companyId, period) {
         `SELECT
            COALESCE(SUM(CASE WHEN category IN ('product','commerce') OR category IS NULL THEN amount ELSE 0 END),0) AS comercio,
            COALESCE(SUM(CASE WHEN category='service' THEN amount ELSE 0 END),0) AS servicos
-         FROM transactions WHERE company_id=$1 AND type='income' AND date>=$2 AND date<=$3`,
+         FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND date>=$2 AND date<=$3`,
         [companyId, start, end]
       );
       const funcR = await db.query(
@@ -150,7 +152,7 @@ async function computeGuideValues(slug, companyId, period) {
         `SELECT
            COALESCE(SUM(CASE WHEN category IN ('product','commerce') OR category IS NULL THEN amount ELSE 0 END),0) AS comercio,
            COALESCE(SUM(CASE WHEN category='service' THEN amount ELSE 0 END),0) AS servicos
-         FROM transactions WHERE company_id=$1 AND type='income' AND date>=$2 AND date<=$3`,
+         FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND date>=$2 AND date<=$3`,
         [companyId, start, end]
       );
       const mediaR = await db.query(
@@ -176,7 +178,7 @@ async function computeGuideValues(slug, companyId, period) {
            COALESCE(SUM(amount),0) AS rev12,
            COALESCE(SUM(CASE WHEN date_trunc('month', paid_at)=date_trunc('month',NOW()) THEN amount ELSE 0 END),0) AS rev_month
          FROM transactions
-         WHERE company_id=$1 AND type='income' AND status='confirmed'
+         WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND status='confirmed'
            AND paid_at >= NOW() - INTERVAL '12 months'`,
         [companyId]
       );
@@ -235,7 +237,7 @@ async function computeGuideValues(slug, companyId, period) {
       // Faturamento total do ano (base para calcular lucro isento MEI)
       const revR = await db.query(
         `SELECT COALESCE(SUM(amount),0) AS total FROM transactions
-         WHERE company_id=$1 AND type='income' AND status='confirmed'
+         WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND status='confirmed'
            AND paid_at::date BETWEEN $2 AND $3`,
         [companyId, start, end]
       );

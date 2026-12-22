@@ -71,6 +71,8 @@ const {
 // 10/11/2026: servico (unit 'srv') fora da NFC-e; item do grupo acha o NCM.
 const { productVisibilityWhere }   = require('../utils/companyGroup');
 const { separarServicos, totaisDosItens, pagamentosDosProdutos } = require('../services/nfceSemServico');
+// 22/12/2026: vale-presente (tPag 12, venda so de vale sem nota, carrinho misto).
+const valePresente = require('../services/valePresente');
 const { tPagDaForma, pagamentosDaNota } = require('../services/formaDaNota');
 // 13/11/2026: desconto da venda (cupom + manual) rateado nos itens da nota.
 const { itensComDescontoDaVenda, ehUuid, MENSAGEM_DESCONTO_TOTAL } = require('../services/descontoDaVendaNaNfce');
@@ -540,13 +542,30 @@ async function linkDeliveryEmission(companyId, deliveryId, emissionId) {
 
 router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async (req, res) => {
   const {
-    items, customer_cpf, customer_name, customer_email, recipient_cnpj,
+    items: itensDoCorpo, customer_cpf, customer_name, customer_email, recipient_cnpj,
     payment_method, payment_change, payments,
     sale_id, transaction_id, observacoes,
     tipo = 'nfce',
     delivery_id,
     discount_amount,
   } = req.body;
+
+  // 532: vale-presente nao e mercadoria, nao tem nota (parecer fiscal de
+  // 22/12/2026, condicoes 1 e 2). A linha dele sai do corpo; venda so de vale
+  // responde 200 + skipped, como a venda so de servicos: nada fica pendente e
+  // nenhum numero e reservado.
+  const items = Array.isArray(itensDoCorpo) ? itensDoCorpo.filter((it) => !valePresente.linhaDeVale(it)) : itensDoCorpo;
+  try {
+    const tirou = Array.isArray(itensDoCorpo) && items.length < itensDoCorpo.length;
+    if (await valePresente.vendaSoDeVale(db, { companyId: req.params.id, saleId: sale_id, items, tirou })) {
+      return res.status(200).json({
+        skipped: true, reason: 'somente_vale_presente', nfce: null, tipo,
+        message: 'Esta venda é só de vale-presente, então não tem nota fiscal. A nota fiscal sai na compra paga com ele.',
+      });
+    }
+  } catch (e) {
+    console.error('[nfce] conferencia do vale-presente falhou (segue):', e.message);
+  }
 
   const itemsErr = validateItems(items);
   if (itemsErr) return res.status(400).json(itemsErr);
@@ -749,13 +768,27 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     // cada forma entra na proporcao total da nota / total da venda (soma
     // fecha exata no vNF; regra e motivo em services/nfceSemServico.js).
     //
-    // 22/12/2026: sem a lista (uma forma so), ela sai da venda gravada. Antes
-    // o emissor proprio recebia "undefined" e escrevia 01 (Dinheiro).
+    // 22/12/2026: sem a lista (uma forma so), ela sai da venda gravada, com a
+    // parte paga em vale-presente. Antes o emissor proprio recebia "undefined"
+    // e escrevia 01 (Dinheiro).
     const temLista = Array.isArray(payments) && payments.length > 0; // lista vazia e como nao mandar
     let paymentsNota = temLista ? payments : await pagamentosDaNota(db, {
       companyId: req.params.id, saleId: sale_id, formaDoCorpo: payment_method, totalNota: totalNfce,
     });
-    const paymentsErr = temLista ? validatePayments(payments, totalNfce) : null;
+    let paymentsErr = temLista ? validatePayments(payments, totalNfce) : null;
+    // 532: a soma nao bateu e a venda tem vale-presente vendido: o dinheiro do
+    // vale sai dos pagamentos e a nota fica so com o dos produtos.
+    if (paymentsErr) {
+      const semVale = await valePresente.pagamentosSemVale(db, { companyId: req.params.id, saleId: sale_id, payments });
+      if (semVale) {
+        paymentsNota = semVale;
+        paymentsErr = validatePayments(semVale, totalNfce);
+        if (paymentsErr && itensServico.length && !validatePayments(semVale, totaisDosItens(itensDaVenda).total)) {
+          paymentsNota = pagamentosDosProdutos(semVale, totalNfce);
+          paymentsErr = null;
+        }
+      }
+    }
     if (paymentsErr) {
       if (!itensServico.length) return res.status(400).json(paymentsErr);
       const vendaErr = validatePayments(payments, totaisDosItens(itensDaVenda).total);

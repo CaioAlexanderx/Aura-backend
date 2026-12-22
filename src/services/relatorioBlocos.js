@@ -124,6 +124,7 @@ const ROTULOS_PAGAMENTO = {
   debito: 'Cartão de débito', debit: 'Cartão de débito', cartao_debito: 'Cartão de débito',
   cartao: 'Cartão',
   crediario: 'Crediário', fiado: 'Crediário',
+  vale_presente: 'Vale-presente',
   boleto: 'Boleto',
   cheque: 'Cheque',
   misto: 'Misto', multiplo: 'Misto',

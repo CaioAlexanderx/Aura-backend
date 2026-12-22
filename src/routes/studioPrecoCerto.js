@@ -29,6 +29,8 @@
 // ============================================================
 'use strict';
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const express = require('express');
 const router  = express.Router({ mergeParams: true }); // company_id = req.params.id
 const db      = require('../config/database');
@@ -113,7 +115,7 @@ async function lerReceitaMensal(cid) {
               COALESCE(SUM(amount), 0)::float                  AS receita
          FROM transactions
         WHERE company_id = $1
-          AND type = 'income'
+          AND type = 'income' AND ${SEM_VALE}
           AND status = 'confirmed'
           AND paid_at >= date_trunc('month', NOW()) - INTERVAL '6 months'
           AND paid_at <  date_trunc('month', NOW())

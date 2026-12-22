@@ -40,6 +40,7 @@
 'use strict';
 
 const db = require('../config/database');
+const vale = require('./valePresente');
 const creditLedger = require('./creditLedger');
 const carneAuto = require('./credit/carneAuto');
 const { resolvePeriod, dueDateForIndex, MAX_INSTALLMENTS_CEILING, round2, validateFirstDueDate } = require('./credit/terms');
@@ -216,6 +217,7 @@ const SQL_CONTEXTO = (comSnapshot) => `
 SELECT s.id, s.company_id, s.sale_number, s.customer_id, s.seller_id, s.employee_id, s.seller_name,
        s.total_amount, s.payment_method, s.status, COALESCE(s.type, 'sale') AS type, s.created_at,
        to_jsonb(s)->>'order_id' AS order_id,
+       to_jsonb(s)->>'vale_presente_vendido' AS vale_presente_vendido,
        to_char(s.created_at AT TIME ZONE '${SP_TZ}', 'YYYY-MM-DD') AS dia,
        c.name AS customer_name, e.name AS employee_name,
        ${comSnapshot ? 's.credit_plan_snapshot' : 'NULL::jsonb'} AS credit_plan_snapshot,
@@ -320,7 +322,9 @@ function obj(v) {
 // INC-2026-11-17-03: `creditoCliente` = credito da cliente usado na venda
 // (debito 'credito_cliente' no razao). Entra na lista como uma forma a mais;
 // nao e crediario. Ausente ou 0: a lista e a de sempre.
-function derivarPagamentos({ total, pagamentos, debitos, recebiveis, parcelas, creditoCliente }) {
+// 532: `valePresente` = quanto da compra foi pago com vale-presente. O vale
+// nao gera sale_payments, entao sai da entrada antes de ler as linhas.
+function derivarPagamentos({ total, pagamentos, debitos, recebiveis, parcelas, creditoCliente, valePresente }) {
   total = num(total);
   const pg = arr(pagamentos).filter((p) => num(p.amount) > 0);
   const deb = arr(debitos);
@@ -333,7 +337,7 @@ function derivarPagamentos({ total, pagamentos, debitos, recebiveis, parcelas, c
     if (!(principal > 0)) principal = round2(Math.max(0, total - pg.reduce((a, p) => a + num(p.amount), 0)));
     principal = Math.min(principal, total);
   }
-  const entradaTotal = round2(total - principal);
+  const entradaTotal = round2(total - principal - num(valePresente));
   let entradaRows = pg;
   if (temCredito) {
     entradaRows = [];
@@ -370,6 +374,7 @@ function derivarPagamentos({ total, pagamentos, debitos, recebiveis, parcelas, c
   if (credito && credito.amount > 0) lista.push({ method: 'crediario', amount: credito.amount, installments: credito.installments });
   const usado = num(creditoCliente);
   if (usado > 0) lista.push({ method: 'credito_cliente', amount: usado });
+  if (num(valePresente) > 0) lista.push({ method: 'vale_presente', amount: num(valePresente) });
   return { entrada, entrada_ids: entradaRows.map((p) => p.id).filter(Boolean), credito, lista, sessao_id: (pg.find((p) => p.sessao_id) || {}).sessao_id || null, primeiro_em: pg.length ? pg[0].created_at : null };
 }
 
@@ -387,9 +392,12 @@ async function carregarContexto(q, { companyId, saleId, lock = false }) {
   const r = rows && rows[0];
   if (!r) return null;
   const total = num(r.total_amount);
+  const valeUsado = await vale.usadoNaVenda(q, { saleId });
+  const estadoDoVale = num(r.vale_presente_vendido) > 0 ? await vale.vendaComVale(q, { companyId, saleId }) : null;
+  const valeVendidoJaUsado = !!(estadoDoVale && estadoDoVale.ja_usado);
   const pag = derivarPagamentos({
     total, pagamentos: r.pagamentos, debitos: r.debitos, recebiveis: r.recebiveis, parcelas: r.parcelas,
-    creditoCliente: r.credito_cliente,
+    creditoCliente: r.credito_cliente, valePresente: valeUsado,
   });
   return {
     sale: {
@@ -411,6 +419,7 @@ async function carregarContexto(q, { companyId, saleId, lock = false }) {
     nfce: obj(r.nfce),
     produtos: arr(r.produtos).filter(Boolean),
     credito_cliente: num(r.credito_cliente),
+    vale_presente: { vendido: num(r.vale_presente_vendido), usado: valeUsado, ja_usado: valeVendidoJaUsado },
     renegociada: arr(r.debitos).length > 0 && ((parseInt(r.parcelas_canceladas, 10) || 0) > 0 || (parseInt(r.parcelas_sem_venda, 10) || 0) > 0),
     credit_plan_snapshot: obj(r.credit_plan_snapshot),
     caixa: obj(r.caixa),
@@ -426,6 +435,9 @@ function travaDaVenda(ctx) {
   }
   if (s.type === 'troca') {
     return { code: 'SALE_TYPE_LOCKED', message: 'A troca não tem “Editar venda”. Para corrigir, use “Cancelar troca” e faça de novo.' };
+  }
+  if (s.type === vale.TIPO_DA_VENDA) {
+    return { code: 'SALE_TYPE_LOCKED', message: vale.recusaDaVendaComVale(ctx.vale_presente).error };
   }
   if (s.type !== 'sale') {
     return { code: 'SALE_TYPE_LOCKED', message: 'A devolução não tem “Editar venda”. Para corrigir, cancele a devolução e faça de novo.' };
@@ -467,6 +479,13 @@ function travaDoDinheiro(ctx, perms) {
       code: 'CUSTOMER_CREDIT_SALE', status: 409,
       message: `Esta venda usou ${brl(ctx.credito_cliente)} de crédito da cliente, então a forma e o cliente ficam como estão. Para corrigir, cancele a venda (o crédito volta para a cliente) e faça de novo.`,
     };
+  }
+  // 532: vale-presente vendido ou usado na venda. Trocar a forma recalcularia
+  // a receita como total - crediario e deixaria o saldo do vale sem par.
+  const vp = ctx.vale_presente || {};
+  if ((vp.vendido || 0) > 0 || (vp.usado || 0) > 0) {
+    const recusa = vale.recusaDaVendaComVale(vp);
+    return { code: recusa.code, status: 409, message: recusa.error };
   }
   if (String(ctx.sale.payment_method || '').toLowerCase() === 'sinal') {
     return {

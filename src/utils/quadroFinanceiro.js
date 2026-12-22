@@ -20,6 +20,8 @@
 // centenas por mes: entram agrupadas por dia, sem cartao individual.
 // ============================================================
 
+const { SEM_VALE, eValePresenteVendido } = require('./valePresenteTexto');
+
 const LIMITE_POR_COLUNA = 150;
 
 // Competencia: mesma expressao de routes/transactions.js (dateClauseCompetencia).
@@ -47,6 +49,13 @@ function eDoPedido(tx) {
   if (!tx) return false;
   // p-185: pedido-saldo-<id> (o saldo do orcamento) muda so pelo marco.
   return /^pedido-(areceber|sinal|saldo|devolucao)-/i.test(String(tx.idempotency_key || ''));
+}
+
+// 532: a entrada "Vale-presente vendido" muda so pela venda (cancelar a venda
+// apaga junto). Mudar a categoria ou o valor a mao faria o dinheiro do vale
+// virar receita de venda.
+function eDoVale(tx) {
+  return eValePresenteVendido(tx);
 }
 
 // Cartao que o lojista pode arrastar: lancado a mao ou importado de planilha.
@@ -96,7 +105,9 @@ function sqlDosCartoes() {
     "      CASE WHEN coluna = 'feito' THEN NULL ELSE comp END ASC," +
     "      CASE WHEN coluna = 'feito' THEN comp END DESC, created_at DESC) AS ordem," +
     '    COUNT(*) OVER (PARTITION BY coluna) AS qtd_coluna,' +
-    '    SUM(amount) OVER (PARTITION BY coluna) AS total_coluna,' +
+    // 532: o vale vendido aparece no quadro, mas fora do total (que bate com o
+    // "Entrou"): o dinheiro vira receita na compra paga com ele.
+    '    COALESCE(SUM(amount) FILTER (WHERE ' + SEM_VALE + ') OVER (PARTITION BY coluna), 0) AS total_coluna,' +
     // F2: o que foi pago a mais (juros/multa) ou a menos (desconto) que o
     // valor original, na coluna inteira (antes do corte de 150).
     '    COALESCE(SUM(amount - original_amount) FILTER (WHERE original_amount IS NOT NULL AND amount > original_amount) OVER (PARTITION BY coluna), 0) AS pago_a_mais,' +
@@ -224,6 +235,7 @@ module.exports = {
   LIMITE_POR_COLUNA,
   eCrediario,
   eDoPedido,
+  eDoVale,
   podeMover,
   hojeSP,
   intervaloDoMes,

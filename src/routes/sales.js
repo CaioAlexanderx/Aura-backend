@@ -91,7 +91,9 @@ const pool = require('../config/database');
 const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const creditLedger = require('../services/creditLedger');
+const valePresente = require('../services/valePresente');
 const { cancelDevolucao, activeReturnsOf } = require('../services/credit/refund');
+const { recusaPorDevolucaoAtiva } = require('../utils/recusaPorDevolucaoAtiva');
 const { hasSaleNumberColumn, saleNumberSelect } = require('../utils/saleNumber');
 const { hasSaleHiddenColumn, visibleInListCond } = require('../utils/saleHidden');
 const matconSaleHooks = require('../services/matconSaleHooks');
@@ -260,6 +262,7 @@ async function listarVendas(companyId, query, opts) {
     'SELECT s.id, ' + saleNumberSelect(withSaleNumber) + ', ' +
     '       s.total_amount, s.discount_amount, s.payment_method, s.status, ' +
     "       COALESCE(s.type, 'sale') AS type, s.exchange_of_sale_id, " +
+    "       to_jsonb(s)->>'vale_presente_vendido' AS vale_presente_vendido, " +
     '       s.cancelled_at, s.created_at, ' +
     '       ' + matconSaleHooks.pendingDeliverySelect(comMatcon) + ', ' +
     '       s.customer_id, c.name AS customer_name, ' +
@@ -282,8 +285,8 @@ async function listarVendas(companyId, query, opts) {
   // linha ruim contribui 0/NULL em vez de zerar a receita da empresa toda).
   const statsQuery =
     'SELECT ' +
-    '  COUNT(*)::int AS total_sales, ' +
-    "  COUNT(*) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled')::int AS active_sales, " +
+    "  COUNT(*) FILTER (WHERE COALESCE(s.type, 'sale') <> 'vale_presente')::int AS total_sales, " +
+    "  COUNT(*) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled' AND COALESCE(s.type, 'sale') <> 'vale_presente')::int AS active_sales, " +
     "  COUNT(*) FILTER (WHERE s.status = 'cancelled')::int AS cancelled_sales, " +
     "  COALESCE(SUM( " +
     "    CASE WHEN COALESCE(s.type,'sale') = 'troca' " +
@@ -318,6 +321,8 @@ async function listarVendas(companyId, query, opts) {
         payment_method: r.payment_method,
         status: r.status || 'completed',
         type: type,
+        // 532: vale-presente vendido junto; nao faz parte de total_amount.
+        ...(parseFloat(r.vale_presente_vendido) > 0 ? { vale_presente_vendido: parseFloat(r.vale_presente_vendido) } : {}),
         exchange_of_sale_id: r.exchange_of_sale_id || null,
         // troca: liquido = novos - devolvidos; venda normal: net = total
         returned_value: isTroca ? returnedValue : 0,
@@ -563,12 +568,17 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
     ).catch(function(e) { if (e.code === '42P01' || e.code === '42703') return { rows: [] }; throw e; }),
     editarVenda.ultimaEdicao(pool, saleId),
   ]);
+  // 532: vales vendidos e usados nesta venda (null quando nao ha).
+  // Leitura extra: se falhar, o detalhe da venda abre sem o bloco do vale.
+  const valeDaVenda = await valePresente.daVenda(pool, { companyId: companyId, saleId: saleId })
+    .catch(function(e) { console.error('[sales] vale-presente do detalhe:', e.message); return null; });
   let payments = [];
   if (formasRes.rows && formasRes.rows[0]) {
     const f = formasRes.rows[0];
     payments = editarVenda.derivarPagamentos({
       total: sale.total_amount, pagamentos: f.pagamentos, debitos: f.debitos, recebiveis: f.recebiveis, parcelas: f.parcelas,
       creditoCliente: f.credito_cliente,
+      valePresente: valeDaVenda ? valeDaVenda.usados.reduce(function(a, v) { return a + v.usado; }, 0) : 0,
     }).lista;
   }
 
@@ -595,7 +605,7 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
       name: sale.customer_name,
       phone: sale.customer_phone,
       email: sale.customer_email,
-    } : null,
+    } : (valeDaVenda && valeDaVenda.comprador) || null,
     seller: {
       // 09/11/2026: o vendedor(a) e o funcionario (employee_id, o que a
       // comissao le). seller_id e quem operou o Caixa (users.id).
@@ -611,6 +621,7 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
     // Devolucoes/trocas ativas desta venda (cancelar a venda exige desfaze-las).
     returns: activeReturns,
     fiscal: fiscal,
+    ...(valeDaVenda ? { vale_presente: valeDaVenda } : {}),
   };
 
   // 09/12/2026: lucro por venda (so com ?lucro=1).
@@ -621,7 +632,7 @@ router.get('/:sale_id', asyncHandler(async (req, res) => {
       if (res1.e) throw res1.e;
       const det = res1.v;
       corpo.sale.lucro = det.lucro;
-      const anulada = !det.lucro || det.lucro.situacao === 'troca' || det.lucro.situacao === 'cancelada';
+      const anulada = !det.lucro || lucroDasVendas.FORA_DO_LUCRO.includes(det.lucro.situacao);
       corpo.items.forEach(function(it) {
         it.lucro = anulada ? null : (det.porItem.get(String(it.id)) || null);
       });
@@ -868,14 +879,21 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     if (!isTroca && !isDevolucao) {
       const ativas = await activeReturnsOf(client, { companyId: companyId, saleId: saleId });
       if (ativas.length) {
-        const nums = ativas.map(function(a) { return a.sale_number ? '#' + a.sale_number : 'sem numero'; }).join(', ');
-        const e = new Error('Esta venda tem devolução ou troca registrada (' + nums + '). Cancele a devolução ou a troca primeiro.');
+        const corpo = recusaPorDevolucaoAtiva(ativas);
+        const e = new Error(corpo.error);
         e.isRefundError = true;
         e.status = 409;
-        e.body = { error: e.message, code: 'SALE_HAS_ACTIVE_RETURN', returns: ativas };
+        e.body = corpo;
         throw e;
       }
     }
+
+    // 532: vale vendido so se estorna com o saldo intacto (409
+    // VALE_JA_USADO); a compra paga com vale devolve o saldo; a troca que
+    // devolveu ao vale tira de novo.
+    const valeDesfeito = await valePresente.desfazerDaVenda(client, {
+      companyId: companyId, saleId: saleId, userId: (req.user && req.user.id) || null,
+    });
 
     // Devolucao do crediario: desfaz estoque, credito, parcelas e A Receber
     // (services/credit/refund.js). O cancel generico abaixo nao acha nada
@@ -1117,6 +1135,7 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
       nota: nota,
       devolucao_undo: devolucaoUndo,
       deliveries_cancelled: matconUndo.deliveries_cancelled,
+      ...(valeDesfeito ? { vale_presente: valeDesfeito } : {}),
     };
   } catch (err) {
     await client.query('ROLLBACK');

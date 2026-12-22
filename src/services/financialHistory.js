@@ -2,6 +2,8 @@
 // AURA. — Serviço de Histórico Financeiro (BE-04)
 // ============================================================
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const db = require('../config/database');
 
 /**
@@ -52,11 +54,11 @@ async function getYearData(companyId, year, granularity) {
     SELECT
       ${groupExpr}                                        AS period_num,
       ${labelExpr}                                        AS period_label,
-      COALESCE(SUM(CASE WHEN type = 'income'  AND status = 'confirmed' THEN amount ELSE 0 END), 0) AS income,
+      COALESCE(SUM(CASE WHEN type = 'income' AND ${SEM_VALE}  AND status = 'confirmed' THEN amount ELSE 0 END), 0) AS income,
       COALESCE(SUM(CASE WHEN type = 'expense' AND status = 'confirmed' THEN amount ELSE 0 END), 0) AS expense,
       COALESCE(SUM(CASE WHEN type = 'income'  AND status = 'pending'   THEN amount ELSE 0 END), 0) AS income_pending,
       COALESCE(SUM(CASE WHEN type = 'expense' AND status = 'pending'   THEN amount ELSE 0 END), 0) AS expense_pending,
-      COUNT(CASE WHEN type = 'income'  THEN 1 END)::int  AS income_count,
+      COUNT(CASE WHEN type = 'income' AND ${SEM_VALE}  THEN 1 END)::int  AS income_count,
       COUNT(CASE WHEN type = 'expense' THEN 1 END)::int  AS expense_count
     FROM transactions
     WHERE company_id = $1
@@ -85,7 +87,7 @@ async function getYearData(companyId, year, granularity) {
 async function getYearSummary(companyId, year) {
   const { rows } = await db.query(`
     SELECT
-      COALESCE(SUM(CASE WHEN type = 'income'  AND status = 'confirmed' THEN amount ELSE 0 END), 0) AS total_income,
+      COALESCE(SUM(CASE WHEN type = 'income' AND ${SEM_VALE}  AND status = 'confirmed' THEN amount ELSE 0 END), 0) AS total_income,
       COALESCE(SUM(CASE WHEN type = 'expense' AND status = 'confirmed' THEN amount ELSE 0 END), 0) AS total_expense,
       COALESCE(SUM(CASE WHEN type = 'income'  AND status = 'pending'   THEN amount ELSE 0 END), 0) AS pending_income,
       COALESCE(SUM(CASE WHEN type = 'expense' AND status = 'pending'   THEN amount ELSE 0 END), 0) AS pending_expense

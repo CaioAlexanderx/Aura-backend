@@ -285,6 +285,7 @@ async function buildReportData(companyId, type, periodOverride = null, opts = {}
     debit:     'Cartao Deb.',
     cash:      'Dinheiro',
     crediario: 'Crediario',
+    vale_presente: 'Vale-presente',
   };
   const payments = (salesCurrent.by_payment || []).slice(0, 6).map(p => ({
     name: PAYMENT_LABELS[p.method] || p.method,

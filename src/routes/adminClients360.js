@@ -57,6 +57,8 @@
 //   (action='set_custom_subscription' / 'clear_custom_subscription').
 // ============================================================
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const router = require('express').Router();
 const pool = require('../config/database');
 const { requireAuth, requireRole } = require('../middleware/auth');
@@ -119,8 +121,8 @@ router.get('/clients/:cid/activity', ...adminOnly, asyncHandler(async (req, res)
       (SELECT COUNT(*) FROM products WHERE company_id=$1) AS total_products,
       (SELECT COUNT(*) FROM customers WHERE company_id=$1) AS total_customers,
       (SELECT COUNT(*) FROM employees WHERE company_id=$1 AND status='active') AS active_employees,
-      (SELECT COALESCE(SUM(amount),0) FROM transactions WHERE company_id=$1 AND type='income') AS total_revenue,
-      (SELECT COALESCE(SUM(amount),0) FROM transactions WHERE company_id=$1 AND type='income' AND created_at >= NOW()-INTERVAL '30 days') AS revenue_30d
+      (SELECT COALESCE(SUM(amount),0) FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE}) AS total_revenue,
+      (SELECT COALESCE(SUM(amount),0) FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND created_at >= NOW()-INTERVAL '30 days') AS revenue_30d
   `, [cid]);
 
   // Modulos usados (baseado em dados existentes)

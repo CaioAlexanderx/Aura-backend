@@ -1,3 +1,5 @@
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE_T } = require('../utils/valePresenteTexto');
 const router=require('express').Router({mergeParams:true});const db=require('../config/database');const{requireAuth}=require('../middleware/auth');
 // 14/12/2026: a comissão desta tela (Metas) e do commission_ledger vem do MESMO
 // cálculo da aba Comissões (services/commission.js — sem venda cancelada,
@@ -20,7 +22,7 @@ router.get('/tracking',requireAuth,async(req,res)=>{
   const mEnd=new Date(new Date(ref).setMonth(new Date(ref).getMonth()+1)).toISOString().slice(0,10);
   try{
     const{rows:goals}=await db.query(`SELECT g.*,e.name AS employee_name,e.commission_rate,e.commission_enabled FROM employee_goals g JOIN employees e ON e.id=g.employee_id WHERE g.company_id=$1 AND g.reference_month=$2`,[cid,ref]);
-    const{rows:actual}=await db.query(`SELECT name,SUM(total_sales)::int AS vendas,SUM(total_revenue) AS faturamento FROM(SELECT COALESCE(e.name,'Sem vendedor') AS name,COUNT(s.id) AS total_sales,COALESCE(SUM(s.total_amount),0) AS total_revenue FROM sales s LEFT JOIN employees e ON e.id=s.employee_id WHERE s.company_id=$1 AND s.created_at>=$2 AND s.created_at<$3 AND COALESCE(s.status,'completed')<>'cancelled' AND COALESCE(s.type,'sale')='sale' GROUP BY e.name UNION ALL SELECT COALESCE(t.employee_name,'Sem vendedor'),COUNT(t.id),COALESCE(SUM(t.amount),0) FROM transactions t WHERE t.company_id=$1 AND t.type='income' AND t.employee_name IS NOT NULL AND t.created_at>=$2 AND t.created_at<$3 GROUP BY t.employee_name) combined GROUP BY name`,[cid,ref,mEnd]);
+    const{rows:actual}=await db.query(`SELECT name,SUM(total_sales)::int AS vendas,SUM(total_revenue) AS faturamento FROM(SELECT COALESCE(e.name,'Sem vendedor') AS name,COUNT(s.id) AS total_sales,COALESCE(SUM(s.total_amount),0) AS total_revenue FROM sales s LEFT JOIN employees e ON e.id=s.employee_id WHERE s.company_id=$1 AND s.created_at>=$2 AND s.created_at<$3 AND COALESCE(s.status,'completed')<>'cancelled' AND COALESCE(s.type,'sale')='sale' GROUP BY e.name UNION ALL SELECT COALESCE(t.employee_name,'Sem vendedor'),COUNT(t.id),COALESCE(SUM(t.amount),0) FROM transactions t WHERE t.company_id=$1 AND t.type='income' AND ${SEM_VALE_T} AND t.employee_name IS NOT NULL AND t.created_at>=$2 AND t.created_at<$3 GROUP BY t.employee_name) combined GROUP BY name`,[cid,ref,mEnd]);
     const comm=await comissaoPorFuncionario(cid,ref);
     const now=new Date();const md=new Date(ref);const dim=new Date(md.getFullYear(),md.getMonth()+1,0).getDate();
     const isCur=now.getMonth()===md.getMonth()&&now.getFullYear()===md.getFullYear();const dom=isCur?now.getDate():dim;

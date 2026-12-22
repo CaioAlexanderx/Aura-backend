@@ -148,7 +148,7 @@ async function vendasPorDia(companyId, de, ate, banco) {
     const { rows } = await banco.query(
       `-- placar:vendas-por-dia
        SELECT to_char((created_at AT TIME ZONE '${TZ}')::date, 'YYYY-MM-DD') AS dia,
-              COUNT(*) FILTER (WHERE type <> 'troca')::int AS qtd,
+              COUNT(*) FILTER (WHERE type NOT IN ('troca', 'vale_presente'))::int AS qtd,
               COALESCE(SUM(net_total), 0) AS total
          FROM sales_liquid
         WHERE company_id = $1 AND ${FAIXA('$2', '$3')}
@@ -162,7 +162,7 @@ async function vendasPorDia(companyId, de, ate, banco) {
     const { rows } = await banco.query(
       `-- placar:vendas-por-dia-fallback
        SELECT to_char((created_at AT TIME ZONE '${TZ}')::date, 'YYYY-MM-DD') AS dia,
-              COUNT(*) FILTER (WHERE COALESCE(type, 'sale') <> 'troca')::int AS qtd,
+              COUNT(*) FILTER (WHERE COALESCE(type, 'sale') NOT IN ('troca', 'vale_presente'))::int AS qtd,
               COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(type, 'sale') <> 'troca'), 0) AS total
          FROM sales
         WHERE company_id = $1 AND COALESCE(status, 'completed') <> 'cancelled'

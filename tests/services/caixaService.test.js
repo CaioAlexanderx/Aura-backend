@@ -232,7 +232,7 @@ describe('fechar — snapshot e métricas', () => {
     const sqlVendas = capturedSql(/SUM\(s\.total_amount\)/);
     const sqlContagem = capturedSql(/COUNT\(DISTINCT s\.id\)/);
     for (const sql of [sqlVendas, sqlContagem]) {
-      expect(sql).toMatch(/COALESCE\(s\.type, 'sale'\) <> 'troca'/);
+      expect(sql).toMatch(/COALESCE\(s\.type, 'sale'\) (<> 'troca'|NOT IN \('troca', 'vale_presente'\))/);
       expect(sql).toMatch(/<> 'cancelled'/);
     }
     expect(fechamento.total_vendas).toBe(10525.08);

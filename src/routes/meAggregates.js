@@ -59,10 +59,13 @@
 //   Com permissao: sales[i].lucro, stats.lucro e breakdown[i].lucro.
 //   Sem lucro=1, nada muda. Regras em services/lucroDasVendas.js.
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE, SEM_VALE_T } = require('../utils/valePresenteTexto');
 const router = require('express').Router();
 const { requireAuth, requirePlan } = require('../middleware/auth');
 const db = require('../config/database');
 const { resolvePeriod } = require('../services/salesAnalytics');
+const { repartirPorForma } = require('../services/valePresente');
 const { hasSaleNumberColumn, saleNumberSelect } = require('../utils/saleNumber');
 const { hasSaleHiddenColumn, visibleInListCond } = require('../utils/saleHidden');
 const attribution = require('../services/marketingAttribution');
@@ -205,7 +208,7 @@ router.get('/dashboard', async (req, res) => {
     ] = await Promise.all([
       db.query(
         `SELECT company_id,
-                COALESCE(SUM(CASE WHEN type='income'  AND status='confirmed' THEN amount ELSE 0 END), 0) AS cash_inflow,
+                COALESCE(SUM(CASE WHEN type='income' AND ${SEM_VALE}  AND status='confirmed' THEN amount ELSE 0 END), 0) AS cash_inflow,
                 COALESCE(SUM(CASE WHEN type='expense' AND status='confirmed' THEN amount ELSE 0 END), 0) AS cash_expenses,
                 COALESCE(SUM(CASE WHEN type='income'  AND status='pending'   THEN amount ELSE 0 END), 0) AS pending_income,
                 COALESCE(SUM(CASE WHEN type='expense' AND status='pending'   THEN amount ELSE 0 END), 0) AS pending_expenses
@@ -221,7 +224,7 @@ router.get('/dashboard', async (req, res) => {
         `SELECT COALESCE(SUM(amount), 0) AS prev_income
            FROM transactions
           WHERE company_id = ANY($1)
-            AND type = 'income' AND status = 'confirmed'
+            AND type = 'income' AND ${SEM_VALE} AND status = 'confirmed'
             AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) >= (date_trunc('month', (NOW() AT TIME ZONE 'America/Sao_Paulo')) - INTERVAL '1 month')::date
             AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) <  date_trunc('month', (NOW() AT TIME ZONE 'America/Sao_Paulo'))::date`,
         [companyIds]
@@ -229,7 +232,7 @@ router.get('/dashboard', async (req, res) => {
 
       db.query(
         `SELECT d.day::date AS date,
-                COALESCE(SUM(CASE WHEN t.type='income'  AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS revenue,
+                COALESCE(SUM(CASE WHEN t.type='income' AND ${SEM_VALE_T}  AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS revenue,
                 COALESCE(SUM(CASE WHEN t.type='expense' AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS expenses
            FROM generate_series(
              (NOW() AT TIME ZONE 'America/Sao_Paulo')::date - INTERVAL '6 days',
@@ -249,7 +252,7 @@ router.get('/dashboard', async (req, res) => {
         `SELECT t.id, t.description, t.amount, t.type, t.created_at, t.company_id
            FROM transactions t
           WHERE t.company_id = ANY($1)
-            AND t.type = 'income' AND t.status = 'confirmed'
+            AND t.type = 'income' AND ${SEM_VALE_T} AND t.status = 'confirmed'
           ORDER BY t.created_at DESC LIMIT 5`,
         [companyIds]
       ),
@@ -517,7 +520,7 @@ router.get('/transactions', async (req, res) => {
 
     const sumTotalQ = await db.query(
       `SELECT
-         COALESCE(SUM(amount) FILTER (WHERE type='income'  AND status='confirmed'), 0) AS income,
+         COALESCE(SUM(amount) FILTER (WHERE type='income' AND ${SEM_VALE}  AND status='confirmed'), 0) AS income,
          COALESCE(SUM(amount) FILTER (WHERE type='expense' AND status='confirmed'), 0) AS expenses,
          COALESCE(SUM(amount) FILTER (WHERE type='income'  AND status='pending'),   0) AS pending_income,
          COALESCE(SUM(amount) FILTER (WHERE type='expense' AND status='pending'),   0) AS pending_expenses
@@ -527,7 +530,7 @@ router.get('/transactions', async (req, res) => {
 
     const sumByCompanyQ = await db.query(
       `SELECT company_id,
-              COALESCE(SUM(amount) FILTER (WHERE type='income'  AND status='confirmed'), 0) AS income,
+              COALESCE(SUM(amount) FILTER (WHERE type='income' AND ${SEM_VALE}  AND status='confirmed'), 0) AS income,
               COALESCE(SUM(amount) FILTER (WHERE type='expense' AND status='confirmed'), 0) AS expenses,
               COALESCE(SUM(amount) FILTER (WHERE type='income'  AND status='pending'),   0) AS pending_income,
               COALESCE(SUM(amount) FILTER (WHERE type='expense' AND status='pending'),   0) AS pending_expenses
@@ -568,7 +571,7 @@ router.get('/transactions', async (req, res) => {
         employee_id: r.employee_id,
         employee_name: r.employee_name,
         idempotency_key: r.idempotency_key,
-        source: r.idempotency_key && /^pdv-sale-/i.test(r.idempotency_key) ? 'pdv' : 'manual',
+        source: r.idempotency_key && /^pdv-(sale|vale)-/i.test(r.idempotency_key) ? 'pdv' : 'manual',
         company_id: r.company_id,
         company_name: c ? nomeDaLoja(c, 'Empresa') : 'Empresa',
       };
@@ -861,6 +864,7 @@ router.get('/sales', async (req, res) => {
       `SELECT s.id, ${saleNumberSelect(withSaleNumber)},
               s.total_amount, s.discount_amount, s.payment_method, s.status,
               COALESCE(s.type, 'sale') AS type,
+              to_jsonb(s)->>'vale_presente_vendido' AS vale_presente_vendido,
               s.cancelled_at, s.created_at,
               s.customer_id, c.name AS customer_name,
               s.seller_id, COALESCE(s.seller_name, e.name) AS seller_name, s.employee_id,
@@ -888,11 +892,11 @@ router.get('/sales', async (req, res) => {
 
     const statsRes = await db.query(
       `SELECT
-         COUNT(*)::int AS total_sales,
-         COUNT(*) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled')::int AS active_sales,
+         COUNT(*) FILTER (WHERE COALESCE(s.type, 'sale') <> 'vale_presente')::int AS total_sales,
+         COUNT(*) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled' AND COALESCE(s.type, 'sale') <> 'vale_presente')::int AS active_sales,
          COUNT(*) FILTER (WHERE s.status = 'cancelled')::int AS cancelled_sales,
          COALESCE(SUM(s.total_amount) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled'), 0)::numeric AS revenue,
-         COALESCE(AVG(s.total_amount) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled'), 0)::numeric AS avg_ticket
+         COALESCE(AVG(s.total_amount) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled' AND COALESCE(s.type, 'sale') <> 'vale_presente'), 0)::numeric AS avg_ticket
          FROM sales s
          LEFT JOIN customers c ON c.id = s.customer_id
          LEFT JOIN employees e ON e.id = s.employee_id OR e.id = s.seller_id
@@ -903,11 +907,11 @@ router.get('/sales', async (req, res) => {
 
     const breakdownRes = await db.query(
       `SELECT s.company_id,
-              COUNT(*)::int AS total_sales,
-              COUNT(*) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled')::int AS active_sales,
+              COUNT(*) FILTER (WHERE COALESCE(s.type, 'sale') <> 'vale_presente')::int AS total_sales,
+              COUNT(*) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled' AND COALESCE(s.type, 'sale') <> 'vale_presente')::int AS active_sales,
               COUNT(*) FILTER (WHERE s.status = 'cancelled')::int AS cancelled_sales,
               COALESCE(SUM(s.total_amount) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled'), 0)::numeric AS revenue,
-              COALESCE(AVG(s.total_amount) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled'), 0)::numeric AS avg_ticket
+              COALESCE(AVG(s.total_amount) FILTER (WHERE COALESCE(s.status, 'completed') != 'cancelled' AND COALESCE(s.type, 'sale') <> 'vale_presente'), 0)::numeric AS avg_ticket
          FROM sales s
          LEFT JOIN customers c ON c.id = s.customer_id
          LEFT JOIN employees e ON e.id = s.employee_id OR e.id = s.seller_id
@@ -948,6 +952,8 @@ router.get('/sales', async (req, res) => {
         payment_method: r.payment_method,
         status: r.status || 'completed',
         type: r.type || 'sale',
+        // 532: vale-presente vendido junto; nao faz parte de total_amount.
+        ...(parseFloat(r.vale_presente_vendido) > 0 ? { vale_presente_vendido: parseFloat(r.vale_presente_vendido) } : {}),
         cancelled_at: r.cancelled_at,
         created_at: r.created_at,
         customer: r.customer_id ? { id: r.customer_id, name: r.customer_name } : null,
@@ -1150,6 +1156,7 @@ router.get('/sales/analytics', async (req, res) => {
            AND (s.created_at ${SP}) >= $2::timestamp
            AND (s.created_at ${SP}) <  $3::timestamp
            AND s.seller_id IS NOT NULL
+           AND COALESCE(s.type, 'sale') <> 'vale_presente'
          GROUP BY u.id, u.full_name
          ORDER BY total_revenue DESC
          LIMIT 10`,
@@ -1172,6 +1179,16 @@ router.get('/sales/analytics', async (req, res) => {
         [companyIds, startDate, endDate]
       ),
     ]);
+
+    // 532: na compra paga com vale-presente, cada forma fica com o que pagou.
+    const porForma = await repartirPorForma(db, {
+      empresas: companyIds, de: startDate, ate: endDate,
+      formas: byPaymentRes.rows.map(r => ({
+        method:        r.method,
+        total_sales:   r.total_sales,
+        total_revenue: parseFloat(r.total_revenue),
+      })),
+    });
 
     const sumRow = summaryRes.rows[0] || {};
 
@@ -1211,11 +1228,7 @@ router.get('/sales/analytics', async (req, res) => {
         total_revenue: parseFloat(r.total_revenue),
         avg_ticket:    parseFloat(parseFloat(r.avg_ticket).toFixed(2)),
       })),
-      by_payment: byPaymentRes.rows.map(r => ({
-        method:        r.method,
-        total_sales:   r.total_sales,
-        total_revenue: parseFloat(r.total_revenue),
-      })),
+      by_payment: porForma,
       company_count: companies.length,
       filtered_company_id: filterCompanyId,
     });

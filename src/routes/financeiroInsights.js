@@ -20,6 +20,8 @@
 // Cashflow history e monthly_evolution funcionam consolidated normalmente.
 // ============================================================
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE, SEM_VALE_T } = require('../utils/valePresenteTexto');
 const express = require('express');
 const db = require('../config/database');
 const { requireAuth } = require('../middleware/auth');
@@ -130,7 +132,7 @@ async function fetchTop5(companyIds, type, start, end) {
       FROM transactions t
       LEFT JOIN companies c ON c.id = t.company_id
       WHERE t.company_id = ANY($1::uuid[])
-        AND t.type = $2
+        AND t.type = $2 AND ${SEM_VALE_T}
         AND t.status = 'confirmed'
         AND COALESCE(t.due_date, t.created_at::date) BETWEEN $3::date AND $4::date
     ) sub
@@ -159,7 +161,7 @@ async function fetchPaymentMethods(companyIds, type, start, end) {
       COUNT(*) AS count
     FROM transactions
     WHERE company_id = ANY($1::uuid[])
-      AND type = $2
+      AND type = $2 AND ${SEM_VALE}
       AND status = 'confirmed'
       AND COALESCE(due_date, created_at::date) BETWEEN $3::date AND $4::date
     GROUP BY method
@@ -204,7 +206,7 @@ async function fetchTimeline(companyIds, type) {
       COUNT(*) FILTER (WHERE ${E_CREDIARIO}) AS crediario_count
     FROM transactions
     WHERE company_id = ANY($1::uuid[])
-      AND type = $2
+      AND type = $2 AND ${SEM_VALE}
       AND status = 'pending'
       AND due_date IS NOT NULL
     GROUP BY bucket
@@ -229,7 +231,7 @@ async function fetchDowBreakdown(companyIds, type, start, end) {
       COUNT(*) AS count
     FROM transactions
     WHERE company_id = ANY($1::uuid[])
-      AND type = $2
+      AND type = $2 AND ${SEM_VALE}
       AND status = 'confirmed'
       AND COALESCE(due_date, created_at::date) BETWEEN $3::date AND $4::date
     GROUP BY dow
@@ -317,7 +319,7 @@ async function fetchCashflowHistory(companyIds) {
   const sql = `
     SELECT
       d.day::date AS date,
-      COALESCE(SUM(CASE WHEN t.type='income' AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS income,
+      COALESCE(SUM(CASE WHEN t.type='income' AND ${SEM_VALE_T} AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS income,
       COALESCE(SUM(CASE WHEN t.type='expense' AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS expenses
     FROM generate_series(
       CURRENT_DATE - INTERVAL '29 days',
@@ -387,7 +389,7 @@ async function fetchMonthlyEvolution(companyIds) {
     )
     SELECT
       m.m::date AS month,
-      COALESCE(SUM(CASE WHEN t.type='income' AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS income,
+      COALESCE(SUM(CASE WHEN t.type='income' AND ${SEM_VALE_T} AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS income,
       COALESCE(SUM(CASE WHEN t.type='expense' AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS expenses
     FROM months m
     LEFT JOIN transactions t
@@ -432,7 +434,7 @@ async function fetchProfessionalRanking(companyIds, start, end) {
     FROM transactions t
     INNER JOIN employees e ON e.id = t.employee_id
     WHERE t.company_id = $1
-      AND t.type = 'income'
+      AND t.type = 'income' AND ${SEM_VALE_T}
       AND t.status = 'confirmed'
       AND COALESCE(t.due_date, t.created_at::date) BETWEEN $2::date AND $3::date
     GROUP BY e.id, e.name
@@ -462,9 +464,9 @@ async function computeInsights(companyIds, period) {
 
   const summarySQL = `
     SELECT
-      COALESCE(SUM(CASE WHEN type='income' AND status='confirmed' THEN amount ELSE 0 END), 0) AS income,
+      COALESCE(SUM(CASE WHEN type='income' AND ${SEM_VALE} AND status='confirmed' THEN amount ELSE 0 END), 0) AS income,
       COALESCE(SUM(CASE WHEN type='expense' AND status='confirmed' THEN amount ELSE 0 END), 0) AS expenses,
-      COALESCE(COUNT(*) FILTER (WHERE type='income' AND status='confirmed'), 0) AS income_count,
+      COALESCE(COUNT(*) FILTER (WHERE type='income' AND ${SEM_VALE} AND status='confirmed'), 0) AS income_count,
       COALESCE(COUNT(*), 0) AS tx_count
     FROM transactions
     WHERE company_id = ANY($1::uuid[])
@@ -480,7 +482,7 @@ async function computeInsights(companyIds, period) {
     FROM transactions
     WHERE company_id = ANY($1::uuid[])
       AND status = 'pending'
-      AND type = 'income'
+      AND type = 'income' AND ${SEM_VALE}
       AND due_date IS NOT NULL
       AND due_date::date < ${HOJE_SP}
   `;

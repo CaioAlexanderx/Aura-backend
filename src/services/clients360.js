@@ -8,6 +8,8 @@
 // ============================================================
 'use strict';
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const pool = require('../config/database');
 const { getExtraSeatsMap } = require('./extraSeats');
 const { classifyLifecycle } = require('./clientLifecycle');
@@ -108,7 +110,7 @@ async function listarClients360({ companyId = null } = {}) {
        (SELECT COUNT(*) FROM products WHERE company_id=c.id) AS prod_count,
        (SELECT COUNT(*) FROM customers WHERE company_id=c.id) AS cust_count,
        (SELECT COUNT(*) FROM sales WHERE company_id=c.id) AS sale_count,
-       (SELECT COALESCE(SUM(amount),0) FROM transactions WHERE company_id=c.id AND type='income') AS total_revenue,
+       (SELECT COALESCE(SUM(amount),0) FROM transactions WHERE company_id=c.id AND type='income' AND ${SEM_VALE}) AS total_revenue,
        la.last_login_at, la.login_days,
        (SELECT MIN(created_at) FROM sales WHERE company_id=c.id) AS first_sale_at,
        ck.checkout_viewed_at, ck.checkout_views

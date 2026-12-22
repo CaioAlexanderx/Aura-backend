@@ -128,6 +128,9 @@ const db = require('../config/database');
 const nuvemfiscal = require('./nuvemfiscal');
 const trocaDevolucao55 = require('./trocaDevolucao55');
 const { resolveManualDiscount } = require('./descontoManual');
+// 22/12/2026 (532): o vale-presente paga a diferenca da troca, e a devolucao
+// de compra paga com vale volta para o mesmo vale.
+const valePresente = require('./valePresente');
 const { productVisibilityWhere } = require('../utils/companyGroup');
 // INC-2026-11-18-02: servico (unit 'srv') nunca e barrado nem baixado por saldo.
 const { ehUnidadeServico } = require('./notaDoItem');
@@ -902,9 +905,10 @@ async function adjustStock(client, returnedItems, newItems, currentCompanyId, tr
   }
 }
 
-async function insertSalePayments(client, trocaSaleId, companyId, sessaoId, totals, paymentSplits, refundSplits) {
+async function insertSalePayments(client, trocaSaleId, companyId, sessaoId, totals, paymentSplits, refundSplits, semDinheiro = false) {
   if (totals.returnedValue > 0) {
-    const negativeMethod = (refundSplits && refundSplits[0]?.method) || (paymentSplits && paymentSplits[0]?.method) || 'dinheiro';
+    const negativeMethod = (refundSplits && refundSplits[0]?.method) || (paymentSplits && paymentSplits[0]?.method)
+      || (semDinheiro ? valePresente.METODO : 'dinheiro');
     const normalized = normalizeMethodForSalePayments(negativeMethod);
     await client.query(
       `INSERT INTO sale_payments (sale_id, company_id, method, amount, sessao_id)
@@ -931,6 +935,28 @@ function normalizeMethodForSalePayments(method) {
   if (m === 'cartao_estorno') return 'cartao';
   if (m === 'crediario_credito') return 'crediario';
   return m;
+}
+
+/**
+ * 532: a tela aberta antes do vale-presente (ou a troca v1) manda devolver em
+ * dinheiro ou Pix também a parte paga com o vale. Acertar os splits em
+ * silêncio faria a caixa entregar o dinheiro e a cliente ficar com o saldo. O
+ * app novo manda em refund_splits só o que resta depois do vale ([] quando não
+ * resta nada), então o pedido é recusado quando o dinheiro passa do resto.
+ * Crédito na loja não sai da gaveta: segue acertado, como antes.
+ */
+function recusarDinheiroDoVale({ refund_splits, formaLegada, resto, volta }) {
+  const splits = Array.isArray(refund_splits) ? refund_splits : [{ method: formaLegada, amount: resto + volta }];
+  const emDinheiro = splits
+    .filter((p) => p && p.method !== 'crediario_credito' && parseFloat(p.amount) > 0)
+    .reduce((s, p) => s + parseFloat(p.amount), 0);
+  if (emDinheiro <= resto + 0.05) return;
+  const brl = (n) => 'R$ ' + n.toFixed(2).replace('.', ',');
+  throw new TrocaV2Error(409, {
+    error: `Esta compra foi paga com vale-presente. ${brl(volta)} voltam para o vale-presente.`,
+    code: 'VALE_NAO_VOLTA_EM_DINHEIRO',
+    volta_ao_vale: volta, resto,
+  });
 }
 
 async function insertTrocaPayouts(client, trocaSaleId, companyId, sessaoId, customerId, refundSplits, userId) {
@@ -1143,9 +1169,49 @@ async function handle(req, res) {
     // auto-ajusta quando nao batem. Resolve o bug Davi (adapter v1 mandava
     // payment_method_legacy mas nenhum split -> 400 antes da derivacao).
     const legacyMethod = (req.body && (req.body.payment_method_legacy || req.body.payment_method)) || 'dinheiro';
-    const totals = computeAndValidateTotals({ returned_items, new_items, payment_splits, refund_splits, legacyMethod, discount: req.body });
-    const _paymentSplits = totals.paymentSplits;
-    const _refundSplits = totals.refundSplits;
+    // 532: a linha 'vale_presente' (com o codigo) sai dos splits antes da
+    // reconciliacao: ela nao e dinheiro e nao pode ser ajustada sozinha.
+    const usosDoVale = valePresente.usosDoCorpo({ payments: payment_splits });
+    const splitsSemVale = (Array.isArray(payment_splits) ? payment_splits : [])
+      .filter((p) => String((p && p.method) || '').toLowerCase() !== valePresente.METODO);
+    const formaLegada = String(legacyMethod).toLowerCase() === valePresente.METODO ? 'dinheiro' : legacyMethod;
+    const totals = computeAndValidateTotals({ returned_items, new_items, payment_splits: splitsSemVale, refund_splits, legacyMethod: formaLegada, discount: req.body });
+    let _paymentSplits = totals.paymentSplits;
+    let _refundSplits = totals.refundSplits;
+    // Diferenca a pagar: o vale entra aqui e so aqui. Quando a devolucao ja
+    // cobre tudo, ele nao e tocado (vale_presente.nao_usado na resposta).
+    let usoDoVale = { total: 0, itens: [] };
+    const valeNaoUsado = usosDoVale.length > 0 && !(totals.netAmount > 0.005);
+    if (usosDoVale.length && !valeNaoUsado) {
+      if (!(await valePresente.disponivel(client))) throw valePresente.INDISPONIVEL();
+      usoDoVale = await valePresente.conferirUso(client, {
+        companyId, userId: req.user?.id || null, usos: usosDoVale, aPagar: totals.netAmount,
+      });
+      const resto = parseFloat((totals.netAmount - usoDoVale.total).toFixed(2));
+      _paymentSplits = resto > 0.005 ? balanceSplits(splitsSemVale.filter((p) => p && parseFloat(p.amount) > 0), resto, formaLegada || 'dinheiro') : [];
+    }
+    // Saldo a devolver: o que foi pago com vale-presente volta para o mesmo
+    // vale, sem opcao de dinheiro ou Pix; so o resto segue a forma escolhida.
+    // Por venda de origem, ate o valor devolvido dela.
+    const voltaAoVale = { total: 0, itens: [] };
+    if (totals.netAmount < -0.005 && originSales.length) {
+      const porVenda = new Map();
+      for (const r of saleReturns) {
+        porVenda.set(r.original_sale_id, (porVenda.get(r.original_sale_id) || 0) + toFiniteNum(r.quantity) * toFiniteNum(r.unit_price));
+      }
+      let falta = Math.abs(totals.netAmount);
+      for (const [vendaId, valor] of [...porVenda].sort((a, b) => String(a[0]).localeCompare(String(b[0])))) {
+        const plano = await valePresente.planejarDevolucao(client, { saleIds: [vendaId], valor: Math.min(falta, valor), jaPlanejado: voltaAoVale.itens });
+        voltaAoVale.itens.push(...plano.itens);
+        voltaAoVale.total = parseFloat((voltaAoVale.total + plano.total).toFixed(2));
+        falta = parseFloat((falta - plano.total).toFixed(2));
+      }
+      if (voltaAoVale.total > 0) {
+        recusarDinheiroDoVale({ refund_splits: (req.body || {}).refund_splits, formaLegada, resto: falta, volta: voltaAoVale.total });
+        _refundSplits = falta > 0.005 ? balanceSplits(_refundSplits, falta, formaLegada || 'dinheiro') : [];
+      }
+    }
+    const soNoVale = usoDoVale.total > 0 || voltaAoVale.total > 0;
 
     // Pedido online so vira "primario" quando nao ha venda do Caixa na troca.
     const primarySale = originSales[0] || originDigital[0];
@@ -1182,7 +1248,7 @@ async function handle(req, res) {
       return res.status(503).json({ error: 'Troca cross-filial v2 indisponivel: migration 111 nao aplicada', code: 'MIGRATION_111_PENDING' });
     }
 
-    const trocaPaymentMethod = (_paymentSplits[0]?.method || _refundSplits[0]?.method || 'dinheiro');
+    const trocaPaymentMethod = (_paymentSplits[0]?.method || _refundSplits[0]?.method || (soNoVale ? valePresente.METODO : 'dinheiro'));
 
     let trocaSaleRow;
     if (hasExchangeCols) {
@@ -1332,7 +1398,13 @@ async function handle(req, res) {
     // ── B) Lock de estoque atomico (dentro da transacao) ──
     await adjustStock(client, returned_items, new_items, companyId, trocaSaleRow.id, kitsNaHora);
 
-    await insertSalePayments(client, trocaSaleRow.id, companyId, sessaoId, totals, _paymentSplits, _refundSplits);
+    await insertSalePayments(client, trocaSaleRow.id, companyId, sessaoId, totals, _paymentSplits, _refundSplits, soNoVale);
+    const valesUsados = usoDoVale.total > 0
+      ? await valePresente.gravarUso(client, { companyId, userId: req.user?.id || null, saleId: trocaSaleRow.id, uso: usoDoVale })
+      : [];
+    const valesDevolvidos = voltaAoVale.total > 0
+      ? await valePresente.gravarDevolucao(client, { plano: voltaAoVale, saleId: trocaSaleRow.id, userId: req.user?.id || null })
+      : [];
     const payoutsInserted = await insertTrocaPayouts(client, trocaSaleRow.id, companyId, sessaoId, effectiveCustomerId, _refundSplits, req.user?.id);
     await insertAggregateTransactions(client, trocaSaleRow.id, saleCompanyId, totals, saleIds, req.user?.id, digitalOrderNumbers);
 
@@ -1552,6 +1624,9 @@ async function handle(req, res) {
       origin_company_ids: Array.from(new Set([...originSales, ...originDigital].map((s) => s.company_id))),
       physical_company_id: companyId,
       payouts: payoutsInserted,
+      // 532: so aparece quando a troca envolveu um vale-presente.
+      ...(soNoVale || valeNaoUsado
+        ? { vale_presente: { usados: valesUsados, devolvidos: valesDevolvidos, nao_usado: valeNaoUsado } } : {}),
       fiscal: {
         strategy: nfce_strategy,
         per_origin: fiscalResults,
@@ -1565,6 +1640,8 @@ async function handle(req, res) {
     if (!clientReleased) { try { await client.query('ROLLBACK'); } catch (_) {} }
     if (preCancelled.length) await undoCancellations(preCancelled);
     if (err.isTrocaV2Error) return res.status(err.status).json(err.body);
+    // Recusas do vale-presente (saldo, loja, vencido, codigo).
+    if (err.statusCode && err.code) return res.status(err.statusCode).json({ error: err.message, code: err.code, ...(err.extra || {}) });
     // ── B) Estoque insuficiente — codigo padrao para pdv.js capturar ──
     if (err.code === 'INSUFFICIENT_STOCK' || (err.message && err.message.startsWith('INSUFFICIENT_STOCK'))) {
       return res.status(409).json({

@@ -52,7 +52,7 @@
 const pool = require('../config/database');
 const { temColunasDeVinculo } = require('../utils/vinculoDoFuncionario');
 
-const METODOS_QUE_NAO_SAO_DINHEIRO = ['crediario', 'crediario_credito', 'credito_cliente'];
+const METODOS_QUE_NAO_SAO_DINHEIRO = ['crediario', 'crediario_credito', 'credito_cliente', 'vale_presente'];
 const MAX_DIAS_PERIODO = 400;
 
 function round2(n) { return Math.round((Number(n) || 0) * 100) / 100; }

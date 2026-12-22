@@ -85,6 +85,13 @@ function dataValida(s) {
 
 // Venda do período, nos limites do dia de São Paulo. `timestamp AT TIME ZONE`
 // devolve o instante: o filtro fica em created_at puro e usa o índice.
+//
+// Vale-presente (22/12/2026, 532; parecer fiscal, condições 4, 5 e 8): o vale
+// VENDIDO não é faturamento e nunca entra aqui, porque o valor dele não está em
+// sales.total_amount (fica em sales.vale_presente_vendido) e a venda só de vale
+// tem type 'vale_presente' com total 0. A compra PAGA com vale entra inteira.
+// Painel, limite do MEI e fechamento do mês leem esta consulta. Teste:
+// __tests__/valePresente.banco.test.js.
 const VENDAS_DO_PERIODO = `
   SELECT s.id, s.company_id, s.total_amount::numeric AS total
     FROM sales s
@@ -101,6 +108,8 @@ const VENDAS_DO_PERIODO = `
 // 'devolucao' (abate o Faturamento, fora de Despesas), no dia da devolução.
 // Não conta duas vezes: a troca e a parte que volta ao vale-presente gravam
 // 'Troca - Devolucao' em transactions e não passam por esta linha.
+// Fluxo novo que criar sales type 'devolucao' NÃO pode gravar também um
+// lançamento de devolução pelo mesmo valor: contaria duas vezes.
 const DEVOLUCOES_DO_CREDIARIO = `
   SELECT s.company_id, 'expense'::text AS type, ABS(s.total_amount)::numeric AS amount,
          'devolucao'::text AS cat, (s.created_at AT TIME ZONE 'America/Sao_Paulo')::date AS dia

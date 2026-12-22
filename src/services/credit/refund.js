@@ -29,6 +29,8 @@ const { shrinkMergedCarne } = require('./shrinkMergedCarne');
 const pool = require('../../config/database');
 // 18/12/2026 (Perfumaria fase 2, 517): kit montado na hora volta como componentes.
 const kits = require('../kits');
+// 22/12/2026 (532): devolucao de compra paga com vale-presente.
+const valePresente = require('../valePresente');
 
 // 16/09/2026 (migration 343): sales.refund_abatement guarda o que a
 // devolucao abateu, para o cancelamento desfazer sem adivinhar. Conferido
@@ -226,7 +228,16 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
       refundValue = teto;
     }
   }
-  if (refundValue <= 0) throw err(400, { error: 'Valor de devolucao resultou em zero' });
+  // 532: a parte paga com vale-presente volta para o mesmo vale (o aviso de
+  // "pago fora do crediario" fica so com o resto).
+  const voltaAoVale = pagoForaDoCrediario > 0.005
+    ? await valePresente.planejarDevolucao(client, { saleIds: [saleId], valor: pagoForaDoCrediario })
+    : { total: 0, itens: [] };
+  if (voltaAoVale.total > 0) pagoForaDoCrediario = round2(pagoForaDoCrediario - voltaAoVale.total);
+  // Tudo pode voltar ao vale: na venda de R$ 60 no vale e R$ 40 no crediario, a
+  // segunda peca devolvida ja nao tem crediario a abater. So e zero de verdade
+  // quando nada volta por nenhum dos dois caminhos.
+  if (refundValue <= 0 && !(voltaAoVale.total > 0)) throw err(400, { error: 'Valor de devolucao resultou em zero' });
 
   // 5. Ancora: linha sales type='devolucao' (reaproveita infra da troca).
   //    sales.type nao tem CHECK; total negativo representa a saida de valor.
@@ -235,9 +246,22 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
        (company_id, customer_id, total_amount, discount_amount, payment_method, notes, status, type, exchange_of_sale_id)
      VALUES ($1, $2, $3, 0, 'crediario', $4, 'completed', 'devolucao', $5)
      RETURNING id`,
-    [saleCompanyId, customerId, -refundValue, reason || 'Devolucao de venda no crediario', saleId]
+    [saleCompanyId, customerId, refundValue > 0 ? -refundValue : 0, reason || 'Devolucao de venda no crediario', saleId]
   );
   const devolucaoSaleId = devRows[0].id;
+  let valesDevolvidos = [];
+  if (voltaAoVale.total > 0) {
+    valesDevolvidos = await valePresente.gravarDevolucao(client, { plano: voltaAoVale, saleId: devolucaoSaleId, userId: createdBy });
+    // Condicao 5 do parecer: abate o faturamento como qualquer devolucao,
+    // mesmo sem dinheiro saindo da gaveta.
+    await client.query(
+      `INSERT INTO transactions
+         (company_id, type, status, amount, description, category, due_date, paid_at, created_by, idempotency_key)
+       VALUES ($1, 'expense', 'confirmed', $2, $3, 'Troca - Devolucao', (NOW() AT TIME ZONE 'America/Sao_Paulo')::date, NOW(), $4, $5)
+       ON CONFLICT (idempotency_key) DO NOTHING`,
+      [saleCompanyId, voltaAoVale.total, 'Devolucao no vale-presente', createdBy, valePresente.chaveDaDevolucao(devolucaoSaleId)]
+    );
+  }
 
   // 6. troca_returned_items (guarda anti-dupla-devolucao) + reposicao de estoque
   //    (mesmo padrao do trocaV2.adjustStock, perna devolvida).
@@ -292,7 +316,9 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
   //    subtrai (type != 'debit' => -amount), reduzindo a divida; excedente vira
   //    saldo negativo = credito a favor. payment_method='crediario_credito'
   //    para o historico (B1) exibir como credito.
-  try {
+  //    Devolucao que voltou inteira ao vale: nada a creditar (e a tabela
+  //    recusa valor zero); as etapas 8 e 9 tambem nao tem o que abater.
+  if (refundValue > 0) try {
     await client.query(
       `INSERT INTO customer_credit_transactions
          (company_id, customer_id, sale_id, type, amount, payment_method, notes, source, created_by, account_id)
@@ -464,6 +490,7 @@ async function refundCreditSale(client, { companyId, saleId, items, reason = nul
     new_balance: newBalance,
     stock_restored: stockRestored,
     // So aparece quando parte da venda foi paga fora do crediario.
+    ...(valesDevolvidos.length ? { vale_presente: { devolvidos: valesDevolvidos } } : {}),
     ...(pagoForaDoCrediario > 0.005 ? { pago_fora_do_crediario: pagoForaDoCrediario } : {}),
   };
 }

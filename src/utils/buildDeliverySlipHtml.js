@@ -41,6 +41,7 @@ const NOME_DO_FRETE = 'frete';
 const ROTULO_PAGAMENTO = {
   pix: 'Pix', dinheiro: 'Dinheiro', cartao: 'Cartão', debito: 'Débito',
   credito: 'Crédito', fiado: 'Fiado', crediario: 'Crediário', outro: 'Outro',
+  vale_presente: 'Vale-presente',
 };
 
 function moeda(v) {

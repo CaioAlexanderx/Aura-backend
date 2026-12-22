@@ -19,6 +19,8 @@
 //       Fator R, DEFIS, IRPF socios, PGR, Livro Receituario etc.
 // ============================================================
 
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE, SEM_VALE_T } = require('../utils/valePresenteTexto');
 const db = require('../config/database');
 // Reforma 2027 (F1-1): limite e boleto do MEI por ano (fonte unica).
 const meiAnual = require('./meiAnual');
@@ -74,7 +76,7 @@ async function sumIncomeBetween(companyId, start, end) {
   const { rows } = await db.query(
     `SELECT COALESCE(SUM(amount), 0) AS total
      FROM transactions
-     WHERE company_id = $1 AND type = 'income' AND created_at >= $2 AND created_at <= $3`,
+     WHERE company_id = $1 AND type = 'income' AND ${SEM_VALE} AND created_at >= $2 AND created_at <= $3`,
     [companyId, start, end]
   );
   return parseFloat(rows[0].total);
@@ -1434,7 +1436,7 @@ async function nfe_emit(companyId) {
     `SELECT t.id, t.amount, t.created_at, t.description, c.name AS customer_name
      FROM transactions t
      LEFT JOIN customers c ON c.id = t.customer_id
-     WHERE t.company_id = $1 AND t.type = 'income'
+     WHERE t.company_id = $1 AND t.type = 'income' AND ${SEM_VALE_T}
        AND t.created_at >= $2 AND t.created_at <= $3
      ORDER BY t.created_at`,
     [companyId, start, end]

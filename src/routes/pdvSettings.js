@@ -41,6 +41,7 @@ const pool = require('../config/database');
 const asyncHandler = require('../utils/asyncHandler');
 const AppError = require('../errors/AppError');
 const valeTrocaPrazo = require('../utils/valeTrocaPrazo');
+const valePresente = require('../services/valePresente');
 const ativacao = require('../services/personalizadosAtivacao');
 const { ehDonoOuGerente } = require('../utils/donoOuGerente');
 const kits = require('../services/kits');
@@ -76,6 +77,9 @@ const ALLOWED_BOOL_KEYS = [
   'caixa_enabled',
   'crediario_enabled',
   'cash_tender_modal_enabled',
+  // 22/12/2026 (532) — vender vale-presente no Caixa. Nasce ligado, em todos os
+  // planos. Desligado so para de VENDER: o vale ja vendido continua valendo.
+  'vale_presente_enabled',
   // 24-26/05/2026 (Aura Studio)
   'studio_enabled',
   'studio_kds_enabled',
@@ -228,6 +232,8 @@ const ALLOWED_STRICT_INT_KEYS = {
   // 25/11/2026 (C1/C2) — prazo padrao da venda condicional, em dias (1-30,
   // teto da decisao 3 do Caio). Ausente = 3 (services/condicional.js).
   condicional_prazo_padrao: { min: 1, max: 30, integer: true },
+  // 22/12/2026 (532) — validade do vale-presente, em meses. Ausente = 12.
+  vale_presente_validade_meses: { min: valePresente.VALIDADE_MIN, max: valePresente.VALIDADE_MAX, integer: true },
 };
 
 // 15/10/2026 — configuracao de impressao de etiqueta salva na CONTA (pedido
@@ -465,6 +471,9 @@ const DEFAULT_SETTINGS = {
   // 12/11/2026 — prazo do vale-troca em dias (1-365). 30 = padrao para a loja
   // que nunca escolheu (utils/valeTrocaPrazo.js).
   vale_troca_prazo_dias:     valeTrocaPrazo.PRAZO_PADRAO_DIAS,
+  // 22/12/2026 — vale-presente ligado por padrao, validade de 12 meses.
+  vale_presente_enabled:     true,
+  vale_presente_validade_meses: valePresente.VALIDADE_PADRAO,
   studio_enabled:            false,
   studio_kds_enabled:        false,
   studio_gallery_enabled:    false,

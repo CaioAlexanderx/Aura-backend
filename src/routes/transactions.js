@@ -24,6 +24,9 @@
 // venda pelo modal "Editar lancamento" sem precisar de endpoint separado.
 // Formula: due_date::date + INTERVAL '3 hours' = meia-noite SP (UTC-3).
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+var { SEM_VALE } = require('../utils/valePresenteTexto');
+var valePresente = require('../services/valePresente');
 var router = require('express').Router({ mergeParams: true });
 var db = require('../config/database');
 var crypto = require('crypto');
@@ -61,6 +64,9 @@ var VALID_PAYMENTS = ['pix', 'cash', 'credit', 'debit', 'voucher', 'transfer', '
 // (voucher, transfer, boleto) vai como veio.
 var FORMA_NO_CAIXA = { cash: 'dinheiro', debit: 'debito', credit: 'cartao', pix: 'pix' };
 function formaNoCaixa(pm) { return FORMA_NO_CAIXA[pm] || pm; }
+// So para comparar: o modal conhece um cartao de credito e um de debito.
+var FAMILIA_DA_FORMA = { credito: 'cartao', cartao_credito: 'cartao', cartao_debito: 'debito' };
+function familiaDaForma(pm) { var f = formaNoCaixa(pm); return FAMILIA_DA_FORMA[f] || f; }
 var RECURRENCE_DEFAULTS = { weekly: 4, monthly: 12, yearly: 3 };
 var RECURRENCE_MAX = { weekly: 52, monthly: 24, yearly: 10 };
 var RECURRENCE_LABELS = { weekly: 'semanal', monthly: 'mensal', yearly: 'anual' };
@@ -135,7 +141,7 @@ router.get('/', async function(req, res) {
     var aggSql =
       'SELECT' +
       '  (SELECT COUNT(*) FROM transactions ' + where + ') AS total,' +
-      "  COALESCE(SUM(amount) FILTER (WHERE type = 'income'  AND status = 'confirmed'), 0) AS income," +
+      "  COALESCE(SUM(amount) FILTER (WHERE type = 'income' AND " + SEM_VALE + "  AND status = 'confirmed'), 0) AS income," +
       "  COALESCE(SUM(amount) FILTER (WHERE type = 'expense' AND status = 'confirmed'), 0) AS expenses," +
       "  COALESCE(SUM(amount) FILTER (WHERE type = 'income'  AND status = 'pending'),   0) AS pending_income," +
       "  COALESCE(SUM(amount) FILTER (WHERE type = 'expense' AND status = 'pending'),   0) AS pending_expenses" +
@@ -178,7 +184,7 @@ router.get('/', async function(req, res) {
         employee_id: r.employee_id || null,
         employee_name: r.employee_name || null,
         idempotency_key: r.idempotency_key || null,
-        source: r.idempotency_key && /^pdv-sale-/i.test(r.idempotency_key) ? 'pdv' : 'manual',
+        source: r.idempotency_key && /^pdv-(sale|vale)-/i.test(r.idempotency_key) ? 'pdv' : 'manual',
       };
     });
 
@@ -429,7 +435,8 @@ router.patch('/:txId', async function(req, res) {
       // tipo e categoria em todo Salvar); baixa, desfazer, valor, data da
       // baixa, tipo ou categoria diferentes sao recusados. Descricao, notas e
       // vencimento seguem editaveis.
-      if (cur && quadro.eDoPedido(cur)) {
+      if (cur && (quadro.eDoPedido(cur) || quadro.eDoVale(cur))) {
+        var doVale = quadro.eDoVale(cur);
         var mudaStatus = req.body.status !== undefined && req.body.status !== cur.status;
         var mudaValor = req.body.amount !== undefined && Math.abs(parseFloat(req.body.amount) - parseFloat(cur.amount)) > 0.005;
         // O tipo sai da chave: devolucao e taxa sao despesa; o resto, receita.
@@ -439,6 +446,7 @@ router.patch('/:txId', async function(req, res) {
           (req.body.category_id !== undefined && req.body.category_id !== null && req.body.category_id !== '');
         var mudaBaixa = req.body.paid_at !== undefined && req.body.paid_at !== null;
         if (mudaStatus || mudaValor || paidAmount !== null || mudaTipo || mudaCategoria || mudaBaixa) {
+          if (doVale) return res.status(409).json(await valePresente.recusaDoLancamentoDoVale(db, { companyId: cid, chave: cur.idempotency_key }));
           return res.status(409).json({
             error: 'Este lançamento é de um pedido guardado no Caixa e muda pelo próprio pedido: o sinal, a conclusão no Caixa ou o cancelamento.',
             code: 'PEDIDO_LANCAMENTO_DERIVADO',
@@ -458,6 +466,28 @@ router.patch('/:txId', async function(req, res) {
         delete req.body.amount;
       }
     } catch (err) { console.error('[transactions] check credit amount:', err.message); return res.status(500).json({ error: 'Erro ao atualizar lancamento' }); }
+  }
+  // 532: na venda que vendeu ou usou vale-presente, valor, forma, data, tipo e
+  // situacao do lancamento acompanham a venda. O modal manda tudo em todo
+  // Salvar: o que vier igual passa e nao regrava a venda; o resto (descricao,
+  // categoria, observacao) segue editavel.
+  var comVale = null;
+  if (paidAmount !== null || ['amount', 'payment_method', 'status', 'type', 'due_date', 'paid_at'].some(function(c) { return req.body[c] !== undefined; })) {
+    try {
+      comVale = await valePresente.lancamentoDeVendaComVale(db, { companyId: cid, txId: txId });
+      if (comVale) {
+        var mudou = paidAmount !== null ||
+          (req.body.amount !== undefined && !(Math.abs(parseFloat(req.body.amount) - parseFloat(comVale.amount)) <= 0.005)) ||
+          (req.body.payment_method !== undefined && familiaDaForma(req.body.payment_method) !== familiaDaForma(comVale.payment_method) &&
+            !(comVale.payment_method === null && familiaDaForma(req.body.payment_method) === familiaDaForma(comVale.forma_da_venda))) ||
+          ['due_date', 'paid_at'].some(function(c) { return req.body[c] !== undefined && String(req.body[c]).slice(0, 10) !== String(comVale[c]); }) ||
+          (req.body.status !== undefined && req.body.status !== comVale.status) ||
+          (req.body.type !== undefined && req.body.type !== comVale.type);
+        if (mudou) return res.status(409).json(valePresente.recusaDaVendaComVale(comVale));
+        delete req.body.payment_method;
+        delete req.body.paid_at;
+      }
+    } catch (err) { console.error('[transactions] check vale-presente:', err.message); return res.status(500).json({ error: 'Erro ao atualizar lancamento' }); }
   }
   for (var i = 0; i < fields.length; i++) {
     var f = fields[i];
@@ -508,6 +538,7 @@ router.patch('/:txId', async function(req, res) {
     updates.push('amount = $' + idx + '::numeric');
     values.push(paidAmount); idx++;
   }
+  if (updates.length === 0 && comVale) updates.push('status = status'); // so veio o que ja estava gravado
   if (updates.length === 0 && !mexeNaCategoria) return res.status(400).json({ error: 'Nenhum campo para atualizar' });
   // 06/11/2026 (Esquina da Make, venda 527): o modal "Editar lancamento"
   // manda due_date em todo Salvar, mesmo quando so a forma de pagamento
@@ -590,6 +621,14 @@ router.delete('/:txId', async function(req, res) {
         error: 'Este lançamento é de um pedido guardado no Caixa e muda pelo próprio pedido: o sinal, a conclusão no Caixa ou o cancelamento.',
         code: 'PEDIDO_LANCAMENTO_DERIVADO',
       });
+    }
+    if (alvo.rows && alvo.rows[0] && quadro.eDoVale(alvo.rows[0])) {
+      return res.status(409).json(await valePresente.recusaDoLancamentoDoVale(db, { companyId: cid, chave: alvo.rows[0].idempotency_key }));
+    }
+    // 532: apagar a receita da venda deixaria o vale vendido ou gasto sem par.
+    var comVale = await valePresente.lancamentoDeVendaComVale(db, { companyId: cid, txId: txId });
+    if (comVale) {
+      return res.status(409).json(valePresente.recusaDaVendaComVale(comVale));
     }
     await db.query('UPDATE bank_statement_entries SET matched_transaction_id = NULL WHERE matched_transaction_id = $1', [txId]).catch(function() {});
     await db.query('UPDATE nfce_emissions SET transaction_id = NULL WHERE transaction_id = $1', [txId]).catch(function() {});
