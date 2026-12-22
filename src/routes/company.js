@@ -7,6 +7,20 @@ const db = require('../config/database');
 const { normalizarTelefone } = require('../utils/telefone');
 const { nomeDaLoja, nomeFantasiaParaGravar } = require('../utils/nomeDaLoja');
 const { esquecerPagina } = require('../services/cacheDaPaginaDaLoja');
+const { lookupCNPJ } = require('../services/cnpj');
+const regimeDoCadastro = require('../services/regimeDoCadastro');
+const regimeReconferir = require('../services/regimeReconferir');
+const { logAuditAction } = require('../middleware/auditLog');
+
+let redis = null;
+try { redis = require('../config/redis').default || require('../config/redis'); } catch (_) {}
+
+// 21/12/2026 (F1-2 parte C): so os valores do enum tax_regime do banco
+// (migration 001). Antes a lista aceitava 'simples' e 'pessoa_fisica', que o
+// banco recusa: o pedido passava aqui e caia no 500 do UPDATE.
+const REGIMES_DO_BANCO = regimeDoCadastro.REGIMES;
+const regimeEmBranco = (v) => v === undefined || v === null || (typeof v === 'string' && !v.trim());
+const ERRO_REGIME = 'Regime tributário inválido. Use mei (MEI), simples_nacional (Simples Nacional), lucro_presumido (Lucro Presumido) ou lucro_real (Lucro Real).';
 
 router.get('/profile', async (req, res) => {
   try {
@@ -115,6 +129,9 @@ router.put('/profile', async (req, res) => {
   const seen = new Set();
 
   for (const [bodyKey, dbCol] of Object.entries(allowedFields)) {
+    // 21/12/2026: tax_regime nulo, vazio ou so espacos e ignorado (nao grava
+    // nem valida), como antes. So valor preenchido fora do enum e 400.
+    if (dbCol === 'tax_regime' && regimeEmBranco(req.body[bodyKey])) continue;
     if (req.body[bodyKey] !== undefined && !seen.has(dbCol)) {
       if (dbCol === 'cnpj' && req.body[bodyKey]) {
         const nums = String(req.body[bodyKey]).replace(/\D/g, '');
@@ -133,11 +150,8 @@ router.put('/profile', async (req, res) => {
       // assim o COALESCE(trade_name, legal_name) dos SQL cai na razao social
       // em vez de imprimir vazio no carne e no recibo.
       if (dbCol === 'trade_name') req.body[bodyKey] = nomeFantasiaParaGravar(req.body[bodyKey]);
-      if (dbCol === 'tax_regime' && req.body[bodyKey]) {
-        const valid = ['mei', 'simples', 'simples_nacional', 'lucro_presumido', 'lucro_real', 'pessoa_fisica'];
-        if (!valid.includes(req.body[bodyKey])) {
-          return res.status(400).json({ error: 'Regime tributario invalido' });
-        }
+      if (dbCol === 'tax_regime' && !REGIMES_DO_BANCO.includes(req.body[bodyKey])) {
+        return res.status(400).json({ error: ERRO_REGIME, code: 'TAX_REGIME_INVALID', field: 'tax_regime' });
       }
       updates.push(`${dbCol} = $${idx}`);
       values.push(req.body[bodyKey]);
@@ -148,6 +162,40 @@ router.put('/profile', async (req, res) => {
 
   if (updates.length === 0) {
     return res.status(400).json({ error: 'Nenhum campo para atualizar' });
+  }
+
+  // 21/12/2026 (F1-2 parte C): CNPJ novo -> o regime vem da Receita, com o
+  // mesmo prazo curto do cadastro. Resposta confiavel (com o dado do
+  // Simples/MEI) vale mais que o tax_regime do corpo; sem ela fica o de hoje
+  // (o do corpo, se veio; senao o gravado) e a empresa e marcada para
+  // conferir de novo. CPF (11 digitos) nao consulta. Nunca derruba o salvar.
+  // Sem tax_regime no corpo, o regime gravado entra como o "corpo" (igual
+  // a conferencia de novo): fora do Simples, Lucro Real gravado continua.
+  let decisaoDaTroca = null;
+  let regimeAntes = null;
+  const cnpjNovo = seen.has('cnpj') ? regimeDoCadastro.cnpjConsultavel(req.body.cnpj) : null;
+  if (cnpjNovo) {
+    try {
+      const { rows: antes } = await db.query('SELECT cnpj, tax_regime FROM companies WHERE id = $1', [req.params.id]);
+      const cnpjAntes = antes.length ? String(antes[0].cnpj || '').replace(/\D/g, '') : null;
+      if (antes.length && cnpjAntes !== cnpjNovo) {
+        regimeAntes = antes[0].tax_regime || null;
+        const { resultado } = regimeDoCadastro.consultarReceita(lookupCNPJ, cnpjNovo, redis);
+        decisaoDaTroca = regimeDoCadastro.decidirRegime({
+          temCpf: false,
+          regimeDoCorpo: seen.has('tax_regime') ? req.body.tax_regime : regimeAntes,
+          receita: await resultado,
+        });
+        if (decisaoDaTroca.conferido && decisaoDaTroca.regime) {
+          const pos = updates.findIndex((u) => u.startsWith('tax_regime = '));
+          if (pos >= 0) values[pos] = decisaoDaTroca.regime;
+          else { updates.push(`tax_regime = $${idx}`); values.push(decisaoDaTroca.regime); idx++; }
+        }
+      }
+    } catch (e) {
+      console.warn('[company] regime da troca de CNPJ nao consultado:', e.message);
+      decisaoDaTroca = null;
+    }
   }
 
   updates.push('updated_at = NOW()');
@@ -170,6 +218,20 @@ router.put('/profile', async (req, res) => {
     );
     if (!result.rows.length) return res.status(404).json({ error: 'Empresa nao encontrada' });
     const c = result.rows[0];
+    // 21/12/2026 (F1-2 parte C): troca de CNPJ sem resposta confiavel marca
+    // para conferir de novo; regime confirmado pela Receita ou escolhido
+    // pela lojista tira a marca.
+    if (decisaoDaTroca && regimeReconferir.precisaReconferir(decisaoDaTroca, cnpjNovo)) {
+      await regimeReconferir.marcarParaReconferir(db, c.id);
+    } else if (decisaoDaTroca || seen.has('tax_regime')) {
+      await regimeReconferir.limparMarca(db, c.id);
+    }
+    // A Receita mudou o regime gravado na troca de CNPJ: fica na auditoria.
+    if (decisaoDaTroca && decisaoDaTroca.conferido && decisaoDaTroca.regime && decisaoDaTroca.regime !== regimeAntes) {
+      await logAuditAction(req.user?.id || null, c.id, 'tax_regime.changed',
+        'Regime fiscal pela Receita na troca de CNPJ: ' + (regimeAntes || '-') + ' -> ' + decisaoDaTroca.regime,
+        { de: regimeAntes, para: decisaoDaTroca.regime, origem: 'receita_troca_cnpj' });
+    }
     // 23/11/2026: o app avisa a lojista quando a loja online mudou junto.
     const siteNameAtualizado = mexeNoNome
       ? await vitrineAcompanhaONome(req.params.id, nomeAntes, nomeDaLoja(c, null))
@@ -194,6 +256,8 @@ router.put('/profile', async (req, res) => {
       cnes_number:                         c.cnes_number,
       uses_controlled_meds:                !!c.uses_controlled_meds,
       site_name_atualizado: siteNameAtualizado,
+      // 21/12/2026: so na troca de CNPJ. true = o regime veio da Receita.
+      ...(decisaoDaTroca ? { regime_pela_receita: decisaoDaTroca.conferido === true } : {}),
       updated:    true,
     });
   } catch (err) {

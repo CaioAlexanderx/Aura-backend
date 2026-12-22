@@ -174,3 +174,98 @@ describe('POST /auth/register -- regime pela Receita', () => {
     expect(logDoCadastro().origem_regime).toBe('cpf');
   });
 });
+
+// 21/12/2026 (F1-2 parte C): consulta que falha (ou volta sem o dado do
+// Simples/MEI) grava o regime de sempre e marca a empresa para conferir de
+// novo (companies.regime_reconferir_desde). O cadastro nunca espera alem do
+// prazo curto da consulta.
+describe('POST /auth/register -- marca para conferir o regime de novo', () => {
+  const regimeDoCadastro = require('../../src/services/regimeDoCadastro');
+  const marcaGravada = () => db.query.mock.calls.find((c) => /SET regime_reconferir_desde = COALESCE/.test(limpo(c[0])));
+  async function esperarMarca() {
+    let m;
+    for (let i = 0; i < 20 && !m; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+      m = marcaGravada();
+    }
+    return m;
+  }
+
+  test('Simples na Receita: grava simples_nacional e nao marca', async () => {
+    const { chamadas } = clienteDoCadastro();
+    cnpjService.lookupCNPJ.mockResolvedValueOnce(receita('simples_nacional'));
+    const res = await cadastroDoSite();
+    expect(res.status).toBe(201);
+    expect(regimeNoInsert(chamadas)).toBe('simples_nacional');
+    expect(await esperarMarca()).toBeUndefined();
+  });
+
+  test('MEI na Receita: grava mei e nao marca', async () => {
+    const { chamadas } = clienteDoCadastro();
+    cnpjService.lookupCNPJ.mockResolvedValueOnce(receita('mei'));
+    const res = await cadastroDoSite();
+    expect(res.status).toBe(201);
+    expect(regimeNoInsert(chamadas)).toBe('mei');
+    expect(await esperarMarca()).toBeUndefined();
+  });
+
+  test('Receita fora do ar: regime de sempre, cadastro fecha e a empresa fica marcada', async () => {
+    const { chamadas } = clienteDoCadastro();
+    cnpjService.lookupCNPJ.mockRejectedValueOnce(Object.assign(new Error('Nao conseguimos consultar a Receita agora.'), { status: 503 }));
+    const res = await cadastroDoSite();
+    expect(res.status).toBe(201);
+    expect(regimeNoInsert(chamadas)).toBeNull(); // COALESCE -> simples_nacional, como hoje
+    expect(chamadas.some((c) => c.sql === 'COMMIT')).toBe(true);
+    const marca = await esperarMarca();
+    expect(marca).toBeDefined();
+    expect(marca[1]).toEqual([cid]);
+  });
+
+  test('Receita que nao responde: o cadastro nao espera alem do prazo e a empresa fica marcada', async () => {
+    const real = regimeDoCadastro.consultarReceita;
+    jest.spyOn(regimeDoCadastro, 'consultarReceita')
+      .mockImplementation((lookup, cnpj, redis) => real(lookup, cnpj, redis, { prazoMs: 50 }));
+    const { chamadas } = clienteDoCadastro();
+    cnpjService.lookupCNPJ.mockImplementationOnce(() => new Promise(() => {})); // nunca responde
+    const inicio = Date.now();
+    const res = await cadastroDoSite();
+    expect(res.status).toBe(201);
+    expect(Date.now() - inicio).toBeLessThan(2000);
+    expect(regimeNoInsert(chamadas)).toBeNull();
+    expect(logDoCadastro().motivo_regime).toContain('prazo');
+    expect(await esperarMarca()).toBeDefined();
+  });
+
+  test('o prazo do cadastro e curto (3,5 s)', () => {
+    expect(regimeDoCadastro.PRAZO_CONSULTA_MS).toBeLessThanOrEqual(3500);
+  });
+
+  test('Receita sem o dado do Simples/MEI (estimado): fica o de hoje e marca', async () => {
+    clienteDoCadastro();
+    cnpjService.lookupCNPJ.mockResolvedValueOnce(receita('simples_nacional', { regime_fonte: 'estimado', regime_confirmar: true, rf_fonte: 'brasilapi' }));
+    const res = await cadastroDoSite();
+    expect(res.status).toBe(201);
+    expect(await esperarMarca()).toBeDefined();
+  });
+
+  test('marca falhando (coluna ainda nao existe): o cadastro fecha igual', async () => {
+    db.query.mockImplementation(async (sql) => {
+      if (/regime_reconferir_desde/.test(sql)) throw Object.assign(new Error('column "regime_reconferir_desde" does not exist'), { code: '42703' });
+      return { rows: [] };
+    });
+    clienteDoCadastro();
+    cnpjService.lookupCNPJ.mockRejectedValueOnce(new Error('CNPJ lookup timeout'));
+    const res = await cadastroDoSite();
+    expect(res.status).toBe(201);
+    await new Promise((r) => setTimeout(r, 20));
+    require('../../src/services/regimeReconferir')._esquecerColunaAusente();
+  });
+
+  test('cadastro com CPF: sem consulta e sem marca', async () => {
+    clienteDoCadastro();
+    const res = await cadastroDoSite({ cnpj: undefined, cpf: '529.982.247-25' });
+    expect(res.status).toBe(201);
+    expect(cnpjService.lookupCNPJ).not.toHaveBeenCalled();
+    expect(await esperarMarca()).toBeUndefined();
+  });
+});

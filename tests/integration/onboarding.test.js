@@ -136,12 +136,14 @@ describe('POST /companies/:id/onboarding/step/regime', () => {
       .mockResolvedValueOnce({ rows: [{ id: cid, tax_regime: 'mei' }] })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] })
-      .mockResolvedValueOnce({ rows: [] }); // INSERT audit_log
+      .mockResolvedValueOnce({ rows: [] }) // INSERT audit_log
+      .mockResolvedValueOnce({ rows: [] }); // limpa a marca de conferir na Receita
     const res = await request(app)
       .post(`/api/v1/companies/${cid}/onboarding/step/regime`)
       .set(auth).send({ tax_regime: 'simples_nacional' });
     expect(res.status).toBe(200);
-    expect(db.query).toHaveBeenCalledTimes(5);
+    expect(db.query).toHaveBeenCalledTimes(6);
+    expect(db.query.mock.calls[5][0]).toMatch(/SET regime_reconferir_desde = NULL/);
   });
 
   test('403 — empresa de outro usuário', async () => {

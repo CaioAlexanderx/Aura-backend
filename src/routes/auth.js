@@ -128,6 +128,7 @@ const signupOrigem = require('../services/signupOrigem');
 const { lookupCNPJ } = require('../services/cnpj');
 const regimeLog = require('../services/regimeLog');
 const regimeDoCadastroSvc = require('../services/regimeDoCadastro');
+const regimeReconferir = require('../services/regimeReconferir');
 const documentoEmpresa = require('../services/documentoEmpresa');
 const whatsappCadastro = require('../services/whatsappCadastro');
 const signupHandshake = require('../services/signupHandshake');
@@ -732,6 +733,14 @@ router.post('/register', async (req, res) => {
       temCodigo: !!access_code,
       decisao: decisaoDoRegime,
     });
+
+    // 21/12/2026 (F1-2 parte C): empresa nova cuja consulta a Receita falhou
+    // ou veio sem o dado do Simples/MEI fica com o regime de sempre e marcada
+    // para conferir de novo (services/regimeReconferir). Depois do COMMIT e
+    // sem esperar: a marca nunca atrasa nem derruba o cadastro.
+    if (isNewCompany && regimeReconferir.precisaReconferir(decisaoDoRegime, cnpjDaReceita)) {
+      regimeReconferir.marcarParaReconferir(db, company.id).catch(() => {});
+    }
 
     // 15/10/2026 (t2-09): cidade do CNPJ na empresa nova (best-effort, em
     // segundo plano; o cadastro do site ja aqueceu o cache do lookup).

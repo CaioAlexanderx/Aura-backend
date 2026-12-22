@@ -13,6 +13,7 @@ const { requireAuth } = require('../middleware/auth');
 const { lookupCNPJ, validateCNPJ, sanitizeCNPJ } = require('../services/cnpj');
 const { suggestSegmentFromCnae, extrasSugeridosDoCnae, normalizeCnae } = require('../services/segment');
 const regimeLog = require('../services/regimeLog');
+const regimeReconferir = require('../services/regimeReconferir');
 
 let redis = null;
 try { redis = require('../config/redis').default || require('../config/redis'); } catch (_) {}
@@ -258,6 +259,9 @@ router.post('/step/regime', requireAuth, async (req, res) => {
         [cid, req.user.id, JSON.stringify({tax_regime:prevRegime}), JSON.stringify({tax_regime})]
       );
     }
+    // 21/12/2026 (F1-2 parte C): a lojista confirmou o regime; a segunda
+    // consulta à Receita (services/regimeReconferir) não passa por cima.
+    await regimeReconferir.limparMarca(db, cid);
     res.json({ next_step: 'perfil', tax_regime });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
