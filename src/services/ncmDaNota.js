@@ -74,8 +74,8 @@ function mensagemSemNcm(produtos) {
   const digitado = produtos.find((p) => !p.product_id);
   return `A nota ficou pendente: falta o NCM de ${listaDeNomes(produtos)}. `
     + (digitado
-      ? `"${digitado.nome}" foi digitado, sem cadastro: cadastre no Estoque com o NCM, troque o item na venda e emita de novo.`
-      : 'Preencha no cadastro do produto e emita de novo.');
+      ? `"${digitado.nome}" foi digitado, sem cadastro: cadastre no Estoque com o NCM, troque o item na venda e emita a nota.`
+      : `Preencha ${produtos.length > 1 ? 'nos produtos' : 'no produto'} e emita a nota.`);
 }
 
 /** Pendente da venda (ou a linha pedida por id), se houver. */

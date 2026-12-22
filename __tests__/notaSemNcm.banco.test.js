@@ -135,7 +135,7 @@ describe('NFC-e do Caixa', () => {
     expect(r.status).toBe(422);
     expect(r.body).toMatchObject({
       code: 'NFCE_PRODUTO_SEM_NCM', produtos: [{ product_id: tenis, nome: 'Tenis' }], nfce: { status: 'pendente', numero: null },
-      error: 'A nota ficou pendente: falta o NCM de "Tenis". Preencha no cadastro do produto e emita de novo.',
+      error: 'A nota ficou pendente: falta o NCM de "Tenis". Preencha no produto e emita a nota.',
     });
     expect(mockXml).toHaveLength(0);
     expect(await contadores()).toEqual(antes);
