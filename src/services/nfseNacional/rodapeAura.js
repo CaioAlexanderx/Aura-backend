@@ -22,7 +22,7 @@ const RODAPE_AURA_LIGADO = true;
 const RODAPE_AURA = {
   texto: 'Nota emitida pela Aura · www.getaura.com.br',
   tamanho: 5.5,
-  cor: '#8c8c8c',
+  cor: '#707070', // cinza que não some em impressora com pouca tinta (Nina)
   fonte: 'Helvetica',
 };
 
