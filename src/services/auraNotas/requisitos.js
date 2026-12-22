@@ -172,7 +172,7 @@ function requisitosNfse({ company, nfse, certRow, now = new Date() }) {
   if (c.op_simp_nac == null) {
     itens.push(item('regime_simples', 'Situação no Simples Nacional', 'falta', 'Falta dizer se é não optante, MEI ou ME/EPP.'));
   } else {
-    const { opSimpNac } = nfseRegras.resolverRegime(c);
+    const { opSimpNac } = nfseRegras.resolverRegime(c, co);
     const p = Number(c.p_tot_trib_sn);
     const faltaPercentual = opSimpNac === 3 && (c.p_tot_trib_sn == null || !Number.isFinite(p) || p < 0 || p >= 100);
     itens.push(faltaPercentual
