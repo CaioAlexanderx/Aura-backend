@@ -11,7 +11,8 @@
 //   4. loja de outro dono não é alcançada pelo id;
 //   5. tirar e devolver o acesso a uma loja volta a funcionar;
 //   6. remover de vez tira das duas lojas;
-//   7. falha numa loja irmã: erro, e nada muda em nenhuma (tudo ou nada).
+//   7. falha numa loja irmã: erro, e nada muda em nenhuma (tudo ou nada);
+//   8. análise de vendas e ranking: basta uma das telas que os mostram.
 //
 // Tudo dentro de UMA transação revertida no afterAll.
 // ============================================================
@@ -208,5 +209,32 @@ describe('falha numa loja irmã: tudo ou nada', () => {
       .send({ permissions: PERMS, company_ids: [lojaA] });
     expect(r.status).toBe(500);
     expect((await linha(mB)).status).toBe('active');
+  });
+});
+
+describe('análise de vendas e ranking de vendedores', () => {
+  const dar = (perms) => client.query(
+    'UPDATE company_members SET permissions=$1 WHERE id = ANY($2::uuid[])', [JSON.stringify(perms), [mA, mB]]);
+  const ver = async (quem) => {
+    const get = async (u) => (await request(app).get(u).set(token(quem))).status;
+    return {
+      analise: await get(url(lojaA, '/sales/analytics')),
+      todas: await get('/api/v1/me/sales/analytics'),
+      ranking: await get(url(lojaA, '/employees/ranking')),
+    };
+  };
+
+  test.each([
+    ['sem Painel nem Financeiro: nega os três', { pdv: true, painel: false }, [403, 403, 403]],
+    ['só Vendas: vê o ranking', { vendas: true, painel: false }, [403, 403, 200]],
+    ['Financeiro sem Painel: vê tudo', { financeiro: true, painel: false }, [200, 200, 200]],
+    ['com Painel: vê tudo', { painel: true }, [200, 200, 200]],
+  ])('%s', async (_nome, perms, [analise, todas, ranking]) => {
+    await dar(perms);
+    expect(await ver(func)).toEqual({ analise, todas, ranking });
+  });
+
+  test('a dona vê tudo', async () => {
+    expect(await ver(dono)).toEqual({ analise: 200, todas: 200, ranking: 200 });
   });
 });

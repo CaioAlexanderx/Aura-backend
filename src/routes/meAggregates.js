@@ -77,7 +77,7 @@ const { nomeDaLoja } = require('../utils/nomeDaLoja');
 const { limiteDeClientesDaEmpresa } = require('../services/limiteDeClientes');
 const lucroDasVendas = require('../services/lucroDasVendas');
 const { podeVerCusto } = require('../middleware/estoqueSoConsulta');
-const { podeVerPainel, negarPainel } = require('../middleware/exigePainel');
+const { podeVerPainel, podeVerAnalise, negarPainel } = require('../middleware/exigePainel');
 const veiculos = require('../services/veiculos');
 
 // 09/11/2026: address_reference e da migration 433. Sem ela, a lista
@@ -1051,6 +1051,13 @@ router.get('/sales/analytics', async (req, res) => {
         return res.status(403).json({ error: 'Sem acesso a essa empresa' });
       }
       companyIds = [filterCompanyId];
+    }
+
+    // 22/12/2026: a mesma regra de /companies/:id/sales/analytics, em toda
+    // loja que entra na soma.
+    if (req.user.role !== 'admin'
+        && !companies.filter((c) => companyIds.includes(c.id)).every(podeVerAnalise)) {
+      return negarPainel(res);
     }
 
     const period = req.query.period || 'month';
