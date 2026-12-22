@@ -920,3 +920,133 @@ certificado.
 3. Homologação e produção usam o mesmo contador da série (conservador: um número nunca se repete
    em nenhum dos dois ambientes).
 4. Estados além de SP: confirmar na fonte oficial as notas de AP, BA, RO, RJ, RS e MG; ler AL e PI.
+
+## 9. Cofre fiscal do computador (ap-54b, migration 531)
+
+Para assinar a NFC-e sem internet (contingência `tpEmis=9`, ap-55a/55b), o computador precisa de
+três coisas da loja: o **certificado A1** (`.pfx`), a **senha** dele e o **CSC** (id + token do QR
+Code). O servidor já guarda os três cifrados com `CERT_MASTER_KEY` (`company_certificates`,
+`nfce_config.csc_token_enc`) para a emissão online. Esta seção diz como eles chegam ao cofre do
+sistema do computador (DPAPI no Windows, Keychain no Mac, pelo `safeStorage` do Electron) sem
+nunca passar em claro fora dele.
+
+### Como fica seguro
+
+1. **Chave do computador.** O processo principal do app gera um par **X25519** na primeira vez e
+   guarda a privada no cofre do sistema (mesmo jeito da chave do banco local, ap-28). Só a pública
+   sai: `x25519:<32 bytes em base64url>`.
+2. **O dono permite.** Nada sai antes de o dono (ou admin) ligar, em Configurações › Aparelhos,
+   "permitir que este computador emita em contingência". Ligar aprova **a chave que o computador
+   cadastrou**; desligar apaga a chave no servidor. Ligar, desligar e cada entrega vão para o
+   `audit_log` (`cofre_fiscal_permitido`, `cofre_fiscal_desligado`, `cofre_fiscal_entregue`).
+3. **Selado para o computador.** O servidor decifra o material em memória e o cifra para a chave
+   do computador: X25519 com chave efêmera nova a cada entrega, HKDF-SHA256 e AES-256-GCM, com
+   empresa, computador, versão e data autenticados no cabeçalho (`X25519-HKDF-SHA256-A256GCM`,
+   `src/services/sync/cofreFiscalSelo.js`). O painel (renderer) faz o pedido com a sessão dele e
+   entrega o selo ao processo principal pela ponte; **só texto cifrado passa pelo painel**, pela
+   rede e por qualquer log. Só o processo principal abre, e grava no cofre do sistema.
+4. **O painel só vê o estado.** A ponte devolve ao painel `{ temCertificado, validoAte, cscPresente,
+   ... }`; nunca o `.pfx`, a senha ou o token.
+5. **Nada em log nem no Sentry.** Nenhuma rota loga o material; o `beforeSend` e o
+   `beforeBreadcrumb` do Sentry passam por `src/utils/limparSegredosFiscais.js` (corpo das rotas de
+   certificado e do cofre removido; campos `pfx`, `senha`, `password`, `csc_token`, `selo`... viram
+   `[removido]`).
+
+**Risco que sobra (registrado):** quem tem login na loja e o `device_id` pode, antes do computador
+de verdade, cadastrar uma chave própria (com o cabeçalho `X-Aura-App: desktop`, que dá para
+forjar). Defesas: a chave só pode ser cadastrada sem a permissão ligada; ligar é ato do dono,
+auditado; o computador de verdade compara a `chave_impressao` do estado com a dele e, se não bater,
+o app avisa "a chave deste computador não confere" (o dono desliga e permite de novo). O app
+cadastra a chave logo depois de cadastrar o computador, então a janela é curta.
+
+**Revisão de segurança (22/12/2026).** A janela não é só "antes do computador de verdade": sem a
+permissão ligada a chave pode ser trocada a qualquer hora, então quem tem login na loja pode pôr a
+dele por cima logo antes de o dono permitir. Três defesas no servidor:
+
+- `PUT .../permissao` com `permitir: true` **exige** `chave_impressao` (16 hexa): a impressão lida
+  **no próprio computador** (sem ela: 400 `IMPRESSAO_OBRIGATORIA`). Se a chave cadastrada for outra:
+  409 `CHAVE_NAO_CONFERE`, nada é permitido. O app manda sozinho quando o dono permite no próprio
+  computador; em outro aparelho a tela não oferece "Permitir" (só "Desligar", que não pede o campo).
+- A permissão só é gravada se a chave ainda for a que foi lida (`CHAVE_MUDOU`, 409, se trocaram no
+  meio).
+- Cada cadastro de chave vai para o `audit_log` (`cofre_fiscal_chave_cadastrada`, com quem, IP, a
+  impressão nova e a anterior); `cofre_fiscal_permitido` e `cofre_fiscal_entregue` levam a
+  impressão da chave (`chave_conferida: true` quando a impressão veio no pedido).
+
+### Regras
+
+| Regra | Como |
+| --- | --- |
+| Quem recebe | Computador da empresa da URL (um computador, uma empresa), não bloqueado, com a permissão ligada e a chave cadastrada. Pedido do próprio computador: `X-Aura-Device` = `:deviceId` e `X-Aura-App: desktop/...`. Qualquer papel da loja (é o caixa que usa o PC): quem protege é o selo. |
+| O que precisa estar pronto | NFC-e ligada (`nfce_config.is_active`), UF com regra lida (SP, AP, BA, RO, RJ, RS, MG; seção 8), A1 enviado e dentro da validade, CSC (id e token). |
+| Multi-CNPJ | O material é da empresa do computador. Num grupo, cada loja tem o seu computador e o seu A1. |
+| Chave travada | Com a permissão ligada, trocar a chave dá 409 `CHAVE_TRAVADA`. Para trocar (cofre do Windows perdido, reinstalação), o dono desliga e permite de novo. |
+| Bloquear o computador | `DELETE /sync/devices/:id` também desliga a permissão. |
+| Buscar de novo | `versao` (HMAC com subchave da `CERT_MASTER_KEY`; não revela nada) muda quando o A1, a senha, o CSC, o ambiente, a UF ou a chave do computador mudam. O computador compara com a que tem e busca de novo. |
+| Apagar no computador | `apagar: true` no estado (ou no erro da entrega) quando há qualquer pendência: bloqueado, sem permissão, sem chave, NFC-e desligada, UF não conferida, sem A1, A1 vencido, sem CSC. Problema do servidor (`COFRE_INDISPONIVEL`, `MIGRATION_PENDENTE`, rede) **nunca** manda apagar. O app também apaga ao receber 403 `DEVICE_REVOKED` em qualquer rota da sync. |
+| Sem a 531 | As rotas novas respondem 503 `MIGRATION_PENDENTE`; a lista sai com `cofre_fiscal: null`. |
+
+### Rotas (sob `/companies/:id/sync/devices`)
+
+| Rota | Quem | Resposta |
+| --- | --- | --- |
+| `GET /` | como antes | Cada aparelho ganha `cofre_fiscal: { permitido, permitido_em, chave_registrada, ultima_entrega_em }` (ou `null` sem a 531). `nfce` ganha `certificado: { presente, not_before, not_after, vencido }`. |
+| `GET /:deviceId/cofre-fiscal` | qualquer pessoa da loja | Estado, sem segredo (abaixo). `Cache-Control: no-store`. |
+| `PUT /:deviceId/cofre-fiscal/chave` `{ "chave_publica": "x25519:..." }` | o próprio computador | `{ device_id, chave_registrada: true, chave_impressao, repetido }`. Mesma chave de novo: `repetido: true`. |
+| `PUT /:deviceId/cofre-fiscal/permissao` `{ "permitir": true, "chave_impressao": "<16 hexa>" }` (obrigatório ao permitir) | dono ou admin | O estado. Não passa pelo freio 423 (desligar dá certo sempre). Ligar com pendência: 409 com o `code` da primeira e a lista em `pendencias`. |
+| `POST /:deviceId/cofre-fiscal/material` | o próprio computador; freio 426/423 | `{ device_id, versao, certificado: { not_before, not_after }, selo }`. `Cache-Control: no-store`. |
+
+Estado:
+
+```json
+{
+  "device_id": "dev_01J...", "permitido": true, "permitido_em": "...",
+  "chave_registrada": true, "chave_impressao": "3f9a0c1d2e4b5a69",
+  "emite_nfce": true, "uf": "SP",
+  "certificado": { "presente": true, "not_before": "...", "not_after": "2027-08-01T...", "subject_cn": "LOJA LTDA:11222333000181", "vencido": false },
+  "csc_presente": true,
+  "pendencias": [{ "code": "SEM_CSC", "mensagem": "Falta o CSC..." }],
+  "pronto": false, "apagar": true, "versao": null, "ultima_entrega_em": null
+}
+```
+
+Selo (`selo` na entrega):
+
+```json
+{ "v": 1, "alg": "X25519-HKDF-SHA256-A256GCM", "company_id": "...", "device_id": "dev_...",
+  "versao": "<32 hexa>", "emitido_em": "2026-12-22T12:00:00.000Z",
+  "epk": "<X25519 efêmera, base64url>", "iv": "<12 bytes>", "ct": "<cifrado>", "tag": "<16 bytes>" }
+```
+
+- Segredo = X25519(privada do computador, `epk`). Chave AES = HKDF-SHA256(segredo, sal = `epk` ‖
+  pública do computador, info = `aura-cofre-fiscal v1`, 32 bytes).
+- AAD = `aura-cofre-fiscal|v1|<alg>|<company_id>|<device_id>|<versao>|<emitido_em>|<epk>`.
+- Aberto: `{ tipo: "aura-cofre-fiscal", v: 1, company_id, device_id, versao, emitido_em, ambiente,
+  uf, certificado: { pfx (base64), senha, not_before, not_after, subject_cn }, csc: { id, token } }`.
+  O app confere que `company_id`/`device_id` de dentro batem com os do cabeçalho e os do banco local.
+- Vetor de teste fixo nos dois lados (`__tests__/sync.cofreFiscal.test.js` no backend,
+  `__tests__/desktop/cofreFiscal.test.ts` no app).
+
+Erros (`code`): `SOMENTE_APP_DESKTOP` (403), `DEVICE_MISMATCH` (403), `SOMENTE_DONO` (403),
+`DEVICE_REVOKED` (403), `CONTINGENCIA_NAO_PERMITIDA` (403), `DEVICE_NOT_FOUND` (404),
+`CHAVE_INVALIDA` / `PERMITIR_INVALIDO` / `IMPRESSAO_INVALIDA` / `IMPRESSAO_OBRIGATORIA` (400), `CHAVE_NAO_CONFERE` / `CHAVE_MUDOU` / `CHAVE_TRAVADA` / `SEM_CHAVE_DO_APARELHO` /
+`NFCE_INATIVA` / `UF_NAO_CONFIRMADA` / `SEM_CERTIFICADO` / `CERTIFICADO_VENCIDO` / `SEM_CSC` (409),
+`COFRE_INDISPONIVEL` / `MIGRATION_PENDENTE` (503). Erros da entrega por pendência levam
+`apagar: true`.
+
+### No app para PC
+
+- Processo principal (`desktop/src/cofreFiscal.js` e `cofreFiscalNoApp.js`): par X25519 em
+  `cofre-fiscal.chave` e material em `cofre-fiscal.dados`, os dois cifrados pelo `safeStorage`.
+  **Sem cofre do sistema, não guarda** (nem em modo de desenvolvimento). Nada em `localStorage`.
+- Ponte (`window.auraDesktop.cofreFiscal`): `chavePublica()`, `guardar(selo, esperado)` (o selo vai
+  cifrado; volta só o estado), `estado()`, `apagar()`.
+- Motor (`lib/offline/cofreFiscal.ts`), a cada rodada com internet: cadastra a chave se faltar,
+  lê o estado, apaga se `apagar`, busca de novo se a `versao` mudou.
+
+### Em aberto (para o Caio)
+
+1. A janela do risco que sobra (acima) é aceitável, ou o dono deve ver e confirmar a
+   `chave_impressao` na tela do próprio computador ao permitir?
+2. A1 vencido: hoje o computador apaga. Melhor manter até o dono enviar o novo (o app recusaria
+   assinar de qualquer jeito)?

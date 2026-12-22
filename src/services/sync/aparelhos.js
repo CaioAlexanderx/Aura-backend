@@ -16,6 +16,7 @@ const AppError = require('../../errors/AppError');
 const { getVisibleModules } = require('../modules');
 const saudeAparelhos = require('./saudeAparelhos');
 const nfceSerie = require('./nfceSerieAparelho');
+const cofreFiscal = require('./cofreFiscal');
 const { assinarLicenca, chavePublicaTexto, isoSaoPaulo, LicencaNaoConfigurada, carregarChaveDoBanco } = require('./licencaOffline');
 
 const PLATAFORMAS = ['windows', 'mac', 'linux', 'ios', 'android'];
@@ -145,6 +146,8 @@ async function listar(companyId, { comSaude = false } = {}) {
   const saude = comSaude && rows.length ? await saudeAparelhos.saudeDosAparelhos(companyId) : null;
   // ap-54a: série de NFC-e de cada computador (null sem série ou sem a 526).
   const series = rows.length ? await nfceSerie.seriesDaEmpresa(companyId) : new Map();
+  // ap-54b: quem pode receber o certificado (nunca o segredo). Sem a 531: null.
+  const cofre = rows.length ? await cofreFiscal.resumoDaEmpresa(companyId) : null;
   return rows.map((r) => ({
     device_id: r.id,
     nome: r.nome,
@@ -158,6 +161,7 @@ async function listar(companyId, { comSaude = false } = {}) {
     bloqueado_em: r.revogado_em,
     nfce_serie: series.has(r.id) ? series.get(r.id).serie : null,
     nfce: series.get(r.id) || null,
+    cofre_fiscal: cofre ? (cofre.porAparelho.get(r.id) || { permitido: false, permitido_em: null, chave_registrada: false, ultima_entrega_em: null }) : null,
     ...(saude ? { saude: saude.get(r.id) || saudeAparelhos.saudeVazia() } : null),
   }));
 }
@@ -173,6 +177,8 @@ async function revogar(companyId, deviceId, userId) {
       RETURNING revogado_em`,
     [deviceId, companyId, userId]
   );
+  // ap-54b: a permissão de receber o certificado cai junto.
+  await cofreFiscal.aoRevogar(companyId, deviceId, userId);
   return { device_id: deviceId, bloqueado: true, bloqueado_em: rows[0] ? rows[0].revogado_em : new Date() };
 }
 
