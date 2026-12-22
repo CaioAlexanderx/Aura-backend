@@ -1908,6 +1908,14 @@ function comPreviaFiscal(r) {
   return r;
 }
 
+/** "545" -> 545; qualquer outra coisa (hex, letras, 0, mais de 9 dígitos) -> null. */
+function numeroDaVenda(txt) {
+  const t = String(txt == null ? '' : txt).trim();
+  if (!/^\d{1,9}$/.test(t)) return null;
+  const n = parseInt(t, 10);
+  return n > 0 ? n : null;
+}
+
 router.get('/sales-for-troca', async (req, res) => {
   const { q, customer_id, order_number, nfce_chave, days=90, limit=50 } = req.query;
   const winDays = Math.max(1, Math.min(parseInt(days,10)||90, 365));
@@ -1922,28 +1930,46 @@ router.get('/sales-for-troca', async (req, res) => {
   ];
   const vals = [req.params.id];
   let i = 2;
+  const temNumero = await hasSaleNumberColumn();
   if (customer_id) { cond.push(`s.customer_id=$${i++}`); vals.push(customer_id); }
   let nfceJoin = '';
   if (nfce_chave && String(nfce_chave).trim()) {
     nfceJoin = `JOIN nfce_emissions ne ON ne.sale_id=s.id AND ne.tipo='nfce' AND ne.status='autorizada'`;
     cond.push(`ne.chave_acesso=$${i++}`); vals.push(String(nfce_chave).trim());
   }
+  // 21/12/2026: o número que o cupom imprime ("Venda: #545") é
+  // sales.sale_number. Antes, "#545" só casava com um pedaço do id (uuid) e
+  // trazia OUTRAS vendas cujo id tinha "545"; "545" ia para o texto livre e
+  // não achava nada. Número puro agora casa EXATO com sale_number; o pedaço
+  // do id continua valendo para hex e para números longos (6+ dígitos).
   if (order_number && String(order_number).trim()) {
     const num = String(order_number).trim().replace(/^[#vV-]+/,'');
-    cond.push(`s.id::text ILIKE $${i++}`); vals.push('%'+num+'%');
+    const n = temNumero ? numeroDaVenda(num) : null;
+    if (n != null && num.length < 6) {
+      cond.push(`s.sale_number=$${i++}`); vals.push(n);
+    } else if (n != null) {
+      cond.push(`(s.sale_number=$${i} OR s.id::text ILIKE $${i + 1})`); vals.push(n, '%'+num+'%'); i += 2;
+    } else {
+      cond.push(`s.id::text ILIKE $${i++}`); vals.push('%'+num+'%');
+    }
   }
   if (q && String(q).trim()) {
     const like = `%${String(q).trim()}%`;
+    const nq = temNumero ? numeroDaVenda(String(q).trim().replace(/^#/,'')) : null;
+    const porNumero = nq != null ? `
+      OR s.sale_number=$${i + 1}` : '';
     cond.push(`(LOWER(COALESCE(cust.name,'')) LIKE LOWER($${i})
       OR LOWER(COALESCE(cust.cpf_cnpj,'')) LIKE LOWER($${i})
       OR LOWER(COALESCE(s.seller_name,'')) LIKE LOWER($${i})
       OR EXISTS (SELECT 1 FROM sale_items si2 WHERE si2.sale_id=s.id
-        AND LOWER(COALESCE(si2.product_name_snapshot,'')) LIKE LOWER($${i})))`);
+        AND LOWER(COALESCE(si2.product_name_snapshot,'')) LIKE LOWER($${i}))${porNumero})`);
     vals.push(like); i++;
+    if (nq != null) { vals.push(nq); i++; }
   }
   try {
     const { rows } = await db.query(
       `SELECT s.id, s.total_amount, s.discount_amount, s.payment_method, s.status, s.created_at,
+              ${temNumero ? 's.sale_number,' : ''}
               s.company_id, COALESCE(comp.trade_name,comp.legal_name) AS company_name,
               s.customer_id, cust.name AS customer_name, cust.cpf_cnpj,
               s.seller_id, s.seller_name,
@@ -2059,5 +2085,6 @@ module.exports = router;
 module.exports.fetchCustomerPhone = fetchCustomerPhone;
 // ap-12a: a venda offline (services/sync/vendaOffline.js) passa pelo mesmo caminho.
 module.exports.handleSale = handleSale;
+module.exports.numeroDaVenda = numeroDaVenda;
 module.exports.insertCardFeeExpense = insertCardFeeExpense;
 module.exports.CARD_FEE_KEY = CARD_FEE_KEY;
