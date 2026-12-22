@@ -9,7 +9,7 @@
 //
 // Uso:
 //   node scripts/nfse102-bancada.js --empresa <uuid> [--casos 1,2,3]
-//        [--tomador-empresa <uuid>] [--sem-im] [--executar]
+//        [--tomador-empresa <uuid>] [--sem-im] [--sem-grupo] [--executar]
 //
 //   Sem --executar: SIMULAÇÃO. Monta cada DPS pelo fluxo da emissão, valida
 //   (regras locais + XSD 1.02 oficial em schemas/, pelo xsdLite dos testes)
@@ -24,6 +24,12 @@
 //   com a IM na produção sem problema (caso real de 21/12/2026). A IM não
 //   mexe no grupo IBSCBS, que é o que a bancada testa. Só a bancada usa:
 //   a emissão de verdade continua mandando a IM.
+//
+//   --sem-grupo: o grupo IBSCBS NÃO é forçado (forcarIbscbs desligado). Ele
+//   vai só quando a regra da produção manda (ibscbs.grupoVai): loja do
+//   Simples ou MEI com competência antes de 01/2027 sai sem o grupo. É a
+//   combinação das notas de dezembro de uma loja ligada no 1.02 em 31/12.
+//   A conferência mostra se o retorno traz os totais do IBS/CBS (totCIBS).
 //
 // Travas (todas antes de qualquer envio):
 //   * endereço SEMPRE getEndpoints('producao_restrita') + exigirProducaoRestrita
@@ -108,7 +114,7 @@ function lerArgs(argv) {
     if (!casos.length || casos.some((n) => !TODOS.includes(n))) erros.push(`--casos aceita números de ${TODOS[0]} a ${TODOS[TODOS.length - 1]}, separados por vírgula.`);
     casos = [...new Set(casos)].sort((a, b) => a - b);
   }
-  return { empresa, tomadorEmpresa, casos, executar: argv.includes('--executar'), semIm: argv.includes('--sem-im'), erros };
+  return { empresa, tomadorEmpresa, casos, executar: argv.includes('--executar'), semIm: argv.includes('--sem-im'), semGrupo: argv.includes('--sem-grupo'), erros };
 }
 
 // ── competência ────────────────────────────────────────────
@@ -275,6 +281,11 @@ function conferenciaDaNota(xmlNfse, chave) {
     pCBSSN: valorDaTag(xml, 'pCBSSN'),
     pIBSSN: valorDaTag(xml, 'pIBSSN'),
     vReceitaBrutaSN: valorDaTag(xml, 'vReceitaBrutaSN'),
+    // totais do IBS/CBS que a Sefin devolve (presentes mesmo sem o grupo na DPS?)
+    totCIBS: /<(?:[A-Za-z0-9_]+:)?totCIBS[\s/>]/.test(xml),
+    vTotNF: valorDaTag(xml, 'vTotNF'),
+    vCBS: valorDaTag(xml, 'vCBS'),
+    vIBSTot: valorDaTag(xml, 'vIBSTot'),
     identificador: id ? { tamanho: id.length, prefixo: id.slice(0, 3), formato: formato(id.slice(3)) } : null,
     chave: chave ? { tamanho: String(chave).length, formato: formato(String(chave)), tschave102: RE_CHAVE_102.test(String(chave)) } : null,
     nNFSe: nNFSe ? { tamanho: String(nNFSe).length } : null,
@@ -318,6 +329,7 @@ function linhasDoGrupo(g) {
 function linhasDaConferencia(c) {
   const out = [];
   out.push(`   Conferência: gTribSN ${c.gTribSN ? 'presente' : 'ausente'}; pCBSSN ${c.pCBSSN || '-'}; pIBSSN ${c.pIBSSN || '-'}; vReceitaBrutaSN ${c.vReceitaBrutaSN || '-'}`);
+  out.push(`   Totais IBS/CBS no retorno: totCIBS ${c.totCIBS ? 'presente' : 'ausente'}; vTotNF ${c.vTotNF || '-'}; vCBS ${c.vCBS || '-'}; vIBSTot ${c.vIBSTot || '-'}`);
   out.push(`   Identificador: ${c.identificador ? `${c.identificador.tamanho} caracteres, "${c.identificador.prefixo}" + ${c.identificador.formato}` : 'não lido'}`
     + `; chave ${c.chave ? `${c.chave.tamanho} caracteres, ${c.chave.formato}, TSChaveNFSe 1.02 ${c.chave.tschave102 ? 'ok' : 'NÃO confere'}` : '-'}`
     + `; nNFSe ${c.nNFSe ? `${c.nNFSe.tamanho} dígitos` : '-'}`);
@@ -368,6 +380,7 @@ async function executarBancada(opcoes, deps) {
   if (opSimpNac !== 3) return abortar(`a bancada é para loja ME/EPP do Simples (opSimpNac 3); esta está com opSimpNac ${opSimpNac == null ? 'vazio' : opSimpNac}.`);
   log(`Config: cTribNac padrão ${config.ctribnac_padrao || '-'}, alíquota do ISSQN retido ${config.aliquota_iss_retencao_sn != null ? config.aliquota_iss_retencao_sn : 'não preenchida'}, próximo nº de teste ${config.teste_next_dps_number || 1}`);
   if (opcoes.semIm) log('Inscrição Municipal do prestador: fora da DPS (--sem-im; o cadastro da produção restrita não tem os dados da prefeitura, E0120).');
+  if (opcoes.semGrupo) log('Grupo IBSCBS: não forçado (--sem-grupo); vai só se a regra da produção mandar (ibscbs.grupoVai).');
 
   if (opcoes.executar && !endpoints.nacionalHabilitado()) return abortar('NFSE_NACIONAL_ENABLED está desligada neste servidor.');
   // só o resultado da conferência; nada do certificado vai para a saída
@@ -434,7 +447,7 @@ async function executarBancada(opcoes, deps) {
     const ajustarEntrada = ajusteDeEntrada(caso, config, opcoes);
     let entrada;
     try {
-      entrada = nacional.montarEntradaDaBancada({ nota, config, company, dhEmi, leiaute: LEIAUTE_102, forcarIbscbs: true, ajustarEntrada });
+      entrada = nacional.montarEntradaDaBancada({ nota, config, company, dhEmi, leiaute: LEIAUTE_102, forcarIbscbs: !opcoes.semGrupo, ajustarEntrada });
     } catch (err) {
       Object.assign(r, { status: 'nao_montado', motivo: err.message });
       log(`   Não montado: ${mascarar(err.message)}`);
@@ -447,7 +460,9 @@ async function executarBancada(opcoes, deps) {
     log(`   IBSCBS: ${linhasDoGrupo(entrada.ibscbs)}`);
     r.ibscbs = entrada.ibscbs || null;
 
-    const div = divergenciasDoGrupo(entrada.ibscbs, caso.esperado);
+    // --sem-grupo: o grupo segue a regra da produção, então não há "esperado"
+    // a comparar; a ausência do grupo é justamente o que se quer testar.
+    const div = opcoes.semGrupo ? [] : divergenciasDoGrupo(entrada.ibscbs, caso.esperado);
     if (div.length) {
       Object.assign(r, { status: 'divergente', motivo: div.join('; ') });
       log(`   Não enviado: o fluxo montou diferente do pedido — ${div.join('; ')}`);
@@ -498,7 +513,7 @@ async function executarBancada(opcoes, deps) {
     try {
       res = await nacional.emitirNaBancada(db, {
         companyId: opcoes.empresa, idempotencyKey: `${runId}-c${n}`, nota,
-        leiaute: LEIAUTE_102, forcarIbscbs: true, ajustarEntrada, ajustarXml: caso.ajustarXml || null,
+        leiaute: LEIAUTE_102, forcarIbscbs: !opcoes.semGrupo, ajustarEntrada, ajustarXml: caso.ajustarXml || null,
       }, ctx);
     } catch (err) {
       Object.assign(r, { status: 'erro', motivo: err.message, codigo: err.code || null });
@@ -586,7 +601,7 @@ async function main() {
   const opcoes = lerArgs(process.argv.slice(2));
   if (opcoes.erros.length) {
     console.error(opcoes.erros.join('\n'));
-    console.error('Uso: node scripts/nfse102-bancada.js --empresa <uuid> [--casos 1,2,3] [--tomador-empresa <uuid>] [--sem-im] [--executar]');
+    console.error('Uso: node scripts/nfse102-bancada.js --empresa <uuid> [--casos 1,2,3] [--tomador-empresa <uuid>] [--sem-im] [--sem-grupo] [--executar]');
     process.exit(1);
   }
   const db = require('../src/config/database');
