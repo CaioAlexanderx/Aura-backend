@@ -71,6 +71,8 @@ const {
 // 10/11/2026: servico (unit 'srv') fora da NFC-e; item do grupo acha o NCM.
 const { productVisibilityWhere }   = require('../utils/companyGroup');
 const { separarServicos, totaisDosItens, pagamentosDosProdutos } = require('../services/nfceSemServico');
+// 22/12/2026: vale-presente (tPag 12, venda so de vale sem nota, carrinho misto).
+const valePresente = require('../services/valePresente');
 // 13/11/2026: desconto da venda (cupom + manual) rateado nos itens da nota.
 const { itensComDescontoDaVenda, ehUuid, MENSAGEM_DESCONTO_TOTAL } = require('../services/descontoDaVendaNaNfce');
 // 18/12/2026 (Perfumaria fase 2, migration 517): kit aberto na nota.
@@ -135,6 +137,9 @@ function paymentCode(method) {
     // INC-2026-11-17-03: credito da cliente usado no Caixa -- Credito Loja,
     // a vista (indPag 0, o default abaixo para tudo que nao e crediario).
     credito_cliente: '05',
+    // 22/12/2026: compra paga com vale-presente (tPag 12). Antes cairia no
+    // default '01' (Dinheiro), errado.
+    vale_presente: '12',
     outros: '99',
   };
   return map[method] || '01';
@@ -549,13 +554,30 @@ async function linkDeliveryEmission(companyId, deliveryId, emissionId) {
 
 router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async (req, res) => {
   const {
-    items, customer_cpf, customer_name, customer_email, recipient_cnpj,
+    items: itensDoCorpo, customer_cpf, customer_name, customer_email, recipient_cnpj,
     payment_method, payment_change, payments,
     sale_id, transaction_id, observacoes,
     tipo = 'nfce',
     delivery_id,
     discount_amount,
   } = req.body;
+
+  // 532: vale-presente nao e mercadoria, nao tem nota (parecer fiscal de
+  // 22/12/2026, condicoes 1 e 2). A linha dele sai do corpo; venda so de vale
+  // responde 200 + skipped, como a venda so de servicos: nada fica pendente e
+  // nenhum numero e reservado.
+  const items = Array.isArray(itensDoCorpo) ? itensDoCorpo.filter((it) => !valePresente.linhaDeVale(it)) : itensDoCorpo;
+  try {
+    const tirou = Array.isArray(itensDoCorpo) && items.length < itensDoCorpo.length;
+    if (await valePresente.vendaSoDeVale(db, { companyId: req.params.id, saleId: sale_id, items, tirou })) {
+      return res.status(200).json({
+        skipped: true, reason: 'somente_vale_presente', nfce: null, tipo,
+        message: 'Venda so de vale-presente: nao ha nota a emitir. A nota sai na compra paga com ele.',
+      });
+    }
+  } catch (e) {
+    console.error('[nfce] conferencia do vale-presente falhou (segue):', e.message);
+  }
 
   const itemsErr = validateItems(items);
   if (itemsErr) return res.status(400).json(itemsErr);
@@ -758,7 +780,25 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     // cada forma entra na proporcao total da nota / total da venda (soma
     // fecha exata no vNF; regra e motivo em services/nfceSemServico.js).
     let paymentsNota = payments;
-    const paymentsErr = validatePayments(payments, totalNfce);
+    // 532: a emissao propria monta o pagamento so pela lista (sem lista, sai 01
+    // Dinheiro). A compra inteira no vale-presente vai como lista de uma linha.
+    if (!(Array.isArray(payments) && payments.length) && String(payment_method || '').toLowerCase() === valePresente.METODO) {
+      paymentsNota = [{ method: valePresente.METODO, value: totalNfce }];
+    }
+    let paymentsErr = validatePayments(payments, totalNfce);
+    // 532: a soma nao bateu e a venda tem vale-presente vendido: o dinheiro do
+    // vale sai dos pagamentos e a nota fica so com o dos produtos.
+    if (paymentsErr) {
+      const semVale = await valePresente.pagamentosSemVale(db, { companyId: req.params.id, saleId: sale_id, payments });
+      if (semVale) {
+        paymentsNota = semVale;
+        paymentsErr = validatePayments(semVale, totalNfce);
+        if (paymentsErr && itensServico.length && !validatePayments(semVale, totaisDosItens(itensDaVenda).total)) {
+          paymentsNota = pagamentosDosProdutos(semVale, totalNfce);
+          paymentsErr = null;
+        }
+      }
+    }
     if (paymentsErr) {
       if (!itensServico.length) return res.status(400).json(paymentsErr);
       const vendaErr = validatePayments(payments, totaisDosItens(itensDaVenda).total);

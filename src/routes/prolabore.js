@@ -7,6 +7,8 @@
 //
 // LINGUAGEM: "estimativa" — NUNCA "declaração oficial"
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 const { requireAuth, requirePlan } = require('../middleware/auth');
@@ -54,7 +56,7 @@ async function _getRevenue12m(companyId) {
        COALESCE(SUM(CASE WHEN date_trunc('month', paid_at) = date_trunc('month', NOW()) THEN amount ELSE 0 END), 0) AS revenue_current_month
      FROM transactions
      WHERE company_id=$1
-       AND type='income'
+       AND type='income' AND ${SEM_VALE}
        AND status='confirmed'
        AND paid_at >= NOW() - INTERVAL '12 months'`,
     [companyId]
@@ -264,7 +266,7 @@ router.get('/distribution', guard, async (req, res) => {
     // Receitas e despesas do mês
     const { rows: flows } = await db.query(
       `SELECT
-         COALESCE(SUM(amount) FILTER (WHERE type='income'  AND status='confirmed'),0) AS gross_revenue,
+         COALESCE(SUM(amount) FILTER (WHERE type='income' AND ${SEM_VALE}  AND status='confirmed'),0) AS gross_revenue,
          COALESCE(SUM(amount) FILTER (WHERE type='expense' AND status='confirmed'),0) AS total_expenses
        FROM transactions
        WHERE company_id=$1

@@ -144,7 +144,7 @@ const fmtMilhar = (v) => {
 // Rótulo curto do meio de pagamento, como a lojista fala.
 const METODOS = {
   dinheiro: 'Dinheiro', pix: 'Pix', credito: 'Cartão', debito: 'Cartão', cartao: 'Cartão',
-  cartao_credito: 'Cartão', cartao_debito: 'Cartão', crediario: 'Crediário', boleto: 'Boleto',
+  cartao_credito: 'Cartão', cartao_debito: 'Cartão', crediario: 'Crediário', boleto: 'Boleto', vale_presente: 'Vale-presente',
   transferencia: 'Transferência', voucher: 'Voucher', multiplo: 'Vários',
 };
 function rotuloDoMetodo(m) {

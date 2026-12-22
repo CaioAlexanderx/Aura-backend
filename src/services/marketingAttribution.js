@@ -103,7 +103,7 @@ function isVendaElegivel(v) {
   const status = v.status == null ? 'completed' : String(v.status);
   if (status === 'cancelled') return false;
   const tipo = v.type == null ? 'sale' : String(v.type);
-  if (tipo === 'troca') return false;
+  if (tipo === 'troca' || tipo === 'vale_presente') return false;
   return true;
 }
 
@@ -253,7 +253,7 @@ async function fetchVendas(companyId, { customerIds, fromTs, toDatePlus }) {
           AND customer_id = ANY($2::uuid[])
           AND created_at >= $3
           AND created_at <= $4
-          AND COALESCE(type, 'sale') != 'troca'
+          AND COALESCE(type, 'sale') NOT IN ('troca', 'vale_presente')
           AND COALESCE(status, 'completed') != 'cancelled'`,
       [companyId, customerIds, fromTs, toDatePlus]
     );

@@ -2,6 +2,8 @@
 // AURA. — Smart Alerts Engine
 // Generates + manages financial/operational alerts
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+var { SEM_VALE } = require('../utils/valePresenteTexto');
 var router = require('express').Router({ mergeParams: true });
 var db = require('../config/database');
 var { requireAuth } = require('../middleware/auth');
@@ -16,7 +18,7 @@ router.get('/', requireAuth, async function(req, res) {
     // 1. Cash flow risk — projected negative in 30 days
     var cashflow = (await db.query(
       "SELECT" +
-      " COALESCE(SUM(amount) FILTER(WHERE type='income'),0) AS income_30d," +
+      " COALESCE(SUM(amount) FILTER(WHERE type='income' AND " + SEM_VALE + "),0) AS income_30d," +
       " COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS expense_30d" +
       " FROM transactions WHERE company_id=$1 AND created_at >= NOW()-INTERVAL '30 days'", [cid])).rows[0];
     var netCash = parseFloat(cashflow.income_30d) - parseFloat(cashflow.expense_30d);
@@ -78,7 +80,7 @@ router.get('/', requireAuth, async function(req, res) {
       "SELECT" +
       " COALESCE(SUM(amount) FILTER(WHERE created_at >= NOW()-INTERVAL '7 days'),0) AS this_week," +
       " COALESCE(SUM(amount) FILTER(WHERE created_at >= NOW()-INTERVAL '14 days' AND created_at < NOW()-INTERVAL '7 days'),0) AS prev_week" +
-      " FROM transactions WHERE company_id=$1 AND type='income' AND created_at >= NOW()-INTERVAL '14 days'", [cid])).rows[0];
+      " FROM transactions WHERE company_id=$1 AND type='income' AND " + SEM_VALE + " AND created_at >= NOW()-INTERVAL '14 days'", [cid])).rows[0];
     var thisWeek = parseFloat(weekComp.this_week);
     var prevWeek = parseFloat(weekComp.prev_week);
     if (prevWeek > 0 && thisWeek < prevWeek * 0.7) {

@@ -2,6 +2,8 @@
 // AURA. — DRE Simplificado (P&L Statement)
 // Gera DRE mensal baseado em transacoes reais
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const { requireAuth } = require('../middleware/auth');
@@ -17,7 +19,7 @@ router.get('/', requireAuth, async (req, res) => {
     // 1. Revenue (income transactions)
     const { rows: incomeRows } = await db.query(
       `SELECT category, COALESCE(SUM(amount), 0) AS total, COUNT(*)::int AS count
-       FROM transactions WHERE company_id=$1 AND type='income'
+       FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE}
          AND created_at >= $2 AND created_at < $3
        GROUP BY category ORDER BY total DESC`, [cid, refMonth, monthEnd]);
 
@@ -124,9 +126,9 @@ router.get('/evolution', requireAuth, async (req, res) => {
     const { rows } = await db.query(
       `SELECT TO_CHAR(date_trunc('month', created_at), 'YYYY-MM') AS month,
          TO_CHAR(date_trunc('month', created_at), 'Mon/YY') AS label,
-         COALESCE(SUM(amount) FILTER(WHERE type='income'), 0) AS receita,
+         COALESCE(SUM(amount) FILTER(WHERE type='income' AND ${SEM_VALE}), 0) AS receita,
          COALESCE(SUM(amount) FILTER(WHERE type='expense'), 0) AS despesa,
-         COUNT(*) FILTER(WHERE type='income') AS qtd_receitas,
+         COUNT(*) FILTER(WHERE type='income' AND ${SEM_VALE}) AS qtd_receitas,
          COUNT(*) FILTER(WHERE type='expense') AS qtd_despesas
        FROM transactions WHERE company_id=$1
          AND created_at >= date_trunc('month', NOW()) - (($2::int || ' months')::interval)

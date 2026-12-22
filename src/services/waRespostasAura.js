@@ -273,7 +273,7 @@ async function ultimaVenda(companyId, customerId, agora) {
 
 const ROTULO_FORMA = {
   pix: 'Pix', dinheiro: 'Dinheiro', cartao: 'Cartão', debito: 'Cartão de débito', credito: 'Cartão de crédito',
-  fiado: 'Crediário', crediario: 'Crediário', credito_cliente: 'Crédito da cliente', outro: 'Outro',
+  fiado: 'Crediário', crediario: 'Crediário', credito_cliente: 'Crédito da cliente', vale_presente: 'Vale-presente', outro: 'Outro',
 };
 const ehCrediario = (m) => ['crediario', 'fiado'].includes(String(m || '').toLowerCase());
 
@@ -323,6 +323,17 @@ async function dadosDaVenda(companyId, saleId, { anonimo = false } = {}) {
       const usado = await require('./creditoDaCliente').usadoNaVenda(db, { companyId, saleId });
       if (usado > 0 && !pagos.some((p) => p.metodo === 'credito_cliente')) pagos.push({ metodo: 'credito_cliente', valor: usado });
     } catch (_) { /* sem a linha do credito */ }
+  }
+  // 532: a parte paga com vale-presente tambem fica fora de sale_payments.
+  if (!pg.rows.length || soma + 0.005 < total) {
+    try {
+      const vale = await require('./valePresente').usadoNaVenda(db, { saleId });
+      if (vale > 0) {
+        pagos = pagos.filter((p) => pg.rows.length || p.metodo === 'credito_cliente' || ehCrediario(p.metodo));
+        if (!pg.rows.length) pagos = pagos.map((p) => (ehCrediario(p.metodo) ? { ...p, valor: Math.round((total - vale) * 100) / 100 } : p));
+        pagos.push({ metodo: 'vale_presente', valor: vale });
+      }
+    } catch (_) { /* sem a linha do vale */ }
   }
   const formas = [];
   for (const p of pagos) {

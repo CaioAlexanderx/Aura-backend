@@ -444,7 +444,7 @@ const VENDAS_DA_NOITE = `
       LEFT JOIN pdv_comandas c ON c.id = s.comanda_id
      WHERE s.company_id = $1
        AND COALESCE(s.status, 'completed') <> 'cancelled'
-       AND COALESCE(s.type, 'sale') <> 'troca'
+       AND COALESCE(s.type, 'sale') NOT IN ('troca', 'vale_presente')
        AND (c.noite_id = j.id
             OR (c.noite_id IS NULL AND s.created_at >= j.ini AND s.created_at < j.fim))
   )`;

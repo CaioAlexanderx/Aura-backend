@@ -123,6 +123,8 @@ const vendaTiming = require('../services/vendaTiming');
 const vendaRapida = require('../services/vendaRapida');
 // 17/11/2026 (INC-2026-11-17-03): credito da cliente usado na venda.
 const creditoDaCliente = require('../services/creditoDaCliente');
+// 22/12/2026 (migration 532): vender e usar vale-presente no Caixa.
+const valePresente = require('../services/valePresente');
 // 25/11/2026 (RA-10): Pix pelo Recebe na Aura da venda (cancelamento).
 const recebeVendaPix = require('../services/recebeVendaPix');
 // 17/12/2026 (Perfumaria fase 0, migration 515): tester (nao_vende) e custo
@@ -334,11 +336,43 @@ async function handleSale(req, res, opts = {}) {
   // nota sai daqui (NFC-e da venda offline é o ap-38b; NFS-e também não).
   const offline = opts.offline || null;
   const {
-    items, customer_id, employee_id, payment_method,
+    customer_id, employee_id, payment_method,
     coupon_code, notes, seller_id, payments,
     sale_date, seller_name,
   } = req.body;
-  if (!items?.length) return res.status(400).json({ error: 'items obrigatorio' });
+  let { items } = req.body;
+  // 532: vales-presente vendidos (body.vales_presente) e usados (payments com
+  // method 'vale_presente'). Venda sem nenhum dos dois: listas vazias e nada
+  // do vale roda. Regras em services/valePresente.js.
+  let valesVendidos = [];
+  let valesUsados = [];
+  try {
+    valesVendidos = valePresente.vendidosDoCorpo(req.body);
+    valesUsados = valePresente.usosDoCorpo(req.body);
+    const temProduto = !!items?.length;
+    if ((valesVendidos.length || valesUsados.length) && (offline || opts.signalSale)) {
+      throw valePresente.erro(422, 'VALE_FORA_DESTA_VENDA', offline
+        ? 'Vale-presente precisa de internet'
+        : 'A venda com sinal não aceita vale-presente.');
+    }
+    if (valesVendidos.length) {
+      const b = req.body;
+      if (b.order_id || b.quote_id || b.comanda_id || b.condicional_id || b.service_order_ids?.length) {
+        throw valePresente.erro(422, 'VALE_FORA_DESTA_VENDA', 'O vale-presente é vendido só na venda do Caixa. Tire o vale-presente e venda ele separado.');
+      }
+      if (!temProduto && coupon_code) {
+        throw valePresente.erro(422, 'VALE_SEM_DESCONTO', 'Cupom não vale para o vale-presente.');
+      }
+    }
+  } catch (e) {
+    if (!e.statusCode) throw e;
+    return res.status(e.statusCode).json({ error: e.message, code: e.code });
+  }
+  const valorDosVales = parseFloat(valesVendidos.reduce((soma, v) => soma + v.valor, 0).toFixed(2));
+  // Venda SÓ de vale-presente: nenhuma linha de produto, total 0.
+  const soVale = valesVendidos.length > 0 && !items?.length;
+  if (soVale) items = [];
+  if (!items?.length && !soVale) return res.status(400).json({ error: 'items obrigatorio' });
 
   // C11: condicional_id + condicional_item_ids. Ausente = a venda de sempre.
   // Trava CONDICIONAL_LIBERADA: desligada, o lojista nao sabe que existe.
@@ -456,7 +490,7 @@ async function handleSale(req, res, opts = {}) {
       // Mesma chave ja gerou venda: devolve a venda registrada, sem gravar nada.
       if (aberta.jaFeita) {
         await client.query('ROLLBACK');
-        const respondeu = await vendaIdempotente.responderRepeticao(res, { companyId: req.params.id, key: idemKey, itens: items });
+        const respondeu = await vendaIdempotente.responderRepeticao(res, { companyId: req.params.id, key: idemKey, itens: items, valorDosVales });
         if (respondeu) return;
         return res.status(500).json({ error: 'Erro ao registrar venda' });
       }
@@ -472,7 +506,7 @@ async function handleSale(req, res, opts = {}) {
       const jaFeita = await vendaIdempotente.travarEBuscar(client, req.params.id, idemKey);
       if (jaFeita) {
         await client.query('ROLLBACK');
-        const respondeu = await vendaIdempotente.responderRepeticao(res, { companyId: req.params.id, key: idemKey, itens: items });
+        const respondeu = await vendaIdempotente.responderRepeticao(res, { companyId: req.params.id, key: idemKey, itens: items, valorDosVales });
         if (respondeu) return;
         return res.status(500).json({ error: 'Erro ao registrar venda' });
       }
@@ -485,6 +519,9 @@ async function handleSale(req, res, opts = {}) {
       }
       settingsDaFila = caixaCheck.pdvSettings;
     }
+    }
+    if ((valesVendidos.length || valesUsados.length) && !(await valePresente.disponivel(client))) {
+      throw valePresente.INDISPONIVEL();
     }
     // C11: trava a condicional e os itens (nesta ordem) na transacao da venda;
     // 409 se alguma peca ja foi cobrada. Venda comum: nao toca o banco.
@@ -565,7 +602,7 @@ async function handleSale(req, res, opts = {}) {
     // onde vem a linha lida.
     let comPromocao = false;
     let leitura = null;
-    if (rapido) {
+    if (rapido && !soVale) {
       comPromocao = !sale_date
         && await vendaNaPromocao.colunasPresentes((sql, params) => client.query(sql, params));
       leitura = await vendaRapida.lerProdutos(client, {
@@ -847,14 +884,28 @@ async function handleSale(req, res, opts = {}) {
     // B5a: na conclusao do pedido o credito (e o dinheiro) pagam o SALDO: o
     // sinal ja entrou. Venda comum: aPagarHoje e o totalAmount de sempre.
     const aPagarHoje = valoresDoPedido ? valoresDoPedido.saldo : totalAmount;
+    // 532: a compra paga com vale-presente. Trava a linha do vale e confere
+    // saldo, loja e validade. Vem antes do credito da cliente, que paga so o
+    // que o vale nao cobriu.
+    let usoDoVale = { total: 0, itens: [] };
+    if (valesUsados.length) {
+      usoDoVale = await valePresente.conferirUso(client, {
+        companyId: req.params.id, userId: req.user?.id || null, usos: valesUsados,
+        aPagar: parseFloat((aPagarHoje - creditAmount).toFixed(2)),
+      });
+    }
+    const comVale = valorDosVales > 0 || usoDoVale.total > 0;
     const creditoPedido = creditoDaCliente.valorPedido({ payment_method, payments, totalAmount: aPagarHoje });
     let creditoUsado = 0;
     let creditoSaldoAntes = 0;
     let creditoConferido = null;
     if (creditoPedido > 0) {
       creditoConferido = await creditoDaCliente.conferir(client, {
-        companyId: req.params.id, customerId, amount: creditoPedido, totalAmount: aPagarHoje,
-        crediarioAmount: creditAmount, payments, signalSale: !!opts.signalSale,
+        companyId: req.params.id, customerId, amount: creditoPedido,
+        // 532: o vale usado ja pagou a parte dele, e a soma dos pagamentos com
+        // vale na venda e conferida logo abaixo.
+        totalAmount: comVale ? parseFloat((aPagarHoje - usoDoVale.total).toFixed(2)) : aPagarHoje,
+        crediarioAmount: creditAmount, payments: comVale ? null : payments, signalSale: !!opts.signalSale,
       });
       creditoUsado = creditoConferido.amount;
       creditoSaldoAntes = creditoConferido.saldoAntes;
@@ -879,14 +930,40 @@ async function handleSale(req, res, opts = {}) {
         });
       }
     }
-    const cashAmount = parseFloat((aPagarHoje - creditAmount - creditoUsado).toFixed(2));
+    const cashAmount = parseFloat((aPagarHoje - creditAmount - creditoUsado - usoDoVale.total).toFixed(2));
+    // 532: com vale na venda, o dinheiro de hoje tem de fechar com o que falta
+    // dos produtos + os vales vendidos. O que pagou os vales sai da lista
+    // (dinheiro, Pix, cartao, nesta ordem) e vai em vale_presente_pagamentos;
+    // sale_payments fica com o total dos produtos, que e o que a nota leva.
+    // Sem vale: a lista e a do corpo, intocada.
+    let pagamentosDaVenda = payments;
+    let pagamentosDosVales = [];
+    if (comVale) {
+      const lista = Array.isArray(payments) && payments.length > 0
+        ? valePresente.dinheiroDeHoje(payments)
+        : valePresente.dinheiroDeHoje([{ method: (payment_method || 'dinheiro').toLowerCase(), value: cashAmount + valorDosVales }]);
+      const hoje = parseFloat(lista.reduce((soma, p) => soma + p.amount, 0).toFixed(2));
+      const falta = parseFloat((cashAmount + valorDosVales).toFixed(2));
+      if (cashAmount < -0.01 || hoje < valorDosVales - 0.01) {
+        throw valePresente.erro(422, 'VALE_PAGO_EM_DINHEIRO', 'O vale-presente é pago em dinheiro, Pix ou cartão.', { falta_pagar: falta });
+      }
+      if (Math.abs(hoje - falta) > 0.01) {
+        throw valePresente.erro(422, 'VALE_PAGAMENTOS_NAO_BATEM',
+          `Os pagamentos não fecham com o que falta pagar (R$ ${falta.toFixed(2).replace('.', ',')}).`, { falta_pagar: falta });
+      }
+      const partes = valePresente.separarPagamentos(lista, valorDosVales);
+      pagamentosDosVales = partes.dosVales;
+      pagamentosDaVenda = partes.daVenda.map((p) => ({ method: p.method, value: p.amount }));
+    }
     // Revisao da Celia (17/11): o credito de TROCA ja saiu como despesa
     // ("Troca - Devolucao") quando nasceu, entao a parte da venda paga com ele
     // entra na receita pdv-sale. O de devolucao do crediario nao saiu (so
     // abateu divida): fica fora, como o sinal. sale_payments e o caixa seguem
     // so com o dinheiro de hoje (cashAmount). Sem credito: receitaAmount = cashAmount.
-    const receitaAmount = creditoConferido
-      ? parseFloat((cashAmount + creditoConferido.naReceita).toFixed(2))
+    // 532: a parte paga com vale-presente ENTRA na receita: o vale nao foi
+    // receita quando foi vendido (parecer fiscal de 22/12/2026, secao 2).
+    const receitaAmount = creditoConferido || usoDoVale.total > 0
+      ? parseFloat((cashAmount + (creditoConferido ? creditoConferido.naReceita : 0) + usoDoVale.total).toFixed(2))
       : cashAmount;
     timing.etapa('cupom_vendedora');
     // tq-15: com chave, ela entra no MESMO INSERT (o indice unico parcial da
@@ -907,7 +984,10 @@ async function handleSale(req, res, opts = {}) {
         : `INSERT INTO sales (company_id,customer_id,seller_id,employee_id,seller_name,total_amount,discount_amount,payment_method,notes,coupon_id,coupon_code,status${idemCol})
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'completed'${idemVal}) RETURNING *`,
       [
-        req.params.id, customerId||null,
+        // 532: venda so de vale-presente nao conta como compra da cliente
+        // (total_purchases, ultima compra): quem comprou fica em
+        // vales_presente.comprador_id.
+        req.params.id, (soVale ? null : customerId)||null,
         seller_id||req.user?.id||null, employee_id||null, seller_name||null,
         totalAmount, discountAmt,
         payment_method||(payments?.[0]?.method)||'dinheiro',
@@ -977,7 +1057,7 @@ async function handleSale(req, res, opts = {}) {
     // p-142: sale_items, baixa do estoque, stock_movements, contador da
     // vendedora e uso do cupom num comando so. Devolve os itens ja no formato
     // da resposta (p-143). null = o caso pede o laco de sempre (nada gravado).
-    const itensGravados = rapido
+    const itensGravados = soVale ? [] : rapido
       ? await vendaRapida.gravarItens(client, {
         saleId: sale.id, companyId: req.params.id, itens: enrichedItems, marcacoes,
         employeeId: employee_id || null, totalAmount, couponId,
@@ -1164,8 +1244,8 @@ async function handleSale(req, res, opts = {}) {
       // comando so. As regras (quem entra, em que ordem, base da taxa, texto
       // do lancamento) sao as do bloco de sempre, logo abaixo.
       const pagamentos = [];
-      if (Array.isArray(payments) && payments.length > 0) {
-        for (const p of payments) {
+      if (Array.isArray(pagamentosDaVenda) && pagamentosDaVenda.length > 0) {
+        for (const p of pagamentosDaVenda) {
           const m = (p.method || '').toLowerCase();
           if (m === 'crediario' || m === creditoDaCliente.METODO) continue;
           const amt = parseFloat(p.value ?? p.amount ?? 0);
@@ -1187,7 +1267,7 @@ async function handleSale(req, res, opts = {}) {
         const itemsSummary = productNames.slice(0, 3).join(', ');
         let payLabel = payment_method || 'dinheiro';
         if (Array.isArray(payments) && payments.length > 0) {
-          const nonCredit = payments.find(p => !['crediario', creditoDaCliente.METODO].includes((p.method || '').toLowerCase()));
+          const nonCredit = payments.find(p => !['crediario', creditoDaCliente.METODO, ...(cashAmount > 0 ? [valePresente.METODO] : [])].includes((p.method || '').toLowerCase()));
           if (nonCredit) payLabel = nonCredit.method;
         }
         receita = {
@@ -1205,8 +1285,8 @@ async function handleSale(req, res, opts = {}) {
         saleId: sale.id, companyId: req.params.id, sessaoId: activeSessaoId, pagamentos, receita,
       });
     } else {
-    if (Array.isArray(payments) && payments.length > 0) {
-      for (const p of payments) {
+    if (Array.isArray(pagamentosDaVenda) && pagamentosDaVenda.length > 0) {
+      for (const p of pagamentosDaVenda) {
         const m = (p.method || '').toLowerCase();
         if (m === 'crediario' || m === creditoDaCliente.METODO) continue;
         const amt = parseFloat(p.value ?? p.amount ?? 0);
@@ -1235,7 +1315,7 @@ async function handleSale(req, res, opts = {}) {
       const itemsSummary = productNames.slice(0, 3).join(', ');
       let payLabel = payment_method || 'dinheiro';
       if (Array.isArray(payments) && payments.length > 0) {
-        const nonCredit = payments.find(p => !['crediario', creditoDaCliente.METODO].includes((p.method || '').toLowerCase()));
+        const nonCredit = payments.find(p => !['crediario', creditoDaCliente.METODO, ...(cashAmount > 0 ? [valePresente.METODO] : [])].includes((p.method || '').toLowerCase()));
         if (nonCredit) payLabel = nonCredit.method;
       }
       const txDesc = offline
@@ -1254,6 +1334,37 @@ async function handleSale(req, res, opts = {}) {
         txParams
       );
     }
+    }
+
+    // 532: os vales vendidos (saldo, forma em que o dinheiro entrou, entrada
+    // "Vale-presente vendido") e a baixa dos usados, na MESMA transacao. O
+    // cartao que pagou o vale tambem paga a taxa da maquininha.
+    let valesCriados = [];
+    let valesBaixados = [];
+    if (valesVendidos.length) {
+      let settingsDoVale = contexto ? contexto.pdvSettings : settingsDaFila;
+      if (settingsDoVale === undefined) {
+        settingsDoVale = (await client.query('SELECT pdv_settings FROM companies WHERE id = $1', [req.params.id])).rows[0]?.pdv_settings;
+      }
+      const configDoVale = valePresente.configDaLoja(settingsDoVale);
+      if (!configDoVale.ligado) {
+        throw valePresente.erro(422, 'VALE_PRESENTE_DESLIGADO', 'O vale-presente está desligado nas Configurações do Caixa.');
+      }
+      valesCriados = await valePresente.gravarVendidos(client, {
+        companyId: req.params.id, userId: req.user?.id || null, sale, vendidos: valesVendidos,
+        pagamentos: pagamentosDosVales, sessaoId: activeSessaoId, compradorId: customerId,
+        validadeMeses: configDoVale.validadeMeses, soVale, dataDaVenda: sale_date || null,
+      });
+      for (const p of pagamentosDosVales) {
+        const m = String(p.method).toLowerCase();
+        if (m === 'cartao' || m === 'debito' || m === 'pix') cardBase[m] += p.amount;
+      }
+      if (soVale) productNames.push('Vale-presente');
+    }
+    if (usoDoVale.total > 0) {
+      valesBaixados = await valePresente.gravarUso(client, {
+        companyId: req.params.id, userId: req.user?.id || null, saleId: sale.id, uso: usoDoVale,
+      });
     }
 
     // Taxa da maquininha: despesa propria, logo apos a receita da venda.
@@ -1342,7 +1453,8 @@ async function handleSale(req, res, opts = {}) {
     // aqui. Venda que nasceu de orçamento do Matcon avisa também "orçamento
     // aprovado", uma vez por orçamento (aceite pelo link cai na dedupe).
     const avisoDaVenda = {
-      id: sale.id, company_id: req.params.id, total: sale.total_amount,
+      id: sale.id, company_id: req.params.id,
+      total: valorDosVales > 0 ? parseFloat((Number(sale.total_amount) + valorDosVales).toFixed(2)) : sale.total_amount,
       sale_number: sale.sale_number, payment_method: sale.payment_method,
       customer_id: sale.customer_id,
     };
@@ -1361,7 +1473,8 @@ async function handleSale(req, res, opts = {}) {
     // com NFSE_AUTOMATICA_ENABLED desligada nao faz nem uma consulta.
     // nfse_tomador da venda (440) vai junto, em memoria.
     // ap-12a: a venda offline não emite nota por aqui (D3; ap-38b).
-    if (!offline) nfseAutomatica.aoFinalizarVenda({ companyId: req.params.id, saleId: sale.id, tomador: nfseTomador.tomador });
+    // 532: vender vale-presente nao e prestar servico: sem nota.
+    if (!offline && !soVale) nfseAutomatica.aoFinalizarVenda({ companyId: req.params.id, saleId: sale.id, tomador: nfseTomador.tomador });
 
     // p-143: os itens da resposta vieram do comando que os gravou (mesmas
     // colunas da releitura, na ordem do carrinho). Sem eles, rele como sempre.
@@ -1426,6 +1539,8 @@ async function handleSale(req, res, opts = {}) {
           saldo_depois: parseFloat((creditoSaldoAntes - creditoUsado).toFixed(2)),
         },
       } : {}),
+      // 532: so aparece quando a venda vendeu ou usou vale-presente.
+      ...(comVale ? { vale_presente: { vendidos: valesCriados, usados: valesBaixados } } : {}),
       // B5a: so aparece quando a venda concluiu um pedido do balcao.
       ...(pedidoResult ? { pedido: pedidoResult } : {}),
       // Salao (16/12/2026): so aparece na venda de comanda que deixou saldo
@@ -1445,7 +1560,7 @@ async function handleSale(req, res, opts = {}) {
     // unico barrou esta): devolve a venda dela.
     if (idemKey && vendaIdempotente.ehColisaoDaChave(e)) {
       try {
-        const respondeu = await vendaIdempotente.responderRepeticao(res, { companyId: req.params.id, key: idemKey, itens: items });
+        const respondeu = await vendaIdempotente.responderRepeticao(res, { companyId: req.params.id, key: idemKey, itens: items, valorDosVales });
         if (respondeu) return;
       } catch (replayErr) {
         console.error('[PDV] Repeticao da venda idempotente falhou:', replayErr.message);
@@ -1584,6 +1699,27 @@ router.get('/clientes/:cid/credito', async (req, res) => {
   }
 });
 
+// ===== GET /vale-presente/:codigo =====
+// 532 (22/12/2026): consulta do vale-presente antes de usar, NESTA loja. Aceita
+// o codigo como foi digitado ou bipado. Os motivos de recusa sao os mesmos que
+// a venda usa: 404 VALE_NAO_ENCONTRADO, 409 VALE_DE_OUTRA_LOJA (com o nome da
+// loja, so do mesmo dono), 409 VALE_SEM_SALDO, 429 VALE_MUITAS_TENTATIVAS.
+// Vencido responde 200 com `vencido: true`: a loja decide se aceita.
+router.get('/vale-presente/:codigo', async (req, res) => {
+  try {
+    if (!(await valePresente.disponivel(db))) throw valePresente.INDISPONIVEL();
+    const vale = await valePresente.buscar(db, {
+      companyId: req.params.id, codigo: req.params.codigo, userId: req.user?.id || null,
+    });
+    res.set('Cache-Control', 'no-store');
+    res.json({ vale_presente: valePresente.paraResposta(vale) });
+  } catch (e) {
+    if (e.statusCode) return res.status(e.statusCode).json({ error: e.message, code: e.code, ...(e.extra || {}) });
+    console.error('[PDV] consulta do vale-presente:', e.message);
+    res.status(500).json({ error: 'Erro ao consultar o vale-presente' });
+  }
+});
+
 router.get('/sale/:saleId', async (req, res) => {
   try {
     // Matcon M1: has_pending_delivery vem no MESMO SELECT (sondagem da
@@ -1680,6 +1816,7 @@ router.get('/summary', async (req, res) => {
        FROM (SELECT s.total_amount, s.discount_amount, s.payment_method,
                     COUNT(*) OVER (PARTITION BY s.payment_method) AS cnt
              FROM sales s WHERE s.company_id=$1 AND ${SP_DATE_COL('s.created_at')}=$2
+               AND COALESCE(s.type, 'sale') <> 'vale_presente'
                AND s.status!='cancelled') sub`,
       [req.params.id, date]
     );
@@ -1701,6 +1838,7 @@ router.get('/employee-ranking', async (req, res) => {
        FROM employees e
        LEFT JOIN sales s ON s.employee_id=e.id
          AND s.created_at>=NOW()-INTERVAL '${days} days' AND s.status!='cancelled'
+         AND COALESCE(s.type, 'sale') <> 'vale_presente'
        WHERE e.company_id=$1 AND e.status='active'
        GROUP BY e.id,e.name,e.role ORDER BY total_revenue DESC`,
       [req.params.id]
@@ -1728,6 +1866,11 @@ router.delete('/sale/:saleId', async (req, res) => {
     // por aqui (o pedido ficaria entregue e o sinal sem destino). B5b reabre.
     const recusaDoPedido = pedidoSaleHooks.recusaDoCancelamento(sale.order_id);
     if (recusaDoPedido) { await client.query('ROLLBACK'); return res.status(409).json(recusaDoPedido); }
+    // 532: vale vendido so se estorna com o saldo intacto; o vale usado nesta
+    // compra recebe o saldo de volta.
+    const valeDesfeito = await valePresente.desfazerDaVenda(client, {
+      companyId: req.params.id, saleId: req.params.saleId, userId: req.user?.id || null,
+    });
     // C11: condicional -> itens ANTES do estoque (a ordem da venda; evita deadlock).
     const condCtx = await condicionalVenda.travarAoCancelar(client, { companyId: req.params.id, saleId: req.params.saleId });
     const { rows: items } = await client.query(
@@ -1804,9 +1947,10 @@ router.delete('/sale/:saleId', async (req, res) => {
     // C11: as pecas da condicional voltam a 'ficou' sem venda; a condicional reabre.
     await condicionalVenda.voltarAoCancelar(client, { companyId: req.params.id, saleId: req.params.saleId, userId: req.user?.id || null, ctx: condCtx });
     await client.query('COMMIT');
-    resposta = { ok: true, cancelled: req.params.saleId, items_restored: items.filter(i => i.product_id).length, amount_reversed: parseFloat(sale.total_amount) };
+    resposta = { ok: true, cancelled: req.params.saleId, items_restored: items.filter(i => i.product_id).length, amount_reversed: parseFloat(sale.total_amount), ...(valeDesfeito ? { vale_presente: valeDesfeito } : {}) };
   } catch (e) {
     await client.query('ROLLBACK');
+    if (e && e.isRefundError) return res.status(e.status).json(e.body);
     return res.status(500).json({ error: 'Erro ao cancelar venda' });
   } finally { client.release(); }
   // 25/11/2026 (RA-10): Pix pelo Recebe da venda, DEPOIS de devolver a
@@ -1908,6 +2052,22 @@ function comPreviaFiscal(r) {
   return r;
 }
 
+// 532: quanto da venda volta para um vale-presente se ela for devolvida (e
+// para qual), para a tela nao oferecer dinheiro ou Pix nessa parte. Campo novo,
+// so na venda paga com vale; falha aqui nunca derruba a busca.
+async function comValePresente(rows) {
+  if (!rows.length) return;
+  try {
+    const volta = await valePresente.voltaPorVenda(db, rows.map((r) => r.id));
+    for (const r of rows) {
+      const v = volta.get(String(r.id));
+      if (v) r.vale_presente_devolve = v;
+    }
+  } catch (e) {
+    console.error('[PDV] vale-presente na busca da troca:', e.message);
+  }
+}
+
 /** "545" -> 545; qualquer outra coisa (hex, letras, 0, mais de 9 dígitos) -> null. */
 function numeroDaVenda(txt) {
   const t = String(txt == null ? '' : txt).trim();
@@ -1922,6 +2082,8 @@ router.get('/sales-for-troca', async (req, res) => {
   const lim = Math.max(1, Math.min(parseInt(limit,10)||50, 200));
   const cond = [
     "s.status!='cancelled'",
+    // 532: a venda so de vale-presente nao tem peca para devolver.
+    "COALESCE(s.type,'sale')<>'vale_presente'",
     `s.created_at>=NOW()-INTERVAL '${winDays} days'`,
     `(s.company_id=$1 OR EXISTS (
        SELECT 1 FROM companies c2 WHERE c2.id=s.company_id
@@ -2001,6 +2163,7 @@ router.get('/sales-for-troca', async (req, res) => {
       delete r.vale_troca_prazo_raw;
       comPreviaFiscal(r);
     }
+    await comValePresente(rows);
     // 27/10/2026: pedidos elegiveis da loja online entram na mesma lista
     // (origin_kind='digital_order'). Best-effort: falha nao derruba a busca.
     res.json(await juntarComPedidos(rows, () => buscarPedidosParaTroca(db, req.params.id, {
@@ -2071,6 +2234,7 @@ router.get('/sales-by-product-barcode', async (req, res) => {
       [req.params.id, alts]
     );
     rows.forEach(comPreviaFiscal);
+    await comValePresente(rows);
     // 27/10/2026: pedidos da loja online com o item bipado (ver acima).
     res.json(await juntarComPedidos(rows, () => buscarPedidosParaTroca(db, req.params.id, {
       barcodes: alts, days: winDays, limit: lim,

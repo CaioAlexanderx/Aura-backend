@@ -1,3 +1,5 @@
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const router=require('express').Router({mergeParams:true});const db=require('../config/database');const{requireAuth}=require('../middleware/auth');
 
 router.get('/',requireAuth,async(req,res)=>{
@@ -5,20 +7,20 @@ router.get('/',requireAuth,async(req,res)=>{
   try{
     const{rows:monthlyAvg}=await db.query(
       `SELECT AVG(receita)::numeric(12,2) AS avg_receita, AVG(despesa)::numeric(12,2) AS avg_despesa, COUNT(*) AS meses
-       FROM (SELECT COALESCE(SUM(amount) FILTER(WHERE type='income'),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa
+       FROM (SELECT COALESCE(SUM(amount) FILTER(WHERE type='income' AND ${SEM_VALE}),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa
          FROM transactions WHERE company_id=$1 AND created_at >= date_trunc('month',NOW()) - INTERVAL '6 months' AND created_at < date_trunc('month',NOW())
          GROUP BY date_trunc('month',created_at)) m`,[cid]);
     const{rows:curM}=await db.query(
-      `SELECT COALESCE(SUM(amount) FILTER(WHERE type='income'),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa,
-         COUNT(DISTINCT DATE(created_at)) FILTER(WHERE type='income') AS dias_venda
+      `SELECT COALESCE(SUM(amount) FILTER(WHERE type='income' AND ${SEM_VALE}),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa,
+         COUNT(DISTINCT DATE(created_at)) FILTER(WHERE type='income' AND ${SEM_VALE}) AS dias_venda
        FROM transactions WHERE company_id=$1 AND created_at >= date_trunc('month',NOW()) AND created_at < date_trunc('month',NOW()) + INTERVAL '1 month'`,[cid]);
     const{rows:velR}=await db.query(
-      `SELECT (SELECT COALESCE(AVG(d),0) FROM (SELECT SUM(amount) AS d FROM transactions WHERE company_id=$1 AND type='income' AND created_at>=NOW()-INTERVAL '7 days' GROUP BY DATE(created_at)) x) AS avg_7d,
-         (SELECT COALESCE(AVG(d),0) FROM (SELECT SUM(amount) AS d FROM transactions WHERE company_id=$1 AND type='income' AND created_at>=NOW()-INTERVAL '30 days' GROUP BY DATE(created_at)) x) AS avg_30d`,[cid]);
+      `SELECT (SELECT COALESCE(AVG(d),0) FROM (SELECT SUM(amount) AS d FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND created_at>=NOW()-INTERVAL '7 days' GROUP BY DATE(created_at)) x) AS avg_7d,
+         (SELECT COALESCE(AVG(d),0) FROM (SELECT SUM(amount) AS d FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND created_at>=NOW()-INTERVAL '30 days' GROUP BY DATE(created_at)) x) AS avg_30d`,[cid]);
     const{rows:recurring}=await db.query('SELECT type,description,amount,category,day_of_month FROM recurring_transactions WHERE company_id=$1 AND is_active=TRUE ORDER BY type',[cid]);
     const{rows:history}=await db.query(
       `SELECT TO_CHAR(date_trunc('month',created_at),'YYYY-MM') AS month, TO_CHAR(date_trunc('month',created_at),'Mon/YY') AS label,
-         COALESCE(SUM(amount) FILTER(WHERE type='income'),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa
+         COALESCE(SUM(amount) FILTER(WHERE type='income' AND ${SEM_VALE}),0) AS receita, COALESCE(SUM(amount) FILTER(WHERE type='expense'),0) AS despesa
        FROM transactions WHERE company_id=$1 AND created_at >= date_trunc('month',NOW()) - INTERVAL '6 months' GROUP BY month,label ORDER BY month`,[cid]);
     const avg=monthlyAvg[0]||{};const c=curM[0]||{};const v=velR[0]||{};
     const avgR=parseFloat(avg.avg_receita)||0;const avgD=parseFloat(avg.avg_despesa)||0;

@@ -14,7 +14,7 @@
 const nuvemfiscal = require('./nuvemfiscal');
 
 function paymentCode(method) {
-  const map = { pix: '17', credito: '03', debito: '04', dinheiro: '01', outros: '99' };
+  const map = { pix: '17', credito: '03', debito: '04', dinheiro: '01', vale_presente: '12', outros: '99' };
   return map[method] || '01';
 }
 

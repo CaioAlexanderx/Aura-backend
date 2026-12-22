@@ -6,6 +6,8 @@
 //
 // LINGUAGEM: "gerencial"/"estimativa" — não é documento contabil oficial
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 const { requireAuth, requirePlan } = require('../middleware/auth');
@@ -108,7 +110,7 @@ router.get('/', guard, async (req, res) => {
       `SELECT type, category, amount, description
        FROM transactions
        WHERE company_id=$1
-         AND status='confirmed'
+         AND status='confirmed' AND ${SEM_VALE}
          AND ${DIA_DO_PAGAMENTO} BETWEEN $2 AND $3
        ORDER BY type, category`,
       [cid, from, to]
@@ -179,7 +181,7 @@ router.get('/monthly', guard, async (req, res) => {
     const { rows } = await db.query(
       `SELECT
          to_char(date_trunc('month', paid_at),'YYYY-MM') AS month,
-         COALESCE(SUM(amount) FILTER (WHERE type='income'),0)  AS receita,
+         COALESCE(SUM(amount) FILTER (WHERE type='income' AND ${SEM_VALE}),0)  AS receita,
          COALESCE(SUM(amount) FILTER (WHERE type='expense'),0) AS despesa
        FROM transactions
        WHERE company_id=$1
@@ -212,7 +214,7 @@ router.get('/cashflow', guard, async (req, res) => {
        FROM (
          SELECT
            date_trunc('month', paid_at) AS month,
-           SUM(amount) FILTER (WHERE type='income')  AS monthly_income,
+           SUM(amount) FILTER (WHERE type='income' AND ${SEM_VALE})  AS monthly_income,
            SUM(amount) FILTER (WHERE type='expense') AS monthly_expense
          FROM transactions
          WHERE company_id=$1 AND status='confirmed'
@@ -246,7 +248,7 @@ router.get('/cashflow', guard, async (req, res) => {
     payables.forEach(p => { payablesByMonth[p.month] = parseFloat(p.total); });
 
     const { rows: balance } = await db.query(
-      `SELECT COALESCE(SUM(amount) FILTER (WHERE type='income'),0) -
+      `SELECT COALESCE(SUM(amount) FILTER (WHERE type='income' AND ${SEM_VALE}),0) -
               COALESCE(SUM(amount) FILTER (WHERE type='expense'),0) AS current_balance
        FROM transactions WHERE company_id=$1 AND status='confirmed'`,
       [cid]

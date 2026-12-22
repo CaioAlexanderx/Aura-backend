@@ -24,6 +24,8 @@
 // venda pelo modal "Editar lancamento" sem precisar de endpoint separado.
 // Formula: due_date::date + INTERVAL '3 hours' = meia-noite SP (UTC-3).
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+var { SEM_VALE } = require('../utils/valePresenteTexto');
 var router = require('express').Router({ mergeParams: true });
 var db = require('../config/database');
 var crypto = require('crypto');
@@ -135,7 +137,7 @@ router.get('/', async function(req, res) {
     var aggSql =
       'SELECT' +
       '  (SELECT COUNT(*) FROM transactions ' + where + ') AS total,' +
-      "  COALESCE(SUM(amount) FILTER (WHERE type = 'income'  AND status = 'confirmed'), 0) AS income," +
+      "  COALESCE(SUM(amount) FILTER (WHERE type = 'income' AND " + SEM_VALE + "  AND status = 'confirmed'), 0) AS income," +
       "  COALESCE(SUM(amount) FILTER (WHERE type = 'expense' AND status = 'confirmed'), 0) AS expenses," +
       "  COALESCE(SUM(amount) FILTER (WHERE type = 'income'  AND status = 'pending'),   0) AS pending_income," +
       "  COALESCE(SUM(amount) FILTER (WHERE type = 'expense' AND status = 'pending'),   0) AS pending_expenses" +
@@ -178,7 +180,7 @@ router.get('/', async function(req, res) {
         employee_id: r.employee_id || null,
         employee_name: r.employee_name || null,
         idempotency_key: r.idempotency_key || null,
-        source: r.idempotency_key && /^pdv-sale-/i.test(r.idempotency_key) ? 'pdv' : 'manual',
+        source: r.idempotency_key && /^pdv-(sale|vale)-/i.test(r.idempotency_key) ? 'pdv' : 'manual',
       };
     });
 
@@ -429,7 +431,8 @@ router.patch('/:txId', async function(req, res) {
       // tipo e categoria em todo Salvar); baixa, desfazer, valor, data da
       // baixa, tipo ou categoria diferentes sao recusados. Descricao, notas e
       // vencimento seguem editaveis.
-      if (cur && quadro.eDoPedido(cur)) {
+      if (cur && (quadro.eDoPedido(cur) || quadro.eDoVale(cur))) {
+        var doVale = quadro.eDoVale(cur);
         var mudaStatus = req.body.status !== undefined && req.body.status !== cur.status;
         var mudaValor = req.body.amount !== undefined && Math.abs(parseFloat(req.body.amount) - parseFloat(cur.amount)) > 0.005;
         // O tipo sai da chave: devolucao e taxa sao despesa; o resto, receita.
@@ -439,6 +442,10 @@ router.patch('/:txId', async function(req, res) {
           (req.body.category_id !== undefined && req.body.category_id !== null && req.body.category_id !== '');
         var mudaBaixa = req.body.paid_at !== undefined && req.body.paid_at !== null;
         if (mudaStatus || mudaValor || paidAmount !== null || mudaTipo || mudaCategoria || mudaBaixa) {
+          if (doVale) return res.status(409).json({
+            error: 'Este lançamento é de um vale-presente vendido no Caixa e muda pela própria venda. Para desfazer, cancele a venda.',
+            code: 'VALE_LANCAMENTO_DERIVADO',
+          });
           return res.status(409).json({
             error: 'Este lançamento é de um pedido guardado no Caixa e muda pelo próprio pedido: o sinal, a conclusão no Caixa ou o cancelamento.',
             code: 'PEDIDO_LANCAMENTO_DERIVADO',
@@ -589,6 +596,12 @@ router.delete('/:txId', async function(req, res) {
       return res.status(409).json({
         error: 'Este lançamento é de um pedido guardado no Caixa e muda pelo próprio pedido: o sinal, a conclusão no Caixa ou o cancelamento.',
         code: 'PEDIDO_LANCAMENTO_DERIVADO',
+      });
+    }
+    if (alvo.rows && alvo.rows[0] && quadro.eDoVale(alvo.rows[0])) {
+      return res.status(409).json({
+        error: 'Este lançamento é de um vale-presente vendido no Caixa e muda pela própria venda. Para desfazer, cancele a venda.',
+        code: 'VALE_LANCAMENTO_DERIVADO',
       });
     }
     await db.query('UPDATE bank_statement_entries SET matched_transaction_id = NULL WHERE matched_transaction_id = $1', [txId]).catch(function() {});

@@ -201,6 +201,7 @@ async function getTopEmployees(companyId, startDate, endDate) {
       AND (s.created_at ${SP}) >= $2::timestamp
       AND (s.created_at ${SP}) <  $3::timestamp
       AND s.seller_id IS NOT NULL
+      AND COALESCE(s.type, 'sale') <> 'vale_presente'
     GROUP BY u.id, u.full_name
     ORDER BY total_revenue DESC
     LIMIT 10

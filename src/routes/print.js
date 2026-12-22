@@ -49,6 +49,9 @@ const { buildOticaOsHtml } = require('../utils/buildOticaOsHtml');
 const { rotuloDaVariante } = require('../services/nomeDaCor');
 const condicionalService = require('../services/condicional');
 const { buildCondicionalHtml } = require('../utils/buildCondicionalHtml');
+// 22/12/2026 (532): papel do vale-presente e o saldo no rodape do cupom.
+const valePresente = require('../services/valePresente');
+const { comVales, documentoDosVales } = require('../utils/buildValePresenteHtml');
 const { buildWarrantyHtml } = require('../utils/buildWarrantyHtml');
 const { buildCarneA4Html, classifyInstallments } = require('../utils/buildCarneA4Html');
 const { buildCarne58Html } = require('../utils/buildCarne58Html');
@@ -154,6 +157,39 @@ async function _loadSaleData(saleId, companyId) {
     const usado = await creditoDaCliente.usadoNaVenda(db, { companyId, saleId });
     if (usado > 0) payments = [...payments, { method: 'credito_cliente', amount: usado }];
   }
+  // 532: vale-presente vendido ou usado na venda. So consulta quando a venda
+  // pode ter um: vendeu (coluna), a forma e o vale, ou as formas do caixa nao
+  // fecham o total. O cupom da venda comum nao muda.
+  const valorDosVales = parseFloat(saleRows[0].vale_presente_vendido) || 0;
+  let vale = null;
+  let sale = saleRows[0];
+  let itens = items;
+  if (valorDosVales > 0 || metodoDaVenda === valePresente.METODO
+      || payments.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0) + 0.005 < (parseFloat(sale.total_amount) || 0)) {
+    vale = await valePresente.daVenda(db, { companyId, saleId });
+  }
+  if (vale && vale.usados.length) {
+    const usado = vale.usados.reduce((s, v) => s + v.usado, 0);
+    // Resto no crediario: sem linha em sale_payments, entra aqui.
+    const resto = (parseFloat(sale.total_amount) || 0) - usado;
+    const base = payments.length || metodoDaVenda === valePresente.METODO || resto < 0.005
+      ? payments : [{ method: sale.payment_method, amount: resto }];
+    payments = [...base, { method: valePresente.METODO, amount: usado }];
+  }
+  if (vale && vale.vendidos.length) {
+    // O cupom mostra o que a cliente pagou: os produtos e o vale-presente.
+    const formas = new Map();
+    for (const p of [...payments, ...vale.pagamentos]) formas.set(p.method, (formas.get(p.method) || 0) + (parseFloat(p.amount) || 0));
+    payments = [...formas].map(([method, amount]) => ({ method, amount }));
+    itens = [...items, ...vale.vendidos.map((v) => ({
+      product_name: 'Vale-presente', quantity: 1, unit_price: v.valor_inicial, total_price: v.valor_inicial, discount: 0,
+    }))];
+    sale = {
+      ...sale,
+      total_amount: ((parseFloat(sale.total_amount) || 0) + valorDosVales).toFixed(2),
+      customer_name: sale.customer_name || (vale.comprador && vale.comprador.name) || null,
+    };
+  }
   let installments = [];
   const isCrediario = String(saleRows[0].payment_method || '').toLowerCase() === 'crediario'
     || payments.some(p => String(p.method || '').toLowerCase() === 'crediario');
@@ -180,7 +216,11 @@ async function _loadSaleData(saleId, companyId) {
   const trocaCredito = String(saleRows[0].type || '') === 'troca'
     ? await _loadTrocaCredito(saleId)
     : null;
-  const out = { company: companyRows[0] || {}, sale: saleRows[0], items, payments, installments };
+  const out = { company: companyRows[0] || {}, sale, items: itens, payments, installments };
+  if (vale && vale.usados.length) {
+    out.valesUsados = vale.usados.map((v) => ({ ...v, valido_ate_br: valePresente.dataBr(v.valido_ate) }));
+  }
+  if (vale && vale.vendidos.length) out.valesVendidos = vale.vendidos.filter((v) => !v.cancelado);
   if (trocaCredito) out.trocaCredito = trocaCredito;
   return out;
 }
@@ -243,6 +283,35 @@ async function _cupomComEntrega(html, data) {
   }
 }
 
+// 532: ?vale=1 poe o papel de cada vale-presente vendido depois do cupom (a
+// impressao automatica manda um documento so). Sem vale na venda, nada muda.
+function _cupomComVale(req, html, data) {
+  if (String(req.query.vale) !== '1' || !data.valesVendidos) return html;
+  return comVales(html, data.valesVendidos, nomeDaLoja(data.company));
+}
+
+// GET /print/vale-presente/:saleId?format=80|58[&autoprint=1]
+// O papel dos vales-presente vendidos na venda, sem os precos da compra.
+// Serve para "Imprimir vale-presente" e para a 2a via.
+router.get('/vale-presente/:saleId', requireAuth, async (req, res) => {
+  try {
+    const [vale, empresa] = await Promise.all([
+      valePresente.daVenda(db, { companyId: req.params.id, saleId: req.params.saleId }),
+      db.query('SELECT trade_name, legal_name FROM companies WHERE id = $1', [req.params.id]),
+    ]);
+    const vales = vale ? vale.vendidos.filter((v) => !v.cancelado) : [];
+    if (!vales.length) return res.status(404).json({ error: 'Esta venda não tem vale-presente.', code: 'SEM_VALE_PRESENTE' });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(documentoDosVales(vales, nomeDaLoja(empresa.rows[0] || {}), {
+      format: String(req.query.format) === '58' ? '58' : '80',
+      autoprintScript: req.query.autoprint === '1' ? autoPrintScript() : '',
+    }));
+  } catch (err) {
+    console.error('[print] vale-presente error:', err.message);
+    res.status(500).json({ error: 'Erro ao gerar o vale-presente' });
+  }
+});
+
 // E5: bloco do QR do WhatsApp so com ?wa_qr=1 (e so se a loja pode: numero, plano, papel e resposta ligados).
 // Sem o parametro nem toca no banco: '' e o cupom e o de sempre, byte a byte. Nunca lanca e nunca passa de 1,5 s.
 async function _waQrCupom(req, data, opts) {
@@ -257,7 +326,7 @@ router.get('/receipt/:saleId', requireAuth, async (req, res) => {
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     const html = receiptHTML({ ...data, options: { autoprint: false, waQr: await _waQrCupom(req, data) } });
-    res.send(req.query.entrega === '1' ? await _cupomComEntrega(html, data) : html);
+    res.send(_cupomComVale(req, req.query.entrega === '1' ? await _cupomComEntrega(html, data) : html, data));
   } catch (err) { console.error('[print] receipt error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
 
@@ -268,7 +337,7 @@ router.get('/receipt/:saleId/preview', requireAuth, async (req, res) => {
     if (!data) return res.status(404).json({ error: 'Venda nao encontrada' });
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     const html = receiptHTML({ ...data, options: { autoprint: true, waQr: await _waQrCupom(req, data) } });
-    res.send(req.query.entrega === '1' ? await _cupomComEntrega(html, data) : html);
+    res.send(_cupomComVale(req, req.query.entrega === '1' ? await _cupomComEntrega(html, data) : html, data));
   } catch (err) { console.error('[print] preview error:', err.message); res.status(500).json({ error: 'Erro ao gerar cupom' }); }
 });
 

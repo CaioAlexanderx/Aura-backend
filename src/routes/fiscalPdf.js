@@ -14,6 +14,8 @@
 //
 // LINGUAGEM: sempre "estimativa", nunca "declaracao oficial"
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 const router = require('express').Router({ mergeParams: true });
 const db = require('../config/database');
 const { requireAuth, requirePlan } = require('../middleware/auth');
@@ -150,8 +152,8 @@ router.get('/das-sn/pdf', requireAuth, async (req, res) => {
     if (company.tax_regime !== 'simples_nacional') return res.status(400).json({ error: 'Disponivel apenas para Simples Nacional' });
     const now = new Date(); const month = req.query.month || `${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}`;
     const [y, m] = month.split('-').map(Number); const monthName = MONTH_NAMES[m-1]; const dueDate = new Date(y, m-1, 20);
-    const { rows: curR } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date >= $2::date AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date < $3::date`, [req.params.id, `${y}-${String(m).padStart(2,'0')}-01`, m===12?`${y+1}-01-01`:`${y}-${String(m+1).padStart(2,'0')}-01`]);
-    const { rows: r12 } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND created_at >= NOW() - INTERVAL '12 months'`, [req.params.id]);
+    const { rows: curR } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date >= $2::date AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date < $3::date`, [req.params.id, `${y}-${String(m).padStart(2,'0')}-01`, m===12?`${y+1}-01-01`:`${y}-${String(m+1).padStart(2,'0')}-01`]);
+    const { rows: r12 } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND created_at >= NOW() - INTERVAL '12 months'`, [req.params.id]);
     const currentRev = parseFloat(curR[0]?.total||0); const rev12m = parseFloat(r12[0]?.total||0);
     let fatorR = null;
     try { const { rows: pl } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM prolabore_history WHERE company_id=$1 AND reference_month >= NOW() - INTERVAL '11 months'`, [req.params.id]); if (rev12m > 0) fatorR = parseFloat(((parseFloat(pl[0]?.total||0)/rev12m)*100).toFixed(1)); } catch {}
@@ -171,7 +173,7 @@ router.get('/dasn/report', requireAuth, async (req, res) => {
   try {
     const company = await getCompany(req.params.id);
     const year = parseInt(req.query.year) || (new Date().getFullYear()-1);
-    const { rows: monthly } = await db.query(`SELECT TO_CHAR(date_trunc('month', created_at AT TIME ZONE 'America/Sao_Paulo'), 'YYYY-MM') AS month, COALESCE(SUM(amount) FILTER(WHERE category IN ('Vendas','Revenda','Comercio','Produto','Mercadoria')), 0) AS comercio, COALESCE(SUM(amount) FILTER(WHERE category NOT IN ('Vendas','Revenda','Comercio','Produto','Mercadoria')), 0) AS servicos, COALESCE(SUM(amount), 0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND EXTRACT(YEAR FROM created_at AT TIME ZONE 'America/Sao_Paulo') = $2 GROUP BY month ORDER BY month`, [req.params.id, year]);
+    const { rows: monthly } = await db.query(`SELECT TO_CHAR(date_trunc('month', created_at AT TIME ZONE 'America/Sao_Paulo'), 'YYYY-MM') AS month, COALESCE(SUM(amount) FILTER(WHERE category IN ('Vendas','Revenda','Comercio','Produto','Mercadoria')), 0) AS comercio, COALESCE(SUM(amount) FILTER(WHERE category NOT IN ('Vendas','Revenda','Comercio','Produto','Mercadoria')), 0) AS servicos, COALESCE(SUM(amount), 0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND EXTRACT(YEAR FROM created_at AT TIME ZONE 'America/Sao_Paulo') = $2 GROUP BY month ORDER BY month`, [req.params.id, year]);
     const totalC = monthly.reduce((s,r) => s+parseFloat(r.comercio), 0);
     const totalS = monthly.reduce((s,r) => s+parseFloat(r.servicos), 0);
     const totalG = monthly.reduce((s,r) => s+parseFloat(r.total), 0);
@@ -201,8 +203,8 @@ router.get('/das/auto-preview', requireAuth, async (req, res) => {
       return res.json({ regime: 'mei', das, competencia: { ano: comp.ano, mes: comp.mes }, limit_check: checkMEILimit(faturamento, { ano, abertura: company.opening_date }), due_date: comp.vencimento });
     }
     if (company.tax_regime === 'simples_nacional') {
-      const { rows: curR } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date >= $2::date AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date < $3::date`, [req.params.id, `${y}-${String(m).padStart(2,'0')}-01`, m===12?`${y+1}-01-01`:`${y}-${String(m+1).padStart(2,'0')}-01`]);
-      const { rows: r12 } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND created_at >= NOW() - INTERVAL '12 months'`, [req.params.id]);
+      const { rows: curR } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date >= $2::date AND (created_at AT TIME ZONE 'America/Sao_Paulo')::date < $3::date`, [req.params.id, `${y}-${String(m).padStart(2,'0')}-01`, m===12?`${y+1}-01-01`:`${y}-${String(m+1).padStart(2,'0')}-01`]);
+      const { rows: r12 } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND created_at >= NOW() - INTERVAL '12 months'`, [req.params.id]);
       const currentRev = parseFloat(curR[0]?.total||0); const rev12m = parseFloat(r12[0]?.total||0);
       let fatorR = null;
       try { const { rows: pl } = await db.query(`SELECT COALESCE(SUM(amount),0) AS total FROM prolabore_history WHERE company_id=$1 AND reference_month >= NOW() - INTERVAL '11 months'`, [req.params.id]); if (rev12m > 0) fatorR = parseFloat(((parseFloat(pl[0]?.total||0)/rev12m)*100).toFixed(1)); } catch {}
@@ -255,7 +257,7 @@ router.get('/defis/report', [requireAuth], async (req, res) => {
     const company = await getCompany(req.params.id);
     const year = parseInt(req.query.year) || (new Date().getFullYear()-1);
     // Receitas mensais
-    const { rows: recM } = await db.query(`SELECT TO_CHAR(date_trunc('month', created_at AT TIME ZONE 'America/Sao_Paulo'), 'YYYY-MM') AS month, COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND EXTRACT(YEAR FROM created_at AT TIME ZONE 'America/Sao_Paulo')=$2 GROUP BY month ORDER BY month`, [req.params.id, year]);
+    const { rows: recM } = await db.query(`SELECT TO_CHAR(date_trunc('month', created_at AT TIME ZONE 'America/Sao_Paulo'), 'YYYY-MM') AS month, COALESCE(SUM(amount),0) AS total FROM transactions WHERE company_id=$1 AND type='income' AND ${SEM_VALE} AND EXTRACT(YEAR FROM created_at AT TIME ZONE 'America/Sao_Paulo')=$2 GROUP BY month ORDER BY month`, [req.params.id, year]);
     // Despesas por categoria
     const { rows: despCat } = await db.query(`SELECT COALESCE(category,'Outros') AS category, SUM(amount) AS total FROM transactions WHERE company_id=$1 AND type='expense' AND EXTRACT(YEAR FROM created_at AT TIME ZONE 'America/Sao_Paulo')=$2 GROUP BY category ORDER BY total DESC`, [req.params.id, year]);
     // Pro-labore anual

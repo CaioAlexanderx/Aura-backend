@@ -26,6 +26,8 @@
 // 27/05/2026 — Fix shape: alinhar funil_aprovacao + vendas_dia.value
 //              com tipos PainelData / PainelFunilStage do studioApi.ts
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE, SEM_VALE_T } = require('../utils/valePresenteTexto');
 const express = require('express');
 const router  = express.Router({ mergeParams: true });
 const db      = require('../config/database');
@@ -119,15 +121,15 @@ router.get('/painel', async function(req, res) {
     const r = await db.query(
       `SELECT
          COALESCE(SUM(amount) FILTER (
-           WHERE type='income' AND status='confirmed'
+           WHERE type='income' AND ${SEM_VALE} AND status='confirmed'
              AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) = CURRENT_DATE
          ), 0)::float AS hoje_total,
          COUNT(*) FILTER (
-           WHERE type='income' AND status='confirmed'
+           WHERE type='income' AND ${SEM_VALE} AND status='confirmed'
              AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) = CURRENT_DATE
          )::int AS hoje_qty,
          COALESCE(SUM(amount) FILTER (
-           WHERE type='income' AND status='confirmed'
+           WHERE type='income' AND ${SEM_VALE} AND status='confirmed'
              AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) = CURRENT_DATE - INTERVAL '1 day'
          ), 0)::float AS ontem_total
        FROM transactions
@@ -169,7 +171,7 @@ router.get('/painel', async function(req, res) {
          )::int AS prev_qty
        FROM transactions
        WHERE company_id = $2
-         AND type='income' AND status='confirmed'`,
+         AND type='income' AND ${SEM_VALE} AND status='confirmed'`,
       [days, cid]
     );
     const row = r.rows[0] || {};
@@ -196,7 +198,7 @@ router.get('/painel', async function(req, res) {
     const r = await db.query(
       `SELECT
          COALESCE(SUM(amount) FILTER (
-           WHERE type='income'  AND status='confirmed'
+           WHERE type='income' AND ${SEM_VALE}  AND status='confirmed'
              AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) >= DATE_TRUNC('month', CURRENT_DATE)
          ), 0)::float AS receita_atual,
          COALESCE(SUM(amount) FILTER (
@@ -204,7 +206,7 @@ router.get('/painel', async function(req, res) {
              AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) >= DATE_TRUNC('month', CURRENT_DATE)
          ), 0)::float AS despesa_atual,
          COALESCE(SUM(amount) FILTER (
-           WHERE type='income'  AND status='confirmed'
+           WHERE type='income' AND ${SEM_VALE}  AND status='confirmed'
              AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) >= DATE_TRUNC('month', CURRENT_DATE - INTERVAL '1 month')
              AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) <  DATE_TRUNC('month', CURRENT_DATE)
          ), 0)::float AS receita_prev,
@@ -249,7 +251,7 @@ router.get('/painel', async function(req, res) {
          FROM generate_series(CURRENT_DATE - (($1::int - 1) || ' days')::interval, CURRENT_DATE, INTERVAL '1 day') d
          LEFT JOIN transactions t
                 ON t.company_id = $2
-               AND t.type='income' AND t.status='confirmed'
+               AND t.type='income' AND ${SEM_VALE_T} AND t.status='confirmed'
                AND COALESCE(t.due_date, (t.created_at AT TIME ZONE 'America/Sao_Paulo')::date) = d::date
         GROUP BY d
         ORDER BY d ASC`,

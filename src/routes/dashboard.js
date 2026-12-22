@@ -36,6 +36,8 @@
 //   Substituido por fmtDateBR() e fmtTimeSP() que usam aritmetica UTC pura,
 //   sem dependencia de dados ICU de locale.
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE, SEM_VALE_T } = require('../utils/valePresenteTexto');
 const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 
@@ -90,7 +92,7 @@ router.get('/', async (req, res) => {
         `SELECT COALESCE(SUM(amount), 0) AS prev_income
          FROM transactions
          WHERE company_id = $1
-           AND type = 'income'
+           AND type = 'income' AND ${SEM_VALE}
            AND status = 'confirmed'
            AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) >= (date_trunc('month', (NOW() AT TIME ZONE 'America/Sao_Paulo')) - INTERVAL '1 month')::date
            AND COALESCE(due_date, (created_at AT TIME ZONE 'America/Sao_Paulo')::date) <  date_trunc('month', (NOW() AT TIME ZONE 'America/Sao_Paulo'))::date`,
@@ -101,7 +103,7 @@ router.get('/', async (req, res) => {
       //    Filtro por COALESCE(due_date, created_at SP).
       db.query(
         `SELECT
-           COALESCE(SUM(CASE WHEN type='income'  AND status='confirmed' THEN amount ELSE 0 END), 0) AS cash_inflow,
+           COALESCE(SUM(CASE WHEN type='income' AND ${SEM_VALE}  AND status='confirmed' THEN amount ELSE 0 END), 0) AS cash_inflow,
            COALESCE(SUM(CASE WHEN type='expense' AND status='confirmed' THEN amount ELSE 0 END), 0) AS cash_expenses,
            COALESCE(SUM(CASE WHEN type='income'  AND status='pending'   THEN amount ELSE 0 END), 0) AS pending_income,
            COALESCE(SUM(CASE WHEN type='expense' AND status='pending'   THEN amount ELSE 0 END), 0) AS pending_expenses
@@ -116,7 +118,7 @@ router.get('/', async (req, res) => {
       db.query(
         `SELECT id, description, amount, type, created_at
          FROM transactions
-         WHERE company_id = $1 AND type = 'income' AND status = 'confirmed'
+         WHERE company_id = $1 AND type = 'income' AND ${SEM_VALE} AND status = 'confirmed'
          ORDER BY created_at DESC LIMIT 5`,
         [cid]
       ),
@@ -127,7 +129,7 @@ router.get('/', async (req, res) => {
       db.query(
         `SELECT
            d.day::date AS date,
-           COALESCE(SUM(CASE WHEN t.type='income'  AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS revenue,
+           COALESCE(SUM(CASE WHEN t.type='income' AND ${SEM_VALE_T}  AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS revenue,
            COALESCE(SUM(CASE WHEN t.type='expense' AND t.status='confirmed' THEN t.amount ELSE 0 END), 0) AS expenses
          FROM generate_series(
            (NOW() AT TIME ZONE 'America/Sao_Paulo')::date - INTERVAL '6 days',

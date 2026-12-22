@@ -187,6 +187,7 @@ async function fetchSalesHeatmap(companyId, startDate, endDateInclusive) {
     FROM sales
     WHERE company_id = $1
       AND COALESCE(status, 'completed') != 'cancelled'
+      AND COALESCE(type, 'sale') <> 'vale_presente'
       AND (created_at AT TIME ZONE 'America/Sao_Paulo') >= $2::timestamp
       AND (created_at AT TIME ZONE 'America/Sao_Paulo') <  $3::timestamp
       AND EXTRACT(DOW FROM created_at AT TIME ZONE 'America/Sao_Paulo') != 0

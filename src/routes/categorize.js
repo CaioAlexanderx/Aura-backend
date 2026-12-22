@@ -14,6 +14,7 @@
 const router  = require('express').Router({ mergeParams: true });
 const db      = require('../config/database');
 const { requireAuth } = require('../middleware/auth');
+const { eValePresenteVendido } = require('../utils/valePresenteTexto');
 
 // Categorias válidas da Aura (espelhando dre.js DEFAULT_LINE_MAP)
 const AURA_CATEGORIES = [
@@ -147,7 +148,7 @@ router.post('/:txId/categorize', requireAuth, async (req, res) => {
   try {
     // Busca o lançamento
     const { rows } = await db.query(
-      `SELECT id, description, category FROM transactions WHERE id=$1 AND company_id=$2`,
+      `SELECT id, description, category, idempotency_key FROM transactions WHERE id=$1 AND company_id=$2`,
       [txId, companyId]
     );
     if (!rows.length) return res.status(404).json({ error: 'Lançamento não encontrado' });
@@ -156,7 +157,8 @@ router.post('/:txId/categorize', requireAuth, async (req, res) => {
     const [result] = await categorizeWithHaiku([tx.description]);
 
     // Aplica automaticamente se solicitado
-    if (apply) {
+    // 532: a categoria do vale-presente vendido nao muda.
+    if (apply && !eValePresenteVendido(tx)) {
       await db.query(
         `UPDATE transactions SET category=$1, updated_at=NOW() WHERE id=$2 AND company_id=$3`,
         [result.suggested_category, txId, companyId]

@@ -12,6 +12,8 @@ const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 const { requireAuth, requirePlan } = require('../middleware/auth');
 const { nomeDaLoja } = require('../utils/nomeDaLoja');
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE } = require('../utils/valePresenteTexto');
 
 const guard = [requireAuth];
 
@@ -115,7 +117,7 @@ router.get('/dre', guard, async (req, res) => {
   const { rows: txns } = await db.query(
     `SELECT type, category, amount, description
      FROM transactions
-     WHERE company_id=$1 AND status='confirmed'
+     WHERE company_id=$1 AND status='confirmed' AND ${SEM_VALE}
        AND paid_at::date BETWEEN $2 AND $3
      ORDER BY type, category`,
     [cid, from, to]
@@ -190,6 +192,7 @@ router.get('/sales', guard, async (req, res) => {
      LEFT JOIN users u ON u.id=s.seller_id
      LEFT JOIN sale_items si ON si.sale_id=s.id
      WHERE s.company_id=$1 AND s.created_at::date BETWEEN $2 AND $3
+       AND COALESCE(s.type, 'sale') <> 'vale_presente'
      GROUP BY s.id, c.name, u.full_name
      ORDER BY s.created_at DESC`,
     [cid, from, to]

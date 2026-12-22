@@ -3,6 +3,8 @@
 // GET /companies/:id/dashboard/sparkline?days=7
 // Returns daily revenue/expenses/net for sparkline charts
 // ============================================================
+// 532: vale-presente vendido não é receita (utils/valePresenteTexto.js).
+const { SEM_VALE_T } = require('../utils/valePresenteTexto');
 const router = require('express').Router({ mergeParams: true });
 const db     = require('../config/database');
 
@@ -14,7 +16,7 @@ router.get('/', async (req, res) => {
     const { rows } = await db.query(
       `SELECT
          d.day::date AS date,
-         COALESCE(SUM(CASE WHEN t.type='income' THEN t.amount ELSE 0 END), 0) AS revenue,
+         COALESCE(SUM(CASE WHEN t.type='income' AND ${SEM_VALE_T} THEN t.amount ELSE 0 END), 0) AS revenue,
          COALESCE(SUM(CASE WHEN t.type='expense' THEN t.amount ELSE 0 END), 0) AS expenses
        FROM generate_series(
          CURRENT_DATE - ($2 - 1) * INTERVAL '1 day',

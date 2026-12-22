@@ -118,7 +118,7 @@ function mesmosItens(itensDoPedido, itensGravados) {
  * (o client da venda ja fez ROLLBACK). Devolve false quando nao achou a
  * venda (nao deveria acontecer) — a rota responde o erro de sempre.
  */
-async function responderRepeticao(res, { companyId, key, itens }) {
+async function responderRepeticao(res, { companyId, key, itens, valorDosVales = 0 }) {
   const { rows } = await db.query(
     `SELECT * FROM sales WHERE company_id = $1 AND idempotency_key = $2 LIMIT 1`,
     [companyId, key]
@@ -132,7 +132,10 @@ async function responderRepeticao(res, { companyId, key, itens }) {
     [venda.id]
   );
 
-  if (!mesmosItens(itens, itensGravados)) {
+  // 532: a venda so de vale-presente nao tem itens; o valor dos vales tambem
+  // identifica a venda.
+  const valesGravados = Number(rows[0] && rows[0].vale_presente_vendido) || 0;
+  if (!mesmosItens(itens, itensGravados) || Math.abs(valesGravados - valorDosVales) > 0.004) {
     const numero = venda.sale_number ? ` (venda ${venda.sale_number})` : '';
     res.status(409).json({
       error: `Esta venda já foi registrada${numero} com outros itens. Confira em Vendas; se for uma venda nova, finalize de novo.`,
