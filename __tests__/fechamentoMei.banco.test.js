@@ -191,7 +191,7 @@ describe('fechamentoMei — banco real', () => {
     const r = await F.fechamentoMei(M, { agora: AGORA, client });
     expect(r.meses[1]).toMatchObject({ mes: '2027-02', fechado: false, ate: '2027-02-22', total: 3920, vendas: 1 });
     expect(r.meses[1].com_nota.total).toBe(3920);
-    expect(r.no_ano).toEqual({ total: 95334 + 3920, vendas: 11, com_nota: 76501 + 3920, sem_nota: 18833 });
+    expect(r.no_ano).toEqual({ total: 95334 + 3920, vendas: 11, com_nota: 76501 + 3920, sem_nota: 18833, trocas: 0 });
   });
 
   test('o total de cada mês é o ponto do gráfico do Painel (faturamentoPorMes)', async () => {
@@ -201,7 +201,7 @@ describe('fechamentoMei — banco real', () => {
       const g = await faturamentoPorMes({ empresa: M, de: `${ano}-01-01`, ate, client });
       r.meses.forEach((m, i) => {
         expect(m.total).toBe(Math.round(g.por_mes[i] * 100));
-        expect(m.total).toBe(m.com_nota.total + m.sem_nota.total);
+        expect(m.total).toBe(m.com_nota.total + m.sem_nota.total + m.trocas);
       });
     }
   });
@@ -212,7 +212,8 @@ describe('fechamentoMei — banco real', () => {
     expect(r.meses.every((m) => m.fechado)).toBe(true);
     const dez = r.meses[11];
     expect(dez).toMatchObject({ total: 8000, vendas: 1, trocas: 2000 });
-    expect(dez.sem_nota.pf.mercadoria).toBe(8000);
+    expect(dez.sem_nota.pf.mercadoria).toBe(6000);
+    expect(dez.com_nota.total + dez.sem_nota.total + dez.trocas).toBe(8000);
     expect(r.meses[10]).toMatchObject({ total: 0, vendas: 0 });
   });
 

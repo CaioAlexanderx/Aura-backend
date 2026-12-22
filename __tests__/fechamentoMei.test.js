@@ -25,12 +25,12 @@ function venda(mes, total, { servico = 0, itens = null, nota = false, pj = false
 
 /** As invariantes do mockup, mês a mês. */
 function confereSomas(m) {
-  expect(m.total).toBe(m.com_nota.total + m.sem_nota.total);
+  expect(m.total).toBe(m.com_nota.total + m.sem_nota.total + m.trocas);
   expect(m.com_nota.total).toBe(m.com_nota.mercadoria + m.com_nota.servico);
   expect(m.sem_nota.pf.total).toBe(m.sem_nota.pf.mercadoria + m.sem_nota.pf.servico);
   expect(m.sem_nota.total).toBe(m.sem_nota.pf.total + m.sem_nota.empresa);
   expect(m.vendas).toBe(m.com_nota.vendas + m.sem_nota.vendas);
-  expect(m.para_empresa.total).toBeLessThanOrEqual(m.total);
+  expect(m.para_empresa.total).toBeLessThanOrEqual(m.com_nota.total + m.sem_nota.total);
   for (const v of [m.total, m.com_nota.total, m.com_nota.mercadoria, m.com_nota.servico,
     m.sem_nota.total, m.sem_nota.pf.mercadoria, m.sem_nota.pf.servico, m.sem_nota.empresa, m.para_empresa.total]) {
     expect(Number.isInteger(v)).toBe(true);
@@ -52,21 +52,6 @@ describe('servicoDaVenda', () => {
   });
   test('sem itens: tudo mercadoria', () => {
     expect(F.servicoDaVenda(5000, 0, 0)).toBe(0);
-  });
-});
-
-describe('repartir', () => {
-  test('soma exatamente o valor, pelo maior resto', () => {
-    const p = F.repartir(100, [1, 1, 1]);
-    expect(p.reduce((a, b) => a + b, 0)).toBe(100);
-    expect(p).toEqual([34, 33, 33]);
-  });
-  test('valor negativo (devolução)', () => {
-    const p = F.repartir(-7, [3000, 1000]);
-    expect(p).toEqual([-5, -2]);
-  });
-  test('sem peso: null', () => {
-    expect(F.repartir(50, [0, 0])).toBeNull();
   });
 });
 
@@ -142,7 +127,7 @@ describe('montarFechamento', () => {
     const r = F.montarFechamento({ ano: 2027, hoje: HOJE, vendas: [], porMes: doze() });
     expect(r.meses[0]).toMatchObject({ total: 0, vendas: 0 });
     confereSomas(r.meses[0]);
-    expect(r.no_ano).toEqual({ total: 0, vendas: 0, com_nota: 0, sem_nota: 0 });
+    expect(r.no_ano).toEqual({ total: 0, vendas: 0, com_nota: 0, sem_nota: 0, trocas: 0 });
   });
 
   test('ano passado: os 12 meses, todos fechados', () => {
@@ -152,7 +137,7 @@ describe('montarFechamento', () => {
     expect(r.meses[1].ate).toBe('2026-02-28');
   });
 
-  test('troca/devolução: a diferença do gráfico se reparte e o total bate, centavo a centavo', () => {
+  test('troca/devolução: linha própria, as células ficam só com as vendas e o total bate o gráfico', () => {
     // vendas 100,00 com nota + 33,33 sem nota; gráfico 128,33 (devolução de 5,00)
     const r = F.montarFechamento({
       ano: 2027, hoje: HOJE,
@@ -164,14 +149,18 @@ describe('montarFechamento', () => {
     expect(m.total).toBe(12833);
     expect(m.trocas).toBe(-500);
     expect(m.vendas).toBe(2);
-    expect(m.com_nota.total + m.sem_nota.total).toBe(12833);
+    expect(m.com_nota.total).toBe(10000);
+    expect(m.sem_nota.total).toBe(3333);
+    expect(r.no_ano.trocas).toBe(-500);
   });
 
-  test('mês só com troca (sem venda): a diferença fica em sem nota › pessoa física › mercadoria', () => {
+  test('mês só com troca (sem venda): tudo na linha de trocas, nada em com/sem nota', () => {
     const r = F.montarFechamento({ ano: 2027, hoje: HOJE, vendas: [], porMes: doze({ 0: 30 }) });
     const m = r.meses[0];
     confereSomas(m);
-    expect(m.sem_nota.pf.mercadoria).toBe(3000);
+    expect(m.trocas).toBe(3000);
+    expect(m.sem_nota.total).toBe(0);
+    expect(m.com_nota.total).toBe(0);
     expect(m.vendas).toBe(0);
   });
 
@@ -192,7 +181,8 @@ describe('montarFechamento', () => {
     const r = F.montarFechamento({ ano: 2027, hoje: HOJE, vendas, porMes: doze({ 0: grafico / 100 }) });
     confereSomas(r.meses[0]);
     expect(r.meses[0].total).toBe(grafico);
-    expect(r.no_ano.total).toBe(r.no_ano.com_nota + r.no_ano.sem_nota);
+    expect(r.meses[0].trocas).toBe(-1234);
+    expect(r.no_ano.total).toBe(r.no_ano.com_nota + r.no_ano.sem_nota + r.no_ano.trocas);
   });
 
   test('no ano soma os meses', () => {
@@ -201,7 +191,7 @@ describe('montarFechamento', () => {
       vendas: [venda('2027-01', 10, { nota: true }), venda('2027-02', 5)],
       porMes: doze({ 0: 10, 1: 5 }),
     });
-    expect(r.no_ano).toEqual({ total: 1500, vendas: 2, com_nota: 1000, sem_nota: 500 });
+    expect(r.no_ano).toEqual({ total: 1500, vendas: 2, com_nota: 1000, sem_nota: 500, trocas: 0 });
   });
 });
 

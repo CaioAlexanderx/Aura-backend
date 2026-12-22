@@ -17,7 +17,7 @@
 //    venda, cancelada e troca fora, mês-calendário de São Paulo).
 //
 // 3. A conta fecha sempre, em centavos inteiros:
-//      total      = com nota + sem nota
+//      total      = com nota + sem nota + trocas e devoluções
 //      com nota   = mercadoria + serviço
 //      sem nota   = para pessoa física (mercadoria + serviço) + para empresa
 //    "Vendas para empresa" é um recorte à parte, já contado nas linhas de
@@ -49,12 +49,11 @@
 //    cada venda fecha no centavo.
 //
 // 7. Troca e devolução: o gráfico soma "Troca - Venda" e abate
-//    "Troca - Devolucao"/"devolucao" (lançamentos sem venda ligada). Para o
-//    total bater com o gráfico, a diferença líquida do mês (gráfico − vendas)
-//    é repartida nas linhas na proporção do que cada uma vendeu no mês, pelo
-//    maior resto (centavo a centavo). Mês sem venda e com troca: a diferença
-//    vai para "Sem nota › Para pessoa física › Mercadoria". A quantidade de
-//    vendas não muda com a troca.
+//    "Troca - Devolucao"/"devolucao" (lançamentos sem venda ligada). A
+//    diferença líquida do mês (gráfico − vendas) vai numa linha própria,
+//    `trocas` (pode ser negativa), sem repartir: com nota e sem nota são só
+//    vendas, fato medido (portão fiscal da Célia, 22/12/2026). O total segue
+//    igual ao ponto do gráfico. A quantidade de vendas não muda com a troca.
 //
 // Duas consultas para o ano inteiro (faturamentoPorMes e a das vendas), em
 // paralelo; a montagem é pura (montarFechamento) e testada sem banco.
@@ -193,27 +192,6 @@ function servicoDaVenda(totalCent, brutoItens, brutoServico) {
   return Math.max(Math.min(s, 0), totalCent);
 }
 
-/**
- * Reparte `valor` centavos (pode ser negativo) na proporção de `pesos`
- * (centavos ≥ 0), pelo maior resto. Soma exatamente `valor`. null se não
- * há peso.
- */
-function repartir(valor, pesos) {
-  const p = pesos.map((x) => (x > 0 ? x : 0));
-  const soma = p.reduce((a, b) => a + b, 0);
-  if (!soma) return null;
-  const sinal = valor < 0 ? -1 : 1;
-  const abs = Math.abs(valor);
-  const exatos = p.map((x) => (abs * x) / soma);
-  const base = exatos.map((x) => Math.floor(x));
-  let resto = abs - base.reduce((a, b) => a + b, 0);
-  const ordem = exatos
-    .map((x, i) => ({ i, frac: x - Math.floor(x) }))
-    .sort((a, b) => b.frac - a.frac || a.i - b.i);
-  for (let k = 0; resto > 0 && k < ordem.length; k += 1, resto -= 1) base[ordem[k].i] += 1;
-  return base.map((x) => x * sinal);
-}
-
 // As 8 células do mês: nota (com/sem) × destino (pf/pj) × tipo (merc/serv).
 const CELULAS = ['com_pf_m', 'com_pf_s', 'com_pj_m', 'com_pj_s', 'sem_pf_m', 'sem_pf_s', 'sem_pj_m', 'sem_pj_s'];
 
@@ -266,18 +244,13 @@ function montarFechamento({ ano, hoje, vendas = [], porMes = [] }) {
   }
 
   const meses = [];
-  const noAno = { total: 0, vendas: 0, com_nota: 0, sem_nota: 0 };
+  const noAno = { total: 0, vendas: 0, com_nota: 0, sem_nota: 0, trocas: 0 };
   for (let i = 0; i < ultimoMes; i += 1) {
     const m = acc[i];
     const totalGrafico = Math.round(num(porMes[i]) * 100);
-    // Troca/devolução do mês (lançamentos): o que o gráfico tem além das vendas.
+    // Troca/devolução do mês (lançamentos sem venda): linha própria, sem repartir.
     const trocas = totalGrafico - m.cent_vendas;
-    const c = { ...m.celulas };
-    if (trocas !== 0) {
-      const partes = repartir(trocas, CELULAS.map((k) => c[k]));
-      if (partes) CELULAS.forEach((k, j) => { c[k] += partes[j]; });
-      else c.sem_pf_m += trocas;
-    }
+    const c = m.celulas;
 
     const comM = c.com_pf_m + c.com_pj_m;
     const comS = c.com_pf_s + c.com_pj_s;
@@ -286,7 +259,7 @@ function montarFechamento({ ano, hoje, vendas = [], porMes = [] }) {
     const semPj = c.sem_pj_m + c.sem_pj_s;
     const comTotal = comM + comS;
     const semTotal = pfM + pfS + semPj;
-    const total = comTotal + semTotal; // === totalGrafico
+    const total = comTotal + semTotal + trocas; // === totalGrafico
 
     const numMes = i + 1;
     const mm = String(numMes).padStart(2, '0');
@@ -317,6 +290,7 @@ function montarFechamento({ ano, hoje, vendas = [], porMes = [] }) {
     noAno.vendas += m.vendas;
     noAno.com_nota += comTotal;
     noAno.sem_nota += semTotal;
+    noAno.trocas += trocas;
   }
 
   return { e_mei: true, ano, hoje, unidade: 'centavos', meses, no_ano: noAno };
@@ -362,7 +336,6 @@ module.exports = {
   fechamentoMei,
   montarFechamento,
   servicoDaVenda,
-  repartir,
   anoPedido,
   STATUS_AUTORIZADA,
   sqlVendasDoAno,
