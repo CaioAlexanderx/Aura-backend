@@ -9,13 +9,21 @@
 //
 // Uso:
 //   node scripts/nfse102-bancada.js --empresa <uuid> [--casos 1,2,3]
-//        [--tomador-empresa <uuid>] [--executar]
+//        [--tomador-empresa <uuid>] [--sem-im] [--executar]
 //
 //   Sem --executar: SIMULAÇÃO. Monta cada DPS pelo fluxo da emissão, valida
 //   (regras locais + XSD 1.02 oficial em schemas/, pelo xsdLite dos testes)
 //   e imprime o que enviaria. Nada é gravado nem transmitido.
 //   Com --executar: transmite à produção restrita e grava as notas como
 //   notas de teste (tabela nfse, source_type 'teste').
+//
+//   --sem-im: a DPS sai SEM a Inscrição Municipal do prestador. A produção
+//   restrita tem um cadastro (CNC) próprio, sem os dados complementares das
+//   prefeituras: com a IM, a nota de teste volta com o E0120 ("IM do
+//   prestador não deve ser informado..."), mesmo quando a mesma loja emite
+//   com a IM na produção sem problema (caso real de 21/12/2026). A IM não
+//   mexe no grupo IBSCBS, que é o que a bancada testa. Só a bancada usa:
+//   a emissão de verdade continua mandando a IM.
 //
 // Travas (todas antes de qualquer envio):
 //   * endereço SEMPRE getEndpoints('producao_restrita') + exigirProducaoRestrita
@@ -100,7 +108,7 @@ function lerArgs(argv) {
     if (!casos.length || casos.some((n) => !TODOS.includes(n))) erros.push(`--casos aceita números de ${TODOS[0]} a ${TODOS[TODOS.length - 1]}, separados por vírgula.`);
     casos = [...new Set(casos)].sort((a, b) => a - b);
   }
-  return { empresa, tomadorEmpresa, casos, executar: argv.includes('--executar'), erros };
+  return { empresa, tomadorEmpresa, casos, executar: argv.includes('--executar'), semIm: argv.includes('--sem-im'), erros };
 }
 
 // ── competência ────────────────────────────────────────────
@@ -189,8 +197,13 @@ function notaDoCaso(n, caso, { dCompet, tomadora }) {
 }
 
 /** NBS padrão da loja é do serviço padrão: noutro cTribNac ele não vai. */
-function ajusteDeEntrada(caso, config) {
-  return String(config.ctribnac_padrao || '') === caso.ctribnac ? null : semNbs;
+const semIm = (e) => ({ ...e, prestador: { ...e.prestador, im: null } });
+
+function ajusteDeEntrada(caso, config, opcoes = {}) {
+  const ajustes = [];
+  if (String(config.ctribnac_padrao || '') !== caso.ctribnac) ajustes.push(semNbs);
+  if (opcoes.semIm) ajustes.push(semIm);
+  return ajustes.length ? (e) => ajustes.reduce((acc, f) => f(acc), e) : null;
 }
 
 function divergenciasDoGrupo(g, esperado) {
@@ -354,6 +367,7 @@ async function executarBancada(opcoes, deps) {
   const { opSimpNac } = resolverRegime(config);
   if (opSimpNac !== 3) return abortar(`a bancada é para loja ME/EPP do Simples (opSimpNac 3); esta está com opSimpNac ${opSimpNac == null ? 'vazio' : opSimpNac}.`);
   log(`Config: cTribNac padrão ${config.ctribnac_padrao || '-'}, alíquota do ISSQN retido ${config.aliquota_iss_retencao_sn != null ? config.aliquota_iss_retencao_sn : 'não preenchida'}, próximo nº de teste ${config.teste_next_dps_number || 1}`);
+  if (opcoes.semIm) log('Inscrição Municipal do prestador: fora da DPS (--sem-im; o cadastro da produção restrita não tem os dados da prefeitura, E0120).');
 
   if (opcoes.executar && !endpoints.nacionalHabilitado()) return abortar('NFSE_NACIONAL_ENABLED está desligada neste servidor.');
   // só o resultado da conferência; nada do certificado vai para a saída
@@ -417,7 +431,7 @@ async function executarBancada(opcoes, deps) {
 
     // monta pelo fluxo da emissão
     const nota = notaDoCaso(n, caso, { dCompet, tomadora });
-    const ajustarEntrada = ajusteDeEntrada(caso, config);
+    const ajustarEntrada = ajusteDeEntrada(caso, config, opcoes);
     let entrada;
     try {
       entrada = nacional.montarEntradaDaBancada({ nota, config, company, dhEmi, leiaute: LEIAUTE_102, forcarIbscbs: true, ajustarEntrada });
@@ -572,7 +586,7 @@ async function main() {
   const opcoes = lerArgs(process.argv.slice(2));
   if (opcoes.erros.length) {
     console.error(opcoes.erros.join('\n'));
-    console.error('Uso: node scripts/nfse102-bancada.js --empresa <uuid> [--casos 1,2,3] [--tomador-empresa <uuid>] [--executar]');
+    console.error('Uso: node scripts/nfse102-bancada.js --empresa <uuid> [--casos 1,2,3] [--tomador-empresa <uuid>] [--sem-im] [--executar]');
     process.exit(1);
   }
   const db = require('../src/config/database');
