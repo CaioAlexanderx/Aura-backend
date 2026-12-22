@@ -191,10 +191,10 @@ async function acceptInvite(token, userId) {
   return primaryResult;
 }
 
-async function updateMemberPermissions(companyId, memberId, { role_label, permissions, template_id, status }) {
+async function updateMemberPermissions(companyId, memberId, { role_label, permissions, template_id, status }, q = db) {
   let finalPermissions = permissions;
   if (template_id && !permissions) {
-    const { rows } = await db.query(
+    const { rows } = await q.query(
       'SELECT permissions FROM role_templates WHERE id=$1 AND (company_id=$2 OR company_id IS NULL)',
       [template_id, companyId]
     );
@@ -213,7 +213,7 @@ async function updateMemberPermissions(companyId, memberId, { role_label, permis
   if (!fields.length) throw new Error('Nenhum campo para atualizar');
 
   values.push(memberId, companyId);
-  const { rows } = await db.query(
+  const { rows } = await q.query(
     'UPDATE company_members SET ' + fields.join(',') + ' WHERE id=$' + idx++ + ' AND company_id=$' + idx + ' RETURNING *',
     values
   );
@@ -374,8 +374,29 @@ async function inviteMemberMulti(companyId, invitedByUserId, body) {
 
 // Update member permissions + auto-sync to all sibling companies.
 // Also handles company_ids toggle (grant/revoke access to specific CNPJs).
+//
+// 22/12/2026: tudo ou nada, numa transação só. Antes, a falha numa loja irmã
+// ia só para o log e a resposta era de sucesso: a tela mostrava desligado um
+// acesso que continuava ligado naquela loja.
 async function updateMemberAndSync(companyId, memberId, data) {
-  const updated = await updateMemberPermissions(companyId, memberId, data);
+  // Fora da transação: só leitura.
+  const siblingIds = await getSiblingCompanyIds(companyId);
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const updated = await aplicarNasLojas(client, siblingIds, companyId, memberId, data);
+    await client.query('COMMIT');
+    return updated;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function aplicarNasLojas(q, siblingIds, companyId, memberId, data) {
+  const updated = await updateMemberPermissions(companyId, memberId, data, q);
 
   // Pending invites have no user_id — nothing to sync yet
   if (!updated.user_id) return updated;
@@ -383,64 +404,53 @@ async function updateMemberAndSync(companyId, memberId, data) {
   const { permissions, role_label, company_ids } = data;
 
   // Sync permissions/role to all other sibling companies for this user
-  if (permissions !== undefined || role_label !== undefined) {
-    const siblingIds = await getSiblingCompanyIds(companyId);
+  const outras = siblingIds.filter((id) => id !== companyId);
+  if (outras.length && (permissions !== undefined || role_label !== undefined)) {
     const fields = [], values = [];
     let idx = 1;
     if (permissions !== undefined) { fields.push(`permissions=$${idx++}`); values.push(JSON.stringify(permissions)); }
     if (role_label  !== undefined) { fields.push(`role_label=$${idx++}`);  values.push(role_label); }
-    for (const sibId of siblingIds) {
-      if (sibId === companyId) continue;
-      try {
-        await db.query(
-          `UPDATE company_members SET ${fields.join(', ')} WHERE company_id=$${idx} AND user_id=$${idx + 1} AND status='active'`,
-          [...values, sibId, updated.user_id]
-        );
-      } catch (e) { console.log(`[members] sync to ${sibId} failed: ${e.message}`); }
-    }
+    await q.query(
+      `UPDATE company_members SET ${fields.join(', ')}
+        WHERE company_id = ANY($${idx}::uuid[]) AND user_id=$${idx + 1} AND status='active'`,
+      [...values, outras, updated.user_id]
+    );
   }
 
   // Handle CNPJ access toggle: grant or revoke access to specific companies
   if (company_ids !== undefined) {
-    const siblingIds = await getSiblingCompanyIds(companyId);
     const permsJson = JSON.stringify(
       typeof updated.permissions === 'string'
         ? JSON.parse(updated.permissions) : (updated.permissions || {})
     );
     for (const sibId of siblingIds) {
       const shouldHave = company_ids.includes(sibId);
-      const { rows: ex } = await db.query(
+      const { rows: ex } = await q.query(
         'SELECT id, status FROM company_members WHERE company_id=$1 AND user_id=$2',
         [sibId, updated.user_id]
       );
       if (shouldHave && !ex.length) {
         // Grant access: create an active entry
-        try {
-          await db.query(`
-            INSERT INTO company_members
-              (company_id, user_id, role_label, permissions, status, is_active, accepted_at)
-            VALUES ($1, $2, $3, $4, 'active', true, NOW())
-          `, [sibId, updated.user_id, updated.role_label, permsJson]);
-        } catch (e) { console.log(`[members] add access to ${sibId} failed: ${e.message}`); }
+        await q.query(`
+          INSERT INTO company_members
+            (company_id, user_id, role_label, permissions, status, is_active, accepted_at)
+          VALUES ($1, $2, $3, $4, 'active', true, NOW())
+        `, [sibId, updated.user_id, updated.role_label, permsJson]);
       } else if (shouldHave && ex[0].status === 'suspended') {
         // 22/12/2026: devolver o acesso a uma loja de onde a pessoa tinha
         // saído. Antes nada acontecia e o interruptor voltava desligado.
-        try {
-          await db.query(
-            `UPDATE company_members
-                SET status='active', is_active=true, permissions=$3, role_label=$4
-              WHERE company_id=$1 AND user_id=$2`,
-            [sibId, updated.user_id, permsJson, updated.role_label]
-          );
-        } catch (e) { console.log(`[members] restore access to ${sibId} failed: ${e.message}`); }
+        await q.query(
+          `UPDATE company_members
+              SET status='active', is_active=true, permissions=$3, role_label=$4
+            WHERE company_id=$1 AND user_id=$2`,
+          [sibId, updated.user_id, permsJson, updated.role_label]
+        );
       } else if (!shouldHave && ex.length && ex[0].status === 'active') {
         // Revoke access: suspend the entry
-        try {
-          await db.query(
-            `UPDATE company_members SET status='suspended', is_active=false WHERE company_id=$1 AND user_id=$2`,
-            [sibId, updated.user_id]
-          );
-        } catch (e) { console.log(`[members] revoke from ${sibId} failed: ${e.message}`); }
+        await q.query(
+          `UPDATE company_members SET status='suspended', is_active=false WHERE company_id=$1 AND user_id=$2`,
+          [sibId, updated.user_id]
+        );
       }
     }
   }

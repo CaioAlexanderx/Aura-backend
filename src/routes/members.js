@@ -392,6 +392,12 @@ router.patch('/:mid', requireAuth, requireCompanyAccess({ roles: ['owner', 'admi
 
     res.json({ member });
   } catch (err) {
+    // Erro do banco (SQLSTATE): nada foi gravado em nenhuma loja, e o texto
+    // interno não vai para a tela.
+    if (err.code) {
+      console.error('[members] update error:', err.message);
+      return res.status(500).json({ error: 'Erro ao atualizar membro' });
+    }
     const status = err.message.includes('nao encontrado') || err.message.includes('encontrado') ? 404 : 400;
     res.status(status).json({ error: err.message });
   }

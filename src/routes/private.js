@@ -5,7 +5,7 @@ const {
   estoqueSoConsulta, somenteLeituraEmConsulta, semCustoEmConsulta,
   negarEmConsultaSemCustoNoResto, negarSemCusto,
 } = require('../middleware/estoqueSoConsulta');
-const { exigePainel } = require('../middleware/exigePainel');
+const { exigePainel, exigeAnalise, exigeRanking } = require('../middleware/exigePainel');
 
 const router = express.Router({ mergeParams: true });
 
@@ -291,7 +291,7 @@ router.use('/reports', require('./relatorioVendasPorNumeracao'));
 router.use('/relatorios', require('./relatorioProdutos'));
 router.use('/', require('./importData'));
 router.use('/print', require('./print'));
-router.use('/sales/analytics', require('./salesAnalytics'));
+router.use('/sales/analytics', exigeAnalise, require('./salesAnalytics'));
 router.use('/sales', require('./sales'));
 router.use('/reviews', require('./reviews').reviewsRouter);
 router.use('/modules', require('./modules'));
@@ -326,7 +326,7 @@ router.use('/web-push', require('./webPush'));
 // chama next()), o Essencial levava 403 do mount do payslipEmail antes de
 // chegar no router de ranking. Mantendo o mount aqui em cima, antes de
 // qualquer /employees gateado, a rota fica de fato acessivel.
-router.use('/employees/ranking', require('./employeesRanking'));
+router.use('/employees/ranking', exigeRanking, require('./employeesRanking'));
 
 // AURINHA (312): hub social — inbox multicanal + agente de IA. SEM
 // requirePlan de propósito (mesma decisão do WhatsApp Cloud: o gate
