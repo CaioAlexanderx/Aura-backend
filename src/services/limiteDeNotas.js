@@ -9,11 +9,11 @@
 // Quem tem limite (o servidor decide; o app nunca decide pelo plano do JWT):
 //   loja com plano EFETIVO 'essencial' (a filial segue a matriz, pelo
 //   billing_owner_company_id, como services/waEssencial.js) e assinatura
-//   ativa: billing_status EFETIVO = 'active' (o mesmo "assinante ativo" do
-//   waEssencial, 29/11/2026). Fica sem limite (limite: null):
+//   do Essencial: billing_status EFETIVO 'active' ou 'overdue' (a loja em
+//   atraso continua assinante e emitindo nota). Fica sem limite (limite: null):
 //     - Negócio, Expansão, Personalizado;
 //     - o teste grátis (roda no Negócio; e mesmo um teste com plano
-//       'essencial' tem billing_status 'trial', não 'active');
+//       'essencial' tem billing_status 'trial');
 //     - conta da equipe: dono (da loja ou da matriz) com users.is_staff ou
 //       e-mail @getaura.com.br (mesma regra de conta interna do waEssencial).
 //
@@ -65,6 +65,9 @@ const FUSO = 'America/Sao_Paulo';
 const DOMINIO_INTERNO = '@getaura.com.br';
 
 const STATUS_QUE_CONTAM = [...STATUS_GRUPOS.autorizada, ...STATUS_GRUPOS.cancelada];
+// Assinatura do Essencial que tem limite: ativa ou em atraso. 'trial',
+// 'pending' (nunca pagou), cancelada e afins ficam sem limite.
+const ASSINATURA_COM_LIMITE = ['active', 'overdue'];
 
 // Filial segue a matriz (plano e assinatura), como o waEssencial.
 const JOIN_MATRIZ = 'LEFT JOIN companies m ON m.id = c.billing_owner_company_id AND m.id <> c.id';
@@ -89,7 +92,7 @@ const SQL_SITUACAO = `
 function limiteDaEmpresa(empresa) {
   if (!empresa) return null;
   if (String(empresa.plano || '').toLowerCase() !== 'essencial') return null;
-  if (String(empresa.billing_status || '').toLowerCase() !== 'active') return null;
+  if (!ASSINATURA_COM_LIMITE.includes(String(empresa.billing_status || '').toLowerCase())) return null;
   if (empresa.conta_interna === true) return null;
   // Gancho para o pacote extra de notas (não existe hoje): quando houver um
   // limite por empresa (ex.: companies.limite_notas, com migration e guarda
@@ -138,8 +141,11 @@ WITH m AS (
          (SELECT ambiente FROM nfse_config WHERE company_id = $1 ORDER BY updated_at DESC NULLS LAST LIMIT 1) AS nfse
 ), notas AS (
   SELECT COALESCE(e.authorized_at, e.created_at) AS quando
-    FROM nfce_emissions e, amb
+    FROM nfce_emissions e, amb, lim
    WHERE e.company_id = $1
+     -- só os dois meses: o LIKE no XML não varre o histórico da loja
+     AND COALESCE(e.authorized_at, e.created_at) >= lim.ini_anterior
+     AND COALESCE(e.authorized_at, e.created_at) <  lim.fim_atual
      AND (e.tipo IS NULL OR e.tipo IN ('nfce', 'nfe'))
      AND lower(btrim(COALESCE(e.status, ''))) = ANY($3::text[])
      AND COALESCE(e.protocolo, '') NOT LIKE 'HOMOLOG-%'
@@ -150,8 +156,10 @@ WITH m AS (
          END
   UNION ALL
   SELECT COALESCE(n.issued_at, n.created_at) AS quando
-    FROM nfse n, amb
+    FROM nfse n, amb, lim
    WHERE n.company_id = $1
+     AND COALESCE(n.issued_at, n.created_at) >= lim.ini_anterior
+     AND COALESCE(n.issued_at, n.created_at) <  lim.fim_atual
      AND lower(btrim(COALESCE(n.status, ''))) = ANY($3::text[])
      AND n.source_type IS DISTINCT FROM 'teste'
      AND COALESCE(btrim(n.dps_serie), '') <> '49999'
@@ -250,6 +258,7 @@ async function limiteDasLojas(db, userId, { agora = new Date() } = {}) {
 module.exports = {
   LIMITE_ESSENCIAL,
   STATUS_QUE_CONTAM,
+  ASSINATURA_COM_LIMITE,
   limiteDaEmpresa,
   estadoDoLimite,
   mesDe,

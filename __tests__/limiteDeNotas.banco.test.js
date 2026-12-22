@@ -56,6 +56,8 @@ const L = {
   staff: uuid(),       // Essencial pago, dono is_staff
   interno: uuid(),     // Essencial pago, dono @getaura.com.br
   filial: uuid(),      // filial da loja ess (segue a matriz)
+  atraso: uuid(),      // Essencial com assinatura em atraso (overdue)
+  pendente: uuid(),    // Essencial que nunca pagou (pending)
 };
 
 const XML_PROD = '<NFe><infNFe><ide><tpAmb>1</tpAmb></ide></infNFe></NFe>';
@@ -133,6 +135,8 @@ beforeAll(async () => {
   await loja(L.interno, donoInterno, 'Fixture Loja Interna', 'essencial', 'active');
   // Filial: plano e assinatura próprios ficam de lado; vale a matriz.
   await loja(L.filial, dono, 'Fixture Filial', 'negocio', 'trial', L.ess);
+  await loja(L.atraso, outroUsuario, 'Fixture Loja em Atraso', 'essencial', 'overdue');
+  await loja(L.pendente, outroUsuario, 'Fixture Loja Pendente', 'essencial', 'pending');
 
   for (const id of Object.values(L)) {
     await client.query(`INSERT INTO nfce_config (company_id, ambiente) VALUES ($1, 'producao')`, [id]);
@@ -165,12 +169,17 @@ beforeAll(async () => {
   await nfse(L.ess, { status: 'rejeitada', issued_at: null });
   // Dezembro: 31/12 23:30 BRT (já é 01/01 em UTC) é dezembro
   await nfce(L.ess, { authorized_at: '2026-12-31T23:30:00-03:00' });
+  // Fora dos dois meses (novembro e fevereiro): não entram em nenhuma conta
+  await nfce(L.ess, { authorized_at: '2026-11-30T23:59:00-03:00' });
+  await nfse(L.ess, { issued_at: '2027-02-01T00:00:00-03:00' });
 
   // Outra loja, mesmo mês: não pode entrar na conta da ess
   await muitas(L.outra, 40, JAN);
   // Filial: as próprias notas
   await nfce(L.filial);
   await nfce(L.filial);
+  // Em atraso: continua com limite e contando
+  await muitas(L.atraso, 155, JAN);
 
   app = express();
   app.use(express.json());
@@ -224,6 +233,12 @@ describe('o que conta', () => {
   });
 });
 
+describe('assinatura em atraso', () => {
+  test('Essencial overdue tem limite e conta como qualquer assinante', async () => {
+    expect(await limite(L.atraso)).toEqual({ limite: 150, usadas: 155, estado: 'passou', mes: '2027-01', mes_anterior: 0 });
+  });
+});
+
 describe('estados', () => {
   test('119 dentro, 120 perto, 150 perto, 151 passou, mês anterior acima = passou_dois_meses', async () => {
     await muitas(L.limiar, 119, JAN);
@@ -255,6 +270,7 @@ describe('quem não tem limite', () => {
     ['plano essencial ainda em teste', 'testeEss'],
     ['dono da equipe (is_staff)', 'staff'],
     ['dono @getaura.com.br', 'interno'],
+    ['Essencial que nunca pagou (pending)', 'pendente'],
   ])('%s: limite null', async (_rotulo, chave) => {
     const r = await limite(L[chave]);
     expect(r).toEqual({ limite: null, usadas: 0, estado: null, mes: '2027-01', mes_anterior: null });
