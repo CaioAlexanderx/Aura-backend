@@ -5,6 +5,7 @@ const {
   estoqueSoConsulta, somenteLeituraEmConsulta, semCustoEmConsulta,
   negarEmConsultaSemCustoNoResto, negarSemCusto,
 } = require('../middleware/estoqueSoConsulta');
+const { exigePainel } = require('../middleware/exigePainel');
 
 const router = express.Router({ mergeParams: true });
 
@@ -16,7 +17,9 @@ router.use(requireAuth);
 router.use(requireCompanyAccess());
 
 router.use('/', require('./company'));
-router.use('/dashboard', require('./dashboard'));
+// 22/12/2026: quem está com o Painel desligado na Equipe não recebe os dados
+// (vale também para /dashboard/sparkline, que passa por este mount).
+router.use('/dashboard', exigePainel, require('./dashboard'));
 router.use('/dashboard/sparkline', require('./dashboardSparkline'));
 router.use('/commercial-dates', require('./commercialDates'));
 router.use('/transactions', require('./transactions'));
