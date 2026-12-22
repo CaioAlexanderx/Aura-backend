@@ -37,15 +37,15 @@ const CAMPOS = [
   { col: 'nfse_descricao', aliases: ['nfseDescricao'], tipo: 'texto', max: 2000 },
   {
     col: 'ibscbs_cst', aliases: ['ibscbsCst', 'ibscbsCST'], digitos: 3,
-    msg: 'O CST do IBS/CBS precisa ter 3 dígitos (ex.: 000). Confira e tente de novo.',
+    msg: 'O CST da CBS + IBS precisa ter 3 dígitos (ex.: 000). Confira e tente de novo.',
   },
   {
     col: 'ibscbs_cclasstrib', aliases: ['ibscbsCclasstrib', 'ibscbsCClassTrib'], digitos: 6,
-    msg: 'A classificação tributária do IBS/CBS (cClassTrib) precisa ter 6 dígitos (ex.: 000001). Confira e tente de novo.',
+    msg: 'A classificação tributária da CBS + IBS (cClassTrib) precisa ter 6 dígitos (ex.: 000001). Confira e tente de novo.',
   },
   {
     col: 'ibscbs_cindop', aliases: ['ibscbsCindop', 'ibscbsCIndOp'], digitos: 6,
-    msg: 'O indicador da operação do IBS/CBS (cIndOp) precisa ter 6 dígitos. Confira e tente de novo.',
+    msg: 'O indicador da operação da CBS + IBS (cIndOp) precisa ter 6 dígitos. Confira e tente de novo.',
   },
 ];
 

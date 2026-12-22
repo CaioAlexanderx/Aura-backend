@@ -229,9 +229,10 @@ router.get('/gps/pdf', [requireAuth, requirePlan('negocio','expansao')], async (
       grossPL = parseFloat(plRows[0].amount);
       gps = calculateGPS(grossPL);
     } else {
-      // Preview: calcular sugerido
+      // Preview: calcular sugerido. Sem valor fixo, 1 salário mínimo do ano
+      // da competência (services/meiAnual.js, TABELA).
       const { rows: cfg } = await db.query(`SELECT * FROM prolabore_config WHERE company_id=$1`, [req.params.id]);
-      grossPL = parseFloat(cfg[0]?.fixed_amount || 1518);
+      grossPL = parseFloat(cfg[0]?.fixed_amount || meiAnual.salarioMinimoDoAno(y).valor);
       gps = calculateGPS(grossPL);
     }
     const html = fiscalPdfHtml({ title: 'Guia GPS/DARF - INSS Pro-labore', subtitle: `Competencia: ${monthName}/${y} | Vencimento: ${DATE_BR(dueDate)}`, company, sections: [
