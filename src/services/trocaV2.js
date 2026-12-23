@@ -1065,7 +1065,15 @@ async function reemitirEmissao(emission, { ncmDe } = {}) {
       [trocaSaleId, originSaleId]
     );
     // Item digitado: o NCM preenchido na tela vale so para esta nota.
-    returnedItems = ncmDe ? retRows.map((r) => ({ ...r, ncm: ncmDe(r) || undefined })) : retRows;
+    returnedItems = retRows;
+    if (ncmDe) {
+      const { rows: cad } = await db.query(
+        `SELECT id FROM products WHERE id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2')}`,
+        [retRows.map((r) => r.product_id).filter(Boolean), saleCompanyId]
+      );
+      const noCadastro = new Set(cad.map((p) => p.id));
+      returnedItems = retRows.map((r) => ({ ...r, ncm: ncmDe(r, (id) => noCadastro.has(id)) || undefined }));
+    }
     returnedValue = retRows.reduce((acc, r) => acc + parseFloat(r.quantity) * parseFloat(r.unit_price), 0);
   } catch (e) {
     console.warn('[trocaV2.reemitirEmissao] erro ao reler returned_items (non-fatal):', e.message);
@@ -1572,6 +1580,7 @@ async function handle(req, res) {
             chave_acesso: null,
             error: err.message,
             produtos: err.body?.produtos,
+            nfce_id: emission.emission_id || null,
           });
         }
         continue;

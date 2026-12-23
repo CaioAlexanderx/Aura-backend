@@ -740,9 +740,9 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
         productLookupErr = lookupErr;
       }
     }
-    if (Array.isArray(ncm_avulsos) && ncm_avulsos.length) {
+    if (!productLookupErr && Array.isArray(ncm_avulsos) && ncm_avulsos.length) {
       itensDaVenda = itensDaVenda.map((i) => {
-        const ncm = avulsos.ncmDe(i);
+        const ncm = avulsos.ncmDe(i, (id) => productById.has(id));
         return ncm ? { ...i, ncm } : i;
       });
     }

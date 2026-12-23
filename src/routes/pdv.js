@@ -2033,7 +2033,7 @@ router.post('/troca/:trocaSaleId/reemitir-fiscal', async (req, res) => {
     const perOrigin = [];
     for (const em of emissions) {
       const r = await trocaV2.reemitirEmissao(em, avulsos);
-      perOrigin.push({ origin_sale_id: r.origin_sale_id, strategy: 'devolucao_55', status: r.status, chave_acesso: r.chave_acesso, error: r.error, produtos: r.produtos });
+      perOrigin.push({ origin_sale_id: r.origin_sale_id, strategy: 'devolucao_55', status: r.status, chave_acesso: r.chave_acesso, error: r.error, produtos: r.produtos, nfce_id: em.id });
     }
     return res.json({ success: true, fiscal: { per_origin: perOrigin } });
   } catch (e) {

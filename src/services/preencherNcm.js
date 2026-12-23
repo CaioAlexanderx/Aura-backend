@@ -103,7 +103,9 @@ function ncmsDosAvulsos(lista) {
     mapa.set(nome, ncmValido(a.ncm));
   }
   return {
-    ncmDe: (item) => (UUID.test(String(item.product_id || ''))
+    // Produto do cadastro grava nele, nunca aqui. O que foi excluido depois da
+    // venda nao tem mais onde gravar: vale como digitado.
+    ncmDe: (item, temCadastro = () => true) => (UUID.test(String(item.product_id || '')) && temCadastro(item.product_id)
       ? null
       : mapa.get(String(item.product_name || item.product_name_snapshot || item.name || '').trim()) || null),
   };
@@ -156,7 +158,7 @@ async function oQueFalta(db, { companyId, nfceId }) {
     nota: resumo,
     produtos: produtosSemNcm(daNota, (i) => ncmValido(i.ncm) || de(i).ncm).map((p) => {
       const c = (p.product_id && cadastro.get(p.product_id)) || {};
-      return { ...p, categoria: c.category || null, material: c.material || null };
+      return { ...p, product_id: c.id || null, categoria: c.category || null, material: c.material || null };
     }),
   };
 }

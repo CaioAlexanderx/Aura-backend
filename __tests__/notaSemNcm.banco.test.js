@@ -236,6 +236,7 @@ describe('NF-e de devolucao', () => {
     expect(pendente.error_message).toContain('"Tenis"');
     expect((await request(app).get(`/c/${loja}/nfce/${pendente.id}/falta-ncm`)).body.produtos).toMatchObject([{ product_id: tenis, nome: 'Tenis' }]);
 
+    expect(t.body.fiscal.per_origin[0].nfce_id).toBe(pendente.id);
     const reemitir = () => request(app).post(`/c/${loja}/pdv/troca/${trocaId}/reemitir-fiscal`).send({});
     expect((await reemitir()).body.fiscal.per_origin[0].status).toBe('pendente');
     expect(await contadores()).toEqual(antes);
@@ -425,6 +426,21 @@ describe('NCM preenchido na tela da nota', () => {
     expect([r.status, r.body.code]).toEqual([409, 'NOTA_NAO_ESTA_PENDENTE']);
     expect(mockXml).toHaveLength(0);
     expect(await linhas(saleId)).toHaveLength(0);
+  });
+
+  test('produto excluido depois da venda: nao tem onde gravar, entao vale como digitado', async () => {
+    const some = uuid();
+    await q(`INSERT INTO products (id, company_id, name, price, stock_qty, unit) VALUES ($1,$2,'Some',10,50,'un')`, [some, loja]);
+    const itens = [item(some, 'Some', 10)];
+    const nota = (await emitir(await vender(itens), itens)).body.nfce;
+    await q('UPDATE sale_items SET product_id=NULL WHERE product_id=$1', [some]);
+    await q('DELETE FROM products WHERE id=$1', [some]);
+    expect((await falta(nota.id)).produtos).toEqual([{ product_id: null, nome: 'Some', categoria: null, material: null }]);
+    const r = await request(app).post(`/c/${loja}/nfce/emit`).send({
+      nota_pendente_id: nota.id, items: itens, payment_method: 'pix', ncm_avulsos: [{ nome: 'Some', ncm: '73181500' }],
+    });
+    expect([r.status, r.body.error]).toEqual([201, undefined]);
+    expect(ncms(mockXml[0])).toEqual(['73181500']);
   });
 
   test('ncm_avulsos nao serve de atalho para produto do cadastro', async () => {
