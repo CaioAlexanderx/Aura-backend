@@ -522,12 +522,13 @@ const LIMITE_DO_PAYLOAD = POR_PAGINA;
 async function contarProdutosDaLoja(cid, exigeFoto) {
   const sql = `
     SELECT COUNT(*)::int AS n,
-           COALESCE(bool_or(${PERSONALIZAVEL} AND ${NA_VITRINE}), false) AS tem_personalizavel
+           COALESCE(bool_or(${PERSONALIZAVEL}), false) AS tem_personalizavel
     FROM products
     WHERE ${listVisibilityWhere('$1')}
       AND is_active IS NOT FALSE
       AND ${EM_ESTOQUE}
       AND ${filtroDeFoto(exigeFoto)}
+      AND ${NA_VITRINE}
   `;
   try {
     const { rows } = await db.query(sql, [cid]);
