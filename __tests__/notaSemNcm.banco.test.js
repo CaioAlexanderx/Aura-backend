@@ -234,7 +234,9 @@ describe('NF-e de devolucao', () => {
     const [pendente] = await linhas(trocaId, 'nfe_devolucao');
     expect(pendente).toMatchObject({ status: 'pendente', numero: null });
     expect(pendente.error_message).toContain('"Tenis"');
+    expect((await request(app).get(`/c/${loja}/nfce/${pendente.id}/falta-ncm`)).body.produtos).toMatchObject([{ product_id: tenis, nome: 'Tenis' }]);
 
+    expect(t.body.fiscal.per_origin[0].nfce_id).toBe(pendente.id);
     const reemitir = () => request(app).post(`/c/${loja}/pdv/troca/${trocaId}/reemitir-fiscal`).send({});
     expect((await reemitir()).body.fiscal.per_origin[0].status).toBe('pendente');
     expect(await contadores()).toEqual(antes);
@@ -294,6 +296,180 @@ describe('nota automatica do pedido online', () => {
     const outra = await reemitir();
     expect([outra.status, outra.body.idempotent, outra.body.nfce.id]).toEqual([200, true, pendente.id]);
     expect(mockXml).toHaveLength(1);
+  });
+});
+
+describe('NCM preenchido na tela da nota', () => {
+  const salvar = (itens, mais = {}) => request(app).post(`/c/${loja}/nfce/ncm`).send({ itens, ...mais });
+  const falta = async (id) => (await request(app).get(`/c/${loja}/nfce/${id}/falta-ncm`)).body;
+  const ncmDe = async (id) => (await q('SELECT ncm FROM products WHERE id=$1', [id]))[0].ncm;
+  const registros = () => q(`SELECT * FROM audit_log WHERE company_id=$1 AND action='preencher_ncm' ORDER BY created_at`, [loja]);
+  beforeEach(() => q(`DELETE FROM audit_log WHERE company_id=$1 AND action='preencher_ncm'`, [loja]));
+
+  test('grava so o que falta, com quem preencheu e a origem, e a nota sai', async () => {
+    const itens = [VESTIDO, TENIS, CINTO];
+    const saleId = await vender(itens);
+    const nota = (await emitir(saleId, itens)).body.nfce;
+    expect((await falta(nota.id)).produtos.map((p) => p.nome)).toEqual(['Tenis', 'Cinto']);
+
+    const r = await salvar([
+      { product_id: tenis, ncm: '6404.11.00', origem: 'sugestao' },
+      { product_id: vestido, ncm: '61091000', origem: 'digitado' },
+    ], { sale_id: saleId, nfce_id: nota.id });
+    expect(r.status).toBe(200);
+    expect(r.body.salvos).toEqual([{ product_id: tenis, nome: 'Tenis', ncm: '64041100' }]);
+    expect(r.body.ja_tinham).toEqual([{ product_id: vestido, nome: 'Vestido', ncm: '62044200' }]);
+    expect([await ncmDe(tenis), await ncmDe(vestido)]).toEqual(['64041100', '62044200']);
+    const [linha, ...outras] = await registros();
+    expect(outras).toHaveLength(0);
+    expect(linha.user_id).toBe(mockDono);
+    expect(linha.metadata).toEqual({ product_id: tenis, ncm: '64041100', origem: 'sugestao', sale_id: saleId, nfce_id: nota.id });
+
+    // o que ja foi preenchido sai da lista; o outro segue faltando
+    expect((await falta(nota.id)).produtos.map((p) => p.nome)).toEqual(['Cinto']);
+    await salvar([{ product_id: cinto, ncm: '42033000' }]);
+    expect((await registros())[1].metadata.origem).toBe('digitado');
+    expect((await emitir(saleId, itens)).status).toBe(201);
+    expect(ncms(mockXml[0]).sort()).toEqual(['42033000', '62044200', '64041100']);
+    expect(await falta(nota.id)).toMatchObject({ nota: { status: 'autorizada' }, produtos: [] });
+  });
+
+  test('codigo fora da tabela recusa tudo e nao grava nada, nem o que estava certo', async () => {
+    for (const ruim of ['42029220', '12345678', '00000000', '6404', '', null]) {
+      const r = await salvar([{ product_id: tenis, ncm: '64041100' }, { product_id: cinto, ncm: ruim }]);
+      expect([r.status, r.body.code, r.body.product_id]).toEqual([422, 'NCM_FORA_DA_TABELA', cinto]);
+      expect(r.body.error).toBe('Esse NCM não existe na tabela oficial. Confira na nota do fornecedor.');
+    }
+    expect(await ncmDe(tenis)).toBeNull();
+    expect(await registros()).toHaveLength(0);
+    expect((await salvar([])).status).toBe(400);
+    expect((await salvar([{ product_id: 'frete', ncm: '64041100' }])).status).toBe(400);
+  });
+
+  test('NCM pela metade no cadastro conta como faltando; produto de outra loja nao e tocado', async () => {
+    await porNcm(tenis, '6404');
+    expect((await salvar([{ product_id: tenis, ncm: '64041100' }])).body.salvos).toHaveLength(1);
+    const alheia = uuid(); const alheio = uuid();
+    await q(`INSERT INTO companies (id, owner_id, legal_name, trade_name, plan) VALUES ($1,$2,'Outra','Outra','negocio')`, [alheia, mockDono]);
+    await q(`INSERT INTO products (id, company_id, name, price) VALUES ($1,$2,'Alheio',10)`, [alheio, alheia]);
+    const r = await salvar([{ product_id: alheio, ncm: '64041100' }]);
+    expect(r.body).toEqual({ salvos: [], ja_tinham: [], nao_achados: [{ product_id: alheio }] });
+    expect(await ncmDe(alheio)).toBeNull();
+  });
+
+  test('a lista traz todos os produtos, com categoria e material, e nao pede NCM de servico', async () => {
+    const novos = [];
+    for (let n = 1; n <= 5; n++) {
+      const id = uuid();
+      await q(`INSERT INTO products (id, company_id, name, price, stock_qty, unit, category, material) VALUES ($1,$2,$3,10,50,'un','Bolsas','Couro')`, [id, loja, `Bolsa ${n}`]);
+      novos.push(item(id, `Bolsa ${n}`, 10));
+    }
+    const itens = [...novos, item(ajuste, 'Ajuste de barra', 20)];
+    const saleId = await vender(itens);
+    const nota = (await emitir(saleId, itens)).body.nfce;
+    const { produtos } = await falta(nota.id);
+    expect(produtos.map((p) => p.nome)).toEqual(['Bolsa 1', 'Bolsa 2', 'Bolsa 3', 'Bolsa 4', 'Bolsa 5']);
+    expect(produtos[0]).toEqual({ product_id: novos[0].product_id, nome: 'Bolsa 1', categoria: 'Bolsas', material: 'Couro' });
+    expect((await request(app).get(`/c/${matriz}/nfce/${nota.id}/falta-ncm`)).status).toBe(404);
+  });
+
+  test('item digitado: o NCM vale so para aquela nota, e codigo errado nao passa', async () => {
+    const PARAFUSO = { product_id: null, product_name: 'Parafuso', quantity: 2, unit_price: 5 };
+    const itens = [VESTIDO, PARAFUSO];
+    const saleId = await vender(itens);
+    const nota = (await emitir(saleId, itens)).body.nfce;
+    expect((await falta(nota.id)).produtos).toEqual([{ product_id: null, nome: 'Parafuso', categoria: null, material: null }]);
+    const ruim = await emitir(saleId, itens, { ncm_avulsos: [{ nome: 'Parafuso', ncm: '12345678' }] });
+    expect([ruim.status, ruim.body.code, ruim.body.nome]).toEqual([422, 'NCM_FORA_DA_TABELA', 'Parafuso']);
+    const antes = (await q('SELECT count(*)::int AS n FROM products WHERE company_id=$1', [loja]))[0].n;
+    const r = await emitir(saleId, itens, { ncm_avulsos: [{ nome: 'Parafuso', ncm: '73181500' }] });
+    expect([r.status, r.body.error]).toEqual([201, undefined]);
+    expect(ncms(mockXml[0])).toEqual(['62044200', '73181500']);
+    expect((await q('SELECT count(*)::int AS n FROM products WHERE company_id=$1', [loja]))[0].n).toBe(antes);
+    // a proxima venda do mesmo item pede de novo
+    const outra = await vender(itens);
+    expect((await emitir(outra, itens)).status).toBe(422);
+  });
+
+  test('pela lista de notas: a venda com desconto sai igual, na mesma linha, com item digitado', async () => {
+    const PARAFUSO = { product_id: null, product_name: 'Parafuso', product_name_snapshot: 'Parafuso', quantity: 2, unit_price: 5 };
+    const itens = [VESTIDO, TENIS, PARAFUSO];
+    const saleId = await vender(itens);
+    await q('UPDATE sales SET discount_amount=19, total_amount=total_amount-19 WHERE id=$1', [saleId]);
+    const nota = (await emitir(saleId, itens, { payments: [{ method: 'cartao', value: 50 }, { method: 'pix', value: total(itens) - 69 }] })).body.nfce;
+    const [antes] = await linhas(saleId);
+    // o que a lista de notas le e devolve
+    const { emission } = (await request(app).get(`/c/${loja}/nfce/${nota.id}`)).body;
+    await salvar([{ product_id: tenis, ncm: '64041100', origem: 'sugestao' }]);
+    const corpo = {
+      nota_pendente_id: nota.id, sale_id: emission.sale_id, tipo: 'nfce', items: emission.items,
+      ...(String(emission.payment_method).startsWith('[')
+        ? { payments: JSON.parse(emission.payment_method) } : { payment_method: emission.payment_method }),
+      ncm_avulsos: [{ nome: 'Parafuso', ncm: '73181500' }],
+    };
+    const r = await request(app).post(`/c/${loja}/nfce/emit`).send(corpo);
+    expect([r.status, r.body.error]).toEqual([201, undefined]);
+    const [depois, ...outras] = await linhas(saleId);
+    expect(outras).toHaveLength(0);
+    expect(depois).toMatchObject({ id: nota.id, status: 'autorizada', total_nfce: antes.total_nfce, total_discount: antes.total_discount });
+    expect(Number(depois.total_discount)).toBe(19);
+    expect(ncms(mockXml[0]).sort()).toEqual(['62044200', '64041100', '73181500']);
+    // a forma guardada passa pela mesma conversao da venda: cartao 03; Pix sai 99 'PIX' (xmlBuilder)
+    const formas = [...mockXml[0].matchAll(/<tPag>(\d+)<\/tPag>(?:<xPag>[^<]*<\/xPag>)?<vPag>([\d.]+)<\/vPag>/g)].map((m) => [m[1], Number(m[2])]);
+    expect(formas).toEqual([['03', 50], ['99', total(itens) - 69]]);
+  });
+
+  test.each([
+    ['com venda: vale a forma da venda', true],
+    ['sem venda (pedido online): vale a forma guardada na nota', false],
+  ])('pela lista de notas, uma forma so: %s, com o codigo certo', async (_n, comVenda) => {
+    const itens = [TENIS];
+    const saleId = await vender(itens);
+    await q("UPDATE sales SET payment_method='cartao' WHERE id=$1", [saleId]);
+    const nota = (await emitir(saleId, itens, { payments: undefined, payment_method: 'cartao' })).body.nfce;
+    if (!comVenda) await q('UPDATE nfce_emissions SET sale_id=NULL WHERE id=$1', [nota.id]);
+    const { emission } = (await request(app).get(`/c/${loja}/nfce/${nota.id}`)).body;
+    await salvar([{ product_id: tenis, ncm: '64041100', origem: 'digitado' }]);
+    const r = await request(app).post(`/c/${loja}/nfce/emit`).send({
+      nota_pendente_id: nota.id, ...(comVenda ? { sale_id: saleId } : {}), items: emission.items, payment_method: emission.payment_method,
+    });
+    expect([r.status, r.body.error]).toEqual([201, undefined]);
+    expect(ncms(mockXml[0])).toEqual(['64041100']);
+    expect(mockXml[0]).toContain('<tPag>03</tPag>');
+  });
+
+  test('pendente que saiu da lista (venda cancelada) nao vira nota nova', async () => {
+    const itens = [TENIS];
+    const saleId = await vender(itens);
+    const nota = (await emitir(saleId, itens)).body.nfce;
+    await q('DELETE FROM nfce_emissions WHERE id=$1', [nota.id]);
+    await porNcm(tenis, '64041100');
+    const r = await emitir(saleId, itens, { nota_pendente_id: nota.id });
+    expect([r.status, r.body.code]).toEqual([409, 'NOTA_NAO_ESTA_PENDENTE']);
+    expect(mockXml).toHaveLength(0);
+    expect(await linhas(saleId)).toHaveLength(0);
+  });
+
+  test('produto excluido depois da venda: nao tem onde gravar, entao vale como digitado', async () => {
+    const some = uuid();
+    await q(`INSERT INTO products (id, company_id, name, price, stock_qty, unit) VALUES ($1,$2,'Some',10,50,'un')`, [some, loja]);
+    const itens = [item(some, 'Some', 10)];
+    const nota = (await emitir(await vender(itens), itens)).body.nfce;
+    await q('UPDATE sale_items SET product_id=NULL WHERE product_id=$1', [some]);
+    await q('DELETE FROM products WHERE id=$1', [some]);
+    expect((await falta(nota.id)).produtos).toEqual([{ product_id: null, nome: 'Some', categoria: null, material: null }]);
+    const r = await request(app).post(`/c/${loja}/nfce/emit`).send({
+      nota_pendente_id: nota.id, items: itens, payment_method: 'pix', ncm_avulsos: [{ nome: 'Some', ncm: '73181500' }],
+    });
+    expect([r.status, r.body.error]).toEqual([201, undefined]);
+    expect(ncms(mockXml[0])).toEqual(['73181500']);
+  });
+
+  test('ncm_avulsos nao serve de atalho para produto do cadastro', async () => {
+    const itens = [TENIS];
+    const saleId = await vender(itens);
+    const r = await emitir(saleId, itens, { ncm_avulsos: [{ nome: 'Tenis', ncm: '64041100' }] });
+    expect([r.status, r.body.code]).toEqual([422, 'NFCE_PRODUTO_SEM_NCM']);
   });
 });
 

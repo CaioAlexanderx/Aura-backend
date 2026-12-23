@@ -74,6 +74,8 @@ const ncmDaNota = require('../services/ncmDaNota');
 const { separarServicos, totaisDosItens, pagamentosDosProdutos } = require('../services/nfceSemServico');
 // 22/12/2026: vale-presente (tPag 12, venda so de vale sem nota, carrinho misto).
 const valePresente = require('../services/valePresente');
+const { preencherNcm, ncmsDosAvulsos, oQueFalta } = require('../services/preencherNcm');
+const { contextoDaRequisicao } = require('../middleware/auditLog');
 const { tPagDaForma, pagamentosDaNota } = require('../services/formaDaNota');
 // 13/11/2026: desconto da venda (cupom + manual) rateado nos itens da nota.
 const { itensComDescontoDaVenda, ehUuid, MENSAGEM_DESCONTO_TOTAL } = require('../services/descontoDaVendaNaNfce');
@@ -549,7 +551,7 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     tipo = 'nfce',
     delivery_id,
     discount_amount,
-    nota_pendente_id,
+    nota_pendente_id, ncm_avulsos,
   } = req.body;
 
   // 532: vale-presente nao e mercadoria, nao tem nota (parecer fiscal de
@@ -571,6 +573,9 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
 
   const itemsErr = validateItems(items);
   if (itemsErr) return res.status(400).json(itemsErr);
+  // NCM do item digitado, preenchido na tela da nota: vale so para esta nota.
+  const avulsos = ncmsDosAvulsos(ncm_avulsos);
+  if (avulsos.recusa) return res.status(avulsos.recusa.status).json(avulsos.recusa.body);
   if (tipo === 'nfe' && !customer_cpf && !recipient_cnpj) {
     return res.status(400).json({ error: 'NF-e (modelo 55) exige CPF ou CNPJ do destinatario.', instrucao: INSTRUCOES_NOTA.nfe });
   }
@@ -634,13 +639,17 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     // venda): se ela ja saiu, devolve a mesma nota em vez de emitir outra.
     const pendenteId = !delivery_id && ehUuid(nota_pendente_id) ? nota_pendente_id : null;
     if (pendenteId) {
-      const { rows: jaSaiu } = await db.query(
-        `SELECT * FROM nfce_emissions
-          WHERE id=$1 AND company_id=$2 AND status IN ('autorizada','processando')`,
+      const { rows: aNota } = await db.query(
+        'SELECT * FROM nfce_emissions WHERE id=$1 AND company_id=$2',
         [pendenteId, req.params.id]
       );
-      if (jaSaiu.length) {
-        const e = jaSaiu[0];
+      const e = aNota[0];
+      // A venda foi cancelada ou saiu em NF-e: a pendente nao existe mais, e
+      // uma lista aberta ha tempo nao pode virar nota nova.
+      if (!e || e.status === 'cancelada') {
+        return res.status(409).json({ error: 'Essa nota não está mais pendente.', code: 'NOTA_NAO_ESTA_PENDENTE' });
+      }
+      if (e.status === 'autorizada' || e.status === 'processando') {
         return res.status(200).json({ nfce: e, tipo: e.tipo, pdf_url: e.pdf_url, xml_url: e.xml_url, qr_code: e.qr_code, url_consulta: e.url_consulta, idempotent: true });
       }
     }
@@ -730,6 +739,12 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
       } catch (lookupErr) {
         productLookupErr = lookupErr;
       }
+    }
+    if (!productLookupErr && Array.isArray(ncm_avulsos) && ncm_avulsos.length) {
+      itensDaVenda = itensDaVenda.map((i) => {
+        const ncm = avulsos.ncmDe(i, (id) => productById.has(id));
+        return ncm ? { ...i, ncm } : i;
+      });
     }
     // Sem servico, itensNota e o proprio `itensDaVenda` (mesma referencia).
     const { produtos: itensNota, servicos: itensServico } = separarServicos(itensDaVenda, productById);
@@ -1326,6 +1341,35 @@ async function listarEmissoes(companyId, filtros) {
     return { emissions: rows, stats: stats[0] };
   }
 }
+
+// ── 22/12/2026: o NCM que falta, preenchido na tela da nota ────────────────
+// Regra e registro em services/preencherNcm.js. Mesma porta do /emit: quem
+// emite a nota preenche o NCM vazio, sem poder mexer no resto do cadastro.
+router.post('/ncm', requireAuth, requireRole('client','analyst','admin'), async (req, res) => {
+  try {
+    const b = req.body || {};
+    const r = await preencherNcm(db, {
+      companyId: req.params.id, userId: req.user.id, itens: b.itens, saleId: b.sale_id, nfceId: b.nfce_id,
+      ...contextoDaRequisicao(req),
+    });
+    if (r.recusa) return res.status(r.recusa.status).json(r.recusa.body);
+    res.json(r);
+  } catch (err) {
+    console.error('[nfce] preencher NCM falhou:', err.message);
+    res.status(500).json({ error: 'Não consegui salvar o NCM. Tente de novo.' });
+  }
+});
+
+router.get('/:nfceId/falta-ncm', requireAuth, async (req, res) => {
+  try {
+    const r = await oQueFalta(db, { companyId: req.params.id, nfceId: req.params.nfceId });
+    if (!r) return res.status(404).json({ error: 'Nota nao encontrada' });
+    res.json(r);
+  } catch (err) {
+    console.error('[nfce] o que falta na nota falhou:', err.message);
+    res.status(500).json({ error: 'Erro ao consultar nota' });
+  }
+});
 
 router.get('/diagnostico/:nuvemfiscalId', requireAuth, async (req, res) => {
   try {

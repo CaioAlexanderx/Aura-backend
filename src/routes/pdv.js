@@ -68,6 +68,7 @@ const router      = require('express').Router({ mergeParams: true });
 const db          = require('../config/database');
 const { urlPublicaDoApp } = require('../utils/urlPublicaDoApp');
 const trocaV2     = require('../services/trocaV2');
+const { ncmsDosAvulsos } = require('../services/preencherNcm');
 const { resolveManualDiscount } = require('../services/descontoManual');
 const { buscarPedidosParaTroca, juntarComPedidos } = require('../services/trocaPedidoOnline');
 const { createCreditSale, cancelCreditSale } = require('../services/creditLedger');
@@ -2019,6 +2020,8 @@ router.post('/troca', async (req, res) => {
 router.post('/troca/:trocaSaleId/reemitir-fiscal', async (req, res) => {
   const { trocaSaleId } = req.params;
   try {
+    const avulsos = ncmsDosAvulsos(req.body && req.body.ncm_avulsos);
+    if (avulsos.recusa) return res.status(avulsos.recusa.status).json(avulsos.recusa.body);
     const { rows: emissions } = await db.query(
       `SELECT id, company_id, sale_id, tipo, status, notes
          FROM nfce_emissions
@@ -2029,8 +2032,8 @@ router.post('/troca/:trocaSaleId/reemitir-fiscal', async (req, res) => {
     if (!emissions.length) return res.json({ success: true, fiscal: { per_origin: [] }, message: 'Nenhuma emissao pendente.' });
     const perOrigin = [];
     for (const em of emissions) {
-      const r = await trocaV2.reemitirEmissao(em);
-      perOrigin.push({ origin_sale_id: r.origin_sale_id, strategy: 'devolucao_55', status: r.status, chave_acesso: r.chave_acesso, error: r.error });
+      const r = await trocaV2.reemitirEmissao(em, avulsos);
+      perOrigin.push({ origin_sale_id: r.origin_sale_id, strategy: 'devolucao_55', status: r.status, chave_acesso: r.chave_acesso, error: r.error, produtos: r.produtos, nfce_id: em.id });
     }
     return res.json({ success: true, fiscal: { per_origin: perOrigin } });
   } catch (e) {
