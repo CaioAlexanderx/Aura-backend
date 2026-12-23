@@ -85,6 +85,9 @@ function lerEstoque(payload, tipo) {
     motivo: texto(p.motivo, 200),
   };
   if (tipo === 'entrada') {
+    // ap-36b: a chave da tentativa online que estourou o prazo (o app guardou
+    // na fila a mesma entrada). Se ela chegou a gravar, a fila não soma.
+    if (p.chave_online != null && !ehUuid(p.chave_online)) return rejeitar('PAYLOAD_INVALIDO', 'chave_online deve ser um UUID.', { campo: 'chave_online' });
     const q = num(p.delta !== undefined ? p.delta : p.quantidade);
     if (q === null || q <= 0 || q > QTD_MAX) return rejeitar('PAYLOAD_INVALIDO', 'delta (quantidade que chegou) deve ser maior que zero.', { campo: 'delta' });
     const custo = p.custo_unit == null ? null : num(p.custo_unit);
@@ -98,6 +101,7 @@ function lerEstoque(payload, tipo) {
         ...base, delta: arred3(q), custo, supplier_id: p.supplier_id ? p.supplier_id.toLowerCase() : null,
         nota: texto(p.nota, 40), lote: p.lote || null, validade: p.validade || null,
         atualizar_custo: p.atualizar_custo !== false,
+        chave_online: p.chave_online ? p.chave_online.toLowerCase() : null,
       },
     };
   }
@@ -203,11 +207,19 @@ async function entrada(ctx, op, { registrar }) {
   if (prep.r) return prep.r;
   const { feitoEm, criadoEm, item, operacao } = prep;
   const cid = ctx.companyId;
+  // ap-36b: a coluna chave (533) lida fora da transação; sem ela, grava como antes.
+  const comChave = !!item.chave_online && (await entradaDeMercadoria.colunaChaveNoEstoque());
 
   return naTransacao({
     nome: operacao,
     registrar: (client, resultado) => registrar(client, { ...resultado, feito_em: feitoEm.toISOString() }),
     corpo: async (client) => {
+      if (item.chave_online) {
+        // Só a gravada pela online: as outras linhas desta grade (da fila,
+        // com a mesma chave) não fazem esta contar como repetida.
+        const repetida = await entradaDeMercadoria.entradaDaChave(client, cid, item.chave_online, { doOnline: true });
+        if (repetida) return { status: 'aplicada', server_id: repetida.movimento_id, pendencias: [] };
+      }
       const pendencias = [...prep.pendencias];
       const produto = await entradaDeMercadoria.produtoVisivel(client, item.product_id, cid, true);
       if (!produto) return adiar('TEMPORARIO', 5); // sumiu agora: o reenvio vê como apagado
@@ -232,7 +244,7 @@ async function entrada(ctx, op, { registrar }) {
       }
       await entradaDeMercadoria.darEntradaNoProduto(client, {
         cid, produto, variantes, entrada: lida, fornecedor,
-        offline: { referenceId: op.op_id, criadoEm: criadoEm.toISOString() },
+        offline: { referenceId: op.op_id, criadoEm: criadoEm.toISOString(), chave: comChave ? item.chave_online : null },
       });
       const neg = negativo(item, await saldoAgora(client, item), item.delta);
       if (neg) pendencias.push(neg);

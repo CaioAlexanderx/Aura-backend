@@ -36,7 +36,7 @@ test('caixa.abrir: troco torto abre com 0 e avisa; sem sessao_local_id é rejeit
 
 test('sangria/suprimento: valor positivo até 1 milhão; motivo limpo', () => {
   expect(lerMovimento({ sessao_local_id: 'L', payload: { valor: 10, motivo: ' a   b ' } }, 'sangria'))
-    .toEqual({ movimento: { tipo: 'sangria', local: 'L', valor: 10, motivo: 'a b' } });
+    .toEqual({ movimento: { tipo: 'sangria', local: 'L', valor: 10, motivo: 'a b', chave: null } });
   for (const valor of [0, -1, '10', NaN, 1e7, 0.001]) {
     expect(lerMovimento({ payload: { valor } }, 'sangria').status).toBe('rejeitada');
   }
