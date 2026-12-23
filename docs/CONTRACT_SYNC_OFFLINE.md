@@ -489,7 +489,9 @@ Sempre delta. `nome` (opcional) é o nome que o aparelho mostrou, para a pendên
   `created_at` = `feito_em`, `reference_id` = `op_id` e nota "Entrada offline". `server_id` = id do movimento.
   `chave_online` (UUID, opcional, ap-36b): o `Idempotency-Key` da tentativa online que estourou o prazo. Se a
   online gravou (movimentos `entrada` com `reference_id` = a chave), a operação é `aplicada` com o id de um deles e o
-  estoque não muda; numa grade, todas as operações da mesma entrada levam a mesma chave.
+  estoque não muda; numa grade, todas as operações da mesma entrada levam a mesma chave. A da fila grava a chave em
+  `stock_movements.chave` (533): a online com essa chave que chegar depois devolve 200 `idempotent_replay`.
+  Chave já usada em outro produto (online) ou sangria com outro tipo/valor: 409 `IDEMPOTENCY_KEY_REUSED`.
 - **estoque.ajuste:** o mesmo ajuste da conferência de estoque, sem piso (PR 1201). `delta` com sinal, ou
   `contado` + `saldo_visto` (o saldo que o aparelho via ao contar): o servidor aplica `contado - saldo_visto` sobre
   o saldo **atual** (venda que chegou no meio fica mantida). Movimento `adjustment` (quantidade positiva),

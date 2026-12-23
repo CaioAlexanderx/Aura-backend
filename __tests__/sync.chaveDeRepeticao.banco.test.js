@@ -217,6 +217,46 @@ test('6. estoque.entrada da fila (grade) com a chave da online que gravou: nada 
   expect(await saldoVar(varP)).toBe(7);
 });
 
+test('6b. entrada da fila primeiro, online com a mesma chave depois: 200, nada soma', async () => {
+  const chave = uuid();
+  const antes = await saldo(produto);
+  const r = await um(op('estoque.entrada', { product_id: produto, delta: 2, chave_online: chave }));
+  expect(r.status).toBe('aplicada');
+  expect(await saldo(produto)).toBe(antes + 2);
+  const online = await request(app).post(`/companies/${empresa}/products/${produto}/stock-entries`)
+    .set('Idempotency-Key', chave).send({ quantity: 2 });
+  expect(online.status).toBe(200);
+  expect(online.body).toMatchObject({ idempotent_replay: true, quantity: 2 });
+  expect(await saldo(produto)).toBe(antes + 2);
+
+  // Grade pela fila com a mesma chave: uma linha não faz a outra parecer repetida.
+  const k = uuid();
+  const [p0, m0] = [await saldoVar(varP), await saldoVar(varM)];
+  const res = (await enviar([
+    op('estoque.entrada', { product_id: comGrade, variant_id: varP, delta: 1, chave_online: k }),
+    op('estoque.entrada', { product_id: comGrade, variant_id: varM, delta: 1, chave_online: k }),
+  ])).body.resultados;
+  expect(res.map((x) => x.status)).toEqual(['aplicada', 'aplicada']);
+  expect([await saldoVar(varP), await saldoVar(varM)]).toEqual([p0 + 1, m0 + 1]);
+});
+
+test('6c. chave reaproveitada com outro conteúdo: 409, nada some nem soma', async () => {
+  const chave = uuid();
+  const a = await movimentar({ tipo: 'sangria', valor: 4 }, chave);
+  expect(a.status).toBe(201);
+  const outra = await movimentar({ tipo: 'sangria', valor: 9 }, chave);
+  expect(outra.status).toBe(409);
+  const k = uuid();
+  const e1 = await request(app).post(`/companies/${empresa}/products/${produto}/stock-entries`).set('Idempotency-Key', k).send({ quantity: 1 });
+  expect(e1.status).toBe(201);
+  const antes = await saldoVar(varP);
+  const e2 = await request(app).post(`/companies/${empresa}/products/${comGrade}/stock-entries`).set('Idempotency-Key', k)
+    .send({ items: [{ variant_id: varP, quantity: 1 }] });
+  expect(e2.status).toBe(409);
+  expect(e2.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+  expect(await saldoVar(varP)).toBe(antes);
+});
+
 test('7. a descida leva o estoque mínimo do produto', async () => {
   const descida = require('../src/services/sync/descida');
   const db = require('../src/config/database');

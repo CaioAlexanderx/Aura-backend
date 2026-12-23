@@ -155,11 +155,15 @@ router.post('/:pid/stock-entries', async (req, res) => {
       const repetida = await entradaDaChave(client, cid, chave);
       if (repetida) {
         await client.query('ROLLBACK');
+        // A chave já deu entrada em OUTRO produto: não é a mesma tentativa.
+        if (!repetida.produtos.includes(String(p.id))) {
+          return res.status(409).json({ error: 'Esta chave já foi usada em outra entrada. Tente de novo.', code: 'IDEMPOTENCY_KEY_REUSED' });
+        }
         const agora = await db.query('SELECT stock_qty, cost_price FROM products WHERE id = $1', [pid]);
         const linha = agora.rows[0] || {};
         return res.status(200).json({
           idempotent_replay: true, supplier: null,
-          quantity: round(repetida.quantidade, 3), unit_cost: entrada.custoUnitario,
+          quantity: round(repetida.quantidade, 3), unit_cost: null,
           before: null, after: { stock_qty: round(Number(linha.stock_qty) || 0, 3), avg_cost: linha.cost_price == null ? null : Number(linha.cost_price) },
         });
       }

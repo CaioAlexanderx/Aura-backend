@@ -18,6 +18,7 @@ const { companyGroupWhere, productVisibilityWhere } = require('../utils/companyG
 const { onlyDigits, isValidCnpj } = require('../utils/cnpj');
 // 18/12/2026 (Perfumaria fase 1, migration 516): lote e validade por item.
 const lotes = require('./lotes');
+const db = require('../config/database');
 
 const round = (n, casas) => {
   const f = 10 ** casas;
@@ -331,8 +332,11 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
     const notaDoMov = entrada.nota ? `NF ${entrada.nota}` : null;
     // ap-36b: online com Idempotency-Key, a chave vai no reference_id (é
     // por ela que a mesma tentativa, repetida ou pela fila, é reconhecida).
-    const extra = offline ? ', reference_id, created_at' : chave ? ', reference_id' : '';
-    const extraVals = offline ? ', $8, $9' : chave ? ', $8' : '';
+    // Revisão do ap-36b: a da fila guarda a chave da tentativa online na
+    // coluna chave (533), para a online que chegar depois também achar.
+    const chaveDaFila = offline && offline.chave ? offline.chave : null;
+    const extra = offline ? `, reference_id, created_at${chaveDaFila ? ', chave' : ''}` : chave ? ', reference_id' : '';
+    const extraVals = offline ? `, $8, $9${chaveDaFila ? ', $10' : ''}` : chave ? ', $8' : '';
     const mov = await client.query(
       `INSERT INTO stock_movements
          (product_id, company_id, type, quantity, reference_type, notes, supplier_id, unit_cost, variant_id${extra})
@@ -340,7 +344,7 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
       [pid, cid, it.quantidade,
         offline ? ['Entrada offline', notaDoMov].filter(Boolean).join(' · ') : notaDoMov,
         fornecedor ? fornecedor.id : null, entrada.custoUnitario, it.variant_id,
-        ...(offline ? [offline.referenceId, offline.criadoEm] : chave ? [chave] : [])]
+        ...(offline ? [offline.referenceId, offline.criadoEm, ...(chaveDaFila ? [chaveDaFila] : [])] : chave ? [chave] : [])]
     );
     if (temLote(it)) {
       novosLotes.push({
@@ -358,21 +362,45 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
 /**
  * ap-36b: trava a chave da tentativa (online ou da fila) até o fim da
  * transação e devolve a entrada já gravada com ela nesta loja
- * ({ movimento_id, quantidade }) ou null.
+ * ({ movimento_id, quantidade, produtos }) ou null.
+ *   - doOnline: só a gravada pela online (reference_id = chave). É o que a
+ *     fila procura: as outras linhas da mesma grade, vindas da fila, não
+ *     contam como "já gravada".
+ *   - sem doOnline (a rota online): também as da fila (coluna chave, 533).
  */
-async function entradaDaChave(client, cid, chave) {
+async function entradaDaChave(client, cid, chave, { doOnline = false } = {}) {
   await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['entrada:' + chave]);
+  const daFila = !doOnline && (await colunaChaveNoEstoque());
   const { rows } = await client.query(
-    `SELECT (ARRAY_AGG(id ORDER BY id))[1] AS movimento_id, SUM(quantity) AS quantidade
+    `SELECT (ARRAY_AGG(id ORDER BY id))[1] AS movimento_id, SUM(quantity) AS quantidade,
+            ARRAY_AGG(DISTINCT product_id::text) AS produtos
        FROM stock_movements
-      WHERE company_id = $1 AND reference_type = 'entrada' AND reference_id = $2`,
+      WHERE company_id = $1 AND reference_type = 'entrada'
+        AND (reference_id = $2${daFila ? ' OR chave = $2' : ''})`,
     [cid, chave]
   );
-  return rows[0] && rows[0].movimento_id ? { movimento_id: String(rows[0].movimento_id), quantidade: Number(rows[0].quantidade) } : null;
+  const r = rows[0];
+  return r && r.movimento_id
+    ? { movimento_id: String(r.movimento_id), quantidade: Number(r.quantidade), produtos: (r.produtos || []).map(String) }
+    : null;
 }
 
+// A coluna stock_movements.chave (533) está no banco? Lida fora de
+// transação (armadilha 1: o backend pode subir antes da migration).
+let chaveNoEstoque = null;
+async function colunaChaveNoEstoque() {
+  if (chaveNoEstoque !== null) return chaveNoEstoque;
+  const { rows } = await db.query(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'stock_movements' AND column_name = 'chave'`
+  );
+  chaveNoEstoque = rows.length > 0;
+  return chaveNoEstoque;
+}
+function _esquecerColunaChave() { chaveNoEstoque = null; }
+
 module.exports = {
-  entradaDaChave,
+  entradaDaChave, colunaChaveNoEstoque, _esquecerColunaChave,
   custoMedioPonderado, lerEntrada, lerListaDeFornecedores, numeroPositivo, round,
   falhaDeSchema, produtoVisivel, travarVariantes, conferirGrade, achaOuCriaFornecedor,
   espelharPrincipal, calcularEntrada, darEntradaNoProduto, temLote,

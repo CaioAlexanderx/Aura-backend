@@ -207,13 +207,17 @@ async function entrada(ctx, op, { registrar }) {
   if (prep.r) return prep.r;
   const { feitoEm, criadoEm, item, operacao } = prep;
   const cid = ctx.companyId;
+  // ap-36b: a coluna chave (533) lida fora da transação; sem ela, grava como antes.
+  const comChave = !!item.chave_online && (await entradaDeMercadoria.colunaChaveNoEstoque());
 
   return naTransacao({
     nome: operacao,
     registrar: (client, resultado) => registrar(client, { ...resultado, feito_em: feitoEm.toISOString() }),
     corpo: async (client) => {
       if (item.chave_online) {
-        const repetida = await entradaDeMercadoria.entradaDaChave(client, cid, item.chave_online);
+        // Só a gravada pela online: as outras linhas desta grade (da fila,
+        // com a mesma chave) não fazem esta contar como repetida.
+        const repetida = await entradaDeMercadoria.entradaDaChave(client, cid, item.chave_online, { doOnline: true });
         if (repetida) return { status: 'aplicada', server_id: repetida.movimento_id, pendencias: [] };
       }
       const pendencias = [...prep.pendencias];
@@ -240,7 +244,7 @@ async function entrada(ctx, op, { registrar }) {
       }
       await entradaDeMercadoria.darEntradaNoProduto(client, {
         cid, produto, variantes, entrada: lida, fornecedor,
-        offline: { referenceId: op.op_id, criadoEm: criadoEm.toISOString() },
+        offline: { referenceId: op.op_id, criadoEm: criadoEm.toISOString(), chave: comChave ? item.chave_online : null },
       });
       const neg = negativo(item, await saldoAgora(client, item), item.delta);
       if (neg) pendencias.push(neg);

@@ -1184,7 +1184,7 @@ async function registrarMovimento(companyId, userId, { tipo, valor, motivo = nul
   // foi gravado, em qualquer sessão, sem conferir o caixa outra vez.
   if (chave) {
     const repetido = await movimentoDaChave(pool, companyId, chave);
-    if (repetido) return respostaDoRepetido(companyId, repetido);
+    if (repetido) return respostaDoRepetido(companyId, repetido, { tipo, valor: v });
   }
   const sessao = await getSessaoAberta(companyId);
   if (!sessao) throw new AppError('Nenhum caixa aberto para esta empresa.', 404);
@@ -1212,7 +1212,7 @@ async function registrarMovimento(companyId, userId, { tipo, valor, motivo = nul
     if (e.code !== '23505' || !chave) throw e;
     const repetido = await movimentoDaChave(pool, companyId, chave);
     if (!repetido) throw e;
-    return respostaDoRepetido(companyId, repetido);
+    return respostaDoRepetido(companyId, repetido, { tipo, valor: v });
   }
 
   const depois = {
@@ -1295,7 +1295,12 @@ async function movimentoDaChave(conn, companyId, chave) {
 }
 
 /** A resposta do POST para a tentativa repetida: o movimento de antes e os totais de agora. */
-async function respostaDoRepetido(companyId, repetido) {
+async function respostaDoRepetido(companyId, repetido, pedido = null) {
+  // A chave já registrou OUTRA movimentação (tipo ou valor diferente): não
+  // é a mesma tentativa, e devolver a antiga esconderia esta.
+  if (pedido && (repetido.tipo !== pedido.tipo || Math.abs(r2(repetido.valor) - r2(pedido.valor)) > 0.004)) {
+    throw new AppError('Esta chave já registrou outra movimentação. Tente de novo.', 409, { code: 'IDEMPOTENCY_KEY_REUSED' });
+  }
   const { sessao_id: _s, ...movimento } = repetido;
   const sessao = await getSessaoAberta(companyId);
   if (!sessao) return { movimento, idempotent_replay: true, sangrias: 0, suprimentos: 0, dinheiro_em_caixa: 0 };
