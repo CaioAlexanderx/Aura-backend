@@ -103,6 +103,7 @@ const kits = require('../services/kits');
 const editarVenda = require('../services/editarVenda');
 const { prazoDeCancelamento } = require('../services/nfcePrazoCancelamento');
 const nfceCancelamento = require('../services/nfceCancelamento');
+const { descartarPendente } = require('../services/ncmDaNota');
 const { TEXTOS_PRAZO_NFCE } = require('../services/textosPrazoNfce');
 // 25/11/2026 (RA-10): Pix pelo Recebe na Aura da venda cancelada.
 const recebeVendaPix = require('../services/recebeVendaPix');
@@ -1112,6 +1113,8 @@ router.post('/:sale_id/cancel', asyncHandler(async (req, res) => {
     // 17/11/2026: a nota depois do COMMIT (a conexao da transacao nao fica
     // presa na chamada a SEFAZ). Falha aqui nao desfaz o cancelamento da venda.
     let nota = null;
+    // A nota que esperava o NCM nunca saiu: some junto com a venda.
+    await descartarPendente((sql, p) => pool.query(sql, p), saleId);
     if (notaDaVenda) {
       nota = await notaNoCancelamento(notaDaVenda, { cancelarNota, reason, companyId, userId: req.user && req.user.id });
     }

@@ -287,6 +287,11 @@ async function aplicarConfirmacao(client, order, { aReceber = false } = {}) {
         if (nfceResult.skipped) {
           console.warn('[orderConfirmation] NFCe skipped:', nfceResult.reason, 'order:', orderId);
         }
+        // 22/12/2026: a emissao devolve 'erro'/'rejeitada' sem lancar, e isso
+        // passava em silencio. Pendente por falta de NCM tem aviso proprio.
+        if (nfceResult.status === 'erro' || nfceResult.status === 'rejeitada') {
+          nfceFalhou = nfceResult.error_message || 'a nota não foi autorizada';
+        }
       } catch (nfceErr) {
         // Nao falha o COMMIT por erro de NFCe — apenas log
         console.error('[orderConfirmation] NFCe emit error:', nfceErr.message);
@@ -320,7 +325,11 @@ function avisarDepoisDaConfirmacao(order, r) {
       });
     }
 
-    if (nfceFalhou) {
+    if (r.nfceResult && r.nfceResult.status === 'pendente') {
+      lojaEvents.emit('loja_nfce_falhou',
+        { id: orderId, company_id: order.company_id },
+        { body: `O cliente pediu nota fiscal, e ela está pendente: ${String(r.nfceResult.error_message || '').replace(/^A nota ficou pendente: /, '')}` });
+    } else if (nfceFalhou) {
       lojaEvents.emit('loja_nfce_falhou',
         { id: orderId, company_id: order.company_id },
         { body: `O cliente pediu nota fiscal e a emissão falhou (${nfceFalhou}). Emita manualmente antes de entregar.` });

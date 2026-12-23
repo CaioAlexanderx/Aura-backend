@@ -79,8 +79,8 @@ const MSG = {
   TITULO_OBRIGATORIO: 'Dê um nome ao serviço (ex.: Pastilhas e discos dianteiros).',
   MECANICO_NAO_ENCONTRADO: 'Mecânico não encontrado nesta loja.',
   PECA_NAO_ENCONTRADA: 'Peça não encontrada no estoque desta loja.',
-  PECA_SEM_NCM: 'Peça do estoque sem NCM no cadastro: a nota fiscal sai sem NCM e a Sefaz recusa. Preencha o NCM no cadastro da peça antes de cobrar no Caixa.',
-  PECA_DIGITADA_SEM_NCM: 'Peça digitada sem cadastro no estoque vai na nota fiscal sem NCM e a Sefaz recusa a nota. Cadastre a peça no estoque (com NCM) antes de cobrar no Caixa.',
+  PECA_SEM_NCM: 'Peça do estoque sem NCM: a nota fiscal fica pendente. Preencha o NCM no cadastro da peça antes de cobrar no Caixa.',
+  PECA_DIGITADA_SEM_NCM: 'Peça digitada, sem cadastro no estoque, fica sem NCM, e a nota fiscal fica pendente. Cadastre a peça no estoque, com o NCM, antes de cobrar no Caixa.',
 };
 
 class ErroOsVeiculo extends Error {
@@ -204,12 +204,11 @@ function somaItens(items) {
  *   - servico e feito_fora: linha avulsa com unit 'srv' e nota_fiscal
  *     'nfse' — fica fora da NFC-e (services/nfceSemServico) e a NFS-e sai
  *     pela OS (services/nfseAutomatica.itemDaOs);
- *   - peca digitada (sem product_id): linha avulsa de mercadoria. Vai na
- *     NFC-e com NCM 00000000 (routes/nfce.js) e a Sefaz recusa (rejeicao
- *     778) depois de reservar o numero: o aviso PECA_DIGITADA_SEM_NCM sai
- *     antes, para a tela;
- *   - peca do estoque sem NCM no cadastro (ou 00000000): o /nfce/emit cai
- *     no mesmo 00000000 -> aviso PECA_SEM_NCM. `ncmPorProduto` (Map
+ *   - peca digitada (sem product_id): linha avulsa de mercadoria. Sem
+ *     NCM a NFC-e fica pendente, sem numero (services/ncmDaNota.js): o
+ *     aviso PECA_DIGITADA_SEM_NCM sai antes, para a tela;
+ *   - peca do estoque sem NCM no cadastro (ou 00000000): a nota tambem
+ *     fica pendente -> aviso PECA_SEM_NCM. `ncmPorProduto` (Map
  *     product_id -> ncm) vem do banco; produto fora do Map = nao sabido,
  *     sem aviso;
  *   - peca do cliente: nao vai.

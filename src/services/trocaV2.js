@@ -127,6 +127,7 @@
 const db = require('../config/database');
 const nuvemfiscal = require('./nuvemfiscal');
 const trocaDevolucao55 = require('./trocaDevolucao55');
+const { CODIGO_SEM_NCM } = require('./ncmDaNota');
 const { resolveManualDiscount } = require('./descontoManual');
 // 22/12/2026 (532): o vale-presente paga a diferenca da troca, e a devolucao
 // de compra paga com vale volta para o mesmo vale.
@@ -1036,6 +1037,11 @@ async function insertAggregateTransactions(client, trocaSaleId, primaryCompanyId
  * @param {object} emission - linha de nfce_emissions: { id, company_id, sale_id, tipo, notes }
  * @returns {{ status: 'autorizada'|'falha'|'none', chave_acesso: string|null, origin_sale_id: string|null, error: string|null }}
  */
+// 22/12/2026: produto sem NCM nao e falha de envio. A nota nem foi montada:
+// fica 'pendente', com o produto que falta em error_message (o detalhe da
+// venda e a lista de notas leem essa coluna) e em last_error.
+const situacaoDoErro = (err) => (err && err.body && err.body.code === CODIGO_SEM_NCM ? 'pendente' : 'falha');
+
 async function reemitirEmissao(emission) {
   // Extrair origin_sale_id do campo notes: "devolucao_55 origem={uuid}"
   const match = String(emission.notes || '').match(/origem=([a-f0-9-]{36})/i);
@@ -1083,7 +1089,7 @@ async function reemitirEmissao(emission) {
     const reChave = result.devolucao_chave || result.chave_acesso || null;
     try {
       await db.query(
-        `UPDATE nfce_emissions SET status=$1, chave_acesso=COALESCE($2, chave_acesso), last_error=$3, updated_at=NOW() WHERE id=$4`,
+        `UPDATE nfce_emissions SET status=$1, chave_acesso=COALESCE($2, chave_acesso), last_error=$3, error_message=$3, updated_at=NOW() WHERE id=$4`,
         [reStatus, reChave, result.error_message || null, emission.id]
       );
     } catch (updErr) {
@@ -1091,13 +1097,14 @@ async function reemitirEmissao(emission) {
     }
     return { status: reStatus, chave_acesso: reChave, origin_sale_id: originSaleId, error: result.error_message || null };
   } catch (err) {
+    const situacao = situacaoDoErro(err);
     await db.query(
-      `UPDATE nfce_emissions SET status='falha', last_error=$1, retry_count=retry_count+1, next_retry_at=NOW()+INTERVAL '5 minutes', updated_at=NOW() WHERE id=$2`,
+      `UPDATE nfce_emissions SET status='${situacao}', last_error=$1, error_message=$1, retry_count=retry_count+1, next_retry_at=NOW()+INTERVAL '5 minutes', updated_at=NOW() WHERE id=$2`,
       [err.message, emission.id]
     ).catch((updErr) => {
       console.warn('[trocaV2.reemitirEmissao] update de falha nao persistiu (non-fatal):', updErr.message);
     });
-    return { status: 'falha', chave_acesso: null, origin_sale_id: originSaleId, error: err.message };
+    return { status: situacao, chave_acesso: null, origin_sale_id: originSaleId, error: err.message, produtos: err.body?.produtos };
   }
 }
 
@@ -1533,7 +1540,7 @@ async function handle(req, res) {
             try {
               await db.query(
                 `UPDATE nfce_emissions SET status=$1, chave_acesso=COALESCE($2, chave_acesso),
-                    last_error=$3, updated_at=NOW() WHERE id=$4`,
+                    last_error=$3, error_message=$3, updated_at=NOW() WHERE id=$4`,
                 [devStatus, devChave, result.error_message || null, emission.emission_id]
               );
             } catch (updErr) {
@@ -1548,9 +1555,10 @@ async function handle(req, res) {
             error: result.error_message || null,
           });
         } catch (err) {
+          const situacao = situacaoDoErro(err);
           if (emission.emission_id) {
             await db.query(
-              `UPDATE nfce_emissions SET status='falha', last_error=$1, retry_count=retry_count+1, next_retry_at=NOW()+INTERVAL '5 minutes' WHERE id=$2`,
+              `UPDATE nfce_emissions SET status='${situacao}', last_error=$1, error_message=$1, retry_count=retry_count+1, next_retry_at=NOW()+INTERVAL '5 minutes' WHERE id=$2`,
               [err.message, emission.emission_id]
             ).catch((updErr) => {
               console.warn('[trocaV2] update de falha nao persistiu (non-fatal):', updErr.message);
@@ -1559,9 +1567,10 @@ async function handle(req, res) {
           fiscalResults.push({
             origin_sale_id: emission.origin_sale_id,
             strategy: 'devolucao_55',
-            status: 'falha',
+            status: situacao,
             chave_acesso: null,
             error: err.message,
+            produtos: err.body?.produtos,
           });
         }
         continue;

@@ -37,6 +37,7 @@ const {
   ehUuid, ehFrete, centavos, linhasDaVendaGravada, aplicarDescontoNasLinhas, MENSAGEM_DESCONTO_TOTAL,
 } = require('./descontoDaVendaNaNfce');
 const { separarServicos, pagamentosDosProdutos } = require('./nfceSemServico');
+const { ncmValido, unidadeDaNota } = require('./ncmDaNota');
 const { ibgePeloCep } = require('./ibgePeloCep');
 const { usadoNaVenda: usadoEmVale } = require('./valePresente');
 const { CNPJ_REQUIRED_CODE, CNPJ_REQUIRED_MSG } = require('./documentoEmpresa');
@@ -523,11 +524,6 @@ function ratearFrete(bases, freteC) {
   return base;
 }
 
-function validNcm(n) {
-  const s = onlyDigits(n);
-  return (s.length === 8 && s !== '00000000') ? s : null;
-}
-
 const TPAG = {
   dinheiro: '01', cheque: '02', credito: '03', cartao: '03', cartao_credito: '03',
   debito: '04', cartao_debito: '04', crediario: '05', fiado: '05', credito_troca: '05', credito_cliente: '05',
@@ -617,7 +613,7 @@ async function montarNotaDaVenda(db, { companyId, saleId, body, buscarIbge = ibg
   const faltantes = [];
   const items = produtos.map((it, idx) => {
     const p = productById.get(it.product_id) || {};
-    const ncm = validNcm(p.ncm);
+    const ncm = ncmValido(p.ncm);
     if (!ncm) {
       faltantes.push({
         campo: `itens[${idx}].ncm`,
@@ -637,7 +633,7 @@ async function montarNotaDaVenda(db, { companyId, saleId, body, buscarIbge = ibg
       name: it.product_name || `Item ${idx + 1}`,
       ncm: ncm || '00000000',
       cest: cest.length === 7 ? cest : undefined,
-      unit: (p.unit && String(p.unit).toLowerCase() !== 'srv') ? String(p.unit).toUpperCase().slice(0, 6) : 'UN',
+      unit: unidadeDaNota(p.unit),
       barcode: p.barcode || undefined,
       quantity: Number(it.quantity),
       price: Number(it.unit_price),

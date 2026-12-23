@@ -48,6 +48,8 @@ const db = require('../config/database');
 const nuvemfiscal = require('./nuvemfiscal');
 const sefazSpNfe55 = require('./sefazSp/nfe55');
 const engineBreaker = require('./sefazSp/engineBreaker');
+const { CODIGO_SEM_NCM, ncmValido, unidadeDaNota, produtosSemNcm, mensagemSemNcm } = require('./ncmDaNota');
+const { separarServicos } = require('./nfceSemServico');
 
 class TrocaDevolucao55Error extends Error {
   constructor(status, body) {
@@ -56,12 +58,6 @@ class TrocaDevolucao55Error extends Error {
     this.body = body;
     this.isDevolucao55Error = true;
   }
-}
-
-// NCM valido = 8 digitos e diferente de '00000000'. SEFAZ rejeita o resto.
-function validNcm(n) {
-  const s = String(n || '').replace(/\D/g, '');
-  return (s.length === 8 && s !== '00000000') ? s : null;
 }
 
 // Normaliza status + motivo da resposta do provedor (gateway OU engine
@@ -117,6 +113,38 @@ async function handle(client, {
   }
   const orig = origNfceList[0];
 
+  // 1b. NCM, unidade e barcode do cadastro, ANTES de reservar numero
+  //     (22/12/2026). Produto sem NCM: a nota inteira espera, pendente, e
+  //     nenhum numero e queimado. O servico devolvido nao entra na nota: ele
+  //     nunca esteve na NFC-e da venda.
+  const productIds = [...new Set((returnedItems || []).map((r) => r.product_id).filter(Boolean))];
+  const productById = new Map();
+  if (productIds.length) {
+    const ph = productIds.map((_, i) => `$${i + 1}`).join(',');
+    const { rows: prodRows } = await q(
+      `SELECT id, ncm, barcode, unit, nota_fiscal FROM products WHERE id IN (${ph})`,
+      productIds
+    );
+    for (const p of prodRows) productById.set(p.id, p);
+  }
+  const { produtos: itensNota, servicos } = separarServicos(returnedItems || [], productById);
+  if (servicos.length && !itensNota.length) {
+    throw new TrocaDevolucao55Error(422, {
+      error: 'Só serviço foi devolvido, então não há nota fiscal de devolução para emitir.',
+      code: 'DEVOLUCAO_SO_DE_SERVICO',
+    });
+  }
+  const ncmDoItem = (ret) => ncmValido(ret.ncm) || ncmValido((productById.get(ret.product_id) || {}).ncm);
+  const semNcm = produtosSemNcm(itensNota, ncmDoItem);
+  if (semNcm.length) {
+    throw new TrocaDevolucao55Error(422, {
+      error: mensagemSemNcm(semNcm), code: CODIGO_SEM_NCM, produtos: semNcm,
+    });
+  }
+  const totalDaNota = servicos.length
+    ? itensNota.reduce((s, r) => s + parseFloat(r.quantity) * parseFloat(r.unit_price), 0)
+    : returnedValue;
+
   // 2. Serie + numero da NF-e 55 (fix 539, 12/08/2026):
   //    Caminho novo — serie dedicada + contador atomico no nfce_config
   //    (migration 278). NUNCA reciclamos a serie 1 por MAX+1: o CNPJ pode
@@ -163,47 +191,20 @@ async function handle(client, {
   }
   const company = companyRows[0];
 
-  // 3b. NCM + barcode reais por product_id (senao SEFAZ rejeita por NCM).
-  const productIds = [...new Set((returnedItems || []).map((r) => r.product_id).filter(Boolean))];
-  const ncmByProduct = new Map();
-  const barcodeByProduct = new Map();
-  if (productIds.length) {
-    const ph = productIds.map((_, i) => `$${i + 1}`).join(',');
-    const { rows: prodRows } = await q(
-      `SELECT id, ncm, barcode FROM products WHERE id IN (${ph})`,
-      productIds
-    );
-    for (const p of prodRows) {
-      ncmByProduct.set(p.id, p.ncm);
-      barcodeByProduct.set(p.id, p.barcode);
-    }
-  }
-
   // 4. Itens da devolucao
-  const devolucaoItems = (returnedItems || []).map((ret, idx) => {
-    const ncm = validNcm(ret.ncm) || validNcm(ncmByProduct.get(ret.product_id)) || '00000000';
-    const barcode = ret.barcode || barcodeByProduct.get(ret.product_id) || null;
+  const devolucaoItems = itensNota.map((ret, idx) => {
+    const produto = productById.get(ret.product_id) || {};
     return {
       code: ret.product_id || ('item-' + (idx + 1)),
       name: ret.product_name_snapshot || ('Item ' + (idx + 1)),
       quantity: parseFloat(ret.quantity),
       price: parseFloat(ret.unit_price),
       cfop: '1202',
-      ncm: ncm,
-      barcode: barcode,
-      unit: 'UN',
+      ncm: ncmDoItem(ret),
+      barcode: ret.barcode || produto.barcode || null,
+      unit: unidadeDaNota(produto.unit),
     };
   });
-
-  // 4b. Aviso se algum item ficou sem NCM valido.
-  const semNcm = devolucaoItems.filter((it) => it.ncm === '00000000');
-  if (semNcm.length) {
-    console.warn(
-      '[trocaDevolucao55] ' + semNcm.length + ' item(ns) sem NCM valido (troca ' +
-      trocaSaleId + '): ' + semNcm.map((i) => i.code).join(', ') +
-      '. SEFAZ vai rejeitar - cadastre o NCM do produto.'
-    );
-  }
 
   // 5. consumerInfo
   const consumerInfo = {
@@ -298,7 +299,7 @@ async function handle(client, {
           troca_sale_id: trocaSaleId,
           nfe55_serie: serieNfe55,
           nfe55_numero: nextNumero,
-          total_devolucao: parseFloat(returnedValue.toFixed(2)),
+          total_devolucao: parseFloat(totalDaNota.toFixed(2)),
           items_count: devolucaoItems.length,
         },
       });
@@ -346,8 +347,8 @@ async function handle(client, {
     orig.customer_cpf,
     orig.customer_name || null,
     JSON.stringify(devolucaoItems),
-    parseFloat(returnedValue.toFixed(2)),
-    parseFloat(returnedValue.toFixed(2)),
+    parseFloat(totalDaNota.toFixed(2)),
+    parseFloat(totalDaNota.toFixed(2)),
     userId || null,
     nfeErrorMsg,
     JSON.stringify(metaObj),

@@ -15,6 +15,21 @@ const nuvemfiscal = require('./nuvemfiscal');
 
 // 22/12/2026: mesma tabela do /nfce/emit; forma desconhecida e 99, nunca 01.
 const { tPagDaForma: paymentCode } = require('./formaDaNota');
+const ncmDaNota = require('./ncmDaNota');
+const { separarServicos } = require('./nfceSemServico');
+const { productVisibilityWhere } = require('../utils/companyGroup');
+
+// NCM e unidade do cadastro, com a regra do grupo (o produto da matriz
+// vendido pela filial acha o NCM da matriz), a mesma do /nfce/emit.
+async function lerProdutos(dbClient, companyId, itens) {
+  const ids = [...new Set(itens.map((i) => i.product_id).filter(Boolean))];
+  if (!ids.length) return new Map();
+  const { rows } = await dbClient.query(
+    `SELECT id, ncm, unit, nota_fiscal FROM products WHERE id = ANY($1::uuid[]) AND ${productVisibilityWhere('$2')}`,
+    [ids, companyId]
+  );
+  return new Map(rows.map((p) => [p.id, p]));
+}
 
 async function emitForDigitalOrder({ orderId, dbClient }) {
   const { rows: orders } = await dbClient.query(
@@ -41,7 +56,11 @@ async function emitForDigitalOrder({ orderId, dbClient }) {
   }
   const config = configs[0];
 
-  const nfceItems = items.map(i => ({
+  const productById = await lerProdutos(dbClient, order.company_id, items);
+  const { produtos } = separarServicos(items, productById);
+  if (!produtos.length) return { skipped: true, reason: 'somente_servicos' };
+
+  const nfceItems = produtos.map(i => ({
     product_id:   i.product_id,
     product_name: i.product_name,
     quantity:     parseFloat(i.quantity),
@@ -54,6 +73,28 @@ async function emitForDigitalOrder({ orderId, dbClient }) {
   for (const it of nfceItems) totalProducts += it.quantity * it.unit_price;
   const totalNfce = Math.round(totalProducts * 100) / 100;
 
+  const customerName  = order.customer_name       || null;
+  const customerCpf   = order.customer_cpf_cnpj   || null;
+  const paymentMethod = order.payment_method === 'pix'         ? 'pix'
+                      : order.payment_method === 'on_delivery' ? 'outros' /* pago na entrega: nao sabemos a forma */
+                      : order.payment_method || 'dinheiro';
+
+  // 22/12/2026: produto sem NCM deixa a nota pendente, sem numero, ligada ao
+  // pedido. Quem confirma o pedido avisa a loja (digitalOrderConfirmation.js).
+  const ncmDoItem = (i) => (productById.get(i.product_id) || {}).ncm;
+  const semNcm = ncmDaNota.produtosSemNcm(nfceItems, ncmDoItem);
+  if (semNcm.length) {
+    const mensagem = ncmDaNota.mensagemSemNcm(semNcm);
+    const pendente = await ncmDaNota.guardarPendente((sql, p) => dbClient.query(sql, p), {
+      companyId: order.company_id, saleId: null, tipo: 'nfce', transactionId: order.transaction_id,
+      customerCpf, customerName, itens: nfceItems,
+      totalProdutos: totalProducts, totalDesconto: 0, totalNota: totalNfce,
+      formaDePagamento: paymentMethod, userId: null, mensagem,
+    });
+    await dbClient.query('UPDATE digital_orders SET nfce_id = $1 WHERE id = $2', [pendente.id, orderId]);
+    return { skipped: false, nfce_id: pendente.id, numero: null, status: 'pendente', sem_ncm: semNcm, error_message: mensagem };
+  }
+
   const numeroNF = config.next_number;
   const serieNF  = config.serie_nfce;
 
@@ -61,12 +102,6 @@ async function emitForDigitalOrder({ orderId, dbClient }) {
   const yy  = String(now.getFullYear()).slice(2);
   const mm  = String(now.getMonth() + 1).padStart(2, '0');
   const chaveAcesso = `${config.uf}${yy}${mm}${'0'.repeat(14)}65${String(serieNF).padStart(3, '0')}${String(numeroNF).padStart(9, '0')}1${'0'.repeat(8)}1`;
-
-  const customerName  = order.customer_name       || null;
-  const customerCpf   = order.customer_cpf_cnpj   || null;
-  const paymentMethod = order.payment_method === 'pix'         ? 'pix'
-                      : order.payment_method === 'on_delivery' ? 'outros' /* pago na entrega: nao sabemos a forma */
-                      : order.payment_method || 'dinheiro';
 
   const { rows: created } = await dbClient.query(
     `INSERT INTO nfce_emissions
@@ -126,10 +161,10 @@ async function emitForDigitalOrder({ orderId, dbClient }) {
           name:        i.product_name,
           description: i.product_name,
           cfop:        '5102',
-          unit:        'UN',
+          unit:        ncmDaNota.unidadeDaNota((productById.get(i.product_id) || {}).unit),
           quantity:    i.quantity,
           price:       i.unit_price,
-          ncm:         '00000000',
+          ncm:         ncmDaNota.ncmValido(ncmDoItem(i)),
         }));
 
         const provResult = await nuvemfiscal.emitNfce(company, {
@@ -149,13 +184,13 @@ async function emitForDigitalOrder({ orderId, dbClient }) {
 
         await dbClient.query(
           `UPDATE nfce_emissions
-              SET status         = $1,
+              SET status         = $1::varchar,
                   nuvemfiscal_id = $2,
                   chave_acesso   = COALESCE($3, chave_acesso),
                   protocolo      = $4,
                   xml_url        = COALESCE(xml_url, $5),
                   pdf_url        = COALESCE(pdf_url, $6),
-                  authorized_at  = CASE WHEN $1 = 'autorizada' THEN NOW() ELSE NULL END
+                  authorized_at  = CASE WHEN $1::varchar = 'autorizada' THEN NOW() ELSE NULL END
             WHERE id = $7`,
           [finalStatus, provResult.id || null, provResult.chave_acesso || null,
            provResult.protocolo || null, provResult.link_xml || null,
