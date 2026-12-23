@@ -391,7 +391,7 @@ describe('NCM preenchido na tela da nota', () => {
   });
 
   test('pela lista de notas: a venda com desconto sai igual, na mesma linha, com item digitado', async () => {
-    const PARAFUSO = { product_id: null, product_name: 'Parafuso', quantity: 2, unit_price: 5 };
+    const PARAFUSO = { product_id: null, product_name: 'Parafuso', product_name_snapshot: 'Parafuso', quantity: 2, unit_price: 5 };
     const itens = [VESTIDO, TENIS, PARAFUSO];
     const saleId = await vender(itens);
     await q('UPDATE sales SET discount_amount=19, total_amount=total_amount-19 WHERE id=$1', [saleId]);
