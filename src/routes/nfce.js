@@ -639,13 +639,17 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
     // venda): se ela ja saiu, devolve a mesma nota em vez de emitir outra.
     const pendenteId = !delivery_id && ehUuid(nota_pendente_id) ? nota_pendente_id : null;
     if (pendenteId) {
-      const { rows: jaSaiu } = await db.query(
-        `SELECT * FROM nfce_emissions
-          WHERE id=$1 AND company_id=$2 AND status IN ('autorizada','processando')`,
+      const { rows: aNota } = await db.query(
+        'SELECT * FROM nfce_emissions WHERE id=$1 AND company_id=$2',
         [pendenteId, req.params.id]
       );
-      if (jaSaiu.length) {
-        const e = jaSaiu[0];
+      const e = aNota[0];
+      // A venda foi cancelada ou saiu em NF-e: a pendente nao existe mais, e
+      // uma lista aberta ha tempo nao pode virar nota nova.
+      if (!e || e.status === 'cancelada') {
+        return res.status(409).json({ error: 'Essa nota não está mais pendente. Atualize a lista.', code: 'NOTA_NAO_ESTA_PENDENTE' });
+      }
+      if (e.status === 'autorizada' || e.status === 'processando') {
         return res.status(200).json({ nfce: e, tipo: e.tipo, pdf_url: e.pdf_url, xml_url: e.xml_url, qr_code: e.qr_code, url_consulta: e.url_consulta, idempotent: true });
       }
     }

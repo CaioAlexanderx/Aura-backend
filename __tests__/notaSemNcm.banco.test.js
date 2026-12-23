@@ -390,6 +390,43 @@ describe('NCM preenchido na tela da nota', () => {
     expect((await emitir(outra, itens)).status).toBe(422);
   });
 
+  test('pela lista de notas: a venda com desconto sai igual, na mesma linha, com item digitado', async () => {
+    const PARAFUSO = { product_id: null, product_name: 'Parafuso', quantity: 2, unit_price: 5 };
+    const itens = [VESTIDO, TENIS, PARAFUSO];
+    const saleId = await vender(itens);
+    await q('UPDATE sales SET discount_amount=19, total_amount=total_amount-19 WHERE id=$1', [saleId]);
+    const nota = (await emitir(saleId, itens, { payments: [{ method: 'pix', value: total(itens) - 19 }] })).body.nfce;
+    const [antes] = await linhas(saleId);
+    // o que a lista de notas le e devolve
+    const { emission } = (await request(app).get(`/c/${loja}/nfce/${nota.id}`)).body;
+    await salvar([{ product_id: tenis, ncm: '64041100', origem: 'sugestao' }]);
+    const corpo = {
+      nota_pendente_id: nota.id, sale_id: emission.sale_id, tipo: 'nfce', items: emission.items,
+      ...(String(emission.payment_method).startsWith('[')
+        ? { payments: JSON.parse(emission.payment_method) } : { payment_method: emission.payment_method }),
+      ncm_avulsos: [{ nome: 'Parafuso', ncm: '73181500' }],
+    };
+    const r = await request(app).post(`/c/${loja}/nfce/emit`).send(corpo);
+    expect([r.status, r.body.error]).toEqual([201, undefined]);
+    const [depois, ...outras] = await linhas(saleId);
+    expect(outras).toHaveLength(0);
+    expect(depois).toMatchObject({ id: nota.id, status: 'autorizada', total_nfce: antes.total_nfce, total_discount: antes.total_discount });
+    expect(Number(depois.total_discount)).toBe(19);
+    expect(ncms(mockXml[0]).sort()).toEqual(['62044200', '64041100', '73181500']);
+  });
+
+  test('pendente que saiu da lista (venda cancelada) nao vira nota nova', async () => {
+    const itens = [TENIS];
+    const saleId = await vender(itens);
+    const nota = (await emitir(saleId, itens)).body.nfce;
+    await q('DELETE FROM nfce_emissions WHERE id=$1', [nota.id]);
+    await porNcm(tenis, '64041100');
+    const r = await emitir(saleId, itens, { nota_pendente_id: nota.id });
+    expect([r.status, r.body.code]).toEqual([409, 'NOTA_NAO_ESTA_PENDENTE']);
+    expect(mockXml).toHaveLength(0);
+    expect(await linhas(saleId)).toHaveLength(0);
+  });
+
   test('ncm_avulsos nao serve de atalho para produto do cadastro', async () => {
     const itens = [TENIS];
     const saleId = await vender(itens);
