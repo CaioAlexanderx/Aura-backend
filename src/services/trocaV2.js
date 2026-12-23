@@ -1042,7 +1042,7 @@ async function insertAggregateTransactions(client, trocaSaleId, primaryCompanyId
 // venda e a lista de notas leem essa coluna) e em last_error.
 const situacaoDoErro = (err) => (err && err.body && err.body.code === CODIGO_SEM_NCM ? 'pendente' : 'falha');
 
-async function reemitirEmissao(emission) {
+async function reemitirEmissao(emission, { ncmDe } = {}) {
   // Extrair origin_sale_id do campo notes: "devolucao_55 origem={uuid}"
   const match = String(emission.notes || '').match(/origem=([a-f0-9-]{36})/i);
   const originSaleId = match ? match[1] : null;
@@ -1064,7 +1064,8 @@ async function reemitirEmissao(emission) {
         WHERE troca_sale_id = $1 AND original_sale_id = $2`,
       [trocaSaleId, originSaleId]
     );
-    returnedItems = retRows;
+    // Item digitado: o NCM preenchido na tela vale so para esta nota.
+    returnedItems = ncmDe ? retRows.map((r) => ({ ...r, ncm: ncmDe(r) || undefined })) : retRows;
     returnedValue = retRows.reduce((acc, r) => acc + parseFloat(r.quantity) * parseFloat(r.unit_price), 0);
   } catch (e) {
     console.warn('[trocaV2.reemitirEmissao] erro ao reler returned_items (non-fatal):', e.message);
