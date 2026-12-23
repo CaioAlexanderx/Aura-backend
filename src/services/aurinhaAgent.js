@@ -367,6 +367,113 @@ async function responderSuporte({ companyId, conversa, agora = new Date() }) {
   };
 }
 
+// ── Persona da LOJA no WhatsApp (hub das lojas, 10/12/2026) ───
+// A mesma Aurinha do Instagram (prompt, ferramentas, JSON de saída e
+// escalada), com o histórico do hub (hub_messages) e a resposta indo pela
+// fila do WhatsApp (quem enfileira é hubWhatsapp.avaliarConversa, igual ao
+// plantão). Quem decide QUANDO ela fala é o mesmo relógio (plantao.js).
+//
+//   companyId  a loja
+//   conversa   linha de hub_conversations (id, category, customer_name)
+// Devolve { texto, escalada, categoria }. texto null = nada a mandar.
+// Escalar marca precisa_humano e toca o sino ANTES de a resposta (o
+// acolhimento) entrar na fila: a IA nunca segue falando em paralelo.
+// LANÇA em falha do modelo/banco: quem chama passa a conversa para a lojista.
+async function responderLoja({ companyId, conversa }) {
+  const settings = await loadSettings(companyId);
+  if (!settings || !settings.enabled) return { texto: null, motivo: 'DESATIVADA' };
+
+  const messages = await loadHubHistory(conversa.id);
+  if (!messages.length) return { texto: null, motivo: 'SEM_INBOUND' };
+  if (messages[messages.length - 1].role !== 'user') return { texto: null, motivo: 'SEM_FALA_DO_CLIENTE' };
+
+  const { rows: compRows } = await db.query(
+    `SELECT trade_name, legal_name FROM companies WHERE id = $1 LIMIT 1`,
+    [companyId]
+  );
+  const company = compRows[0] || {};
+  const channelConfig = await loadChannelConfig(companyId);
+  const system = buildSystemPrompt({ company, channelConfig, settings, canal: 'whatsapp' });
+  const model = settings.model || AURINHA_MODEL;
+
+  let escalada = null;
+  const result = await runToolLoop({
+    system, messages, model, tools: TOOLS,
+    exec: (name, input) => {
+      if (name === 'escalar') escalada = escaladaDaFerramenta(input);
+      return execTool(companyId, channelConfig, name, input, { conversationId: conversa.id });
+    },
+  });
+
+  let parsed;
+  try {
+    parsed = parseFinalJson(result.text);
+  } catch (e) {
+    escalada = escalada || { motivo: `Aurinha não produziu resposta válida (${String(e.message).slice(0, 120)})`, categoria: null };
+    parsed = { resposta: null, categoria: null, escalar: escalada };
+  }
+
+  const categoria = await registrarCategoria(companyId, conversa, parsed, escalada);
+  const querEscalar = escaladaFinal(escalada, parsed, categoria);
+  if (querEscalar) await escalarParaLoja(companyId, conversa.id, querEscalar);
+
+  const texto = parsed.resposta && parsed.resposta.trim() ? parsed.resposta.trim() : null;
+  await logEvent(companyId, conversa.id, 'resposta_sugerida', {
+    canal: 'whatsapp', escalada: !!querEscalar, tem_texto: !!texto,
+    tokens_in: result.inputTokens, tokens_out: result.outputTokens, model: result.model,
+  });
+  return { texto, escalada: !!querEscalar, categoria };
+}
+
+function escaladaDaFerramenta(input) {
+  return {
+    motivo: String(input?.motivo || 'sem motivo informado').slice(0, 500),
+    categoria: CATEGORIES.includes(input?.categoria) ? input.categoria : null,
+  };
+}
+
+async function registrarCategoria(companyId, conv, parsed, escalada) {
+  const categoria = CATEGORIES.includes(parsed.categoria) ? parsed.categoria : (escalada?.categoria || null);
+  if (categoria && categoria !== conv.category) {
+    await db.query(
+      `UPDATE hub_conversations SET category = $1, updated_at = NOW() WHERE id = $2`,
+      [categoria, conv.id]
+    ).catch(() => {});
+    await logEvent(companyId, conv.id, 'categorizada', { categoria });
+  }
+  return categoria;
+}
+
+function escaladaFinal(escalada, parsed, categoria) {
+  return escalada || (parsed.escalar && parsed.escalar !== false ? {
+    motivo: String(parsed.escalar.motivo || 'escalada pela Aurinha').slice(0, 500),
+    categoria,
+  } : null);
+}
+
+// precisa_humano ANTES de enfileirar o acolhimento — trava novas respostas da IA.
+async function escalarParaLoja(companyId, conversationId, querEscalar) {
+  await db.query(
+    `UPDATE hub_conversations
+        SET status = 'precisa_humano', handoff_reason = $1, updated_at = NOW()
+      WHERE id = $2 AND status = 'ia'`,
+    [querEscalar.motivo, conversationId]
+  );
+  await logEvent(companyId, conversationId, 'handoff', querEscalar);
+  // Sino do app (nunca derruba o fluxo — appNotifications engole falha).
+  // Dedupe por conversa+dia: handoff repetido no mesmo dia não spamma.
+  const { notifyCompany } = require('./appNotifications');
+  const dia = new Date().toISOString().slice(0, 10);
+  notifyCompany(companyId, {
+    type: 'hub_handoff',
+    title: 'Uma conversa precisa de você',
+    body: `Aurinha escalou: ${querEscalar.motivo}`.slice(0, 200),
+    ctaLabel: 'Abrir atendimento',
+    ctaRoute: '/agentes',
+    dedupeKey: `hub_handoff:${conversationId}:${dia}`,
+  });
+}
+
 // ── Entrada principal — chamada pelo webhook após persistir o inbound ─
 // Nunca lança: falha vira evento 'erro' + log.
 async function handleInbound(companyId, conversationId) {
@@ -423,12 +530,7 @@ async function handleInbound(companyId, conversationId) {
     result = await runToolLoop({
       system, messages, model, tools: TOOLS,
       exec: (name, input) => {
-        if (name === 'escalar') {
-          escalada = {
-            motivo: String(input?.motivo || 'sem motivo informado').slice(0, 500),
-            categoria: CATEGORIES.includes(input?.categoria) ? input.categoria : null,
-          };
-        }
+        if (name === 'escalar') escalada = escaladaDaFerramenta(input);
         return execTool(companyId, channelConfig, name, input, { conversationId });
       },
     });
@@ -442,42 +544,9 @@ async function handleInbound(companyId, conversationId) {
       parsed = { resposta: null, categoria: null, escalar: escalada };
     }
 
-    const categoria = CATEGORIES.includes(parsed.categoria) ? parsed.categoria : (escalada?.categoria || null);
-    if (categoria && categoria !== conv.category) {
-      await db.query(
-        `UPDATE hub_conversations SET category = $1, updated_at = NOW() WHERE id = $2`,
-        [categoria, conversationId]
-      ).catch(() => {});
-      await logEvent(companyId, conversationId, 'categorizada', { categoria });
-    }
-
-    const querEscalar = escalada || (parsed.escalar && parsed.escalar !== false ? {
-      motivo: String(parsed.escalar.motivo || 'escalada pela Aurinha').slice(0, 500),
-      categoria,
-    } : null);
-
-    if (querEscalar) {
-      // precisa_humano ANTES de enfileirar o acolhimento — trava novas respostas da IA.
-      await db.query(
-        `UPDATE hub_conversations
-            SET status = 'precisa_humano', handoff_reason = $1, updated_at = NOW()
-          WHERE id = $2 AND status = 'ia'`,
-        [querEscalar.motivo, conversationId]
-      );
-      await logEvent(companyId, conversationId, 'handoff', querEscalar);
-      // Sino do app (nunca derruba o fluxo — appNotifications engole falha).
-      // Dedupe por conversa+dia: handoff repetido no mesmo dia não spamma.
-      const { notifyCompany } = require('./appNotifications');
-      const dia = new Date().toISOString().slice(0, 10);
-      notifyCompany(companyId, {
-        type: 'hub_handoff',
-        title: 'Uma conversa precisa de você',
-        body: `Aurinha escalou: ${querEscalar.motivo}`.slice(0, 200),
-        ctaLabel: 'Abrir atendimento',
-        ctaRoute: '/agentes',
-        dedupeKey: `hub_handoff:${conversationId}:${dia}`,
-      });
-    }
+    const categoria = await registrarCategoria(companyId, conv, parsed, escalada);
+    const querEscalar = escaladaFinal(escalada, parsed, categoria);
+    if (querEscalar) await escalarParaLoja(companyId, conversationId, querEscalar);
 
     if (parsed.resposta && parsed.resposta.trim()) {
       const enq = await igOutbox.enqueue({
@@ -507,4 +576,4 @@ async function handleInbound(companyId, conversationId) {
   }
 }
 
-module.exports = { handleInbound, responderSuporte, runToolLoop, loadHubHistory, TOOLS, AURINHA_MODEL, execTool };
+module.exports = { handleInbound, responderSuporte, responderLoja, runToolLoop, loadHubHistory, TOOLS, AURINHA_MODEL, execTool };

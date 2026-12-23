@@ -26,9 +26,11 @@ jest.mock('../src/middleware/auth', () => ({
   requirePlan: () => (req, _res, next) => next(),
   requireRole: () => (req, _res, next) => next(),
 }));
-jest.mock('../src/services/aurinhaAgent', () => ({
-  responderSuporte: jest.fn(async () => ({ texto: 'Oi de novo, aqui e a Aurinha.' })),
-}));
+// Empresas do hub aqui sao LOJAS: desde 10/12/2026 falam pela persona da loja (responderLoja).
+jest.mock('../src/services/aurinhaAgent', () => {
+  const responder = jest.fn(async () => ({ texto: 'Oi de novo, aqui e a Aurinha.' }));
+  return { responderSuporte: responder, responderLoja: responder };
+});
 jest.mock('../src/services/asaasClient', () => ({
   asaasRequest: jest.fn(async () => ({ id: 'pay_guard', invoiceUrl: 'https://asaas.test/i/g' })),
 }));

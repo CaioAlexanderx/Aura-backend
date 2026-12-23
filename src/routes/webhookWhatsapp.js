@@ -402,10 +402,15 @@ router.post('/', async (req, res) => {
             isReply: !!(msg.context && msg.context.id) || msg.type === 'button' || msg.type === 'interactive',
           }).catch((e) => console.error('[WA-WEBHOOK] consent error:', e.message));
           // Tela de Conversas das lojas: grava a conversa e a mensagem (e baixa
-          // a foto/áudio). Sem Aurinha: a conversa fica "precisa de você".
+          // a foto/áudio). Sem Aurinha na loja, a conversa fica "precisa de você".
+          // Com a Aurinha ligada E liberada (10/12/2026), a conversa nasce 'ia' e,
+          // depois das Respostas da Aura, a Aurinha avalia (relógio do plantão).
           if (hubLojasLigado()) {
             const contato = (value.contacts || []).find((c) => c && c.wa_id === msg.from);
-            const gravada = await hubWhatsapp.registrarInbound({ companyId, enabled: false, plantao: null, statusAberto: 'precisa_humano' }, msg, {
+            const lojaTenant = await hubWhatsapp.tenantDaLoja(companyId)
+              .catch((e) => { console.error('[WA-WEBHOOK] aurinha da loja (settings) error:', e.message); return null; });
+            const statusAberto = (lojaTenant && lojaTenant.statusAberto) || 'precisa_humano';
+            const gravada = await hubWhatsapp.registrarInbound({ companyId, enabled: false, plantao: null, statusAberto }, msg, {
               nome: (contato && contato.profile && contato.profile.name) || null,
             }).catch((e) => { console.error('[WA-WEBHOOK] hub inbound (loja) error:', e.message); return null; });
             // Toque no tamanho do "Qual tamanho?" (payload TAM:...): etiqueta + sugestão de reservar.
@@ -415,8 +420,22 @@ router.post('/', async (req, res) => {
                 .catch((e) => { console.error('[WA-WEBHOOK] produto-grade error:', e.message); return null; });
               // Respostas da Aura (E4): so texto da cliente que nada acima tratou. Sem await (nao atrasa o webhook);
               // tratar() nunca lanca e nao faz nada com a loja desligada, adormecida ou sem opcao ligada.
-              if (!(grade && grade.handled)) {
-                respostasAura.tratar({ companyId, msg, conversationId: gravada.conversationId })
+              const convId = gravada.conversationId;
+              if (lojaTenant && lojaTenant.aurinha) {
+                // Com a Aurinha: espera as Respostas da Aura decidirem (nunca as duas na mesma fala).
+                // Sem await no conjunto: o webhook ja respondeu 200 e nao atrasa a proxima mensagem.
+                (async () => {
+                  let ra = null;
+                  if (grade && grade.handled) ra = { resultado: 'TAMANHO' };
+                  else ra = await respostasAura.tratar({ companyId, msg, conversationId: convId });
+                  if (ra && ['RESPONDEU', 'DUPLICADA', 'TAMANHO'].includes(ra.resultado)) {
+                    await hubWhatsapp.limparPendencia(convId);
+                    return;
+                  }
+                  await hubWhatsapp.avaliarLoja(lojaTenant, convId);
+                })().catch((e) => console.error('[WA-WEBHOOK] aurinha da loja error:', e.message));
+              } else if (!(grade && grade.handled)) {
+                respostasAura.tratar({ companyId, msg, conversationId: convId })
                   .catch((e) => console.error('[WA-WEBHOOK] respostas-aura error:', e.message));
               }
             }
