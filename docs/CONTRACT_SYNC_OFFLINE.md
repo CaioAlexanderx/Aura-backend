@@ -466,6 +466,12 @@ Nunca recusada por regra de caixa:
 `server_id` = id do `caixa_movimentos`. `valor` zero, negativo, não número ou acima de 1 milhão: `rejeitada`
 `PAYLOAD_INVALIDO`.
 
+**Chave de repetição (ap-36b, migration 533).** `chave_online` (UUID, opcional) = o `Idempotency-Key` da
+tentativa online (`POST /caixa/movimentos`) que estourou o prazo antes de ir para a fila. Se um movimento com essa
+chave já existe na empresa, a operação é `aplicada` com o `server_id` dele e nada é gravado de novo; senão grava,
+com a chave (e o online que chegar depois com ela devolve 200 `idempotent_replay`). `chave_online` que não é UUID:
+`rejeitada` `PAYLOAD_INVALIDO` (`campo: chave_online`).
+
 ### estoque.entrada e estoque.ajuste (ap-13b; antes ap-36)
 
 ```json
@@ -481,6 +487,11 @@ Sempre delta. `nome` (opcional) é o nome que o aparelho mostrou, para a pendên
   `cost_price`), fornecedor por `supplier_id` (só existente; apagado: entra sem fornecedor, `FORNECEDOR_APAGADO`),
   `lote`/`validade` opcionais. `delta` (ou `quantidade`) maior que zero. Movimento `in`/`entrada` com
   `created_at` = `feito_em`, `reference_id` = `op_id` e nota "Entrada offline". `server_id` = id do movimento.
+  `chave_online` (UUID, opcional, ap-36b): o `Idempotency-Key` da tentativa online que estourou o prazo. Se a
+  online gravou (movimentos `entrada` com `reference_id` = a chave), a operação é `aplicada` com o id de um deles e o
+  estoque não muda; numa grade, todas as operações da mesma entrada levam a mesma chave. A da fila grava a chave em
+  `stock_movements.chave` (533): a online com essa chave que chegar depois devolve 200 `idempotent_replay`.
+  Chave já usada em outro produto (online) ou sangria com outro tipo/valor: 409 `IDEMPOTENCY_KEY_REUSED`.
 - **estoque.ajuste:** o mesmo ajuste da conferência de estoque, sem piso (PR 1201). `delta` com sinal, ou
   `contado` + `saldo_visto` (o saldo que o aparelho via ao contar): o servidor aplica `contado - saldo_visto` sobre
   o saldo **atual** (venda que chegou no meio fica mantida). Movimento `adjustment` (quantidade positiva),
@@ -567,6 +578,7 @@ offline, `conferirCrediario`):
 
 - **O cursor do primeiro pull é o da primeira página da primeira entidade.** Ele é lido antes
   da página; tudo que mudar depois vem no pull (um upsert repetido é inofensivo).
+- O produto desce com `stock_min` (estoque mínimo, ap-36b) para o alerta offline.
 - Produto e variante já descem com o saldo (`stock_qty`, e `stock_fraction` no produto): não há
   entidade de saldo separada na carga.
 - Página torta → 400 `PAGINA_INVALIDA` (recomeçar a entidade). Entidade desconhecida → 400

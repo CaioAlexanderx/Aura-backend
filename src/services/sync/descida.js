@@ -76,7 +76,7 @@ const PAGINA_MAXIMA = 1000;
 const COLUNAS_PRODUTO = `p.id, p.company_id, p.name, p.sku, p.barcode, p.barcode_format, p.price,
   p.card_price, p.promo_price, p.promo_starts_at, p.promo_ends_at, p.unit, p.unit_type,
   p.fraction_unit, p.category, p.brand, p.color, p.size, p.image_thumb_url, p.is_group_shared,
-  p.is_active, p.stock_qty, p.stock_fraction, p.kit_modo,
+  p.is_active, p.stock_qty, p.stock_fraction, p.stock_min, p.kit_modo,
   CASE WHEN p.kit_modo = 'na_hora' THEN (
     SELECT json_agg(json_build_object('product_id', ki.product_id, 'variant_id', ki.variant_id,
                                       'quantidade', ki.quantidade) ORDER BY ki.ordem, ki.criado_em, ki.id)
@@ -233,6 +233,8 @@ function paraItem(singular, r, deviceId = null) {
     dados.promo_price = num(dados.promo_price);
     dados.stock_qty = num(dados.stock_qty);
     dados.stock_fraction = num(dados.stock_fraction);
+    // ap-36b: o estoque mínimo desce para o alerta de "abaixo do mínimo" offline.
+    dados.stock_min = num(dados.stock_min);
     // So o kit leva as chaves (produto comum desce igual a antes).
     if (dados.kit_modo) {
       dados.kit_componentes = Array.isArray(dados.kit_componentes)
