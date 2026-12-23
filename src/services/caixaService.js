@@ -162,7 +162,7 @@ async function getSessaoAberta(companyId) {
 let movimentosDisponiveis = null;
 
 /** Só para testes. */
-function _resetCache() { movimentosDisponiveis = null; chaveDisponivel = null; }
+function _resetCache() { movimentosDisponiveis = null; chaveAusenteAte = 0; }
 
 async function calcularMovimentos(sessaoId) {
   const zero = { sangrias: 0, suprimentos: 0 };
@@ -1239,7 +1239,7 @@ function limparMotivo(motivo) {
  */
 async function inserirMovimento(conn, { companyId, sessaoId, tipo, valor, motivo, userId, createdAt = null, chave = null }) {
   // ap-36b: com chave (e a 533 no banco), a coluna chave vai junto.
-  const comChave = !!chave && chaveDisponivel !== false;
+  const comChave = !!chave && !semColunaChave();
   const cols = ['company_id', 'sessao_id', 'tipo', 'valor', 'motivo', 'created_by'];
   const params = [companyId, sessaoId, tipo, valor, motivo, userId];
   if (createdAt) { cols.push('created_at'); params.push(createdAt); }
@@ -1251,11 +1251,11 @@ async function inserirMovimento(conn, { companyId, sessaoId, tipo, valor, motivo
     // Fora de transação dá para tentar de novo sem a coluna.
     try {
       const { rows } = await conn.query(sql, params);
-      chaveDisponivel = true;
+      chaveAusenteAte = 0;
       return { ...rows[0], valor: parseFloat(rows[0].valor) };
     } catch (e) {
       if (e.code !== '42703') throw e;
-      chaveDisponivel = false;
+      chaveAusenteAte = Date.now() + 60000;
       return inserirMovimento(conn, { companyId, sessaoId, tipo, valor, motivo, userId, createdAt, chave: null });
     }
   }
@@ -1264,9 +1264,10 @@ async function inserirMovimento(conn, { companyId, sessaoId, tipo, valor, motivo
 }
 
 // ── Chave de repetição (ap-36b, migration 533) ──────────────────────────
-// null = não sabemos; false = a coluna chave ainda não está no banco (as
-// buscas devolvem nada e o INSERT vai sem ela).
-let chaveDisponivel = null;
+// Coluna chave ausente (42703, a 533 ainda não rodou): por 1 minuto as
+// buscas devolvem nada e o INSERT vai sem ela; depois confere de novo.
+let chaveAusenteAte = 0;
+function semColunaChave() { return Date.now() < chaveAusenteAte; }
 
 /** Chave aceita: UUID (a do app). Outra coisa vira null (sem proteção, como antes). */
 function lerChave(v) {
@@ -1276,19 +1277,19 @@ function lerChave(v) {
 
 /** Movimento já gravado com esta chave nesta empresa, ou null. */
 async function movimentoDaChave(conn, companyId, chave) {
-  if (!chave || chaveDisponivel === false) return null;
+  if (!chave || semColunaChave()) return null;
   try {
     const { rows } = await conn.query(
       `SELECT id, sessao_id, tipo, valor, motivo, created_at
          FROM caixa_movimentos WHERE company_id = $1 AND chave = $2 LIMIT 1`,
       [companyId, chave]
     );
-    chaveDisponivel = true;
+    chaveAusenteAte = 0;
     return rows[0] ? { ...rows[0], valor: parseFloat(rows[0].valor) } : null;
   } catch (e) {
     if (e.code === '42703' || e.code === '42P01') {
       // Dentro de transação o erro aborta tudo: só lembra fora dela.
-      if (conn.query === pool.query) { chaveDisponivel = false; return null; }
+      if (conn.query === pool.query) { chaveAusenteAte = Date.now() + 60000; return null; }
     }
     throw e;
   }

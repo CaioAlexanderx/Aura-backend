@@ -267,9 +267,18 @@ router.post('/movimentos', asyncHandler(async (req, res) => {
   // ap-36b: Idempotency-Key (UUID) = a mesma tentativa; repetida devolve
   // 200 com o movimento de antes (idempotent_replay) e não grava de novo.
   const chave = caixaService.lerChave(req.get('idempotency-key'));
-  const result = await caixaService.registrarMovimento(req.params.id, req.user.id, {
-    tipo, valor, motivo: motivo || null, chave,
-  });
+  let result;
+  try {
+    result = await caixaService.registrarMovimento(req.params.id, req.user.id, {
+      tipo, valor, motivo: motivo || null, chave,
+    });
+  } catch (e) {
+    // O handler global só manda a mensagem; o app precisa do code para trocar a chave.
+    if (e && e.statusCode === 409 && e.details && e.details.code === 'IDEMPOTENCY_KEY_REUSED') {
+      return res.status(409).json({ error: e.message, code: 'IDEMPOTENCY_KEY_REUSED' });
+    }
+    throw e;
+  }
   res.status(result.idempotent_replay ? 200 : 201).json(result);
 }));
 

@@ -148,11 +148,13 @@ router.post('/:pid/stock-entries', async (req, res) => {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
+    // A trava da chave ANTES do produto (FOR UPDATE), na mesma ordem da fila
+    // (estoqueOffline.entrada): online e fila ao mesmo tempo não se travam.
+    const repetida = chave ? await entradaDaChave(client, cid, chave) : null;
     const p = await produtoVisivel(client, pid, cid, true);
     if (!p) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Produto não encontrado' }); }
 
     if (chave) {
-      const repetida = await entradaDaChave(client, cid, chave);
       if (repetida) {
         await client.query('ROLLBACK');
         // A chave já deu entrada em OUTRO produto: não é a mesma tentativa.

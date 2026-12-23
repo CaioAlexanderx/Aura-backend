@@ -389,13 +389,14 @@ async function entradaDaChave(client, cid, chave, { doOnline = false } = {}) {
 // transação (armadilha 1: o backend pode subir antes da migration).
 let chaveNoEstoque = null;
 async function colunaChaveNoEstoque() {
-  if (chaveNoEstoque !== null) return chaveNoEstoque;
+  if (chaveNoEstoque) return true;
   const { rows } = await db.query(
     `SELECT 1 FROM information_schema.columns
       WHERE table_schema = 'public' AND table_name = 'stock_movements' AND column_name = 'chave'`
   );
-  chaveNoEstoque = rows.length > 0;
-  return chaveNoEstoque;
+  // Só o "sim" fica guardado: com a 533 chegando depois, a próxima confere de novo.
+  if (rows.length > 0) chaveNoEstoque = true;
+  return rows.length > 0;
 }
 function _esquecerColunaChave() { chaveNoEstoque = null; }
 

@@ -246,6 +246,7 @@ test('6c. chave reaproveitada com outro conteúdo: 409, nada some nem soma', asy
   expect(a.status).toBe(201);
   const outra = await movimentar({ tipo: 'sangria', valor: 9 }, chave);
   expect(outra.status).toBe(409);
+  expect(outra.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
   const k = uuid();
   const e1 = await request(app).post(`/companies/${empresa}/products/${produto}/stock-entries`).set('Idempotency-Key', k).send({ quantity: 1 });
   expect(e1.status).toBe(201);
