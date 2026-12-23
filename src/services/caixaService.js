@@ -162,7 +162,7 @@ async function getSessaoAberta(companyId) {
 let movimentosDisponiveis = null;
 
 /** Só para testes. */
-function _resetCache() { movimentosDisponiveis = null; }
+function _resetCache() { movimentosDisponiveis = null; chaveDisponivel = null; }
 
 async function calcularMovimentos(sessaoId) {
   const zero = { sangrias: 0, suprimentos: 0 };
@@ -1166,7 +1166,7 @@ async function fechar(companyId, userId, dinheiroContado, observacao = null) {
  * gaveta: acima disso é dedo errado ou venda que não foi lançada — e o
  * esperado do fechamento ficaria negativo.
  */
-async function registrarMovimento(companyId, userId, { tipo, valor, motivo = null }) {
+async function registrarMovimento(companyId, userId, { tipo, valor, motivo = null, chave = null }) {
   if (!TIPOS_DE_MOVIMENTO.includes(tipo)) {
     throw new AppError('tipo deve ser sangria ou suprimento', 400);
   }
@@ -1180,6 +1180,12 @@ async function registrarMovimento(companyId, userId, { tipo, valor, motivo = nul
   const motivoLimpo = limparMotivo(motivo);
 
   await assertCaixaEnabled(companyId);
+  // ap-36b: a mesma tentativa de novo (resposta perdida) devolve o que já
+  // foi gravado, em qualquer sessão, sem conferir o caixa outra vez.
+  if (chave) {
+    const repetido = await movimentoDaChave(pool, companyId, chave);
+    if (repetido) return respostaDoRepetido(companyId, repetido);
+  }
   const sessao = await getSessaoAberta(companyId);
   if (!sessao) throw new AppError('Nenhum caixa aberto para esta empresa.', 404);
 
@@ -1196,9 +1202,18 @@ async function registrarMovimento(companyId, userId, { tipo, valor, motivo = nul
     );
   }
 
-  const movimento = await inserirMovimento(pool, {
-    companyId, sessaoId: sessao.id, tipo, valor: v, motivo: motivoLimpo || null, userId,
-  });
+  let movimento;
+  try {
+    movimento = await inserirMovimento(pool, {
+      companyId, sessaoId: sessao.id, tipo, valor: v, motivo: motivoLimpo || null, userId, chave,
+    });
+  } catch (e) {
+    // A mesma chave entrou ao mesmo tempo (fila e online): vale a primeira.
+    if (e.code !== '23505' || !chave) throw e;
+    const repetido = await movimentoDaChave(pool, companyId, chave);
+    if (!repetido) throw e;
+    return respostaDoRepetido(companyId, repetido);
+  }
 
   const depois = {
     sangrias:    r2(antes.sangrias + (tipo === 'sangria' ? v : 0)),
@@ -1222,20 +1237,75 @@ function limparMotivo(motivo) {
  * de sempre); a sangria/suprimento offline (ap-13b) passa createdAt = hora
  * real no aparelho.
  */
-async function inserirMovimento(conn, { companyId, sessaoId, tipo, valor, motivo, userId, createdAt = null }) {
-  const { rows } = await conn.query(
-    createdAt
-      ? `INSERT INTO caixa_movimentos (company_id, sessao_id, tipo, valor, motivo, created_by, created_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
-     RETURNING id, tipo, valor, motivo, created_at`
-      : `INSERT INTO caixa_movimentos (company_id, sessao_id, tipo, valor, motivo, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     RETURNING id, tipo, valor, motivo, created_at`,
-    createdAt
-      ? [companyId, sessaoId, tipo, valor, motivo, userId, createdAt]
-      : [companyId, sessaoId, tipo, valor, motivo, userId]
-  );
+async function inserirMovimento(conn, { companyId, sessaoId, tipo, valor, motivo, userId, createdAt = null, chave = null }) {
+  // ap-36b: com chave (e a 533 no banco), a coluna chave vai junto.
+  const comChave = !!chave && chaveDisponivel !== false;
+  const cols = ['company_id', 'sessao_id', 'tipo', 'valor', 'motivo', 'created_by'];
+  const params = [companyId, sessaoId, tipo, valor, motivo, userId];
+  if (createdAt) { cols.push('created_at'); params.push(createdAt); }
+  if (comChave) { cols.push('chave'); params.push(chave); }
+  const sql = `INSERT INTO caixa_movimentos (${cols.join(', ')})
+     VALUES (${params.map((_, i) => '$' + (i + 1)).join(', ')})
+     RETURNING id, tipo, valor, motivo, created_at`;
+  if (comChave && conn.query === pool.query) {
+    // Fora de transação dá para tentar de novo sem a coluna.
+    try {
+      const { rows } = await conn.query(sql, params);
+      chaveDisponivel = true;
+      return { ...rows[0], valor: parseFloat(rows[0].valor) };
+    } catch (e) {
+      if (e.code !== '42703') throw e;
+      chaveDisponivel = false;
+      return inserirMovimento(conn, { companyId, sessaoId, tipo, valor, motivo, userId, createdAt, chave: null });
+    }
+  }
+  const { rows } = await conn.query(sql, params);
   return { ...rows[0], valor: parseFloat(rows[0].valor) };
+}
+
+// ── Chave de repetição (ap-36b, migration 533) ──────────────────────────
+// null = não sabemos; false = a coluna chave ainda não está no banco (as
+// buscas devolvem nada e o INSERT vai sem ela).
+let chaveDisponivel = null;
+
+/** Chave aceita: UUID (a do app). Outra coisa vira null (sem proteção, como antes). */
+function lerChave(v) {
+  return typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.trim())
+    ? v.trim().toLowerCase() : null;
+}
+
+/** Movimento já gravado com esta chave nesta empresa, ou null. */
+async function movimentoDaChave(conn, companyId, chave) {
+  if (!chave || chaveDisponivel === false) return null;
+  try {
+    const { rows } = await conn.query(
+      `SELECT id, sessao_id, tipo, valor, motivo, created_at
+         FROM caixa_movimentos WHERE company_id = $1 AND chave = $2 LIMIT 1`,
+      [companyId, chave]
+    );
+    chaveDisponivel = true;
+    return rows[0] ? { ...rows[0], valor: parseFloat(rows[0].valor) } : null;
+  } catch (e) {
+    if (e.code === '42703' || e.code === '42P01') {
+      // Dentro de transação o erro aborta tudo: só lembra fora dela.
+      if (conn.query === pool.query) { chaveDisponivel = false; return null; }
+    }
+    throw e;
+  }
+}
+
+/** A resposta do POST para a tentativa repetida: o movimento de antes e os totais de agora. */
+async function respostaDoRepetido(companyId, repetido) {
+  const { sessao_id: _s, ...movimento } = repetido;
+  const sessao = await getSessaoAberta(companyId);
+  if (!sessao) return { movimento, idempotent_replay: true, sangrias: 0, suprimentos: 0, dinheiro_em_caixa: 0 };
+  const totais = await calcularTotais(companyId, sessao.id, sessao.opened_at, null);
+  const mov = await calcularMovimentos(sessao.id);
+  return {
+    movimento, idempotent_replay: true,
+    sangrias: mov.sangrias, suprimentos: mov.suprimentos,
+    dinheiro_em_caixa: dinheiroEmCaixa(sessao.troco_inicial, totais, mov),
+  };
 }
 
 /** As movimentações da sessão aberta (vazio sem caixa aberto). */
@@ -1423,7 +1493,7 @@ module.exports = {
   abrir, getStatus, fechar, getHistorico, getSessao,
   registrarMovimento, listarMovimentos, removerMovimento,
   // ap-13b (caixa offline): as mesmas peças do abrir e da movimentação online.
-  funcionarioDaLoja, inserirSessao, inserirMovimento, limparMotivo,
+  funcionarioDaLoja, inserirSessao, inserirMovimento, limparMotivo, lerChave, movimentoDaChave,
   calcularMovimentos, dinheiroEmCaixa, TIPOS_DE_MOVIMENTO, MOVIMENTO_MAXIMO,
   _resetCache,
   // Só para testes: os totais de uma sessão sem a trava da chave do caixa.

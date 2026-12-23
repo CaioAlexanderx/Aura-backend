@@ -30,7 +30,7 @@ const { companyGroupWhere } = require('../utils/companyGroup');
 const {
   lerEntrada, lerListaDeFornecedores, round,
   falhaDeSchema, produtoVisivel, travarVariantes, conferirGrade, achaOuCriaFornecedor,
-  espelharPrincipal, darEntradaNoProduto,
+  espelharPrincipal, darEntradaNoProduto, entradaDaChave,
 } = require('../services/entradaDeMercadoria');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -140,11 +140,30 @@ router.post('/:pid/stock-entries', async (req, res) => {
     return res.status(400).json({ error: 'Variante inválida' });
   }
 
+  // ap-36b: Idempotency-Key (UUID) = a mesma tentativa. Repetida (a
+  // resposta se perdeu) devolve 200 com idempotent_replay e não soma de novo.
+  const chaveBruta = req.get('idempotency-key');
+  const chave = typeof chaveBruta === 'string' && UUID.test(chaveBruta.trim()) ? chaveBruta.trim().toLowerCase() : null;
+
   const client = await db.connect();
   try {
     await client.query('BEGIN');
     const p = await produtoVisivel(client, pid, cid, true);
     if (!p) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Produto não encontrado' }); }
+
+    if (chave) {
+      const repetida = await entradaDaChave(client, cid, chave);
+      if (repetida) {
+        await client.query('ROLLBACK');
+        const agora = await db.query('SELECT stock_qty, cost_price FROM products WHERE id = $1', [pid]);
+        const linha = agora.rows[0] || {};
+        return res.status(200).json({
+          idempotent_replay: true, supplier: null,
+          quantity: round(repetida.quantidade, 3), unit_cost: entrada.custoUnitario,
+          before: null, after: { stock_qty: round(Number(linha.stock_qty) || 0, 3), avg_cost: linha.cost_price == null ? null : Number(linha.cost_price) },
+        });
+      }
+    }
 
     const variantes = await travarVariantes(client, pid);
     const erroDeGrade = conferirGrade(entrada, variantes);
@@ -158,7 +177,7 @@ router.post('/:pid/stock-entries', async (req, res) => {
     const fornecedor = forn.fornecedor;
 
     const { estoqueAntes, custoAntes, custoDepois } = await darEntradaNoProduto(client, {
-      cid, produto: p, variantes, entrada, fornecedor,
+      cid, produto: p, variantes, entrada, fornecedor, chave,
     });
 
     await client.query('COMMIT');

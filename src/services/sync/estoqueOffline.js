@@ -85,6 +85,9 @@ function lerEstoque(payload, tipo) {
     motivo: texto(p.motivo, 200),
   };
   if (tipo === 'entrada') {
+    // ap-36b: a chave da tentativa online que estourou o prazo (o app guardou
+    // na fila a mesma entrada). Se ela chegou a gravar, a fila não soma.
+    if (p.chave_online != null && !ehUuid(p.chave_online)) return rejeitar('PAYLOAD_INVALIDO', 'chave_online deve ser um UUID.', { campo: 'chave_online' });
     const q = num(p.delta !== undefined ? p.delta : p.quantidade);
     if (q === null || q <= 0 || q > QTD_MAX) return rejeitar('PAYLOAD_INVALIDO', 'delta (quantidade que chegou) deve ser maior que zero.', { campo: 'delta' });
     const custo = p.custo_unit == null ? null : num(p.custo_unit);
@@ -98,6 +101,7 @@ function lerEstoque(payload, tipo) {
         ...base, delta: arred3(q), custo, supplier_id: p.supplier_id ? p.supplier_id.toLowerCase() : null,
         nota: texto(p.nota, 40), lote: p.lote || null, validade: p.validade || null,
         atualizar_custo: p.atualizar_custo !== false,
+        chave_online: p.chave_online ? p.chave_online.toLowerCase() : null,
       },
     };
   }
@@ -208,6 +212,10 @@ async function entrada(ctx, op, { registrar }) {
     nome: operacao,
     registrar: (client, resultado) => registrar(client, { ...resultado, feito_em: feitoEm.toISOString() }),
     corpo: async (client) => {
+      if (item.chave_online) {
+        const repetida = await entradaDeMercadoria.entradaDaChave(client, cid, item.chave_online);
+        if (repetida) return { status: 'aplicada', server_id: repetida.movimento_id, pendencias: [] };
+      }
       const pendencias = [...prep.pendencias];
       const produto = await entradaDeMercadoria.produtoVisivel(client, item.product_id, cid, true);
       if (!produto) return adiar('TEMPORARIO', 5); // sumiu agora: o reenvio vê como apagado

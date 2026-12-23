@@ -250,6 +250,7 @@ router.get('/movimentos', asyncHandler(async (req, res) => {
 
 // POST /caixa/movimentos
 // Body: { tipo: 'sangria' | 'suprimento', valor: number, motivo?: string }
+// Header opcional Idempotency-Key (UUID): repetida → 200 com idempotent_replay.
 // 201 → { movimento, sangrias, suprimentos, dinheiro_em_caixa }
 // 404 sem caixa aberto; 422 sangria maior que o dinheiro em caixa.
 router.post('/movimentos', asyncHandler(async (req, res) => {
@@ -263,10 +264,13 @@ router.post('/movimentos', asyncHandler(async (req, res) => {
   if (motivo !== undefined && motivo !== null && typeof motivo !== 'string') {
     throw new AppError('motivo deve ser uma string', 400);
   }
+  // ap-36b: Idempotency-Key (UUID) = a mesma tentativa; repetida devolve
+  // 200 com o movimento de antes (idempotent_replay) e não grava de novo.
+  const chave = caixaService.lerChave(req.get('idempotency-key'));
   const result = await caixaService.registrarMovimento(req.params.id, req.user.id, {
-    tipo, valor, motivo: motivo || null,
+    tipo, valor, motivo: motivo || null, chave,
   });
-  res.status(201).json(result);
+  res.status(result.idempotent_replay ? 200 : 201).json(result);
 }));
 
 // DELETE /caixa/movimentos/:movId → o mesmo corpo do GET, já sem a linha.

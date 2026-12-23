@@ -248,7 +248,11 @@ function lerMovimento(op, tipo) {
   }
   if (p.motivo != null && typeof p.motivo !== 'string') return rejeitar('PAYLOAD_INVALIDO', 'motivo deve ser texto.', { campo: 'motivo' });
   const motivo = p.motivo ? caixaService.limparMotivo(p.motivo.replace(/\u0000/g, '').toWellFormed()) || null : null;
-  return { movimento: { tipo, local: s.valor, valor: r2(v), motivo } };
+  if (p.chave_online != null && !caixaService.lerChave(p.chave_online)) {
+    return rejeitar('PAYLOAD_INVALIDO', 'chave_online deve ser um UUID.', { campo: 'chave_online' });
+  }
+  const chave = p.chave_online != null ? caixaService.lerChave(p.chave_online) : null;
+  return { movimento: { tipo, local: s.valor, valor: r2(v), motivo, chave } };
 }
 
 /** Aplica caixa.sangria / caixa.suprimento (tipo = 'sangria' | 'suprimento'). */
@@ -262,6 +266,9 @@ async function movimentar(ctx, op, tipo, { registrar }) {
   const padrao = ctx.user && ctx.user.id ? ctx.user.id : null;
   const userId = await vendaOffline.vendedorDaVenda([op.user_id], padrao);
   const doMapa = await vendaOffline.sessaoDoCaixa(ctx.companyId, mov.local);
+  // ap-36b: fora da transação, descobre se a 533 está no banco (dentro dela
+  // a coluna ausente abortaria tudo).
+  if (mov.chave) await caixaService.movimentoDaChave(db, ctx.companyId, mov.chave);
 
   return naTransacao({
     nome: `caixa.${tipo}`,
@@ -270,6 +277,12 @@ async function movimentar(ctx, op, tipo, { registrar }) {
     registrar: (client, resultado) => registrar(client, { ...resultado, feito_em: feitoEm.toISOString() }),
     corpo: async (client) => {
       const pendencias = [...doRelogio];
+      // ap-36b: a tentativa online desta sangria chegou a gravar (a resposta
+      // se perdeu e o app guardou na fila): é a mesma, não grava de novo.
+      if (mov.chave) {
+        const repetido = await caixaService.movimentoDaChave(client, ctx.companyId, mov.chave);
+        if (repetido) return { status: 'aplicada', server_id: String(repetido.id), pendencias: [] };
+      }
       let sessaoId = doMapa;
       if (!sessaoId) {
         const aberta = await sessaoAberta(client, ctx.companyId);
@@ -306,7 +319,7 @@ async function movimentar(ctx, op, tipo, { registrar }) {
       }
       const linha = await caixaService.inserirMovimento(client, {
         companyId: ctx.companyId, sessaoId: sessao.id, tipo, valor: mov.valor, motivo: mov.motivo,
-        userId, createdAt: criadoEm,
+        userId, createdAt: criadoEm, chave: mov.chave,
       });
       return { status: 'aplicada', server_id: String(linha.id), pendencias };
     },

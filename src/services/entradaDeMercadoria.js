@@ -254,7 +254,7 @@ function temLote(it) {
   return !!(it && (it.lote || it.validade));
 }
 
-async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, fornecedor, offline = null }) {
+async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, fornecedor, offline = null, chave = null }) {
   const pid = produto.id;
   const { temGrade, estoqueAntes, custoAntes, custoDepois } = calcularEntrada({ produto, variantes, entrada });
 
@@ -329,14 +329,18 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
     // ap-13b: a entrada offline leva a hora real (created_at) e o op_id
     // (reference_id); sem `offline` o SQL é o de sempre.
     const notaDoMov = entrada.nota ? `NF ${entrada.nota}` : null;
+    // ap-36b: online com Idempotency-Key, a chave vai no reference_id (é
+    // por ela que a mesma tentativa, repetida ou pela fila, é reconhecida).
+    const extra = offline ? ', reference_id, created_at' : chave ? ', reference_id' : '';
+    const extraVals = offline ? ', $8, $9' : chave ? ', $8' : '';
     const mov = await client.query(
       `INSERT INTO stock_movements
-         (product_id, company_id, type, quantity, reference_type, notes, supplier_id, unit_cost, variant_id${offline ? ', reference_id, created_at' : ''})
-       VALUES ($1, $2, 'in', $3, 'entrada', $4, $5, $6, $7${offline ? ', $8, $9' : ''})${temLote(it) ? ' RETURNING id' : ''}`,
+         (product_id, company_id, type, quantity, reference_type, notes, supplier_id, unit_cost, variant_id${extra})
+       VALUES ($1, $2, 'in', $3, 'entrada', $4, $5, $6, $7${extraVals})${temLote(it) ? ' RETURNING id' : ''}`,
       [pid, cid, it.quantidade,
         offline ? ['Entrada offline', notaDoMov].filter(Boolean).join(' · ') : notaDoMov,
         fornecedor ? fornecedor.id : null, entrada.custoUnitario, it.variant_id,
-        ...(offline ? [offline.referenceId, offline.criadoEm] : [])]
+        ...(offline ? [offline.referenceId, offline.criadoEm] : chave ? [chave] : [])]
     );
     if (temLote(it)) {
       novosLotes.push({
@@ -351,7 +355,24 @@ async function darEntradaNoProduto(client, { cid, produto, variantes, entrada, f
   return { estoqueAntes, custoAntes, custoDepois };
 }
 
+/**
+ * ap-36b: trava a chave da tentativa (online ou da fila) até o fim da
+ * transação e devolve a entrada já gravada com ela nesta loja
+ * ({ movimento_id, quantidade }) ou null.
+ */
+async function entradaDaChave(client, cid, chave) {
+  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', ['entrada:' + chave]);
+  const { rows } = await client.query(
+    `SELECT (ARRAY_AGG(id ORDER BY id))[1] AS movimento_id, SUM(quantity) AS quantidade
+       FROM stock_movements
+      WHERE company_id = $1 AND reference_type = 'entrada' AND reference_id = $2`,
+    [cid, chave]
+  );
+  return rows[0] && rows[0].movimento_id ? { movimento_id: String(rows[0].movimento_id), quantidade: Number(rows[0].quantidade) } : null;
+}
+
 module.exports = {
+  entradaDaChave,
   custoMedioPonderado, lerEntrada, lerListaDeFornecedores, numeroPositivo, round,
   falhaDeSchema, produtoVisivel, travarVariantes, conferirGrade, achaOuCriaFornecedor,
   espelharPrincipal, calcularEntrada, darEntradaNoProduto, temLote,
