@@ -396,7 +396,7 @@ describe('NCM preenchido na tela da nota', () => {
     const itens = [VESTIDO, TENIS, PARAFUSO];
     const saleId = await vender(itens);
     await q('UPDATE sales SET discount_amount=19, total_amount=total_amount-19 WHERE id=$1', [saleId]);
-    const nota = (await emitir(saleId, itens, { payments: [{ method: 'pix', value: total(itens) - 19 }] })).body.nfce;
+    const nota = (await emitir(saleId, itens, { payments: [{ method: 'cartao', value: 50 }, { method: 'pix', value: total(itens) - 69 }] })).body.nfce;
     const [antes] = await linhas(saleId);
     // o que a lista de notas le e devolve
     const { emission } = (await request(app).get(`/c/${loja}/nfce/${nota.id}`)).body;
@@ -414,6 +414,28 @@ describe('NCM preenchido na tela da nota', () => {
     expect(depois).toMatchObject({ id: nota.id, status: 'autorizada', total_nfce: antes.total_nfce, total_discount: antes.total_discount });
     expect(Number(depois.total_discount)).toBe(19);
     expect(ncms(mockXml[0]).sort()).toEqual(['62044200', '64041100', '73181500']);
+    // a forma guardada passa pela mesma conversao da venda: cartao 03; Pix sai 99 'PIX' (xmlBuilder)
+    const formas = [...mockXml[0].matchAll(/<tPag>(\d+)<\/tPag>(?:<xPag>[^<]*<\/xPag>)?<vPag>([\d.]+)<\/vPag>/g)].map((m) => [m[1], Number(m[2])]);
+    expect(formas).toEqual([['03', 50], ['99', total(itens) - 69]]);
+  });
+
+  test.each([
+    ['com venda: vale a forma da venda', true],
+    ['sem venda (pedido online): vale a forma guardada na nota', false],
+  ])('pela lista de notas, uma forma so: %s, com o codigo certo', async (_n, comVenda) => {
+    const itens = [TENIS];
+    const saleId = await vender(itens);
+    await q("UPDATE sales SET payment_method='cartao' WHERE id=$1", [saleId]);
+    const nota = (await emitir(saleId, itens, { payments: undefined, payment_method: 'cartao' })).body.nfce;
+    if (!comVenda) await q('UPDATE nfce_emissions SET sale_id=NULL WHERE id=$1', [nota.id]);
+    const { emission } = (await request(app).get(`/c/${loja}/nfce/${nota.id}`)).body;
+    await salvar([{ product_id: tenis, ncm: '64041100', origem: 'digitado' }]);
+    const r = await request(app).post(`/c/${loja}/nfce/emit`).send({
+      nota_pendente_id: nota.id, ...(comVenda ? { sale_id: saleId } : {}), items: emission.items, payment_method: emission.payment_method,
+    });
+    expect([r.status, r.body.error]).toEqual([201, undefined]);
+    expect(ncms(mockXml[0])).toEqual(['64041100']);
+    expect(mockXml[0]).toContain('<tPag>03</tPag>');
   });
 
   test('pendente que saiu da lista (venda cancelada) nao vira nota nova', async () => {

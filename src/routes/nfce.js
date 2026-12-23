@@ -647,7 +647,7 @@ router.post('/emit', requireAuth, requireRole('client','analyst','admin'), async
       // A venda foi cancelada ou saiu em NF-e: a pendente nao existe mais, e
       // uma lista aberta ha tempo nao pode virar nota nova.
       if (!e || e.status === 'cancelada') {
-        return res.status(409).json({ error: 'Essa nota não está mais pendente. Atualize a lista.', code: 'NOTA_NAO_ESTA_PENDENTE' });
+        return res.status(409).json({ error: 'Essa nota não está mais pendente.', code: 'NOTA_NAO_ESTA_PENDENTE' });
       }
       if (e.status === 'autorizada' || e.status === 'processando') {
         return res.status(200).json({ nfce: e, tipo: e.tipo, pdf_url: e.pdf_url, xml_url: e.xml_url, qr_code: e.qr_code, url_consulta: e.url_consulta, idempotent: true });
