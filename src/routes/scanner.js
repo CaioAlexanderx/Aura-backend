@@ -40,6 +40,9 @@ const {
   lerComClientesSemFalhar, lerParaResolverSemFalhar, comClientesDoProduto, comClientesDaVariante,
 } = require('../services/comClientes');
 const { condicionalLiberada } = require('../services/condicional');
+// 24/12/2026 (Finesse): etiqueta impressa em outra loja do grupo, com estoque
+// separado. Ver services/etiquetaDeOutraLoja.js.
+const { acharPelaEtiquetaDeOutraLoja } = require('../services/etiquetaDeOutraLoja');
 // 17/12/2026 (Perfumaria fase 0, migration 515): o tester (nao_vende) vem
 // marcado no bipe para o Caixa avisar e nao por no carrinho. Cada variante
 // da lista traz nao_vende; o bipe do codigo da propria variante traz
@@ -171,11 +174,12 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
   const cleanCode = (code || '').trim();
   if (!cleanCode) return res.status(400).json({ error: 'Código não informado' });
   const alts = variacoesDoCodigo(cleanCode);
+  const agora = new Date();
 
-  try {
-    const agora = new Date();
-    // 1. Match exato por barcode
-    let { rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
+  // O filtro e o codigo bipado ou, na etiqueta de outra loja do grupo, o id do
+  // produto (ou da variante) equivalente desta loja. Devolve a resposta, ou null.
+  async function produtoDoBipe(filtro, valor) {
+    const { rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
       `SELECT p.id, p.name, p.description, p.price, p.cost_price,
               ${ESTOQUE_DO_CATALOGO} AS stock_qty, p.barcode, p.barcode_format, p.category,
               p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA},
@@ -193,18 +197,18 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
               ) FILTER (WHERE pv.id IS NOT NULL), '[]') AS variants
        FROM products p
        LEFT JOIN product_variants pv ON pv.product_id=p.id AND pv.is_active=TRUE
-       WHERE ${DA_LOJA_OU_DO_GRUPO} AND p.barcode=ANY($2::text[]) AND p.is_active=TRUE
+       WHERE ${DA_LOJA_OU_DO_GRUPO} AND ${filtro} AND p.is_active=TRUE
        GROUP BY p.id
        ORDER BY ${DA_LOJA_PRIMEIRO}
        LIMIT 1`,
-      [company_id, alts]
+      [company_id, valor]
     )));
-    if (rows.length) {
-      const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, [rows[0].id]);
-      return res.json({ match: 'exact', source: 'barcode', product: comFora(comReservas(comPromo(rows[0], agora), reservas), fora, resolver) });
-    }
+    if (!rows.length) return null;
+    const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, [rows[0].id]);
+    return { match: 'exact', source: 'barcode', product: comFora(comReservas(comPromo(rows[0], agora), reservas), fora, resolver) };
+  }
 
-    // 2. Match por barcode de variante
+  async function varianteDoBipe(filtro, valor) {
     const { rows: varRows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
       `SELECT p.id, p.name, p.price, p.cost_price, ${ESTOQUE_DO_CATALOGO} AS stock_qty,
               p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA},
@@ -212,47 +216,53 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
               pv.stock_qty AS variant_stock, pv.nao_vende AS variant_nao_vende${promoDe(com, 'pv', 'variant_')}
        FROM product_variants pv
        JOIN products p ON p.id=pv.product_id
-       WHERE ${DA_LOJA_OU_DO_GRUPO} AND pv.barcode=ANY($2::text[]) AND pv.is_active=TRUE AND p.is_active=TRUE
+       WHERE ${DA_LOJA_OU_DO_GRUPO} AND ${filtro} AND pv.is_active=TRUE AND p.is_active=TRUE
        ORDER BY ${DA_LOJA_PRIMEIRO}
        LIMIT 1`,
-      [company_id, alts]
+      [company_id, valor]
     )));
-    if (varRows.length) {
-      const {
-        variant_promo_price, variant_promo_starts_at, variant_promo_ends_at, variant_nao_vende, ...linha
-      } = varRows[0];
-      const tester = variant_nao_vende === true;
-      const daVariante = camposDaVariante({
-        price_override: linha.price_override,
-        promo_price: variant_promo_price, promo_starts_at: variant_promo_starts_at, promo_ends_at: variant_promo_ends_at,
-      }, linha, agora);
-      const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, [linha.id]);
-      return res.json({
-        match: 'exact', source: 'variant_barcode',
-        product: comFora(comReservas(comPromo(linha, agora), reservas), fora, resolver),
-        variant_id: linha.variant_id,
-        ...(reservas ? { variant_reserved_qty: reservadoDaVariante(reservas, linha.id, linha.variant_id) } : {}),
-        ...(fora ? { variant_out_qty: comClientesDaVariante(fora, linha.id, linha.variant_id) } : {}),
-        ...(resolver ? { variant_resolver_qty: comClientesDaVariante(resolver, linha.id, linha.variant_id) } : {}),
-        effective_price: linha.price_override || linha.price,
-        // 427: o preco que vale agora PARA A VARIANTE bipada (o do produto
-        // esta em product.preco_efetivo).
-        ...daVariante,
-        // 515: tester. O Caixa avisa e nao poe no carrinho; a venda daria 409.
-        variant_nao_vende: tester,
-        ...(tester ? { code: NAO_VENDE_CODE, aviso: NAO_VENDE_MENSAGEM } : {}),
-      });
-    }
+    if (!varRows.length) return null;
+    const {
+      variant_promo_price, variant_promo_starts_at, variant_promo_ends_at, variant_nao_vende, ...linha
+    } = varRows[0];
+    const tester = variant_nao_vende === true;
+    const daVariante = camposDaVariante({
+      price_override: linha.price_override,
+      promo_price: variant_promo_price, promo_starts_at: variant_promo_starts_at, promo_ends_at: variant_promo_ends_at,
+    }, linha, agora);
+    const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, [linha.id]);
+    return {
+      match: 'exact', source: 'variant_barcode',
+      product: comFora(comReservas(comPromo(linha, agora), reservas), fora, resolver),
+      variant_id: linha.variant_id,
+      ...(reservas ? { variant_reserved_qty: reservadoDaVariante(reservas, linha.id, linha.variant_id) } : {}),
+      ...(fora ? { variant_out_qty: comClientesDaVariante(fora, linha.id, linha.variant_id) } : {}),
+      ...(resolver ? { variant_resolver_qty: comClientesDaVariante(resolver, linha.id, linha.variant_id) } : {}),
+      effective_price: linha.price_override || linha.price,
+      // 427: o preco que vale agora PARA A VARIANTE bipada (o do produto
+      // esta em product.preco_efetivo).
+      ...daVariante,
+      // 515: tester. O Caixa avisa e nao poe no carrinho; a venda daria 409.
+      variant_nao_vende: tester,
+      ...(tester ? { code: NAO_VENDE_CODE, aviso: NAO_VENDE_MENSAGEM } : {}),
+    };
+  }
+
+  try {
+    // 1. Match exato por barcode; 2. por barcode de variante
+    const exato = await produtoDoBipe('p.barcode=ANY($2::text[])', alts)
+      || await varianteDoBipe('pv.barcode=ANY($2::text[])', alts);
+    if (exato) return res.json(exato);
 
     // 3. Match por SKU
-    ({ rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
+    let { rows } = await comColunasPromo((com) => comCardPrice((cp) => db.query(
       `SELECT p.id, p.name, p.price, p.cost_price, ${ESTOQUE_DO_CATALOGO} AS stock_qty,
               p.barcode, p.category, p.sku, p.is_active, p.unit, p.company_id AS stock_company_id${cp}${promoDe(com, 'p')}${SOB_ENCOMENDA}
        FROM products p
        WHERE ${DA_LOJA_OU_DO_GRUPO} AND p.sku=$2 AND p.is_active=TRUE
        ORDER BY ${DA_LOJA_PRIMEIRO} LIMIT 1`,
       [company_id, cleanCode]
-    ))));
+    )));
     if (rows.length) {
       const [reservas, fora, resolver] = await marcasDoBipe(req, company_id, [rows[0].id]);
       return res.json({ match: 'exact', source: 'sku', product: comFora(comReservas(comPromo(rows[0], agora), reservas), fora, resolver) });
@@ -274,6 +284,14 @@ router.get('/scan/:code', requireAuth, async (req, res) => {
         message: 'Nenhum código exato encontrado. Sugestões:',
         suggestions: rows.map((r) => comFora(comReservas(comPromo(r, agora), reservas), fora, resolver)),
       });
+    }
+
+    // 5. Etiqueta de outra loja do grupo: responde com o produto DESTA loja.
+    const daqui = await acharPelaEtiquetaDeOutraLoja(db, company_id, alts);
+    if (daqui) {
+      const resposta = (daqui.variantId && await varianteDoBipe('pv.id=$2::uuid', daqui.variantId))
+        || await produtoDoBipe('p.id=$2::uuid', daqui.productId);
+      if (resposta) return res.json({ ...resposta, etiqueta_de_outra_loja: true });
     }
 
     res.status(404).json({ match: 'none', error: 'Produto não encontrado', code: cleanCode });

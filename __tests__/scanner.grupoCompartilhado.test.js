@@ -63,10 +63,13 @@ describe('GET /pdv/scan/:code · produto compartilhado pelo grupo', () => {
     const res = await request(app).get(`/companies/${VILLA}/pdv/scan/000`);
     expect(res.status).toBe(404);
     expect(res.body.match).toBe('none');
-    // barcode, variante, sku e sugestão textual: todas com a regra do grupo
+    // barcode, variante, sku e sugestão textual: todas com a regra do grupo.
+    // 24/12/2026: a 5ª e última é a da etiqueta de outra loja do grupo, que
+    // procura nas irmãs e só devolve produto DESTA loja (company_id = $1).
     const sqls = sqlDas(db.query.mock.calls);
-    expect(sqls).toHaveLength(4);
-    sqls.forEach((sql) => expect(sql).toContain(REGRA_DO_GRUPO));
+    expect(sqls).toHaveLength(5);
+    sqls.slice(0, 4).forEach((sql) => expect(sql).toContain(REGRA_DO_GRUPO));
+    expect(sqls[4]).toContain('JOIN products d ON d.company_id = $1');
   });
 
   it('o lote (/scan/batch) também enxerga o catálogo compartilhado', async () => {
